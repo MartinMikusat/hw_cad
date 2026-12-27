@@ -162,6 +162,18 @@ Down from `27.6 s` (**2.0× faster**); `FACETED_BREP` fallback lifted OK files f
 - **Chamfered-plate `reverse-brep` round-trip:** `export-brep chamfered-plate 60 40 8 5 -> step-to-stl -> reverse-brep -> step-to-stl -> deviation` recovered `10/10` faces, `chamfer=5.00 mm`, **`max=0.0000 mm` / `rms=0.0000 mm` / `mean=0.0000 mm`** (`0.9 ms` / `1.1 ms`).
 - **Lossless AP242 `ADVANCED_FACE` export round-trips (`step-to-stl`):** `box` (`6.5 KB`, 6/6, `wt=true`), `cylinder` (`3.0 KB`, 3/3, `wt=true`), `cone` (`2.5 KB`, 2/2, `wt=true`), `frustum` (`3.0 KB`, 3/3, `wt=true`), `torus` (`1.85 KB`, 1/1, `wt=true`), `rounded-plate` (54/54, `wt=true`), `chamfered-plate` (10/10, `wt=true`, `vol=7008.000`), `chamfered-plate-with-holes` (14/14, `wt=true`), `reverse-brep` NEMA-17 (59/59, `3.0 ms`), plus polynomial & rational `B_SPLINE_SURFACE_WITH_KNOTS` patches (0 skipped).
 
+### 4h. Goal 4 Final Refresh (`93c8c22`, `-o:speed`, DFM v2 rule engine + 10+ mechanical AP242 primitives + 71 MCP tools)
+
+- **Codebase:** **165,260 LOC** pure Odin (**0** Python), **1,084/1,084** tests passing across all 12 packages under `mem.Tracking_Allocator` (zero leaks), **71** JSON-validated MCP tools (added `cad_dfm_v2`, `cad_optimal_pull_axis`, `cad_export_mech_step`, `cad_tbrep_euler_check`, `cad_dfm_matrix`, `cad_dfm_v2_scorecard_svg`).
+- **203-STL `dfm_bench` (`6,607.4 ms` total — all-time record):** `all-1T` median **`9.05 ms`** (p95 `14.81 ms`, max `30.09 ms`), `all-4T` median **`2.79 ms`** (p95 `5.11 ms`, max `10.36 ms`), `thickness` median `6.18 ms`, `cnc` `2.58 ms`, `molding` `2.48 ms`, `printing` `0.09 ms`, `sheet` `0.01 ms`.
+- **39-part `text-to-CAD` real STEP `dfm_bench_v2` (`18,432.8 ms` total, `39/39` scanned, `0` skipped):**
+  - `cnc`: median **`1.74 ms`**, p95 **`13.24 ms`**, max **`16.56 ms`** (down from `112.57 ms`, **6.8× faster**).
+  - `molding`: median **`1.37 ms`**, p95 **`12.88 ms`**, max **`18.21 ms`** (down from `304.48 ms`, **16.7× faster**).
+  - `sheet`: median **`0.00 ms`**, max **`0.01 ms`**; `printing`: median **`0.00 ms`**, max **`0.02 ms`**.
+- **187-part corpus STEP `dfm_bench_v2` (`8,802.0 ms` total, `186/187` scanned, `1` empty NIST skip):** `cnc` median **`1.20 ms`** (max `14.72 ms`), `molding` median **`0.99 ms`** (max `13.11 ms`), `sheet` `0.00 ms`, `printing` `0.01 ms`.
+- **609-file `step_tess_sweep`:** `607 ok / 2 empty / 0 err`, **`261,827 / 261,842`** faces (`99.99%`, `15` skipped), **`13,380,107` tris**, **`13.35 s`**.
+- **New lossless AP242 mechanical `TBRep_Solid` primitives (all verified w/ `tbrep_euler_check` & Metal `--png` `[WT]`):** `tube`, `counterbore-plate`, `flange-bushing` (genus 1), `boss-plate`, `pocket-plate` (11F), `l-bracket` (8F), `u-channel` (10F), `tslot-plate` (14F), `stair-block` (10F), `dovetail-plate` (10F), `rib-plate` (10F), `rect-tube` (10F, genus 1), `hex-prism` (8F), `hex-standoff` (9F, genus 1), `stepped-shaft` (7F), `slotted-plate` (10F, genus 1), `c-channel` (14F), `angle-gusset` (5F).
+
 ## 5. Next Verification Step (Idle-Host Re-run)
 
 Once the host load drops below ~2.0, re-run an interleaved idle-host baseline for both `profile_phase0.py` and `dfm_bench.py` (including `wall_cleat.step`, `dirigera_holder.step`, and `cr_box_assembly.step`) to tighten wall-time confidence intervals (median ± IQR) for Phase 1 A/B comparisons.
