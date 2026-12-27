@@ -17,7 +17,7 @@
 - [x] Implement core IR types, arena storage, deterministic `Entity_Id` hashing, provenance table, and typed `Eval_Error` (`src/ir`, `docs/ir.md`).
 - [x] Implement `.hwcad` text parser/formatter (`src/hwcad_text`) and `.hwcb` flat binary snapshot round-trip with checksum verification (`src/hwcb`).
 - [x] Wire `hw_polygon` for exact integer 2D booleans and offsetting (`src/sketch2d`).
-- [ ] Extend `src/sketch2d` with `ir.Sketch` arc/spline discretization, DXF export, and triangulation.
+- [x] Extend `src/sketch2d` with `ir.Sketch` arc/spline discretization, DXF export (`AC1015`, `$INSUNITS=4` mm, `LWPOLYLINE`), and hole-aware loop triangulation (`src/sketch2d/discretize.odin`).
 - [x] Implement native SoA mesh, binary/ASCII STL I/O, watertightness check, 32-byte flat BVH (`src/mesh`), geometry-based DFM checks for `printing`/`molding`/`cnc`/`sheet` (`src/dfm`), and pure-Odin `tools/dfm_bench` (`scripts/dfm-bench.sh`). First 1T run across 203 real STLs (812 checks, up to 225k tris): median `molding` 37.5 ms, `printing` 22.8 ms, `cnc` 38.4 ms, `sheet` 23.4 ms.
 - [ ] Extend `src/mesh` + `src/dfm` with 3MF/GLB I/O, shared multi-process thickness pass, interference broad-phase/narrow-phase, and Metal compute kernels + full OCCT rule parity.
 - [ ] Stand up native CLI, daemon/MCP server, and `CAMetalLayer` + `hw_odin_rune` viewer.
@@ -40,5 +40,8 @@
 - [x] Add smooth crease-aware normals (`S`/`--smooth`), wireframe mode (`W`/`--wire`), right-drag pan, and automatic `src/` rebuild check to `tools/viewer/` + `scripts/viewer.sh`.
 - [x] Add DFM v1 geometry checks (`src/dfm/dfm_v1.odin` — sharp concave CNC corners, sheet bend & opposing-face thickness, bed contact area, overhang area ratio, aspect ratio) and 1T vs 4T `dfm.check_all` benchmark in `tools/dfm_bench` (`all-4T` median **34.3 ms**, p95 **99.8 ms**, recorded in `docs/baselines.md`).
 - [x] Expand stdio MCP server (`src/mcp/`) to 8 tools: added `cad_batch_dfm`, `cad_nurbs_info`, `cad_assembly_tree`.
-- [ ] Continue `references/usd-brep` port: trimming, rolling-ball fillets/chamfers, and B-rep boolean/differential parity against `arris` NX pairs & `cad-acid-tests`.
-- [ ] Add `hw_cad` CLI subcommands (`step-to-stl`, `batch-dfm`, `nurbs-info`, `asm-tree`) and `.hwcad` end-to-end evaluator wiring (`ir.Document` -> `brep` -> `mesh` -> `hwcb`/STL/OBJ/PNG).
+- [x] Add SMLib-inspired rational quadratic fillet surface, bilinear chamfer bevel, analytic `box-all-edges-fillet` & chamfer solids/meshes, signed distance, and exact `arris` NX fixture parity (`src/brep/blend.odin` — 24V/48E/26F, vol `7.80469611112753`, area `21.89451271946677`, all 8 probe points match).
+- [x] Full-corpus 609-file native STEP tessellation sweep (`tools/step_tess_sweep`, `scripts/step-tess-sweep.sh`): **606/609 OK (0 err)**, **261,594/261,838 faces tessellated (99.91%, 244 skipped)** after `VERTEX_LOOP` cone/sphere apex and 2-loop full-turn cylinder/cone/sphere bridge fixes (`nist_ctc_02` 164→0 skips!), **16.19M tris in 27.35 s**.
+- [x] Add end-to-end `ir.Document` evaluator (`src/brep/eval_doc.odin`) and `hw_cad` CLI v2 subcommands (`step-to-stl`, `batch-dfm`, `nurbs-info`, `asm-tree`, `eval`).
+- [ ] Continue `references/usd-brep` port: general trimmed NURBS surface-surface intersection & boolean engine (`acid-1` to `acid-10` / `arris` blend operand pairs), plus `extrude`/`revolve`/`fillet`/`chamfer` in `evaluate_document`.
+- [ ] Close remaining 244/261,838 (0.09%) STEP tessellation skips (starting with `hd17-output-preloader.step` 30 cylinder faces) and add true curved-face boundary loop clipping for zero-gap rendering.

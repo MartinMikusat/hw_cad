@@ -186,6 +186,67 @@ tessellate_curved_analytic_face :: proc(
 		}
 	}
 
+	// Special case 1: Cone/Sphere cap with 1 edge loop + 1 VERTEX_LOOP pole (e.g. nist_ctc_02).
+	if rf.has_vertex_loop && len(uv_loops) == 1 && (s.kind == .Cone || s.kind == .Sphere) {
+		ring := rf.loops[0].pts
+		apex := rf.vertex_loop_pt
+		n_ring := len(ring)
+		if n_ring >= 3 {
+			for i := 0; i < n_ring; i += 1 {
+				p0 := ring[i]
+				p1 := ring[(i + 1) % n_ring]
+				um := (uv_loops[0][i][0] + uv_loops[0][(i + 1) % n_ring][0]) * 0.5
+				vm := (uv_loops[0][i][1] + uv_loops[0][(i + 1) % n_ring][1]) * 0.5
+				_, nm := step_brep.analytic_surface_eval(s, um, vm)
+				tn := nm if rf.same_sense else [3]f64{-nm[0], -nm[1], -nm[2]}
+				append(out, orient_tri_to_normal(p0, p1, apex, tn))
+			}
+			return true
+		}
+	}
+
+	// Special case 2: Closed full-turn cylinder/cone/sphere band bounded by two parallel constant-v loops
+	// (no seam edge, so each loop collapses to a flat horizontal line in (u, v)).
+	if len(uv_loops) == 2 && (s.kind == .Cylinder || s.kind == .Cone || s.kind == .Sphere) {
+		v0_min, v0_max := uv_loops[0][0][1], uv_loops[0][0][1]
+		v1_min, v1_max := uv_loops[1][0][1], uv_loops[1][0][1]
+		for uv in uv_loops[0] {
+			if uv[1] < v0_min { v0_min = uv[1] }
+			if uv[1] > v0_max { v0_max = uv[1] }
+		}
+		for uv in uv_loops[1] {
+			if uv[1] < v1_min { v1_min = uv[1] }
+			if uv[1] > v1_max { v1_max = uv[1] }
+		}
+		v0_mid := (v0_min + v0_max) * 0.5
+		v1_mid := (v1_min + v1_max) * 0.5
+		span_v := math.abs(v1_mid - v0_mid)
+		if (v0_max - v0_min) < max(span_v * 0.05, 1e-3) &&
+		   (v1_max - v1_min) < max(span_v * 0.05, 1e-3) &&
+		   span_v > 1e-6 {
+			nu := clamp(max(grid_res, 12) * 2, 16, 48)
+			nv := 2 if s.kind != .Sphere else clamp(grid_res, 4, 16)
+			v_lo := min(v0_mid, v1_mid)
+			v_hi := max(v0_mid, v1_mid)
+			for iv := 0; iv < nv; iv += 1 {
+				va := v_lo + (v_hi - v_lo) * f64(iv) / f64(nv)
+				vb := v_lo + (v_hi - v_lo) * f64(iv + 1) / f64(nv)
+				for iu := 0; iu < nu; iu += 1 {
+					ua := 2.0 * math.PI * f64(iu) / f64(nu)
+					ub := 2.0 * math.PI * f64(iu + 1) / f64(nu)
+					p00, n00 := step_brep.analytic_surface_eval(s, ua, va)
+					p10, _ := step_brep.analytic_surface_eval(s, ub, va)
+					p11, _ := step_brep.analytic_surface_eval(s, ub, vb)
+					p01, _ := step_brep.analytic_surface_eval(s, ua, vb)
+					tn := n00 if rf.same_sense else [3]f64{-n00[0], -n00[1], -n00[2]}
+					append(out, orient_tri_to_normal(p00, p10, p11, tn))
+					append(out, orient_tri_to_normal(p00, p11, p01, tn))
+				}
+			}
+			return true
+		}
+	}
+
 	// Build full-turn detection: for closed cylindrical/conical/spherical rings whose loop only wraps
 	// near 0 with small span, also handle the standard CDT polygon triangulation directly in (u, v).
 	scale_inv := i64(100_000)

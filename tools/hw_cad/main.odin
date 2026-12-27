@@ -12,18 +12,24 @@ import "hwcad:hwcb"
 import "hwcad:ir"
 import "hwcad:mcp"
 import "hwcad:mesh"
+import "hwcad:nurbs"
 import "hwcad:render"
 import "hwcad:step_brep"
 import p21 "hwcad:step_p21"
 
 // Role: Unified native hw_cad CLI (zero Python).
-// Wiring: Dispatches info, dfm, snapshot, convert, and primitive commands across all hw_cad core packages.
+// Wiring: Dispatches info, dfm, batch-dfm, step-to-stl, nurbs-info, asm-tree, eval, interference, snapshot, convert, primitive, and mcp.
 
 print_usage :: proc() {
 	fmt.println("hw_cad — Apple Silicon-native CAD CLI (Odin)")
 	fmt.println("usage:")
 	fmt.println("  hw_cad info <file.step|file.stl|file.hwcad|file.hwcb>")
 	fmt.println("  hw_cad dfm <file.stl> [--process printing|molding|cnc|sheet]")
+	fmt.println("  hw_cad batch-dfm <file.stl>")
+	fmt.println("  hw_cad step-to-stl <in.step> <out.stl> [--res N]")
+	fmt.println("  hw_cad nurbs-info <file.step>")
+	fmt.println("  hw_cad asm-tree <file.step> [--limit N]")
+	fmt.println("  hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--hwcb out.hwcb]")
 	fmt.println("  hw_cad interference <a.stl> <b.stl> [--dx N] [--dy N] [--dz N]")
 	fmt.println("  hw_cad snapshot <file.stl> <out.png> [--width N] [--height N] [--mode studio|normal|overhang] [--az DEG] [--el DEG]")
 	fmt.println("  hw_cad convert <in.hwcad|in.hwcb> <out.hwcb|out.hwcad>")
@@ -340,6 +346,176 @@ cmd_primitive :: proc(args: []string) -> int {
 	return 0
 }
 
+cmd_batch_dfm :: proc(args: []string) -> int {
+	if len(args) < 1 { fmt.eprintln("usage: hw_cad batch-dfm <file.stl>"); return 2 }
+	t0 := time.now()
+	m, msg, ok := mesh.stl_load_file(args[0], context.allocator, true)
+	if !ok { fmt.eprintln("error:", msg); return 1 }
+	defer mesh.mesh_destroy(&m)
+	b := mesh.bvh_build(&m)
+	defer mesh.bvh_destroy(&b)
+	ar := dfm.check_all(&m, &b)
+	defer dfm.all_reports_destroy(&ar)
+	_, v1 := dfm.check_v1_metrics(&m, &b, .CNC, dfm.DEFAULT_CONFIG, dfm.DEFAULT_V1_CONFIG, context.temp_allocator)
+	ms := time.duration_milliseconds(time.since(t0))
+	fmt.printf("batch-dfm: %s (%d tris, wt=%v, vol=%.2f mm^3, %.1f ms)\n", args[0], m.tri_count, m.watertight, m.volume_mm3, ms)
+	fmt.printf("  printing=%d molding=%d cnc=%d sheet=%d findings\n",
+		len(ar.printing.findings), len(ar.molding.findings), len(ar.cnc.findings), len(ar.sheet.findings))
+	fmt.printf("  metrics: sharp_concave=%d bends=%d sheet_thk=%.2f mm bed_area=%.1f mm^2 aspect=%.2f overhang_ratio=%.2f\n",
+		v1.sharp_concave_edges, v1.bend_edge_count, v1.sheet_nominal_thickness_mm, v1.bed_contact_area_mm2, v1.bbox_aspect_ratio, v1.overhang_area_ratio)
+	return 0
+}
+
+cmd_step_to_stl :: proc(args: []string) -> int {
+	if len(args) < 2 { fmt.eprintln("usage: hw_cad step-to-stl <in.step> <out.stl> [--res N]"); return 2 }
+	res := 10
+	for i := 2; i + 1 < len(args); i += 1 {
+		if args[i] == "--res" {
+			res, _ = strconv.parse_int(args[i + 1])
+			i += 1
+		}
+	}
+	t0 := time.now()
+	data, err := os.read_entire_file_from_path(args[0], context.allocator)
+	if err != nil { fmt.eprintln("error: read failed:", err); return 1 }
+	defer delete(data)
+	f: p21.File
+	perr := p21.parse(data, &f)
+	if perr.message != "" { fmt.eprintf("error: line %d: %s\n", perr.line, perr.message); return 1 }
+	defer p21.file_destroy(&f)
+
+	m, stats, inst, used_asm, ok_m := brep.tessellate_step_assembly(&f, max(res, 6))
+	if !used_asm {
+		m, stats, ok_m = brep.tessellate_step_file(&f, max(res, 6))
+	}
+	if !ok_m { fmt.eprintln("error: STEP produced 0 triangles"); return 1 }
+	defer mesh.mesh_destroy(&m)
+	bin := mesh.stl_encode_binary(&m)
+	defer delete(bin)
+	if werr := os.write_entire_file_from_bytes(args[1], bin); werr != nil {
+		fmt.eprintln("error: write failed:", werr)
+		return 1
+	}
+	ms := time.duration_milliseconds(time.since(t0))
+	fmt.printf("Wrote %s: %d tris | %d/%d unique faces | %d asm inst | %.1f ms\n",
+		args[1], m.tri_count, stats.faces_total - stats.faces_skipped, stats.faces_total, inst, ms)
+	return 0
+}
+
+cmd_nurbs_info :: proc(args: []string) -> int {
+	if len(args) < 1 { fmt.eprintln("usage: hw_cad nurbs-info <file.step>"); return 2 }
+	data, err := os.read_entire_file_from_path(args[0], context.allocator)
+	if err != nil { fmt.eprintln("error: read failed:", err); return 1 }
+	defer delete(data)
+	f: p21.File
+	perr := p21.parse(data, &f)
+	if perr.message != "" { fmt.eprintf("error: line %d: %s\n", perr.line, perr.message); return 1 }
+	defer p21.file_destroy(&f)
+	sum := step_brep.summarize(&f)
+	s_ok, s_fail, s_rat, s_maxd := 0, 0, 0, 0
+	c_ok, c_fail, c_rat, c_maxd := 0, 0, 0, 0
+	for &ent in f.entities {
+		has_s := (!ent.is_complex && ent.type_name == "B_SPLINE_SURFACE_WITH_KNOTS")
+		has_c := (!ent.is_complex && ent.type_name == "B_SPLINE_CURVE_WITH_KNOTS")
+		if ent.is_complex {
+			for i := u32(0); i < ent.parts.count; i += 1 {
+				tn := f.complex_parts[ent.parts.offset + i].type_name
+				if tn == "B_SPLINE_SURFACE_WITH_KNOTS" { has_s = true }
+				if tn == "B_SPLINE_CURVE_WITH_KNOTS" { has_c = true }
+			}
+		}
+		if has_s {
+			s, _, ok_s := step_brep.extract_bspline_surface(&f, &ent, sum.length_scale_mm, context.temp_allocator)
+			if ok_s {
+				s_ok += 1
+				if len(s.weights) > 0 { s_rat += 1 }
+				s_maxd = max(s_maxd, max(s.deg_u, s.deg_v))
+				nurbs.surface_destroy(&s)
+			} else { s_fail += 1 }
+		}
+		if has_c {
+			c, _, ok_c := step_brep.extract_bspline_curve(&f, &ent, sum.length_scale_mm, context.temp_allocator)
+			if ok_c {
+				c_ok += 1
+				if len(c.weights) > 0 { c_rat += 1 }
+				c_maxd = max(c_maxd, c.degree)
+				nurbs.curve_destroy(&c)
+			} else { c_fail += 1 }
+		}
+	}
+	fmt.printf("NURBS: %s\n", args[0])
+	fmt.printf("  surfaces: ok=%d fail=%d rational=%d max_deg=%d\n", s_ok, s_fail, s_rat, s_maxd)
+	fmt.printf("  curves:   ok=%d fail=%d rational=%d max_deg=%d\n", c_ok, c_fail, c_rat, c_maxd)
+	return 0
+}
+
+cmd_asm_tree :: proc(args: []string) -> int {
+	if len(args) < 1 { fmt.eprintln("usage: hw_cad asm-tree <file.step> [--limit N]"); return 2 }
+	limit := 50
+	for i := 1; i + 1 < len(args); i += 1 {
+		if args[i] == "--limit" {
+			limit, _ = strconv.parse_int(args[i + 1])
+			i += 1
+		}
+	}
+	data, err := os.read_entire_file_from_path(args[0], context.allocator)
+	if err != nil { fmt.eprintln("error: read failed:", err); return 1 }
+	defer delete(data)
+	f: p21.File
+	perr := p21.parse(data, &f)
+	if perr.message != "" { fmt.eprintf("error: line %d: %s\n", perr.line, perr.message); return 1 }
+	defer p21.file_destroy(&f)
+	insts := step_brep.extract_assembly_transforms(&f, 1.0, context.temp_allocator)
+	fmt.printf("Assembly occurrences: %d (showing up to %d)\n", len(insts), limit)
+	for i := 0; i < len(insts) && i < limit; i += 1 {
+		fmt.printf("  #%d %q relating=#%d related=#%d\n", insts[i].occ_id, insts[i].name, insts[i].relating_pd, insts[i].related_pd)
+	}
+	return 0
+}
+
+cmd_eval :: proc(args: []string) -> int {
+	if len(args) < 1 { fmt.eprintln("usage: hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--hwcb out.hwcb]"); return 2 }
+	stl_out, obj_out, hwcb_out := "", "", ""
+	for i := 1; i + 1 < len(args); i += 1 {
+		switch args[i] {
+		case "--stl":  stl_out = args[i + 1]; i += 1
+		case "--obj":  obj_out = args[i + 1]; i += 1
+		case "--hwcb": hwcb_out = args[i + 1]; i += 1
+		}
+	}
+	data, err := os.read_entire_file_from_path(args[0], context.allocator)
+	if err != nil { fmt.eprintln("error: read failed:", err); return 1 }
+	defer delete(data)
+	doc: ir.Document
+	perr := hwcad_text.parse(string(data), &doc)
+	if perr.kind != .None { fmt.eprintln("error:", perr.message); return 1 }
+	defer ir.document_destroy(&doc)
+
+	res, eerr := brep.evaluate_document(&doc)
+	if eerr.kind != .None { fmt.eprintln("error:", eerr.message); return 1 }
+	defer brep.eval_result_destroy(&res)
+	merged := brep.eval_result_merge_mesh(&res)
+	defer mesh.mesh_destroy(&merged)
+	fmt.printf("eval: %s -> %d bodies, %d tris, total_vol=%.3f mm^3\n", doc.name, len(res.bodies), merged.tri_count, res.total_vol)
+	if len(stl_out) > 0 {
+		bin := mesh.stl_encode_binary(&merged)
+		defer delete(bin)
+		if werr := os.write_entire_file_from_bytes(stl_out, bin); werr != nil { fmt.eprintln("error:", werr); return 1 }
+		fmt.printf("  wrote STL: %s\n", stl_out)
+	}
+	if len(obj_out) > 0 {
+		if !mesh.obj_write_file(obj_out, &merged, true, 45.0) { fmt.eprintln("error: OBJ save failed"); return 1 }
+		fmt.printf("  wrote OBJ: %s\n", obj_out)
+	}
+	if len(hwcb_out) > 0 {
+		snap := hwcb.encode(&doc)
+		defer delete(snap)
+		if werr := os.write_entire_file_from_bytes(hwcb_out, snap); werr != nil { fmt.eprintln("error:", werr); return 1 }
+		fmt.printf("  wrote HWCB: %s\n", hwcb_out)
+	}
+	return 0
+}
+
 main :: proc() {
 	if len(os.args) < 2 {
 		print_usage()
@@ -352,6 +528,16 @@ main :: proc() {
 		code = cmd_info(os.args[2])
 	case "dfm":
 		code = cmd_dfm(os.args[2:])
+	case "batch-dfm":
+		code = cmd_batch_dfm(os.args[2:])
+	case "step-to-stl":
+		code = cmd_step_to_stl(os.args[2:])
+	case "nurbs-info":
+		code = cmd_nurbs_info(os.args[2:])
+	case "asm-tree":
+		code = cmd_asm_tree(os.args[2:])
+	case "eval":
+		code = cmd_eval(os.args[2:])
 	case "interference":
 		code = cmd_interference(os.args[2:])
 	case "mcp":

@@ -13,11 +13,13 @@ Face_Loop_3D :: struct {
 }
 
 Resolved_Face_Loops :: struct {
-	face_id:    u32,
-	surface_id: u32,
-	same_sense: bool,
-	loops:      []Face_Loop_3D,
-	allocator:  type_of(context.allocator),
+	face_id:         u32,
+	surface_id:      u32,
+	same_sense:      bool,
+	has_vertex_loop: bool,
+	vertex_loop_pt:  [3]f64,
+	loops:           []Face_Loop_3D,
+	allocator:       type_of(context.allocator),
 }
 
 resolved_face_loops_destroy :: proc(rf: ^Resolved_Face_Loops) {
@@ -201,9 +203,23 @@ extract_face_loops_3d :: proc(
 		}
 	}
 
+	has_vloop := false
+	vloop_pt := [3]f64{}
 	for b in fi.bounds {
 		loop_ent, ok_l := p21.file_find_entity(f, b.loop_id)
-		if !ok_l || loop_ent.type_name != "EDGE_LOOP" {
+		if !ok_l { continue }
+		if loop_ent.type_name == "VERTEX_LOOP" {
+			lpa := p21.parse_args(loop_ent.args_raw, context.temp_allocator)
+			largs := step_values(&lpa, lpa.top)
+			if len(largs) >= 2 && largs[1].kind == .Ref {
+				if vpt, ok_v := resolve_vertex_point(f, largs[1].ref_id, scale_mm); ok_v {
+					has_vloop = true
+					vloop_pt = vpt
+				}
+			}
+			continue
+		}
+		if loop_ent.type_name != "EDGE_LOOP" {
 			continue
 		}
 		lpa := p21.parse_args(loop_ent.args_raw, context.temp_allocator)
@@ -252,11 +268,13 @@ extract_face_loops_3d :: proc(
 		return {}, false
 	}
 	rf = Resolved_Face_Loops{
-		face_id    = fi.face_id,
-		surface_id = fi.surface_id,
-		same_sense = fi.same_sense,
-		loops      = loops_dyn[:],
-		allocator  = allocator,
+		face_id         = fi.face_id,
+		surface_id      = fi.surface_id,
+		same_sense      = fi.same_sense,
+		has_vertex_loop = has_vloop,
+		vertex_loop_pt  = vloop_pt,
+		loops           = loops_dyn[:],
+		allocator       = allocator,
 	}
 	ok = true
 	return
