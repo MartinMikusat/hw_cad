@@ -286,7 +286,7 @@ detect_vertical_corner_radius :: proc(m: ^mesh.Tri_Mesh, tol_mm := RVX_DEFAULT_T
 		if !d_seen[c] {
 			continue
 		}
-		r := d_min[c] * inv_diag / sq2m1
+		r := d_min[c] / sq2m1
 		if !rvx_finite(r) {
 			continue
 		}
