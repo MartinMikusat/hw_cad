@@ -110,9 +110,10 @@ dfm_report_write_metric :: proc(sb: ^strings.Builder, value: f64, digits: int) {
 // surrogates, U+FDD0..U+FDEF and the *FFFE / *FFFF noncharacters of every
 // plane. The line-breaking whitespace controls (tab/LF/CR/vertical tab/form
 // feed) become a single space instead of vanishing: dropping them would fuse
-// the two words they separated into one nonsense token. A value longer than
-// the rune budget is cut and marked with an ASCII ellipsis so the reader can
-// tell a shortened label from a complete one.
+// the two words they separated into one nonsense token. `max_runes` counts
+// rendered Unicode characters (XML entities like `&amp;` render as one glyph
+// in SVG); a value longer than the budget is cut and marked with an ASCII
+// ellipsis so the reader can tell a shortened label from a complete one.
 dfm_report_escape :: proc(sb: ^strings.Builder, value: string, max_runes: int) {
 	if max_runes <= 0 {
 		return
@@ -291,6 +292,8 @@ dfm_report_card :: proc(sb: ^strings.Builder, card: DFM_Process_Card, x: f64, y:
 		// A verdict with findings but no prose still points at the count instead
 		// of contradicting its own FAIL/WARN badge.
 		fmt.sbprintf(sb, "SEE %d %s", findings, finding_label)
+	} else if card.status != .Pass {
+		strings.write_string(sb, "NOT EVALUATED")
 	} else {
 		strings.write_string(sb, "NO FINDINGS RECORDED")
 	}
@@ -399,23 +402,34 @@ dfm_report_footer :: proc(
 			DFM_REPORT_TEXT,
 		)
 	}
-	// MIN and P95 ride their own ticks so the numbers line up with the marks
-	// above them; both are clamped inside the track so a degenerate span cannot
-	// push a label past the column.
+	// MIN, MED and P95 ride their own ticks so the numbers line up with the marks
+	// above them. When the distribution collapses (uniform wall thickness) or
+	// the column is narrow, spread the labels across the track so they never
+	// draw on top of one another.
 	min_label_x := clamp(th_x0 + frac_min * th_w, th_x0, th_x1)
+	p95_label_x := clamp(th_x0 + frac_p95 * th_w, th_x0, th_x1)
+	med_lo := th_x0 + 52.0
+	med_hi := max(med_lo, th_x1 - 56.0)
+	med_label_x := clamp(th_x0 + frac_med * th_w, med_lo, med_hi)
+	min_anchor := dfm_report_gauge_anchor(min_label_x, th_x0, th_x1, 30.0)
+	p95_anchor := dfm_report_gauge_anchor(p95_label_x, th_x0, th_x1, 32.0)
+	if p95_label_x - min_label_x < 40.0 || th_w < 108.0 {
+		min_label_x = th_x0
+		min_anchor = "start"
+		med_label_x = th_x0 + th_w * 0.5
+		p95_label_x = th_x1
+		p95_anchor = "end"
+	}
 	fmt.sbprintf(
 		sb,
 		`<text x="%.2f" y="%.2f" text-anchor="%s" font-size="8" fill="%s">MIN `,
 		min_label_x,
 		bar_y + 42.0,
-		dfm_report_gauge_anchor(min_label_x, th_x0, th_x1, 30.0),
+		min_anchor,
 		DFM_REPORT_MUTED,
 	)
 	dfm_report_write_metric(sb, t_min, 2)
 	strings.write_string(sb, "</text>")
-	// The median label rides its own tick, but stays clear of the MIN/P95 end
-	// labels so a lopsided distribution cannot stack three numbers in one spot.
-	med_label_x := clamp(th_x0 + frac_med * th_w, th_x0 + 52.0, th_x1 - 56.0)
 	fmt.sbprintf(
 		sb,
 		`<text x="%.2f" y="%.2f" text-anchor="middle" font-size="8" fill="%s">MED `,
@@ -425,13 +439,12 @@ dfm_report_footer :: proc(
 	)
 	dfm_report_write_metric(sb, t_med, 2)
 	strings.write_string(sb, "</text>")
-	p95_label_x := clamp(th_x0 + frac_p95 * th_w, th_x0, th_x1)
 	fmt.sbprintf(
 		sb,
 		`<text x="%.2f" y="%.2f" text-anchor="%s" font-size="8" fill="%s">P95 `,
 		p95_label_x,
 		bar_y + 42.0,
-		dfm_report_gauge_anchor(p95_label_x, th_x0, th_x1, 32.0),
+		p95_anchor,
 		DFM_REPORT_MUTED,
 	)
 	dfm_report_write_metric(sb, t_p95, 2)
@@ -583,15 +596,23 @@ render_dfm_scorecard_svg :: proc(
 		28.0,
 		DFM_REPORT_ACCENT,
 	)
+	// Clip the header title to the sheet body width so 44 wide glyphs never
+	// spill past the right border.
 	fmt.sbprintf(
 		&sb,
-		`<text x="%.2f" y="%.2f" font-size="24" font-weight="700" letter-spacing="0.5" fill="%s">`,
+		`<defs><clipPath id="dfm-title-clip"><rect x="%.2f" y="14.00" width="%.2f" height="36.00"/></clipPath></defs>`,
+		margin,
+		w - 2.0 * margin,
+	)
+	fmt.sbprintf(
+		&sb,
+		`<g clip-path="url(#dfm-title-clip)"><text x="%.2f" y="%.2f" font-size="24" font-weight="700" letter-spacing="0.5" fill="%s">`,
 		margin,
 		42.0,
 		DFM_REPORT_TEXT,
 	)
 	dfm_report_escape(&sb, part_name, DFM_REPORT_PART_MAX_RUNES)
-	strings.write_string(&sb, "</text>")
+	strings.write_string(&sb, "</text></g>")
 	fmt.sbprintf(
 		&sb,
 		`<text x="%.2f" y="%.2f" font-size="9" letter-spacing="1.2" fill="%s">%d TRIANGLES &#183; %s &#183; VOLUME `,
@@ -655,5 +676,15 @@ write_dfm_scorecard_svg :: proc(
 		return false
 	}
 	defer delete(doc)
-	return os.write_entire_file_from_string(path, doc) == nil
+	tmp_path := strings.concatenate({path, ".tmp"}, context.temp_allocator)
+	defer delete(tmp_path, context.temp_allocator)
+	if os.write_entire_file_from_string(tmp_path, doc) != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	if os.rename(tmp_path, path) != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	return true
 }

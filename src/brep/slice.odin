@@ -60,42 +60,54 @@ Slice_End :: struct {
 	next:  int,
 }
 
-// Coordinates are relative to plane_origin. Project world Y onto the plane
-// for V (world Z near the Y axis), with U x V pointing along plane_normal.
-slice_mesh_plane :: proc(
+// Shared plane slicer. When `arena` is non-nil the caller owns and resets it
+// between layers, and `verts_validated` tells the Z-plane fast path that every
+// vertex coordinate and triangle index has already passed validation.
+slice_mesh_plane_impl :: proc(
 	m: ^mesh.Tri_Mesh,
 	plane_origin, plane_normal: [3]f64,
-	eps := 1e-6,
-	allocator := context.allocator,
+	eps: f64,
+	allocator: mem.Allocator,
+	arena: ^mem.Dynamic_Arena,
+	vdist_buf: []f64,
+	is_z_plane: bool,
+	verts_validated: bool,
 ) -> (sr: Slice_Result, ok: bool) {
 	if m == nil || len(m.idx) == 0 || len(m.idx)%3 != 0 ||
 	   len(m.vx) != len(m.vy) || len(m.vx) != len(m.vz) ||
 	   !slice_finite(eps) || !(eps >= 0) {
 		return {}, false
 	}
-	for i in 0 ..< 3 {
-		if !slice_finite(plane_origin[i]) || !slice_finite(plane_normal[i]) {
+	u := [3]f64{1, 0, 0}
+	v := [3]f64{0, 1, 0}
+	n := [3]f64{0, 0, 1}
+	if !is_z_plane {
+		for i in 0 ..< 3 {
+			if !slice_finite(plane_origin[i]) || !slice_finite(plane_normal[i]) {
+				return {}, false
+			}
+		}
+		scale := max(abs(plane_normal[0]), abs(plane_normal[1]), abs(plane_normal[2]))
+		if !(scale > 0) || !slice_finite(scale) {
 			return {}, false
 		}
-	}
-	scale := max(abs(plane_normal[0]), abs(plane_normal[1]), abs(plane_normal[2]))
-	if !(scale > 0) || !slice_finite(scale) {
-		return {}, false
-	}
-	n := plane_normal / scale
-	n /= math.sqrt(slice_dot(n, n))
-	ref := [3]f64{0, 1, 0}
-	if abs(n[1]) > 0.9 {
-		ref = {0, 0, 1}
-	}
-	u := slice_cross(ref, n)
-	uu := slice_dot(u, u)
-	if !(uu > 0) || !slice_finite(uu) {
-		return {}, false // A degenerate basis would divide by zero into Inf coordinates.
-	}
-	u /= math.sqrt(uu)
-	v := slice_cross(n, u)
-	if !(slice_dot(v, v) > 0) {
+		n = plane_normal / scale
+		n /= math.sqrt(slice_dot(n, n))
+		ref := [3]f64{0, 1, 0}
+		if abs(n[1]) > 0.9 {
+			ref = {0, 0, 1}
+		}
+		u = slice_cross(ref, n)
+		uu := slice_dot(u, u)
+		if !(uu > 0) || !slice_finite(uu) {
+			return {}, false // A degenerate basis would divide by zero into Inf coordinates.
+		}
+		u /= math.sqrt(uu)
+		v = slice_cross(n, u)
+		if !(slice_dot(v, v) > 0) {
+			return {}, false
+		}
+	} else if !slice_finite(plane_origin[2]) {
 		return {}, false
 	}
 
@@ -105,32 +117,68 @@ slice_mesh_plane :: proc(
 
 	// Every transient buffer dies with this arena, so a 1,000-layer stack keeps
 	// the caller's allocator (and context.temp_allocator) free of per-layer churn.
-	arena: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&arena)
-	defer mem.dynamic_arena_destroy(&arena)
-	scratch := mem.dynamic_arena_allocator(&arena)
+	local_arena: mem.Dynamic_Arena
+	active_arena := arena
+	if active_arena == nil {
+		mem.dynamic_arena_init(&local_arena)
+		active_arena = &local_arena
+	}
+	defer if arena == nil {
+		mem.dynamic_arena_destroy(&local_arena)
+	}
+	scratch := mem.dynamic_arena_allocator(active_arena)
 
 	// One pass over the shared vertex array: validate the coordinates once and
 	// cache each plane distance, instead of repeating subtract+dot per triangle
 	// corner (an indexed mesh touches every vertex about six times).
 	vcount := len(m.vx)
-	vdist := make([]f64, vcount, scratch)
-	if vcount > 0 && vdist == nil {
-		return {}, false
-	}
-	for i in 0 ..< vcount {
-		x := f64(m.vx[i]) - plane_origin[0]
-		y := f64(m.vy[i]) - plane_origin[1]
-		z := f64(m.vz[i]) - plane_origin[2]
-		// Degenerate geometry: never interpolate from a NaN vertex.
-		if !slice_finite(x) || !slice_finite(y) || !slice_finite(z) {
+	vdist := vdist_buf
+	if len(vdist) < vcount {
+		vdist = make([]f64, vcount, scratch)
+		if vcount > 0 && vdist == nil {
 			return {}, false
 		}
-		d := x*n[0] + y*n[1] + z*n[2]
-		if abs(d) <= eps {
-			d = 0
+	}
+	if is_z_plane {
+		z0 := plane_origin[2]
+		if verts_validated {
+			for i in 0 ..< vcount {
+				d := f64(m.vz[i]) - z0
+				if abs(d) <= eps {
+					d = 0
+				}
+				vdist[i] = d
+			}
+		} else {
+			for i in 0 ..< vcount {
+				x := f64(m.vx[i]) - plane_origin[0]
+				y := f64(m.vy[i]) - plane_origin[1]
+				z := f64(m.vz[i]) - z0
+				if !slice_finite(x) || !slice_finite(y) || !slice_finite(z) {
+					return {}, false
+				}
+				d := z
+				if abs(d) <= eps {
+					d = 0
+				}
+				vdist[i] = d
+			}
 		}
-		vdist[i] = d
+	} else {
+		for i in 0 ..< vcount {
+			x := f64(m.vx[i]) - plane_origin[0]
+			y := f64(m.vy[i]) - plane_origin[1]
+			z := f64(m.vz[i]) - plane_origin[2]
+			// Degenerate geometry: never interpolate from a NaN vertex.
+			if !slice_finite(x) || !slice_finite(y) || !slice_finite(z) {
+				return {}, false
+			}
+			d := x*n[0] + y*n[1] + z*n[2]
+			if abs(d) <= eps {
+				d = 0
+			}
+			vdist[i] = d
+		}
 	}
 
 	// Scratch lives in the arena: individual buffers are reclaimed wholesale by
@@ -141,12 +189,16 @@ slice_mesh_plane :: proc(
 	trigrams := len(m.idx) / 3
 	for tri in 0 ..< trigrams {
 		vidx: [3]int
-		for i in 0 ..< 3 {
-			id := m.idx[3*tri + i]
-			if id >= u32(vcount) {
-				return {}, false // Out-of-range index: the mesh is corrupt.
+		if verts_validated {
+			vidx = {int(m.idx[3*tri]), int(m.idx[3*tri + 1]), int(m.idx[3*tri + 2])}
+		} else {
+			for i in 0 ..< 3 {
+				id := m.idx[3*tri + i]
+				if id >= u32(vcount) {
+					return {}, false // Out-of-range index: the mesh is corrupt.
+				}
+				vidx[i] = int(id)
 			}
-			vidx[i] = int(id)
 		}
 		d := [3]f64{vdist[vidx[0]], vdist[vidx[1]], vdist[vidx[2]]}
 		// Half-open [lo, hi) rule: an on-plane vertex counts as "above", so an
@@ -170,21 +222,34 @@ slice_mesh_plane :: proc(
 				a, b = b, a
 			}
 			ia, ib := vidx[a], vidx[b]
-			qx := f64(m.vx[ib]) - plane_origin[0]
-			qy := f64(m.vy[ib]) - plane_origin[1]
-			qz := f64(m.vz[ib]) - plane_origin[2]
-			if d[b] != 0 {
-				// The crossing is inside the edge; t == 0 at the below endpoint.
-				ax := f64(m.vx[ia]) - plane_origin[0]
-				ay := f64(m.vy[ia]) - plane_origin[1]
-				az := f64(m.vz[ia]) - plane_origin[2]
-				t := -d[a] / (d[b] - d[a])
-				qx = ax + (qx - ax) * t
-				qy = ay + (qy - ay) * t
-				qz = az + (qz - az) * t
+			x, y: f64
+			if is_z_plane {
+				x = f64(m.vx[ib])
+				y = f64(m.vy[ib])
+				if d[b] != 0 {
+					ax := f64(m.vx[ia])
+					ay := f64(m.vy[ia])
+					t := -d[a] / (d[b] - d[a])
+					x = ax + (x - ax) * t
+					y = ay + (y - ay) * t
+				}
+			} else {
+				qx := f64(m.vx[ib]) - plane_origin[0]
+				qy := f64(m.vy[ib]) - plane_origin[1]
+				qz := f64(m.vz[ib]) - plane_origin[2]
+				if d[b] != 0 {
+					// The crossing is inside the edge; t == 0 at the below endpoint.
+					ax := f64(m.vx[ia]) - plane_origin[0]
+					ay := f64(m.vy[ia]) - plane_origin[1]
+					az := f64(m.vz[ia]) - plane_origin[2]
+					t := -d[a] / (d[b] - d[a])
+					qx = ax + (qx - ax) * t
+					qy = ay + (qy - ay) * t
+					qz = az + (qz - az) * t
+				}
+				x = qx*u[0] + qy*u[1] + qz*u[2]
+				y = qx*v[0] + qy*v[1] + qz*v[2]
 			}
-			x := qx*u[0] + qy*u[1] + qz*u[2]
-			y := qx*v[0] + qy*v[1] + qz*v[2]
 			if !slice_finite(x) || !slice_finite(y) || !(abs(x) < limit && abs(y) < limit) {
 				return {}, false
 			}
@@ -223,11 +288,13 @@ slice_mesh_plane :: proc(
 		start := ends[2*seed].point
 		at := start
 		for {
-			// Skip already-consumed links so shared points cannot reopen a stitch.
+	// Skip already-consumed links and persist the pruned head so repeated visits
+			// to a high-valence vertex never re-walk dead entries (O(d^2) -> O(d)).
 			link := heads[at]
 			for link != 0 && used[(link - 1)/2] {
 				link = ends[link - 1].next
 			}
+			heads[at] = link
 			if link == 0 {
 				return {}, false // Never close an open chain with an invented edge.
 			}
@@ -301,6 +368,15 @@ slice_mesh_plane :: proc(
 	return sr, true
 }
 
+slice_mesh_plane :: proc(
+	m: ^mesh.Tri_Mesh,
+	plane_origin, plane_normal: [3]f64,
+	eps := 1e-6,
+	allocator := context.allocator,
+) -> (sr: Slice_Result, ok: bool) {
+	return slice_mesh_plane_impl(m, plane_origin, plane_normal, eps, allocator, nil, nil, false, false)
+}
+
 slice_mesh_z :: proc(
 	m: ^mesh.Tri_Mesh,
 	z_mm: f64,
@@ -310,7 +386,7 @@ slice_mesh_z :: proc(
 	if !slice_finite(z_mm) {
 		return {}, false
 	}
-	return slice_mesh_plane(m, {0, 0, z_mm}, {0, 0, 1}, eps, allocator)
+	return slice_mesh_plane_impl(m, {0, 0, z_mm}, {0, 0, 1}, eps, allocator, nil, nil, true, false)
 }
 
 // Keep empty layers at their original heights. Destroy each entry before
@@ -350,13 +426,49 @@ slice_stack_z :: proc(
 	if stack == nil {
 		return nil
 	}
+	// Validate vertices and triangle indices once for the whole stack, and
+	// reuse both the scratch arena and the vertex-distance buffer across layers.
+	vcount := len(m.vx)
+	mesh_valid := len(m.idx) > 0 && len(m.idx)%3 == 0 && len(m.vy) == vcount && len(m.vz) == vcount
+	if mesh_valid {
+		for i in 0 ..< vcount {
+			if !slice_finite(f64(m.vx[i])) || !slice_finite(f64(m.vy[i])) || !slice_finite(f64(m.vz[i])) {
+				mesh_valid = false
+				break
+			}
+		}
+	}
+	if mesh_valid {
+		for id in m.idx {
+			if id >= u32(vcount) {
+				mesh_valid = false
+				break
+			}
+		}
+	}
+	if !mesh_valid {
+		for k in 0 ..< len(stack) {
+			stack[k].z_mm = bottom + (f64(k) + 0.5) * layer_height_mm
+		}
+		return stack
+	}
+	layer_arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&layer_arena)
+	defer mem.dynamic_arena_destroy(&layer_arena)
+	vdist_buf := make([]f64, vcount)
+	defer delete(vdist_buf)
+	if vcount > 0 && vdist_buf == nil {
+		delete(stack, allocator)
+		return nil
+	}
 	for k in 0 ..< len(stack) {
+		mem.dynamic_arena_reset(&layer_arena)
 		// Mid-plane cut, so every layer has material from both sides of it.
 		z := bottom + (f64(k) + 0.5) * layer_height_mm
-		layer, ok := slice_mesh_z(m, z, allocator = allocator)
+		layer, ok := slice_mesh_plane_impl(m, {0, 0, z}, {0, 0, 1}, 1e-6, allocator, &layer_arena, vdist_buf, true, true)
 		if !ok {
-			// Empty layers keep their height; slice_mesh_z already returned a
-			// zero record, so slice_result_destroy stays a no-op on them.
+			// Empty layers keep their height; a failed slice returns a zero
+			// record, so slice_result_destroy stays a no-op on them.
 			layer.z_mm = z
 		}
 		stack[k] = layer
