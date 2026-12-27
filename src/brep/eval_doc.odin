@@ -66,6 +66,30 @@ evaluate_document :: proc(
 			s, ferr = make_sphere(&scratch, feat.label, p[0], {p[1], p[2], p[3]}, context.temp_allocator)
 		case .Torus:
 			s, ferr = make_torus(&scratch, feat.label, p[0], p[1], {p[2], p[3], p[4]}, context.temp_allocator)
+		case .Fillet:
+			if !(p[0] > 0 && p[1] > 0 && p[2] > 0 && p[3] > 0 && 2.0 * p[3] < min(p[0], min(p[1], p[2]))) {
+				return {}, ir.Eval_Error{kind = .Param_Out_Of_Range, feature_id = feat.id, message = "fillet radius must be > 0 and < half of min box dimension"}
+			}
+			m_f := box_all_edges_fillet_mesh(p[0], p[1], p[2], p[3], {p[4], p[5], 0}, 12, allocator)
+			total_vol += m_f.volume_mm3
+			append(&bodies, Eval_Body{
+				feature_id = feat.id,
+				label      = feat.label,
+				mesh_data  = m_f,
+			})
+			continue
+		case .Chamfer:
+			m_c, c_err := make_box_all_edges_chamfer_mesh(&scratch, feat.label, p[0], p[1], p[2], p[3], {p[4], p[5], 0}, allocator)
+			if c_err.kind != .None {
+				return {}, c_err
+			}
+			total_vol += m_c.volume_mm3
+			append(&bodies, Eval_Body{
+				feature_id = feat.id,
+				label      = feat.label,
+				mesh_data  = m_c,
+			})
+			continue
 		case:
 			return {}, ir.Eval_Error{
 				kind       = .Topology_Invalid,

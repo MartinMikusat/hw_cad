@@ -11,8 +11,8 @@ struct Uniforms {
     float4   key_overhang; // xyz = key_dir, w = overhang_thresh
     float4   fill_zfloor;  // xyz = fill_dir, w = z_floor
     float4   rim_mode;     // xyz = rim_dir, w = mode (as float: 0/1/2)
-    float4   cam_pos;      // xyz = cam_pos
-    float4   base_color;   // xyz = albedo
+    float4   cam_pos;      // xyz = cam_pos, w = grid_step_mm
+    float4   base_color;   // xyz = albedo, w = grid_radius_mm
 };
 
 struct Varyings {
@@ -66,4 +66,74 @@ fragment float4 cad_fs(
     float lit = 0.14 + 0.72 * ndotl_k + 0.24 * ndotl_f + 0.22 * ndotl_r;
     float3 color = albedo * lit + float3(spec);
     return float4(color, 1.0);
+}
+
+// === Swiss Grid Dark anti-aliased build-plate ground plane ===
+struct GridVaryings {
+    float4 clip_pos [[position]];
+    float3 world_pos;
+};
+
+vertex GridVaryings grid_vs(
+    constant Uniforms& u [[buffer(1)]],
+    uint vid             [[vertex_id]])
+{
+    const float2 corners[6] = {
+        float2(-1.0, -1.0), float2( 1.0, -1.0), float2( 1.0,  1.0),
+        float2(-1.0, -1.0), float2( 1.0,  1.0), float2(-1.0,  1.0)
+    };
+    float2 c = corners[vid];
+    float rad = max(u.base_color.w, 10.0);
+    float z = u.fill_zfloor.w - 0.06;
+    float3 wp = float3(c.x * rad, c.y * rad, z);
+    GridVaryings out;
+    out.clip_pos = u.mvp * float4(wp, 1.0);
+    out.world_pos = wp;
+    return out;
+}
+
+static float grid_line(float2 coord, float step_mm, float width_px) {
+    float2 uv = coord / max(step_mm, 1e-4);
+    float2 g = abs(fract(uv - 0.5) - 0.5) / max(fwidth(uv), float2(1e-4));
+    float d = min(g.x, g.y);
+    return 1.0 - saturate(d / max(width_px, 0.5));
+}
+
+fragment float4 grid_fs(
+    GridVaryings in      [[stage_in]],
+    constant Uniforms& u [[buffer(1)]])
+{
+    float step_minor = max(u.cam_pos.w, 1.0);
+    float step_major = step_minor * 5.0;
+    float rad = max(u.base_color.w, 10.0);
+    float dist = length(in.world_pos.xy);
+    float fade = 1.0 - smoothstep(rad * 0.35, rad * 0.96, dist);
+    if (fade <= 0.002) {
+        discard_fragment();
+    }
+
+    float l_minor = grid_line(in.world_pos.xy, step_minor, 1.0) * 0.16;
+    float l_major = grid_line(in.world_pos.xy, step_major, 1.2) * 0.30;
+    float3 col = float3(0.32, 0.36, 0.42);
+    float alpha = max(l_minor, l_major);
+
+    // Subtle X (red-amber) and Y (teal-green) datum axes.
+    float ax_w = max(fwidth(in.world_pos.y), 1e-4);
+    float ay_w = max(fwidth(in.world_pos.x), 1e-4);
+    float ax = 1.0 - saturate(abs(in.world_pos.y) / (ax_w * 1.4));
+    float ay = 1.0 - saturate(abs(in.world_pos.x) / (ay_w * 1.4));
+    if (ax > alpha) {
+        col = float3(0.75, 0.24, 0.22);
+        alpha = ax * 0.55;
+    }
+    if (ay > alpha) {
+        col = float3(0.22, 0.65, 0.38);
+        alpha = ay * 0.55;
+    }
+
+    alpha *= fade;
+    if (alpha <= 0.004) {
+        discard_fragment();
+    }
+    return float4(col, alpha);
 }

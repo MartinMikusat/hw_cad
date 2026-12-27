@@ -49,6 +49,7 @@ App :: struct {
 	mode:         u32, // 0=studio, 1=normal, 2=overhang
 	smooth:       bool,
 	wireframe:    bool,
+	show_grid:    bool,
 	step_res:     int,
 	dragging:     bool,
 	panning:      bool,
@@ -57,7 +58,9 @@ App :: struct {
 
 	device:       ^MTL.Device,
 	pipeline:     ^MTL.RenderPipelineState,
+	grid_pipe:    ^MTL.RenderPipelineState,
 	depth_state:  ^MTL.DepthStencilState,
+	grid_depth:   ^MTL.DepthStencilState,
 	depth_tex:    ^MTL.Texture,
 	depth_w:      int,
 	depth_h:      int,
@@ -204,6 +207,33 @@ init_metal :: proc(device: ^MTL.Device, format: MTL.PixelFormat, user: rawptr) -
 	dsdesc->setDepthWriteEnabled(true)
 	app.depth_state = device->newDepthStencilStateWithDescriptor(dsdesc)
 
+	gds := MTL.DepthStencilDescriptor.alloc()->init()
+	defer gds->release()
+	gds->setDepthCompareFunction(.Less)
+	gds->setDepthWriteEnabled(false)
+	app.grid_depth = device->newDepthStencilStateWithDescriptor(gds)
+
+	gvs := lib->newFunctionWithName(NS.AT("grid_vs"))
+	gfs := lib->newFunctionWithName(NS.AT("grid_fs"))
+	if gvs != nil && gfs != nil {
+		defer gvs->release()
+		defer gfs->release()
+		gpdesc := MTL.RenderPipelineDescriptor.alloc()->init()
+		defer gpdesc->release()
+		gpdesc->setVertexFunction(gvs)
+		gpdesc->setFragmentFunction(gfs)
+		gca := gpdesc->colorAttachments()->object(0)
+		gca->setPixelFormat(format)
+		gca->setBlendingEnabled(true)
+		gca->setSourceRGBBlendFactor(.SourceAlpha)
+		gca->setDestinationRGBBlendFactor(.OneMinusSourceAlpha)
+		gca->setSourceAlphaBlendFactor(.One)
+		gca->setDestinationAlphaBlendFactor(.OneMinusSourceAlpha)
+		gpdesc->setDepthAttachmentPixelFormat(.Depth32Float)
+		gpso, _ := device->newRenderPipelineStateWithDescriptor(gpdesc)
+		app.grid_pipe = gpso
+	}
+
 	if app.vert_count > 0 {
 		byte_len := NS.UInteger(len(app.verts) * size_of(GPU_Vertex))
 		app.vbuf_flat = device->newBufferWithBytes(raw_data(app.verts), byte_len, MTL.ResourceOptions{})
@@ -266,13 +296,26 @@ make_uniforms :: proc(app: ^App, w, h: int) -> Uniforms {
 	fdir := linalg.normalize(-right * 0.7 + up * 0.25 - fwd * 0.4)
 	rdir := linalg.normalize(fwd * 0.6 + up * 0.7)
 
+	// Choose a clean metric grid spacing (1, 2, 5, 10, 20, 50 mm) from part radius.
+	grid_rad := max(app.radius * 3.0, 25.0)
+	raw_step := grid_rad / 15.0
+	grid_step := f32(10.0)
+	switch {
+	case raw_step <= 1.5:  grid_step = 1.0
+	case raw_step <= 3.5:  grid_step = 2.0
+	case raw_step <= 7.5:  grid_step = 5.0
+	case raw_step <= 15.0: grid_step = 10.0
+	case raw_step <= 35.0: grid_step = 20.0
+	case:                  grid_step = 50.0
+	}
+
 	return Uniforms{
 		mvp          = mvp,
 		key_overhang = {kdir.x, kdir.y, kdir.z, -math.sin(f32(45.0 * math.PI / 180.0))},
 		fill_zfloor  = {fdir.x, fdir.y, fdir.z, app.mesh_data.bounds_min[2] + 0.05},
 		rim_mode     = {rdir.x, rdir.y, rdir.z, f32(app.mode)},
-		cam_pos      = {cam_pos.x, cam_pos.y, cam_pos.z, 0},
-		base_color   = {0.72, 0.71, 0.68, 1.0},
+		cam_pos      = {cam_pos.x, cam_pos.y, cam_pos.z, grid_step},
+		base_color   = {0.72, 0.71, 0.68, grid_rad},
 	}
 }
 
@@ -295,9 +338,9 @@ encode_frame :: proc(app: ^App, cmd: ^MTL.CommandBuffer, target: ^MTL.Texture) {
 	da->setClearDepth(1.0)
 
 	enc := cmd->renderCommandEncoderWithDescriptor(rpass)
+	u := make_uniforms(app, w, h)
 	vbuf := app.vbuf_smooth if app.smooth else app.vbuf_flat
 	if vbuf != nil && app.vert_count > 0 {
-		u := make_uniforms(app, w, h)
 		enc->setRenderPipelineState(app.pipeline)
 		enc->setDepthStencilState(app.depth_state)
 		enc->setTriangleFillMode(.Lines if app.wireframe else .Fill)
@@ -305,6 +348,14 @@ encode_frame :: proc(app: ^App, cmd: ^MTL.CommandBuffer, target: ^MTL.Texture) {
 		enc->setVertexBytes(&u, size_of(u), 1)
 		enc->setFragmentBytes(&u, size_of(u), 1)
 		enc->drawPrimitives(.Triangle, 0, NS.UInteger(app.vert_count))
+	}
+	if app.show_grid && app.grid_pipe != nil && app.grid_depth != nil {
+		enc->setTriangleFillMode(.Fill)
+		enc->setRenderPipelineState(app.grid_pipe)
+		enc->setDepthStencilState(app.grid_depth)
+		enc->setVertexBytes(&u, size_of(u), 1)
+		enc->setFragmentBytes(&u, size_of(u), 1)
+		enc->drawPrimitives(.Triangle, 0, 6)
 	}
 	enc->endEncoding()
 }
@@ -350,6 +401,7 @@ on_frame :: proc(f: ^platform.Frame) -> bool {
 			case .N3, .O: app.mode = 2
 			case .S: app.smooth = !app.smooth
 			case .W: app.wireframe = !app.wireframe
+			case .G: app.show_grid = !app.show_grid
 			case .R:
 				app.azimuth_deg = 42.0
 				app.elevation_deg = 24.0
@@ -426,6 +478,7 @@ main :: proc() {
 		elevation_deg = 24.0,
 		zoom          = 1.0,
 		smooth        = true,
+		show_grid     = true,
 		step_res      = 12,
 	}
 	for i := 2; i < len(os.args); i += 1 {
@@ -433,6 +486,7 @@ main :: proc() {
 		case "--smooth":   app.smooth = true
 		case "--flat":     app.smooth = false
 		case "--wire":     app.wireframe = true
+		case "--no-grid":  app.show_grid = false
 		case "--png":      if i + 1 < len(os.args) { png_path = os.args[i + 1]; i += 1 }
 		case "--width":    if i + 1 < len(os.args) { width, _ = strconv.parse_int(os.args[i + 1]); i += 1 }
 		case "--height":   if i + 1 < len(os.args) { height, _ = strconv.parse_int(os.args[i + 1]); i += 1 }

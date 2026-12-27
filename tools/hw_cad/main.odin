@@ -29,7 +29,8 @@ print_usage :: proc() {
 	fmt.println("  hw_cad step-to-stl <in.step> <out.stl> [--res N]")
 	fmt.println("  hw_cad nurbs-info <file.step>")
 	fmt.println("  hw_cad asm-tree <file.step> [--limit N]")
-	fmt.println("  hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--hwcb out.hwcb]")
+	fmt.println("  hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--hwcb out.hwcb] [--step out.step]")
+	fmt.println("  hw_cad export-step <in.stl> <out.step> [--name PART]")
 	fmt.println("  hw_cad interference <a.stl> <b.stl> [--dx N] [--dy N] [--dz N]")
 	fmt.println("  hw_cad snapshot <file.stl> <out.png> [--width N] [--height N] [--mode studio|normal|overhang] [--az DEG] [--el DEG]")
 	fmt.println("  hw_cad convert <in.hwcad|in.hwcb> <out.hwcb|out.hwcad>")
@@ -473,14 +474,32 @@ cmd_asm_tree :: proc(args: []string) -> int {
 	return 0
 }
 
+cmd_export_step :: proc(args: []string) -> int {
+	if len(args) < 2 { fmt.eprintln("usage: hw_cad export-step <in.stl> <out.step> [--name PART]"); return 2 }
+	part_name := "hw_cad_part"
+	for i := 2; i + 1 < len(args); i += 1 {
+		if args[i] == "--name" { part_name = args[i + 1]; i += 1 }
+	}
+	m, msg, ok := mesh.stl_load_file(args[0], context.allocator, true)
+	if !ok { fmt.eprintln("error:", msg); return 1 }
+	defer mesh.mesh_destroy(&m)
+	if !brep.write_step_ap242_file(args[1], &m, part_name) {
+		fmt.eprintln("error: STEP export failed")
+		return 1
+	}
+	fmt.printf("Wrote STEP AP242: %s (%d facets)\n", args[1], m.tri_count)
+	return 0
+}
+
 cmd_eval :: proc(args: []string) -> int {
-	if len(args) < 1 { fmt.eprintln("usage: hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--hwcb out.hwcb]"); return 2 }
-	stl_out, obj_out, hwcb_out := "", "", ""
+	if len(args) < 1 { fmt.eprintln("usage: hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--hwcb out.hwcb] [--step out.step]"); return 2 }
+	stl_out, obj_out, hwcb_out, step_out := "", "", "", ""
 	for i := 1; i + 1 < len(args); i += 1 {
 		switch args[i] {
 		case "--stl":  stl_out = args[i + 1]; i += 1
 		case "--obj":  obj_out = args[i + 1]; i += 1
 		case "--hwcb": hwcb_out = args[i + 1]; i += 1
+		case "--step": step_out = args[i + 1]; i += 1
 		}
 	}
 	data, err := os.read_entire_file_from_path(args[0], context.allocator)
@@ -513,6 +532,10 @@ cmd_eval :: proc(args: []string) -> int {
 		if werr := os.write_entire_file_from_bytes(hwcb_out, snap); werr != nil { fmt.eprintln("error:", werr); return 1 }
 		fmt.printf("  wrote HWCB: %s\n", hwcb_out)
 	}
+	if len(step_out) > 0 {
+		if !brep.write_step_ap242_file(step_out, &merged, doc.name) { fmt.eprintln("error: STEP export failed"); return 1 }
+		fmt.printf("  wrote STEP: %s\n", step_out)
+	}
 	return 0
 }
 
@@ -538,6 +561,8 @@ main :: proc() {
 		code = cmd_asm_tree(os.args[2:])
 	case "eval":
 		code = cmd_eval(os.args[2:])
+	case "export-step":
+		code = cmd_export_step(os.args[2:])
 	case "interference":
 		code = cmd_interference(os.args[2:])
 	case "mcp":
