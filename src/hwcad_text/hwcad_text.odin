@@ -134,6 +134,24 @@ tokenize_line :: proc(line: string, allocator := context.temp_allocator) -> []st
 		} else {
 			start := i
 			for i < n && line[i] != ' ' && line[i] != '\t' && line[i] != '\r' { i += 1 }
+			// Keep spaced expressions in one source slice up to the next field.
+			is_param := len(toks) == 3 && toks[0] == "param"
+			is_args := len(toks) >= 3 && toks[0] == "feature" && strings.has_prefix(line[start:i], "p=")
+			if is_param || is_args {
+				for i < n {
+					next := i
+					for next < n && (line[next] == ' ' || line[next] == '\t' || line[next] == '\r') { next += 1 }
+					if next == n || line[next] == '#' { break }
+					field := line[next:]
+					if is_param {
+						if strings.has_prefix(field, "min=") || strings.has_prefix(field, "max=") ||
+						   strings.has_prefix(field, "unit=") { break }
+					} else if strings.has_prefix(field, "sketch=") || strings.has_prefix(field, "ref=") ||
+					          strings.has_prefix(field, "deps=") { break }
+					i = next
+					for i < n && line[i] != ' ' && line[i] != '\t' && line[i] != '\r' { i += 1 }
+				}
+			}
 			append(&toks, line[start:i])
 		}
 	}
@@ -145,6 +163,129 @@ strip_quotes :: proc(s: string) -> string {
 		return s[1:len(s) - 1]
 	}
 	return s
+}
+
+Expr_Parser :: struct {
+	doc: ^ir.Document,
+	src: string,
+	pos: int,
+}
+
+expr_peek :: proc(p: ^Expr_Parser) -> u8 {
+	for p.pos < len(p.src) {
+		c := p.src[p.pos]
+		if c != ' ' && c != '\t' && c != '\r' { return c }
+		p.pos += 1
+	}
+	return 0
+}
+
+expr_digits :: proc(p: ^Expr_Parser) -> int {
+	start := p.pos
+	for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+		p.pos += 1
+	}
+	return p.pos - start
+}
+
+expr_factor :: proc(p: ^Expr_Parser, depth: int) -> (f64, string) {
+	negative := false
+	c := expr_peek(p)
+	for c == '+' || c == '-' {
+		if c == '-' { negative = !negative }
+		p.pos += 1
+		c = expr_peek(p)
+	}
+	value: f64
+	switch c {
+	case '(':
+		if depth >= 32 { return 0, "expression exceeds 32 nested parentheses" }
+		p.pos += 1
+		msg: string
+		value, msg = expr_sum(p, depth + 1)
+		if msg != "" { return 0, msg }
+		if expr_peek(p) != ')' { return 0, "expected ')' in expression" }
+		p.pos += 1
+	case '$':
+		p.pos += 1
+		start := p.pos
+		for p.pos < len(p.src) {
+			ch := p.src[p.pos]
+			if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' ||
+			     ch >= '0' && ch <= '9' || ch == '_') { break }
+			p.pos += 1
+		}
+		if start == p.pos { return 0, "expected parameter name after '$'" }
+		id, found := ir.document_find_param(p.doc, p.src[start:p.pos])
+		if !found { return 0, "unknown parameter, declare it before use" }
+		value = p.doc.params[int(id)].float_val
+	case:
+		start := p.pos
+		digits := expr_digits(p)
+		if p.pos < len(p.src) && p.src[p.pos] == '.' {
+			p.pos += 1
+			digits += expr_digits(p)
+		}
+		if digits == 0 { return 0, "expected a number, parameter or '(' in expression" }
+		if p.pos < len(p.src) && (p.src[p.pos] == 'e' || p.src[p.pos] == 'E') {
+			p.pos += 1
+			if p.pos < len(p.src) && (p.src[p.pos] == '+' || p.src[p.pos] == '-') {
+				p.pos += 1
+			}
+			if expr_digits(p) == 0 { return 0, "expected exponent digits" }
+		}
+		ok: bool
+		value, ok = strconv.parse_f64(p.src[start:p.pos])
+		if !ok { return 0, "invalid number in expression" }
+	}
+	if math.is_nan(value) || math.is_inf(value, 0) { return 0, "non-finite operand" }
+	if negative { value = -value }
+	return value, ""
+}
+
+expr_product :: proc(p: ^Expr_Parser, depth: int) -> (f64, string) {
+	value, msg := expr_factor(p, depth)
+	if msg != "" { return 0, msg }
+	for {
+		op := expr_peek(p)
+		if op != '*' && op != '/' { return value, "" }
+		p.pos += 1
+		rhs, err := expr_factor(p, depth)
+		if err != "" { return 0, err }
+		if op == '*' {
+			value *= rhs
+		} else {
+			if abs(rhs) < 1e-15 { return 0, "division by zero or near-zero denominator" }
+			value /= rhs
+		}
+		if math.is_nan(value) || math.is_inf(value, 0) { return 0, "non-finite product or quotient" }
+	}
+}
+
+expr_sum :: proc(p: ^Expr_Parser, depth: int) -> (f64, string) {
+	value, msg := expr_product(p, depth)
+	if msg != "" { return 0, msg }
+	for {
+		op := expr_peek(p)
+		if op != '+' && op != '-' { return value, "" }
+		p.pos += 1
+		rhs, err := expr_product(p, depth)
+		if err != "" { return 0, err }
+		if op == '+' {
+			value += rhs
+		} else {
+			value -= rhs
+		}
+		if math.is_nan(value) || math.is_inf(value, 0) { return 0, "non-finite sum or difference" }
+	}
+}
+
+eval_expr :: proc(doc: ^ir.Document, expr_src: string) -> (f64, string) {
+	p := Expr_Parser{doc = doc, src = expr_src}
+	value, msg := expr_sum(&p, 0)
+	if msg != "" { return 0, msg }
+	if p.pos != len(expr_src) { return 0, "unexpected trailing input in expression" }
+	return value, ""
 }
 
 parse :: proc(src: string, out: ^ir.Document, allocator := context.allocator) -> ir.Eval_Error {
@@ -198,7 +339,9 @@ parse :: proc(src: string, out: ^ir.Document, allocator := context.allocator) ->
 			if len(toks) < 4 || toks[2] != "float" {
 				return fail(&doc, line_no, "expected: param \"key\" float <val> [min=..] [max=..] [unit=\"..\"]")
 			}
-			val, ok := strconv.parse_f64(toks[3]); if !ok { return fail(&doc, line_no, "invalid float param value") }
+			val, msg := eval_expr(&doc, toks[3])
+			if msg != "" { return fail(&doc, line_no, fmt.tprintf("%s in '%s'", msg, toks[3])) }
+			ok: bool
 			min_v := math.nan_f64()
 			max_v := math.nan_f64()
 			unit := ""
@@ -247,18 +390,17 @@ parse :: proc(src: string, out: ^ir.Document, allocator := context.allocator) ->
 			deps := make([dynamic]ir.Feature_Id, context.temp_allocator)
 			for tok in toks[3:] {
 				if strings.has_prefix(tok, "p=") {
-					parts := strings.split(tok[2:], ",", context.temp_allocator)
-					for p, pi in parts {
-						if pi >= len(params) { break }
-						if strings.has_prefix(p, "$") {
-							pkey := p[1:]
-							pid, found := ir.document_find_param(&doc, pkey)
-							if !found { return fail(&doc, line_no, fmt.tprintf("unknown param '$%s'", pkey)) }
-							params[pi] = doc.params[int(pid)].float_val
-						} else {
-							fv, ok := strconv.parse_f64(p); if !ok { return fail(&doc, line_no, "invalid feature param") }
-							params[pi] = fv
-						}
+					args := tok[2:]
+					for pi := 0; ; pi += 1 {
+						if pi >= len(params) { return fail(&doc, line_no, "expected at most six feature arguments") }
+						comma := strings.index_byte(args, ',')
+						arg := args
+						if comma >= 0 { arg = args[:comma] }
+						value, msg := eval_expr(&doc, arg)
+						if msg != "" { return fail(&doc, line_no, fmt.tprintf("%s in '%s'", msg, arg)) }
+						params[pi] = value
+						if comma < 0 { break }
+						args = args[comma + 1:]
 					}
 				} else if strings.has_prefix(tok, "sketch=") {
 					sv, ok := strconv.parse_u64(tok[7:]); if !ok { return fail(&doc, line_no, "invalid sketch index") }

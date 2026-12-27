@@ -80,5 +80,6 @@
 - [x] Continue `references/usd-brep` port: trimmed NURBS face UV point-in-face classifier (outer/hole/island nesting, periodic U/V wrap, tolerance band) and compacted trimmed grid tessellator (`src/nurbs/trim.odin`).
 - [x] Expand stdio MCP server (`src/mcp/`) to 21 JSON-validated native tools (added `cad_voxelize`, `cad_thread`, `cad_eval`).
 - [x] Upgrade `tools/viewer/` with screen-space right-drag pan, CAD view presets (`--view`, `F`/`B`/`T`/`L`/`I`), and 7 studio material presets (`--material`, `M`).
+- [x] Add recursive-descent arithmetic expression evaluator (`+ - * / () unary-`, `$param` refs, derived params, depth/div-zero/NaN guards) to `src/hwcad_text/hwcad_text.odin`.
 - [ ] Continue `references/usd-brep` port: general trimmed NURBS surface-surface intersection & B-rep boolean parity against `acid-1` to `acid-10` / `arris` blend operand pairs.
 - [ ] Close remaining 244/261,838 (0.09%) STEP tessellation skips (starting with `hd17-output-preloader.step` 30 cylinder faces) and add true curved-face boundary loop clipping for zero-gap rendering.
