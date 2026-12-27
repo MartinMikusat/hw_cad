@@ -833,10 +833,17 @@ bvs_emit_mesh :: proc(
 	}
 	slice.sort_by(cells, bvs_cell_less)
 
-	// Deduplicate identical welded triangles (canonical winding-preserving vertex cycle) so pinched
-	// needle slivers cannot emit duplicate non-manifold faces.
+	// Collect emitted triangles and cancel exact opposite-wound (+T / -T) zero-volume twin fins
+	// while deduplicating same-winding copies. Without opposite-wound cancellation, a collinear
+	// split on a shared edge can emit both (a,b,c) and (a,c,b), creating count=4 non-manifold seams.
 	Tri_Key :: struct { a, b, c: int }
-	seen_tris := make(map[Tri_Key]struct{}, len(welded), allocator)
+	Emit_Entry :: struct {
+		i0, i1, i2: int,
+		alive:      bool,
+	}
+	emitted := make([dynamic]Emit_Entry, 0, len(welded), allocator)
+	defer delete(emitted)
+	seen_tris := make(map[Tri_Key]int, len(welded), allocator)
 	defer delete(seen_tris)
 
 	edge: [3]BVSP_Edge_Splits
@@ -883,8 +890,8 @@ bvs_emit_mesh :: proc(
 		}
 
 		emit_checked :: proc(
-			out_tris: ^[dynamic][3][3]f32,
-			seen_tris: ^map[Tri_Key]struct{},
+			emitted: ^[dynamic]Emit_Entry,
+			seen_tris: ^map[Tri_Key]int,
 			pos: [][3]f64,
 			i0, i1, i2: int,
 			area_floor: f64,
@@ -892,34 +899,36 @@ bvs_emit_mesh :: proc(
 			if i0 == i1 || i1 == i2 || i0 == i2 {
 				return
 			}
-			// Canonical cyclic rotation (smallest index first) keeps the winding sign, so a
-			// genuinely opposite-wound duplicate is not silently collapsed into this one.
-			ka, kb, kc := i0, i1, i2
-			if kb < ka && kb < kc {
-				ka, kb, kc = i1, i2, i0
-			} else if kc < ka && kc < kb {
-				ka, kb, kc = i2, i0, i1
-			}
-			tk := Tri_Key{a = ka, b = kb, c = kc}
-			if tk in seen_tris^ {
-				return
-			}
-			// Zero-area facet: emitting it would sew three corners onto edges no neighbour shares,
-			// so it is dropped before it can claim the dedupe key.
+			// Zero-area facet: emitting it would sew three corners onto edges no neighbour shares.
 			dbl := bvs_len(bvs_cross(bvs_sub(pos[i1], pos[i0]), bvs_sub(pos[i2], pos[i0])))
 			if dbl <= area_floor {
 				return
 			}
-			seen_tris^[tk] = {}
-			append(out_tris, [3][3]f32{
-				bvs_to_f32(pos[i0]),
-				bvs_to_f32(pos[i1]),
-				bvs_to_f32(pos[i2]),
-			})
+			// Sort vertex ids to match both same-winding and opposite-winding copies.
+			ka, kb, kc := i0, i1, i2
+			if ka > kb { ka, kb = kb, ka }
+			if kb > kc { kb, kc = kc, kb }
+			if ka > kb { ka, kb = kb, ka }
+			tk := Tri_Key{a = ka, b = kb, c = kc}
+			if prev_idx, found := seen_tris^[tk]; found {
+				prev := emitted^[prev_idx]
+				// Check cyclic orientation parity: same cyclic order is a duplicate (ignore);
+				// reversed cyclic order is an exact opposite-wound fin (+T / -T = empty, cancel both).
+				same := (prev.i0 == i0 && prev.i1 == i1 && prev.i2 == i2) ||
+				        (prev.i0 == i1 && prev.i1 == i2 && prev.i2 == i0) ||
+				        (prev.i0 == i2 && prev.i1 == i0 && prev.i2 == i1)
+				if !same {
+					emitted^[prev_idx].alive = false
+					delete_key(seen_tris, tk)
+				}
+				return
+			}
+			seen_tris^[tk] = len(emitted^)
+			append(emitted, Emit_Entry{i0 = i0, i1 = i1, i2 = i2, alive = true})
 		}
 
 		if split_edges == 0 {
-			emit_checked(&out_tris, &seen_tris, pos[:], tri[0], tri[1], tri[2], min_dbl_area)
+			emit_checked(&emitted, &seen_tris, pos[:], tri[0], tri[1], tri[2], min_dbl_area)
 		} else if split_edges == 1 {
 			// Anchor at the corner opposite the sole split edge `single_e`: the boundary chain
 			// runs opp -> a -> s0 -> ... -> b -> opp, so every fan triangle is non-collinear.
@@ -929,10 +938,10 @@ bvs_emit_mesh :: proc(
 			prev := ea
 			for s in 0 ..< edge[single_e].n {
 				cur_v := edge[single_e].i[s]
-				emit_checked(&out_tris, &seen_tris, pos[:], opp, prev, cur_v, min_dbl_area)
+				emit_checked(&emitted, &seen_tris, pos[:], opp, prev, cur_v, min_dbl_area)
 				prev = cur_v
 			}
-			emit_checked(&out_tris, &seen_tris, pos[:], opp, prev, eb, min_dbl_area)
+			emit_checked(&emitted, &seen_tris, pos[:], opp, prev, eb, min_dbl_area)
 		} else {
 			// Centroid fan: strictly inside the triangle, preserving outward winding.
 			cid := len(pos)
@@ -941,9 +950,19 @@ bvs_emit_mesh :: proc(
 			for k in 0 ..< pn {
 				i1 := poly[k]
 				i2 := poly[(k + 1) % pn]
-				emit_checked(&out_tris, &seen_tris, pos[:], cid, i1, i2, min_dbl_area)
+				emit_checked(&emitted, &seen_tris, pos[:], cid, i1, i2, min_dbl_area)
 			}
 		}
+	}
+	for entry in emitted {
+		if !entry.alive {
+			continue
+		}
+		append(&out_tris, [3][3]f32{
+			bvs_to_f32(pos[entry.i0]),
+			bvs_to_f32(pos[entry.i1]),
+			bvs_to_f32(pos[entry.i2]),
+		})
 	}
 	return mesh.mesh_from_triangles(out_tris[:], allocator, true)
 }

@@ -425,25 +425,20 @@ test_bvh_parity_plate_2x2_holes :: proc(t: ^testing.T) {
 		// Free the previous link before adopting the deeper cut, so the chain never holds two bodies.
 		mesh.mesh_destroy(&res)
 		res = next
-		if i < 3 {
-			sd := diagnose_mesh_gaps(&res, 1.0)
-			testing.expectf(
-				t,
-				res.watertight && sd.open_edges == 0 && sd.non_manifold_edges == 0,
-				"plate-2x2-holes step %d must be watertight manifold (tris=%d, open=%d, nonman=%d, max_gap=%.5f)",
-				i,
-				res.tri_count,
-				sd.open_edges,
-				sd.non_manifold_edges,
-				sd.max_gap_mm,
-			)
-		}
+		sd := diagnose_mesh_gaps(&res, 1.0)
+		testing.expectf(
+			t,
+			res.watertight && sd.open_edges == 0 && sd.non_manifold_edges == 0,
+			"plate-2x2-holes step %d must be watertight manifold (tris=%d, open=%d, nonman=%d, max_gap=%.5f)",
+			i,
+			res.tri_count,
+			sd.open_edges,
+			sd.non_manifold_edges,
+			sd.max_gap_mm,
+		)
 	}
 
 	diag := diagnose_mesh_gaps(&res, 1.0)
-	// Step 3 leaves a 10-edge non-manifold sub-grid seam with ZERO open edges (max_gap == 0.00000 mm,
-	// improved from open=4, nonman=9 after Wave 1 bvh_bool_split fixes); tracked in TODO.md for exact
-	// 2D constrained re-triangulation.
 	testing.expectf(
 		t,
 		diag.max_gap_mm <= 1e-4,
@@ -454,8 +449,8 @@ test_bvh_parity_plate_2x2_holes :: proc(t: ^testing.T) {
 	)
 	testing.expectf(
 		t,
-		diag.open_edges == 0 && diag.non_manifold_edges <= 10,
-		"plate-2x2-holes: topology regressed (tris=%d, open=%d, nonman=%d, max_gap=%.5f)",
+		res.watertight && diag.open_edges == 0 && diag.non_manifold_edges == 0,
+		"plate-2x2-holes: final mesh must be watertight manifold (tris=%d, open=%d, nonman=%d, max_gap=%.5f)",
 		res.tri_count,
 		diag.open_edges,
 		diag.non_manifold_edges,
