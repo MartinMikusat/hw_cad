@@ -1,0 +1,560 @@
+package step_p21
+
+import "core:fmt"
+import "core:strconv"
+import "core:strings"
+
+// Role: Streaming zero-copy ISO-10303-21 lexer, HEADER/DATA parser, and lazy argument-list decoder.
+// Wiring: Handles comments, escaped strings, complex entities, AP242 DATA(...) sections, and SwSTEP spacing.
+
+is_ws :: proc(b: byte) -> bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+is_digit :: proc(b: byte) -> bool {
+	return b >= '0' && b <= '9'
+}
+
+is_ident :: proc(b: byte) -> bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+skip_ws_and_comments :: proc(src: []byte, pos: ^int) {
+	n := len(src)
+	p := pos^
+	for p < n {
+		b := src[p]
+		if is_ws(b) {
+			p += 1
+			continue
+		}
+		if b == '/' && p + 1 < n && src[p + 1] == '*' {
+			p += 2
+			for p + 1 < n && !(src[p] == '*' && src[p + 1] == '/') {
+				p += 1
+			}
+			if p + 1 < n {
+				p += 2
+			} else {
+				p = n
+			}
+			continue
+		}
+		break
+	}
+	pos^ = p
+}
+
+count_line :: proc(src: []byte, offset: int) -> u32 {
+	line: u32 = 1
+	end := min(offset, len(src))
+	for i := 0; i < end; i += 1 {
+		if src[i] == '\n' {
+			line += 1
+		}
+	}
+	return line
+}
+
+// Advances past a balanced (...) starting at src[pos^] == '('.
+// Returns inner slice (excluding outer parens) and positions pos^ right after ')'.
+scan_balanced_parens :: proc(src: []byte, pos: ^int) -> (inner: string, ok: bool) {
+	n := len(src)
+	if pos^ >= n || src[pos^] != '(' {
+		return "", false
+	}
+	start := pos^ + 1
+	p := start
+	depth := 1
+	for p < n && depth > 0 {
+		b := src[p]
+		if b == '\'' {
+			p += 1
+			for p < n {
+				if src[p] == '\'' {
+					p += 1
+					if p < n && src[p] == '\'' {
+						p += 1
+						continue
+					}
+					break
+				}
+				p += 1
+			}
+			continue
+		}
+		if b == '/' && p + 1 < n && src[p + 1] == '*' {
+			p += 2
+			for p + 1 < n && !(src[p] == '*' && src[p + 1] == '/') {
+				p += 1
+			}
+			p = min(n, p + 2)
+			continue
+		}
+		if b == '(' {
+			depth += 1
+		} else if b == ')' {
+			depth -= 1
+			if depth == 0 {
+				inner = string(src[start:p])
+				pos^ = p + 1
+				return inner, true
+			}
+		}
+		p += 1
+	}
+	return "", false
+}
+
+// Scans forward until ';' outside strings/comments.
+skip_to_semi :: proc(src: []byte, pos: ^int) -> bool {
+	n := len(src)
+	p := pos^
+	for p < n {
+		b := src[p]
+		if b == '\'' {
+			p += 1
+			for p < n {
+				if src[p] == '\'' {
+					p += 1
+					if p < n && src[p] == '\'' {
+						p += 1
+						continue
+					}
+					break
+				}
+				p += 1
+			}
+			continue
+		}
+		if b == '/' && p + 1 < n && src[p + 1] == '*' {
+			p += 2
+			for p + 1 < n && !(src[p] == '*' && src[p + 1] == '/') {
+				p += 1
+			}
+			p = min(n, p + 2)
+			continue
+		}
+		if b == ';' {
+			pos^ = p + 1
+			return true
+		}
+		p += 1
+	}
+	pos^ = p
+	return false
+}
+
+classify_schema :: proc(raw: string) -> Schema_Kind {
+	u := strings.to_upper(raw, context.temp_allocator)
+	if strings.contains(u, "AP242") || strings.contains(u, "MANAGED_MODEL_BASED_3D_ENGINEERING") {
+		return .AP242
+	}
+	if strings.contains(u, "AUTOMOTIVE_DESIGN") || strings.contains(u, "AP214") {
+		return .AP214
+	}
+	if strings.contains(u, "CONFIG_CONTROL_DESIGN") || strings.contains(u, "AP203") {
+		return .AP203
+	}
+	return .Unknown
+}
+
+parse_ident :: proc(src: []byte, pos: ^int) -> string {
+	start := pos^
+	n := len(src)
+	for pos^ < n && is_ident(src[pos^]) {
+		pos^ += 1
+	}
+	return string(src[start:pos^])
+}
+
+parse_u32 :: proc(src: []byte, pos: ^int) -> (u32, bool) {
+	start := pos^
+	n := len(src)
+	val: u64 = 0
+	for pos^ < n && is_digit(src[pos^]) {
+		val = val * 10 + u64(src[pos^] - '0')
+		if val > u64(max(u32)) {
+			return 0, false
+		}
+		pos^ += 1
+	}
+	if pos^ == start {
+		return 0, false
+	}
+	return u32(val), true
+}
+
+parse_header_entity :: proc(f: ^File, name: string, args_raw: string) {
+	switch name {
+	case "FILE_SCHEMA":
+		pa := parse_args(args_raw, context.temp_allocator)
+		if pa.top.count >= 1 {
+			first := pa.values[pa.top.offset]
+			if first.kind == .List && first.list.count >= 1 {
+				sv := pa.values[first.list.offset]
+				if sv.kind == .String {
+					f.raw_schema = sv.str_val
+					f.schema = classify_schema(sv.str_val)
+				}
+			}
+		}
+	case "FILE_NAME":
+		pa := parse_args(args_raw, context.temp_allocator)
+		if pa.top.count >= 1 && pa.values[pa.top.offset].kind == .String {
+			f.file_name = pa.values[pa.top.offset].str_val
+		}
+		if pa.top.count >= 6 && pa.values[pa.top.offset + 5].kind == .String {
+			f.originating_system = pa.values[pa.top.offset + 5].str_val
+		}
+	}
+}
+
+parse_complex_parts :: proc(f: ^File, inner: string, base_offset: int, src: []byte) -> (Span_U32, Parse_Error) {
+	bytes := transmute([]byte)inner
+	p := 0
+	n := len(bytes)
+	start_idx := u32(len(f.complex_parts))
+	for p < n {
+		skip_ws_and_comments(bytes, &p)
+		if p >= n {
+			break
+		}
+		tname := parse_ident(bytes, &p)
+		if len(tname) == 0 {
+			return {}, Parse_Error{
+				byte_offset = base_offset + p,
+				line        = count_line(src, base_offset + p),
+				message     = "expected entity type name inside complex entity",
+			}
+		}
+		skip_ws_and_comments(bytes, &p)
+		args_raw := ""
+		if p < n && bytes[p] == '(' {
+			var_args, ok := scan_balanced_parens(bytes, &p)
+			if !ok {
+				return {}, Parse_Error{
+					byte_offset = base_offset + p,
+					line        = count_line(src, base_offset + p),
+					message     = fmt.tprintf("unclosed parens in complex part '%s'", tname),
+				}
+			}
+			args_raw = var_args
+		}
+		append(&f.complex_parts, Complex_Part{type_name = tname, args_raw = args_raw})
+	}
+	return Span_U32{offset = start_idx, count = u32(len(f.complex_parts)) - start_idx}, {}
+}
+
+parse :: proc(src: []byte, out: ^File, allocator := context.allocator, build_id_map := true) -> Parse_Error {
+	// Pre-estimate entity count (~85 bytes/entity average) to avoid repeated map/array resizes.
+	est := max(16, len(src) / 96)
+	f := File{
+		source        = src,
+		entities      = make([dynamic]Entity, 0, est, allocator),
+		complex_parts = make([dynamic]Complex_Part, 0, max(16, est / 32), allocator),
+		allocator     = allocator,
+	}
+	if build_id_map {
+		f.id_to_index = make(map[u32]u32, est, allocator)
+	}
+
+	fail :: proc(f: ^File, src: []byte, off: int, msg: string) -> Parse_Error {
+		file_destroy(f)
+		return Parse_Error{byte_offset = off, line = count_line(src, off), message = msg}
+	}
+
+	p := 0
+	n := len(src)
+	skip_ws_and_comments(src, &p)
+	if !strings.has_prefix(string(src[p:]), "ISO-10303-21;") {
+		return fail(&f, src, p, "missing ISO-10303-21; header")
+	}
+	p += len("ISO-10303-21;")
+
+	// Parse HEADER; ... ENDSEC;
+	skip_ws_and_comments(src, &p)
+	kw := parse_ident(src, &p)
+	if kw != "HEADER" {
+		return fail(&f, src, p, fmt.tprintf("expected HEADER, got '%s'", kw))
+	}
+	skip_ws_and_comments(src, &p)
+	if p >= n || src[p] != ';' {
+		return fail(&f, src, p, "expected ';' after HEADER")
+	}
+	p += 1
+
+	for p < n {
+		skip_ws_and_comments(src, &p)
+		if p >= n {
+			return fail(&f, src, p, "unexpected EOF inside HEADER")
+		}
+		hname := parse_ident(src, &p)
+		if hname == "ENDSEC" {
+			skip_ws_and_comments(src, &p)
+			if p >= n || src[p] != ';' {
+				return fail(&f, src, p, "expected ';' after HEADER ENDSEC")
+			}
+			p += 1
+			break
+		}
+		skip_ws_and_comments(src, &p)
+		if p < n && src[p] == '(' {
+			args_raw, ok := scan_balanced_parens(src, &p)
+			if !ok {
+				return fail(&f, src, p, fmt.tprintf("unclosed parens in HEADER '%s'", hname))
+			}
+			parse_header_entity(&f, hname, args_raw)
+		}
+		if !skip_to_semi(src, &p) {
+			return fail(&f, src, p, fmt.tprintf("missing ';' after HEADER '%s'", hname))
+		}
+	}
+
+	// Parse zero or more DATA [ (...) ] ; ... ENDSEC; sections until END-ISO-10303-21;
+	saw_end := false
+	for p < n {
+		skip_ws_and_comments(src, &p)
+		if p >= n {
+			break
+		}
+		if strings.has_prefix(string(src[p:]), "END-ISO-10303-21;") {
+			saw_end = true
+			break
+		}
+		// Some files include optional ANCHOR/REFERENCE/SIGNATURE sections; skip unknown sections cleanly.
+		sec_kw := parse_ident(src, &p)
+		if sec_kw == "" {
+			return fail(&f, src, p, fmt.tprintf("unexpected character '%c' between sections", src[p]))
+		}
+		skip_ws_and_comments(src, &p)
+		if p < n && src[p] == '(' {
+			if _, ok := scan_balanced_parens(src, &p); !ok {
+				return fail(&f, src, p, fmt.tprintf("unclosed parens in section header '%s'", sec_kw))
+			}
+			skip_ws_and_comments(src, &p)
+		}
+		if p >= n || src[p] != ';' {
+			return fail(&f, src, p, fmt.tprintf("expected ';' after section '%s'", sec_kw))
+		}
+		p += 1
+
+		if sec_kw != "DATA" {
+			// Skip non-DATA section until ENDSEC;
+			for p < n {
+				skip_ws_and_comments(src, &p)
+				tok := parse_ident(src, &p)
+				if tok == "ENDSEC" {
+					skip_ws_and_comments(src, &p)
+					if p < n && src[p] == ';' { p += 1 }
+					break
+				}
+				if !skip_to_semi(src, &p) {
+					return fail(&f, src, p, "unterminated non-DATA section")
+				}
+			}
+			continue
+		}
+
+		// Parse DATA entities
+		for p < n {
+			skip_ws_and_comments(src, &p)
+			if p >= n {
+				return fail(&f, src, p, "unexpected EOF inside DATA section")
+			}
+			if src[p] != '#' {
+				tok := parse_ident(src, &p)
+				if tok == "ENDSEC" {
+					skip_ws_and_comments(src, &p)
+					if p >= n || src[p] != ';' {
+						return fail(&f, src, p, "expected ';' after DATA ENDSEC")
+					}
+					p += 1
+					break
+				}
+				return fail(&f, src, p, fmt.tprintf("expected '#' or ENDSEC in DATA, got '%s'", tok))
+			}
+			p += 1
+			eid, ok_id := parse_u32(src, &p)
+			if !ok_id {
+				return fail(&f, src, p, "invalid entity id after '#'")
+			}
+			skip_ws_and_comments(src, &p)
+			if p >= n || src[p] != '=' {
+				return fail(&f, src, p, fmt.tprintf("expected '=' after #%d", eid))
+			}
+			p += 1
+			skip_ws_and_comments(src, &p)
+			if p >= n {
+				return fail(&f, src, p, fmt.tprintf("unexpected EOF in entity #%d", eid))
+			}
+
+			ent := Entity{id = eid}
+			if src[p] == '(' {
+				ent.is_complex = true
+				inner_off := p + 1
+				inner, ok := scan_balanced_parens(src, &p)
+				if !ok {
+					return fail(&f, src, p, fmt.tprintf("unclosed complex entity #%d", eid))
+				}
+				ent.args_raw = inner
+				parts, perr := parse_complex_parts(&f, inner, inner_off, src)
+				if perr.message != "" {
+					file_destroy(&f)
+					return perr
+				}
+				ent.parts = parts
+			} else {
+				tname := parse_ident(src, &p)
+				if len(tname) == 0 {
+					return fail(&f, src, p, fmt.tprintf("missing entity type name in #%d", eid))
+				}
+				ent.type_name = tname
+				skip_ws_and_comments(src, &p)
+				if p >= n || src[p] != '(' {
+					return fail(&f, src, p, fmt.tprintf("expected '(' after %s in #%d", tname, eid))
+				}
+				args_raw, ok := scan_balanced_parens(src, &p)
+				if !ok {
+					return fail(&f, src, p, fmt.tprintf("unclosed args in #%d (%s)", eid, tname))
+				}
+				ent.args_raw = args_raw
+			}
+
+			skip_ws_and_comments(src, &p)
+			if p >= n || src[p] != ';' {
+				return fail(&f, src, p, fmt.tprintf("expected ';' at end of #%d", eid))
+			}
+			p += 1
+
+			idx := u32(len(f.entities))
+			append(&f.entities, ent)
+			if build_id_map {
+				f.id_to_index[eid] = idx
+			}
+			if eid > f.max_id {
+				f.max_id = eid
+			}
+		}
+	}
+
+	if !saw_end {
+		return fail(&f, src, p, "missing END-ISO-10303-21; terminator")
+	}
+	out^ = f
+	return {}
+}
+
+parse_list_into :: proc(src: []byte, pos: ^int, out: ^[dynamic]Value) -> Span_U32 {
+	// Parse comma-separated values into a local buffer first so nested lists produce contiguous spans.
+	local := make([dynamic]Value, context.temp_allocator)
+	n := len(src)
+	for {
+		skip_ws_and_comments(src, pos)
+		if pos^ >= n || src[pos^] == ')' {
+			break
+		}
+		b := src[pos^]
+		val: Value
+		switch {
+		case b == '$':
+			val.kind = .Null
+			pos^ += 1
+		case b == '*':
+			val.kind = .Derived
+			pos^ += 1
+		case b == '\'':
+			pos^ += 1
+			s_start := pos^
+			for pos^ < n {
+				if src[pos^] == '\'' {
+					if pos^ + 1 < n && src[pos^ + 1] == '\'' {
+						pos^ += 2
+						continue
+					}
+					break
+				}
+				pos^ += 1
+			}
+			val.kind = .String
+			val.str_val = string(src[s_start:pos^])
+			if pos^ < n { pos^ += 1 }
+		case b == '.':
+			pos^ += 1
+			e_start := pos^
+			for pos^ < n && src[pos^] != '.' { pos^ += 1 }
+			val.kind = .Enum
+			val.str_val = string(src[e_start:pos^])
+			if pos^ < n { pos^ += 1 }
+		case b == '#':
+			pos^ += 1
+			rid, _ := parse_u32(src, pos)
+			val.kind = .Ref
+			val.ref_id = rid
+		case b == '(':
+			pos^ += 1
+			val.kind = .List
+			val.list = parse_list_into(src, pos, out)
+			skip_ws_and_comments(src, pos)
+			if pos^ < n && src[pos^] == ')' { pos^ += 1 }
+		case is_digit(b) || b == '-' || b == '+':
+			num_start := pos^
+			is_real := false
+			pos^ += 1
+			for pos^ < n {
+				c := src[pos^]
+				if is_digit(c) {
+					pos^ += 1
+				} else if c == '.' || c == 'E' || c == 'e' || c == '+' || c == '-' {
+					is_real = true
+					pos^ += 1
+				} else {
+					break
+				}
+			}
+			tok := string(src[num_start:pos^])
+			if is_real {
+				val.kind = .Real
+				val.real_val, _ = strconv.parse_f64(tok)
+			} else {
+				val.kind = .Int
+				val.int_val, _ = strconv.parse_i64(tok)
+				val.real_val = f64(val.int_val)
+			}
+		case:
+			kw := parse_ident(src, pos)
+			val.kind = .Typed
+			val.str_val = kw
+			skip_ws_and_comments(src, pos)
+			if pos^ < n && src[pos^] == '(' {
+				pos^ += 1
+				val.list = parse_list_into(src, pos, out)
+				skip_ws_and_comments(src, pos)
+				if pos^ < n && src[pos^] == ')' { pos^ += 1 }
+			}
+		}
+		append(&local, val)
+		skip_ws_and_comments(src, pos)
+		if pos^ < n && src[pos^] == ',' {
+			pos^ += 1
+			continue
+		}
+		break
+	}
+	offset := u32(len(out^))
+	for v in local {
+		append(out, v)
+	}
+	return Span_U32{offset = offset, count = u32(len(local))}
+}
+
+// Lazily parse a single entity's raw argument string into a flat contiguous Parsed_Args buffer.
+parse_args :: proc(args_raw: string, allocator := context.allocator) -> Parsed_Args {
+	pa := Parsed_Args{values = make([dynamic]Value, allocator)}
+	if len(args_raw) == 0 {
+		return pa
+	}
+	p := 0
+	pa.top = parse_list_into(transmute([]byte)args_raw, &p, &pa.values)
+	return pa
+}

@@ -23,4 +23,6 @@
 - [ ] Stand up native CLI, daemon/MCP server, and `CAMetalLayer` + `hw_odin_rune` viewer.
 - [ ] Add optional dev-only `OCCT` C shim behind a build flag for immediate STEP viewing.
 - [x] Set up multi-domain CAD test corpus (`tests/corpus/manifest.json`, `tools/fetch_corpus`, `tools/corpus_check`, `scripts/fetch-corpus.sh`, `scripts/corpus-check.sh`, `docs/test-suite.md`) — 100% Odin (zero Python), 609 validated STEP files (981.7 MB) + 530 SMLib fixtures + 11 torture specs + 5 planetary-gearbox meshes.
-- [ ] Build executable differential test runner (primitives, booleans, fillets, shells, assemblies, DFM, STEP round-trips) against `references/corpus/`.
+- [x] Implement zero-copy STEP Part-21 entity-graph parser (`src/step_p21`) + `tools/p21_sweep` (`scripts/p21-sweep.sh`). Swept all **609/609 corpus files** (981.7 MB, **14,337,427 entities**, **533,590 complex**) in **2.95 s (332.4 MB/s)** with 0 failures; slowest file `V0.2R1 Master Assembly v63.step` (171 MB) in 384.8 ms.
+- [ ] Build semantic STEP AP203/AP214/AP242 geometry/assembly extractor on top of `src/step_p21` (transforms, units, faces, analytic surfaces, B-splines, colors, PMI).
+- [ ] Start direct `references/usd-brep` (SMLib, Apache-2.0) port in Odin: NURBS curve/surface evaluation & derivatives validated against `arris` NX pairs and `usd-brep/TestFiles`.

@@ -7,6 +7,7 @@
     { "name": "hwcad_text", "path": "src/hwcad_text" },
     { "name": "sketch2d", "path": "src/sketch2d" },
     { "name": "mesh", "path": "src/mesh" },
-    { "name": "dfm", "path": "src/dfm" }
+    { "name": "dfm", "path": "src/dfm" },
+    { "name": "step_p21", "path": "src/step_p21" }
   ]
 }

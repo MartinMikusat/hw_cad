@@ -11,5 +11,6 @@ hw-odin test src/hwcad_text "${FLAGS[@]}"
 hw-odin test src/sketch2d "${FLAGS[@]}"
 hw-odin test src/mesh "${FLAGS[@]}"
 hw-odin test src/dfm "${FLAGS[@]}"
+hw-odin test src/step_p21 "${FLAGS[@]}"
 
 echo "all tests passed"
