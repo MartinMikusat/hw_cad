@@ -101,5 +101,7 @@
 - [x] Add BVH-accelerated exact 3D Signed Distance Field (SDF) & symmetric sampled Hausdorff mesh-deviation evaluator (`src/mesh/sdf.odin`) + `hw_cad deviation` CLI.
 - [x] Expand stdio MCP server (`src/mcp/`) to 29 JSON-validated native tools (added `cad_bom`, `cad_dfm_gpu`).
 - [x] Re-swept 609 real STEP files after Wave X conformal B-spline clipping + Wave 10 torus fixes: **606/609 OK (0 err)**, **261,753/261,838 faces (99.97%, 85 skipped — down from 295, -71%!)**, **15.97M tris** (worst file: just 8 skips in `nist_ftc_07`).
+- [x] Add 6-tet Marching Tetrahedra SDF isosurface mesher + analytic sphere/box/smooth-union/TPMS gyroid primitives (`src/mesh/marching_cubes.odin`) + `hw_cad gyroid` CLI (visually verified 216k-tri copper gyroid on Metal).
+- [x] Add helical compression spring solid builder reusing RMF sweep (`src/brep/spring.odin`, exact Pappus volume) + `hw_cad spring` CLI (visually verified watertight 6.4k-tri steel spring on Metal).
 - [ ] Continue `references/usd-brep` port: general trimmed NURBS surface-surface intersection & B-rep boolean parity against `acid-1` to `acid-10` / `arris` blend operand pairs.
 - [ ] Close remaining 244/261,838 (0.09%) STEP tessellation skips (starting with `hd17-output-preloader.step` 30 cylinder faces) and add true curved-face boundary loop clipping for zero-gap rendering.

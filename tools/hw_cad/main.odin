@@ -43,6 +43,8 @@ print_usage :: proc() {
 	fmt.println("  hw_cad dxf-extrude <in.dxf> <height_mm> <out.stl>")
 	fmt.println("  hw_cad bom <file.step> [--csv | --md]")
 	fmt.println("  hw_cad deviation <a.stl|obj|3mf> <b.stl|obj|3mf> [--samples N]")
+	fmt.println("  hw_cad gyroid <size_mm> <cell_mm> <wall_mm> <out.stl> [--res N]")
+	fmt.println("  hw_cad spring <mean_r> <wire_r> <pitch> <turns> <out.stl> [--segs N] [--wire-segs N]")
 	fmt.println("  hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>")
 	fmt.println("  hw_cad repair <in.stl|in.obj> [out.stl]")
 	fmt.println("  hw_cad mass <in.stl|in.obj> [--material pla|petg|abs|pa12|al6061|steel|brass|ti]")
@@ -1016,6 +1018,64 @@ cmd_deviation :: proc(args: []string) -> int {
 	return 0
 }
 
+cmd_gyroid :: proc(args: []string) -> int {
+	if len(args) < 4 { fmt.eprintln("usage: hw_cad gyroid <size_mm> <cell_mm> <wall_mm> <out.stl> [--res N]"); return 2 }
+	size_mm, _ := strconv.parse_f64(args[0])
+	cell_mm, _ := strconv.parse_f64(args[1])
+	wall_mm, _ := strconv.parse_f64(args[2])
+	res := 40
+	for i := 4; i + 1 < len(args); i += 1 {
+		if args[i] == "--res" { v, _ := strconv.parse_int(args[i + 1]); res = clamp(v, 8, 96); i += 1 }
+	}
+	if !(size_mm > 0 && cell_mm > 0 && wall_mm > 0) {
+		fmt.eprintln("error: size_mm, cell_mm, and wall_mm must be > 0")
+		return 2
+	}
+	Params :: struct { half, cell, wall: f64 }
+	params := Params{half = size_mm * 0.5, cell = cell_mm, wall = wall_mm}
+	sdf_fn :: proc(p: [3]f64, user: rawptr) -> f64 {
+		pr := (^Params)(user)
+		return max(mesh.sdf_gyroid_shell(p, pr.cell, pr.wall), mesh.sdf_box(p, {0, 0, 0}, {pr.half, pr.half, pr.half}))
+	}
+	pad := size_mm * 0.5 + size_mm / f64(res)
+	m, ok := mesh.marching_tet_isosurface(sdf_fn, &params, {-pad, -pad, -pad}, {pad, pad, pad}, res, res, res)
+	if !ok { fmt.eprintln("error: gyroid isosurface extraction failed"); return 1 }
+	defer mesh.mesh_destroy(&m)
+	bin := mesh.stl_encode_binary(&m)
+	defer delete(bin)
+	if werr := os.write_entire_file_from_bytes(args[3], bin); werr != nil { fmt.eprintln("error:", werr); return 1 }
+	fmt.printf("gyroid: %s | size=%.1f cell=%.1f wall=%.2f res=%d -> tris=%d wt=%v vol=%.1f mm^3\n",
+		args[3], size_mm, cell_mm, wall_mm, res, m.tri_count, m.watertight, m.volume_mm3)
+	return 0
+}
+
+cmd_spring :: proc(args: []string) -> int {
+	if len(args) < 5 { fmt.eprintln("usage: hw_cad spring <mean_r> <wire_r> <pitch> <turns> <out.stl> [--segs N] [--wire-segs N]"); return 2 }
+	r_mean, _ := strconv.parse_f64(args[0])
+	r_wire, _ := strconv.parse_f64(args[1])
+	pitch, _ := strconv.parse_f64(args[2])
+	turns, _ := strconv.parse_f64(args[3])
+	spec := brep.spring_spec_default(r_mean, r_wire, pitch, turns)
+	for i := 5; i + 1 < len(args); i += 1 {
+		switch args[i] {
+		case "--segs":      v, _ := strconv.parse_int(args[i + 1]); spec.segs_per_turn = v; i += 1
+		case "--wire-segs": v, _ := strconv.parse_int(args[i + 1]); spec.wire_segs = v; i += 1
+		}
+	}
+	doc: ir.Document
+	ir.document_init(&doc, "spring")
+	defer ir.document_destroy(&doc)
+	m, _, err := brep.make_helical_spring_mesh(&doc, "spring", spec)
+	if err.kind != .None { fmt.eprintln("error:", err.message); return 1 }
+	defer mesh.mesh_destroy(&m)
+	bin := mesh.stl_encode_binary(&m)
+	defer delete(bin)
+	if werr := os.write_entire_file_from_bytes(args[4], bin); werr != nil { fmt.eprintln("error:", werr); return 1 }
+	fmt.printf("spring: %s | R=%.2f r=%.2f p=%.2f turns=%.2f -> tris=%d wt=%v vol=%.2f mm^3\n",
+		args[4], spec.mean_radius_mm, spec.wire_radius_mm, spec.pitch_mm, spec.turns, m.tri_count, m.watertight, m.volume_mm3)
+	return 0
+}
+
 cmd_export_3mf :: proc(args: []string) -> int {
 	if len(args) < 2 { fmt.eprintln("usage: hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]"); return 2 }
 	part_name := "hw_cad_part"
@@ -1196,6 +1256,10 @@ main :: proc() {
 		code = cmd_bom(os.args[2:])
 	case "deviation":
 		code = cmd_deviation(os.args[2:])
+	case "gyroid":
+		code = cmd_gyroid(os.args[2:])
+	case "spring":
+		code = cmd_spring(os.args[2:])
 	case "csg":
 		code = cmd_csg(os.args[2:])
 	case "repair":
