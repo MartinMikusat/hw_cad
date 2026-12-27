@@ -62,6 +62,7 @@ acid_expect_rel :: proc(t: ^testing.T, got, want, rel_tol: f64, what: string) {
 //    with a signed mesh volume inside the chordal-error envelope.
 @(test)
 test_acid_primitives_exact_analytics :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
 	doc: ir.Document
 	ir.document_init(&doc, "acid_primitives")
 	defer ir.document_destroy(&doc)
@@ -92,6 +93,8 @@ test_acid_primitives_exact_analytics :: proc(t: ^testing.T) {
 	testing.expect(t, cyl_m.watertight, "cylinder tessellation must be watertight")
 	testing.expect(t, cyl_m.volume_mm3 > 0, "cylinder tessellation must be outward wound")
 	acid_expect_rel(t, cyl_m.volume_mm3, cyl_mp.volume_mm3, 0.005, "cylinder tessellated volume")
+	// Two fans plus the side wall weld into one closed genus-0 surface: chi = 2 - 2*0.
+	testing.expect_value(t, mesh.mesh_analyze_topology(&cyl_m).euler_chi, 2)
 
 	// Cone frustum rb=10 rt=4 h=15.
 	cone, cone_err := make_cone(&doc, "acid_cone", 10, 4, 15)
@@ -107,6 +110,7 @@ test_acid_primitives_exact_analytics :: proc(t: ^testing.T) {
 	testing.expect(t, cone_m.watertight, "cone tessellation must be watertight")
 	testing.expect(t, cone_m.volume_mm3 > 0, "cone tessellation must be outward wound")
 	acid_expect_rel(t, cone_m.volume_mm3, cone_mp.volume_mm3, 0.005, "cone tessellated volume")
+	testing.expect_value(t, mesh.mesh_analyze_topology(&cone_m).euler_chi, 2)
 
 	// Sphere r=12.
 	sph, sph_err := make_sphere(&doc, "acid_sphere", 12)
@@ -120,6 +124,8 @@ test_acid_primitives_exact_analytics :: proc(t: ^testing.T) {
 	defer mesh.mesh_destroy(&sph_m)
 	testing.expect(t, sph_m.watertight, "sphere tessellation must be watertight")
 	acid_expect_rel(t, sph_m.volume_mm3, sph_mp.volume_mm3, 0.01, "sphere tessellated volume")
+	// Stack ring fans collapse onto the two poles, so the ball stays one genus-0 surface.
+	testing.expect_value(t, mesh.mesh_analyze_topology(&sph_m).euler_chi, 2)
 
 	// Torus R=20 r=5.
 	tor, tor_err := make_torus(&doc, "acid_torus", 20, 5)
@@ -132,14 +138,19 @@ test_acid_primitives_exact_analytics :: proc(t: ^testing.T) {
 	defer mesh.mesh_destroy(&tor_m)
 	testing.expect(t, tor_m.watertight, "torus tessellation must be watertight")
 	acid_expect_rel(t, tor_m.volume_mm3, tor_mp.volume_mm3, 0.015, "torus tessellated volume")
+	// Doubly periodic tube grid: genus 1, so V - E + F = 2 - 2*1 = 0.
+	testing.expect_value(t, mesh.mesh_analyze_topology(&tor_m).euler_chi, 0)
 
-	// Provenance: body + face records for all five primitives.
+	// Provenance: exactly one body record plus every face record per primitive.
+	// box 7 (body + 6 faces) + cylinder 4 (body + 2 caps + side wall) + cone 2 +
+	// sphere 2 + torus 2 = 17.
 	testing.expect_value(t, len(doc.features), 5)
-	testing.expect(t, len(doc.provenance) >= 15, "expected body + face provenance for every primitive")
+	testing.expect_value(t, len(doc.provenance), 17)
 }
 
 // 2. Multi-feature CSG: a drilled mounting block (center bore + two corner holes) must stay
-//    watertight, land within 2% of the exact removed volume, and keep its solid centroid.
+//    watertight, land within 0.5% of the exact removed volume at every stage, and keep its
+//    solid centroid.
 @(test)
 test_acid_csg_drilled_mounting_block :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
@@ -184,19 +195,42 @@ test_acid_csg_drilled_mounting_block :: proc(t: ^testing.T) {
 	testing.expect(t, final.watertight, "drilled block must be watertight")
 	testing.expect(t, final.volume_mm3 > 0, "drilled block must stay outward wound")
 
-	// Exact: 40*30*10 - pi*(5^2 + 2*2^2)*10 removed through the full 10 mm thickness.
-	exact := 40.0 * 30.0 * 10.0 - math.PI * (5.0 * 5.0 + 2.0 * 2.0 * 2.0) * 10.0
-	testing.expectf(t, acid_rel_err(final.volume_mm3, exact) <= 0.02,
-		"drilled volume %.6f vs exact %.6f (rel err %.4f)", final.volume_mm3, exact, acid_rel_err(final.volume_mm3, exact))
+	// Exact closed form for EVERY boolean stage, each hole running the full 10 mm thickness:
+	//   drilled = 40*30*10 - pi*5^2*10                 = 12000 - pi*25*10
+	//   step_a  = drilled  - pi*2^2*10                 = 12000 - pi*29*10
+	//   final   = step_a   - pi*2^2*10                 = 12000 - pi*33*10
+	// The bores are inscribed polygonal prisms (chordal 0.05 -> 23 and 15 segments), which can
+	// only shave a little extra material off the wall, i.e. ~0.08 % / 0.16 % of the stage
+	// total - an order of magnitude inside the 0.5 % envelope.
+	plate := 40.0 * 30.0 * 10.0
+	exact_drilled := plate - math.PI * 5.0 * 5.0 * 10.0
+	exact_step := plate - math.PI * 29.0 * 10.0
+	exact_final := plate - math.PI * 33.0 * 10.0
+	acid_expect_rel(t, drilled.volume_mm3, exact_drilled, 0.005, "drilled volume (12000 - pi*25*10)")
+	acid_expect_rel(t, step_a.volume_mm3, exact_step, 0.005, "step_a volume (12000 - pi*29*10)")
+	acid_expect_rel(t, final.volume_mm3, exact_final, 0.005, "final volume (12000 - pi*33*10)")
 
-	// Center of mass must land on the geometric mid-plane; the hole pattern is symmetric.
+	// Three through-holes -> genus 3 -> chi = 2 - 2*3 = -4, with no cracks, T-junctions or
+	// collapsed slivers anywhere in the welded boolean result.
+	final_topo := mesh.mesh_analyze_topology(&final)
+	testing.expect_value(t, final_topo.components, 1)
+	testing.expect_value(t, final_topo.boundary_edges, 0)
+	testing.expect_value(t, final_topo.non_manifold_edges, 0)
+	testing.expect_value(t, final_topo.degenerate_tris, 0)
+	testing.expect_value(t, final_topo.euler_chi, -4)
+	testing.expect(t, final_topo.is_closed_manifold, "3-hole drilled block must be a closed manifold")
+
+	// Center of mass must land on the geometric mid-plane; the hole pattern is symmetric
+	// about (20, 15) and every bore is a prism, so all three coordinates are exact.
 	mp := mesh.compute_mass_properties(&final)
 	testing.expect(t, mp.valid, "drilled block mass properties must be valid")
 	want_com := [3]f64{20.0, 15.0, 5.0}
 	for v, i in mp.centroid_mm {
-		testing.expectf(t, math.abs(v - want_com[i]) <= 0.2,
-			"centroid[%d] = %.6f, expected %.6f (+-0.2 mm)", i, v, want_com[i])
+		testing.expectf(t, math.abs(v - want_com[i]) <= 0.05,
+			"centroid[%d] = %.6f, expected %.6f (+-0.05 mm)", i, v, want_com[i])
 	}
+	testing.expectf(t, math.abs(mp.centroid_mm[2] - 5.0) <= 0.05,
+		"centroid z = %.6f, expected 5.0 (+-0.05 mm)", mp.centroid_mm[2])
 	acid_expect_rel(t, mp.volume_mm3, final.volume_mm3, 1e-6, "drilled mesh/analytic volume parity")
 }
 
@@ -260,6 +294,8 @@ test_acid_gear_and_thread_assembly :: proc(t: ^testing.T) {
 	tip_r := 0.5 * 1.0 * 20.0 + 1.0
 	testing.expect(t, gear.volume_mm3 > math.PI * (root_r * root_r - 3.0 * 3.0) * 8.0)
 	testing.expect(t, gear.volume_mm3 < math.PI * (tip_r * tip_r - 3.0 * 3.0) * 8.0)
+	// The centre bore makes the extruded gear one genus-1 surface: chi = 2 - 2*1 = 0.
+	testing.expect_value(t, mesh.mesh_analyze_topology(&gear).euler_chi, 0)
 
 	shaft, shaft_fid, shaft_err := make_threaded_shaft_mesh(&doc, "acid_M8x1.25x12", 8.0, 1.25, 12.0)
 	defer mesh.mesh_destroy(&shaft)
@@ -272,6 +308,18 @@ test_acid_gear_and_thread_assembly :: proc(t: ^testing.T) {
 	r_minor := thread_minor_radius(8.0, 1.25)
 	testing.expect(t, shaft.volume_mm3 > math.PI * r_minor * r_minor * 12.0)
 	testing.expect(t, shaft.volume_mm3 < math.PI * 4.0 * 4.0 * 12.0)
+	// A plain unthreaded r = 4 cylinder would sit at the full 603.19 mm^3. The basic ISO 68-1
+	// profile removes ~18 % of it, so anything above 90 % of the bare cylinder means the helix
+	// was flattened away.
+	testing.expectf(t, shaft.volume_mm3 < 0.90 * math.PI * 16.0 * 12.0,
+		"threaded shaft volume %.4f mm^3 must stay under 90 percent of the plain cylinder %.4f",
+		shaft.volume_mm3, math.PI * 16.0 * 12.0)
+	// The crest ring is sampled at exactly +/-x, so the radial extent must reach the 4.0 mm
+	// major radius on both sides (an under-sampled helix would fall short).
+	testing.expectf(t, math.abs(f64(shaft.bounds_min[0]) + 4.0) <= 1e-4,
+		"shaft bounds_min[0] = %.6f, expected -4.0 (major radius)", f64(shaft.bounds_min[0]))
+	testing.expectf(t, math.abs(f64(shaft.bounds_max[0]) - 4.0) <= 1e-4,
+		"shaft bounds_max[0] = %.6f, expected +4.0 (major radius)", f64(shaft.bounds_max[0]))
 
 	// Concentric assembly: bore_r = 3.0 < thread major_r = 4.0 -> real interference.
 	gear_bvh := mesh.bvh_build(&gear, context.temp_allocator)
@@ -281,8 +329,11 @@ test_acid_gear_and_thread_assembly :: proc(t: ^testing.T) {
 
 	clash := mesh.bvh_interference(&gear_bvh, &gear, &shaft_bvh, &shaft, [3]f32{0, 0, 0}, 4096, 0.0, context.temp_allocator)
 	defer mesh.interference_destroy(&clash)
+	testing.expect(t, gear.tri_count > 0, "spur gear must contain triangles")
+	testing.expect(t, len(gear_bvh.nodes) > 0, "spur gear BVH must contain nodes")
 	testing.expect(t, clash.intersects, "bore_r 3.0 mm must interfere with the 4.0 mm thread major radius")
 	testing.expect(t, len(clash.pairs) > 0, "interfering assembly must report triangle pairs")
+	testing.expect(t, !clash.truncated, "clash report must not hit the 4096 pair cap")
 
 	// Clearance variant: bore_r = 4.2 mm leaves 0.2 mm of radial air.
 	clear_gear, _, clear_err := make_involute_spur_gear_mesh(
@@ -291,12 +342,14 @@ test_acid_gear_and_thread_assembly :: proc(t: ^testing.T) {
 	defer mesh.mesh_destroy(&clear_gear)
 	testing.expect_value(t, clear_err.kind, ir.Error_Kind.None)
 	testing.expect(t, clear_gear.watertight, "clearance gear must be watertight")
+	testing.expect(t, clear_gear.tri_count > 0, "clearance gear must contain triangles")
 	clear_bvh := mesh.bvh_build(&clear_gear, context.temp_allocator)
 	defer mesh.bvh_destroy(&clear_bvh)
 	clears := mesh.bvh_interference(&clear_bvh, &clear_gear, &shaft_bvh, &shaft, [3]f32{0, 0, 0}, 4096, 0.0, context.temp_allocator)
 	defer mesh.interference_destroy(&clears)
 	testing.expect(t, !clears.intersects, "bore_r 4.2 mm must clear the threaded shaft")
 	testing.expect_value(t, len(clears.pairs), 0)
+	testing.expect(t, !clears.truncated, "clearance report must not hit the 4096 pair cap")
 }
 
 // 5. Lofted square->circle transition plus analytic hollow shells: watertight topology with
@@ -363,6 +416,9 @@ test_acid_loft_and_shell_topology :: proc(t: ^testing.T) {
 	testing.expect_value(t, half_topo.components, 1)
 	testing.expect_value(t, half_topo.boundary_edges, 0)
 	testing.expect_value(t, half_topo.non_manifold_edges, 0)
+	// The upper half-tube revolved a full turn still encloses the central through-hole:
+	// one genus-1 closed surface, so chi = 2 - 2*1 = 0.
+	testing.expect_value(t, half_topo.euler_chi, 0)
 	testing.expect(t, half_topo.is_closed_manifold, "half-torus shell must be one closed manifold")
 }
 
@@ -397,8 +453,14 @@ test_acid_no_leaks :: proc(t: ^testing.T) {
 	// The boolean consumed both operands; the fillet body survives independently.
 	testing.expect_value(t, len(res.bodies), 2)
 	testing.expect(t, res.total_vol > 0, "evaluated document must have positive volume")
+	// Every surviving body must come out of the DAG as a closed, outward-wound solid.
+	for &body in res.bodies {
+		testing.expectf(t, body.mesh_data.watertight, "evaluated body '%s' must be watertight", body.label)
+		testing.expectf(t, body.mesh_data.volume_mm3 > 0, "evaluated body '%s' must be outward wound", body.label)
+	}
 
-	merged := eval_result_merge_mesh(&res)
+	// The merged export is a deliberately unwelded triangle soup, so only its payload is checked.
+	merged := eval_result_merge_mesh(&res, alloc)
 	defer mesh.mesh_destroy(&merged)
 	testing.expect(t, merged.tri_count > 0, "merged output must contain triangles")
 

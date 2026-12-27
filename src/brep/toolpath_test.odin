@@ -35,6 +35,250 @@ toolpath_test_line_e :: proc(line: string) -> (e: f64, has: bool) {
 	return value, true
 }
 
+// Parses the leading float of a G-code word ("0.200 F9000.0" -> 0.200).
+toolpath_test_leading_f64 :: proc(s: string) -> (v: f64, ok: bool) {
+	end := 0
+	for end < len(s) && s[end] != ' ' && s[end] != '\t' && s[end] != '\r' && s[end] != ';' {
+		end += 1
+	}
+	if end == 0 {
+		return 0, false
+	}
+	value, parsed := strconv.parse_f64(s[:end])
+	if !parsed {
+		return 0, false
+	}
+	return value, true
+}
+
+// First/last ";Z:" layer plane and the final lift move, all in the bed-shifted Z frame.
+toolpath_test_z_frame :: proc(gcode: string) -> (first_z: f64, last_z: f64, layers: int, lift: f64) {
+	first_z = -1
+	lines := strings.split_lines(gcode, context.temp_allocator)
+	for line in lines {
+		if strings.has_prefix(line, ";Z:") {
+			z, ok := toolpath_test_leading_f64(line[3:])
+			if !ok {
+				continue
+			}
+			if first_z < 0 {
+				first_z = z
+			}
+			last_z = z
+			layers += 1
+			continue
+		}
+		if strings.has_prefix(line, "G0 Z") {
+			z, ok := toolpath_test_leading_f64(line[4:])
+			if ok {
+				lift = z // The last Z-only move is the final lift.
+			}
+		}
+	}
+	return
+}
+
+@(test)
+test_toolpath_layer_z_and_lift_frame :: proc(t: ^testing.T) {
+	doc: ir.Document
+	ir.document_init(&doc, "toolpath z frame")
+	defer ir.document_destroy(&doc)
+	// 10 x 2 mm part seated on the bed: slice planes sit at (k + 0.5) * lh, so layer k is the
+	// physical slab [k * lh, (k + 1) * lh] and its printed Z is (k + 1) * lh.
+	box, err := make_box(&doc, "seated", 10, 10, 2)
+	defer solid_destroy(&box)
+	if !testing.expectf(t, err.kind == .None, "box build failed: %s", err.message) {
+		return
+	}
+	m := solid_tessellate(&box, 0.05)
+	defer mesh.mesh_destroy(&m)
+
+	gcode, stats, ok := toolpath_emit_gcode(&m, DEFAULT_TOOLPATH_CONFIG)
+	defer {
+		if len(gcode) > 0 {
+			delete(gcode)
+		}
+	}
+	if !testing.expect(t, ok) {
+		return
+	}
+	first_z, last_z, layers, lift := toolpath_test_z_frame(gcode)
+	testing.expect_value(t, layers, stats.layer_count)
+	testing.expect_value(t, layers, 10)
+	testing.expectf(t, abs(first_z - 0.2) < 1e-6, "layer 0 must print at one layer height, got %v", first_z)
+	testing.expectf(t, abs(last_z - 2.0) < 1e-6, "the top layer must reach the part height, got %v", last_z)
+	testing.expectf(t, abs(lift - 4.0) < 1e-6, "lift must clear the bed-shifted part, got %v", lift)
+}
+
+@(test)
+test_toolpath_elevated_z_lift :: proc(t: ^testing.T) {
+	doc: ir.Document
+	ir.document_init(&doc, "toolpath lifted z")
+	defer ir.document_destroy(&doc)
+	// Same 20 mm tall part but floating at Z in [100, 120]: the emitted program must stay in the
+	// bed-shifted frame, i.e. layers 0.2 .. 20.0 and a lift of 22, never 122.
+	box, err := make_box(&doc, "raised", 10, 10, 20, {0, 0, 100})
+	defer solid_destroy(&box)
+	if !testing.expectf(t, err.kind == .None, "raised box build failed: %s", err.message) {
+		return
+	}
+	m := solid_tessellate(&box, 0.05)
+	defer mesh.mesh_destroy(&m)
+	if !testing.expectf(t, abs(f64(m.bounds_min[2]) - 100) < 1e-3, "raised mesh min Z: %v", m.bounds_min[2]) {
+		return
+	}
+
+	gcode, stats, ok := toolpath_emit_gcode(&m, DEFAULT_TOOLPATH_CONFIG)
+	defer {
+		if len(gcode) > 0 {
+			delete(gcode)
+		}
+	}
+	if !testing.expect(t, ok) {
+		return
+	}
+	testing.expect_value(t, stats.layer_count, 100)
+	first_z, last_z, _, lift := toolpath_test_z_frame(gcode)
+	testing.expectf(t, abs(first_z - 0.2) < 1e-6, "elevated layer 0 must sit on the bed plane, got %v", first_z)
+	testing.expectf(t, abs(last_z - 20.0) < 1e-6, "elevated top layer must stay bed-relative, got %v", last_z)
+	testing.expectf(t, abs(lift - 22.0) < 1e-6, "elevated lift must use the shifted frame, got %v", lift)
+	testing.expectf(t, lift < 100, "lift must never reuse the unshifted model height, got %v", lift)
+}
+
+@(test)
+test_toolpath_g92_and_absolute_e_origin :: proc(t: ^testing.T) {
+	doc: ir.Document
+	ir.document_init(&doc, "toolpath g92")
+	defer ir.document_destroy(&doc)
+	box, err := make_box(&doc, "box", 8, 8, 2)
+	defer solid_destroy(&box)
+	if !testing.expectf(t, err.kind == .None, "box build failed: %s", err.message) {
+		return
+	}
+	m := solid_tessellate(&box, 0.05)
+	defer mesh.mesh_destroy(&m)
+
+	gcode, _, ok := toolpath_emit_gcode(&m, DEFAULT_TOOLPATH_CONFIG)
+	defer {
+		if len(gcode) > 0 {
+			delete(gcode)
+		}
+	}
+	if !testing.expect(t, ok) {
+		return
+	}
+	m109 := strings.index(gcode, "M109")
+	g92 := strings.index(gcode, "G92 E0")
+	first_move := strings.index(gcode, "G1 X")
+	if !testing.expect(t, m109 >= 0 && g92 >= 0 && first_move >= 0) {
+		return
+	}
+	testing.expectf(t, g92 > m109, "G92 E0 must follow the heat-and-home preamble: M109@%d G92@%d", m109, g92)
+	testing.expectf(t, g92 < first_move, "G92 E0 must precede the first extrusion: G92@%d G1@%d", g92, first_move)
+}
+
+@(test)
+test_toolpath_infill_travel_parity :: proc(t: ^testing.T) {
+	doc: ir.Document
+	ir.document_init(&doc, "toolpath travel parity")
+	defer ir.document_destroy(&doc)
+	box, err := make_box(&doc, "box", 12, 12, 4)
+	defer solid_destroy(&box)
+	if !testing.expectf(t, err.kind == .None, "box build failed: %s", err.message) {
+		return
+	}
+	m := solid_tessellate(&box, 0.05)
+	defer mesh.mesh_destroy(&m)
+
+	estimate_stats, estimate_ok := toolpath_estimate(&m, DEFAULT_TOOLPATH_CONFIG)
+	gcode, emit_stats, emit_ok := toolpath_emit_gcode(&m, DEFAULT_TOOLPATH_CONFIG)
+	defer {
+		if len(gcode) > 0 {
+			delete(gcode)
+		}
+	}
+	if !testing.expect(t, estimate_ok && emit_ok) {
+		return
+	}
+	testing.expectf(
+		t,
+		abs(estimate_stats.travel_len_mm - emit_stats.travel_len_mm) < 1e-9,
+		"measure and emit travel must match: %v vs %v",
+		estimate_stats.travel_len_mm,
+		emit_stats.travel_len_mm,
+	)
+	testing.expectf(
+		t,
+		abs(estimate_stats.estimated_time_s - emit_stats.estimated_time_s) < 1e-9,
+		"travel parity must reach the time estimate: %v vs %v",
+		estimate_stats.estimated_time_s,
+		emit_stats.estimated_time_s,
+	)
+	testing.expectf(
+		t,
+		abs(estimate_stats.infill_len_mm - emit_stats.infill_len_mm) < 1e-9,
+		"infill length must match: %v vs %v",
+		estimate_stats.infill_len_mm,
+		emit_stats.infill_len_mm,
+	)
+}
+
+@(test)
+test_toolpath_degenerate_loops :: proc(t: ^testing.T) {
+	// Zero- and one-point loops cannot be walked, and the infill sweep must skip them instead of
+	// indexing loop[1].
+	empty: [][2]f64
+	testing.expect_value(t, toolpath_loop_length_mm(empty), 0)
+	single := [][2]f64{{3, 4}}
+	testing.expect_value(t, toolpath_loop_length_mm(single), 0)
+
+	loops := [][][2]f64{
+		{},
+		{{0, 0}},
+		{{0, 0}, {10, 0}, {10, 10}, {0, 10}},
+	}
+	segments: [dynamic]Toolpath_Segment
+	defer delete(segments)
+	crossings: [dynamic]f64
+	defer delete(crossings)
+	total, ok := toolpath_layer_infill(loops, 0, 2.0, &segments, &crossings)
+	testing.expect(t, ok)
+	testing.expectf(t, total > 0, "the closed square must still be filled, got %v", total)
+	testing.expectf(t, total < 100, "only the square may contribute infill, got %v", total)
+}
+
+@(test)
+test_toolpath_layer_cap :: proc(t: ^testing.T) {
+	doc: ir.Document
+	ir.document_init(&doc, "toolpath layer cap")
+	defer ir.document_destroy(&doc)
+	box, err := make_box(&doc, "box", 10, 10, 10)
+	defer solid_destroy(&box)
+	if !testing.expectf(t, err.kind == .None, "box build failed: %s", err.message) {
+		return
+	}
+	m := solid_tessellate(&box, 0.05)
+	defer mesh.mesh_destroy(&m)
+
+	// 10 mm / 0.0001 mm would request 100 000 layers and a huge Slice_Result stack: reject it
+	// before slicing rather than allocating.
+	absurd := DEFAULT_TOOLPATH_CONFIG
+	absurd.layer_height_mm = 0.0001
+	stats, ok := toolpath_estimate(&m, absurd)
+	testing.expectf(t, !ok, "an absurd layer count must be rejected, got %v", stats)
+	gcode, gcode_stats, gcode_ok := toolpath_emit_gcode(&m, absurd)
+	testing.expectf(t, !gcode_ok, "gcode must refuse the same layer count, got %v", gcode_stats)
+	testing.expect_value(t, len(gcode), 0)
+	if len(gcode) > 0 {
+		delete(gcode)
+	}
+
+	// The cap is generous: the default 0.2 mm layers on the same part stay accepted.
+	sane_stats, sane_ok := toolpath_estimate(&m, DEFAULT_TOOLPATH_CONFIG)
+	testing.expect(t, sane_ok)
+	testing.expect_value(t, sane_stats.layer_count, 50)
+}
+
 @(test)
 test_toolpath_box_estimate :: proc(t: ^testing.T) {
 	doc: ir.Document

@@ -1,5 +1,6 @@
 package brep
 
+import "core:math"
 import "core:mem"
 import "core:testing"
 import ir "hwcad:ir"
@@ -109,4 +110,96 @@ test_he_no_leaks :: proc(t: ^testing.T) {
 	defer mesh.mesh_destroy(&m)
 	ok, _, _ := he_from_mesh(&b, &m)
 	testing.expect(t, ok && he_validate(&b).valid)
+}
+
+@(test)
+test_he_mev_rejects_non_finite :: proc(t: ^testing.T) {
+	b: HE_BRep
+	he_init(&b)
+	defer he_destroy(&b)
+	_, _, l := he_mvfs(&b, {0, 0, 0})
+	one, zero := f64(1), f64(0)
+	inf := one / zero
+	_, _, _, _, nan_ok := he_mev(&b, l, 0, {math.nan_f64(), 1, 0})
+	testing.expect(t, !nan_ok, "a NaN position must not build topology")
+	_, _, _, _, inf_ok := he_mev(&b, l, 0, {0, inf, 0})
+	testing.expect(t, !inf_ok, "an infinite position must not build topology")
+	testing.expect_value(t, len(b.verts), 1)
+	testing.expect_value(t, len(b.halfedges), 0)
+	testing.expect_value(t, len(b.edges), 0)
+	testing.expect_value(t, b.loops[l].halfedge, HE_NONE)
+	// A poisoned position that slipped in anyway must fail validation, not pass it.
+	b.verts[0].pos = {0, math.nan_f64(), 0}
+	r := he_validate(&b)
+	testing.expect_value(t, r.bad_geometry, 1)
+	testing.expect(t, !r.valid)
+}
+
+@(test)
+test_he_mev_mvfs_pairs_need_no_lockstep :: proc(t: ^testing.T) {
+	b: HE_BRep
+	he_init(&b)
+	defer he_destroy(&b)
+	// Two isolated vertex/loop pairs. The newer pair is consumed first, which the
+	// removed rank scan used to reject.
+	_, _, l_old := he_mvfs(&b, {0, 0, 0})
+	_, _, l_new := he_mvfs(&b, {10, 0, 0})
+	_, _, _, _, new_ok := he_mev(&b, l_new, 1, {11, 0, 0})
+	testing.expect(t, new_ok, "the newer MVFS pair must be usable before the older one")
+	_, _, _, _, old_ok := he_mev(&b, l_old, 0, {1, 0, 0})
+	testing.expect(t, old_ok)
+	testing.expect_value(t, len(b.verts), 4)
+	testing.expect_value(t, len(b.edges), 2)
+	testing.expect_value(t, len(b.halfedges), 4)
+	// Bounds and pairing are still enforced.
+	_, _, _, _, out_of_range := he_mev(&b, l_new, u32(len(b.verts)), {12, 0, 0})
+	testing.expect(t, !out_of_range)
+	_, _, _, _, not_in_ring := he_mev(&b, l_new, 0, {12, 0, 0})
+	testing.expect(t, !not_in_ring, "a vertex outside the loop ring cannot source the edge")
+	testing.expect_value(t, len(b.edges), 2)
+}
+
+@(test)
+test_he_from_mesh_failure_clears_previous :: proc(t: ^testing.T) {
+	b: HE_BRep
+	he_init(&b)
+	defer he_destroy(&b)
+	testing.expect(t, he_make_box(&b, 1, 1, 1))
+	testing.expect(t, he_validate(&b).valid)
+	x := [3]f32{0, 1, 0}
+	y := [3]f32{0, 0, 1}
+	z := [3]f32{}
+	// Index 7 is outside the vertex arrays, so the import must fail.
+	indices := [3]u32{0, 1, 7}
+	bad := mesh.Tri_Mesh{vx = x[:], vy = y[:], vz = z[:], idx = indices[:], tri_count = 1}
+	ok, _, _ := he_from_mesh(&b, &bad)
+	testing.expect(t, !ok, "an out of range index must fail the import")
+	testing.expect_value(t, len(b.verts), 0)
+	testing.expect_value(t, len(b.halfedges), 0)
+	testing.expect_value(t, len(b.edges), 0)
+	testing.expect_value(t, len(b.faces), 0)
+	testing.expect(t, !he_validate(&b).valid, "a failed import must not leave a valid B-rep behind")
+	// A rejected quantizer clears the stale B-rep as well.
+	good := [3]u32{0, 1, 2}
+	tri := mesh.Tri_Mesh{vx = x[:], vy = y[:], vz = z[:], idx = good[:], tri_count = 1}
+	bad_quant, _, _ := he_from_mesh(&b, &tri, 0)
+	testing.expect(t, !bad_quant)
+	testing.expect_value(t, len(b.verts), 0)
+	testing.expect(t, !he_validate(&b).valid)
+}
+
+@(test)
+test_he_duplicate_edges_detected :: proc(t: ^testing.T) {
+	b: HE_BRep
+	he_init(&b)
+	defer he_destroy(&b)
+	testing.expect(t, he_make_box(&b, 1, 1, 1))
+	r := he_validate(&b)
+	testing.expect_value(t, r.duplicate_edges, 0)
+	testing.expect(t, r.valid)
+	// A second edge on the same unordered vertex pair {0, 1} is never valid.
+	_, _, _ = he_pair(&b, 0, 1, 0)
+	dup := he_validate(&b)
+	testing.expect_value(t, dup.duplicate_edges, 1)
+	testing.expect(t, !dup.valid)
 }

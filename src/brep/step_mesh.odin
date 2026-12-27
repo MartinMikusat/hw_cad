@@ -22,18 +22,76 @@ STEP_Tess_Stats :: struct {
 	faces_skipped: int,
 }
 
+// Magnitude ceiling applied before narrowing to f32 so finite f64 values cannot overflow.
+F32_ABS_LIMIT :: 3.0e38
+
 f32_pt :: proc(p: [3]f64) -> [3]f32 {
 	return {f32(p[0]), f32(p[1]), f32(p[2])}
 }
 
-orient_tri_to_normal :: proc(a, b, c: [3]f64, target_n: [3]f64) -> [3][3]f32 {
+@(private = "file")
+finite_f64 :: proc(x: f64) -> bool {
+	return !math.is_nan(x) && !math.is_inf(x, 0)
+}
+
+// A8: reject non-finite / unrepresentable coordinates before narrowing to f32.
+@(private = "file")
+finite_pt3 :: proc(p: [3]f64) -> bool {
+	for c in p {
+		if !finite_f64(c) || math.abs(c) > F32_ABS_LIMIT {
+			return false
+		}
+	}
+	return true
+}
+
+// A8: orientation helper that refuses non-finite vertices/normals and zero-cross (sliver)
+// triangles instead of emitting NaNs or collapsed faces into the mesh.
+orient_tri_to_normal :: proc(a, b, c: [3]f64, target_n: [3]f64) -> (tri: [3][3]f32, ok: bool) {
+	if !finite_pt3(a) || !finite_pt3(b) || !finite_pt3(c) || !finite_pt3(target_n) {
+		return {}, false
+	}
 	e1 := [3]f64{b[0] - a[0], b[1] - a[1], b[2] - a[2]}
 	e2 := [3]f64{c[0] - a[0], c[1] - a[1], c[2] - a[2]}
 	tn := step_brep.vec3_cross(e1, e2)
-	if step_brep.vec3_dot(tn, target_n) < 0 {
-		return {f32_pt(a), f32_pt(c), f32_pt(b)}
+	tn2 := step_brep.vec3_dot(tn, tn)
+	n2 := step_brep.vec3_dot(target_n, target_n)
+	if !finite_f64(tn2) || !finite_f64(n2) || !(tn2 > 0) || !(n2 > 0) {
+		return {}, false
 	}
-	return {f32_pt(a), f32_pt(b), f32_pt(c)}
+	// Relative guard: a normal that is rounding noise compared to the surface normal is degenerate.
+	if tn2 <= 1e-24 * n2 {
+		return {}, false
+	}
+	if step_brep.vec3_dot(tn, target_n) < 0 {
+		return {f32_pt(a), f32_pt(c), f32_pt(b)}, true
+	}
+	return {f32_pt(a), f32_pt(b), f32_pt(c)}, true
+}
+
+// A8: emit for meshes without surface normals (B-spline grid fallback): the target normal is
+// inferred from the winding, so only the finite / degenerate guards of the emit path apply.
+@(private = "file")
+append_tri_self :: proc(out: ^[dynamic][3][3]f32, tri: [3][3]f32) -> bool {
+	a := [3]f64{f64(tri[0][0]), f64(tri[0][1]), f64(tri[0][2])}
+	b := [3]f64{f64(tri[1][0]), f64(tri[1][1]), f64(tri[1][2])}
+	c := [3]f64{f64(tri[2][0]), f64(tri[2][1]), f64(tri[2][2])}
+	tn := step_brep.vec3_cross(
+		[3]f64{b[0] - a[0], b[1] - a[1], b[2] - a[2]},
+		[3]f64{c[0] - a[0], c[1] - a[1], c[2] - a[2]},
+	)
+	return append_oriented_tri(out, a, b, c, tn)
+}
+
+// A8: single emit path so every tessellation site shares the finite/degenerate guards above.
+@(private = "file")
+append_oriented_tri :: proc(out: ^[dynamic][3][3]f32, a, b, c: [3]f64, target_n: [3]f64) -> bool {
+	tri, ok := orient_tri_to_normal(a, b, c, target_n)
+	if !ok {
+		return false
+	}
+	append(out, tri)
+	return true
 }
 
 // Projects 3D point onto analytic surface's natural (u, v) parameters.
@@ -61,8 +119,36 @@ analytic_project_uv :: proc(s: ^step_brep.Analytic_Surface, p: [3]f64) -> [2]f64
 	return {lx, ly}
 }
 
-unwrap_angle_seq :: proc(uvs: [][2]f64, wrap_v: bool) {
-	if len(uvs) < 2 { return }
+// A2: projection that carries the previous valid angle forward when the point sits on the axis
+// of revolution (rho -> 0), where atan2 is numerically meaningless and would poison the unwrap.
+analytic_project_uv_carry :: proc(s: ^step_brep.Analytic_Surface, p: [3]f64, prev: [2]f64, have_prev: bool) -> [2]f64 {
+	uv := analytic_project_uv(s, p)
+	if !have_prev || (s.kind != .Sphere && s.kind != .Torus) {
+		return uv
+	}
+	d := [3]f64{p[0] - s.frame.origin[0], p[1] - s.frame.origin[1], p[2] - s.frame.origin[2]}
+	lx := step_brep.vec3_dot(d, s.frame.x_dir)
+	ly := step_brep.vec3_dot(d, s.frame.y_dir)
+	rho := math.sqrt(lx * lx + ly * ly)
+	if rho < 1e-9 * max(s.radius, 1.0) {
+		uv[0] = prev[0]
+	}
+	return uv
+}
+
+// Covered (u, v) rectangle of a set of unwrapped boundary loops.
+UV_Extent :: struct {
+	umin: f64,
+	umax: f64,
+	vmin: f64,
+	vmax: f64,
+}
+
+// A1: unwraps angular coordinates onto a continuous branch and reports the covered extent,
+// including the closing edge back to the first sample.
+unwrap_angle_seq :: proc(uvs: [][2]f64, wrap_v: bool) -> UV_Extent {
+	ex := UV_Extent{umin = math.F64_MAX, umax = -math.F64_MAX, vmin = math.F64_MAX, vmax = -math.F64_MAX}
+	if len(uvs) == 0 { return ex }
 	for i := 1; i < len(uvs); i += 1 {
 		du := uvs[i][0] - uvs[i - 1][0]
 		for du > math.PI { uvs[i][0] -= 2.0 * math.PI; du -= 2.0 * math.PI }
@@ -73,6 +159,21 @@ unwrap_angle_seq :: proc(uvs: [][2]f64, wrap_v: bool) {
 			for dv < -math.PI { uvs[i][1] += 2.0 * math.PI; dv += 2.0 * math.PI }
 		}
 	}
+	for uv in uvs {
+		if uv[0] < ex.umin { ex.umin = uv[0] }
+		if uv[0] > ex.umax { ex.umax = uv[0] }
+		if uv[1] < ex.vmin { ex.vmin = uv[1] }
+		if uv[1] > ex.vmax { ex.vmax = uv[1] }
+	}
+	if len(uvs) < 2 { return ex }
+	// A1: the last sample reconnects to the first. A +/-2*pi residual on that closing edge means
+	// the loop winds across the seam, so its u extent is a full turn rather than the raw span.
+	du_close := uvs[0][0] - uvs[len(uvs) - 1][0]
+	turn := math.round(du_close / (2.0 * math.PI))
+	if turn != 0 && (ex.umax - ex.umin) < 2.0 * math.PI {
+		ex.umax = ex.umin + 2.0 * math.PI
+	}
+	return ex
 }
 
 point_in_ring_2d :: proc(p: [2]f64, ring: [][2]f64) -> bool {
@@ -101,6 +202,7 @@ tessellate_planar_face :: proc(
 	rf: ^step_brep.Resolved_Face_Loops,
 	out: ^[dynamic][3][3]f32,
 ) -> bool {
+	if len(rf.loops) == 0 { return false }
 	scale_inv := i64(10_000)
 	paths := make(poly.Paths64, len(rf.loops), context.temp_allocator)
 	for loop, li in rf.loops {
@@ -110,11 +212,22 @@ tessellate_planar_face :: proc(
 		}
 		paths[li] = sketch2d.loop_to_path64(pts2d, scale_inv, context.temp_allocator)
 	}
-	unioned, ok_u := poly.boolean(.Union, .Even_Odd, paths, nil, context.temp_allocator)
-	if !ok_u || len(unioned) == 0 {
-		return false
+	// P2: a single trimmed loop needs no boolean; triangulate it directly and only pay for the
+	// union when the raw path is rejected (self-intersection, duplicated runs, ...).
+	poly_paths := paths
+	if len(paths) > 1 {
+		unioned, ok_u := poly.boolean(.Union, .Even_Odd, paths, nil, context.temp_allocator)
+		if !ok_u || len(unioned) == 0 {
+			return false
+		}
+		poly_paths = unioned
 	}
-	tris, ok_t := poly.triangulate(unioned, context.temp_allocator, true)
+	tris, ok_t := poly.triangulate(poly_paths, context.temp_allocator, true)
+	if (!ok_t || len(tris) == 0) && len(paths) == 1 {
+		if unioned_1, ok_u1 := poly.boolean(.Union, .Even_Odd, paths, nil, context.temp_allocator); ok_u1 && len(unioned_1) > 0 {
+			tris, ok_t = poly.triangulate(unioned_1, context.temp_allocator, true)
+		}
+	}
 	if !ok_t || len(tris) == 0 {
 		return false
 	}
@@ -124,7 +237,7 @@ tessellate_planar_face :: proc(
 		p0, _ := step_brep.analytic_surface_eval(s, sketch2d.grid_to_mm(tri[0].x, scale_inv), sketch2d.grid_to_mm(tri[0].y, scale_inv))
 		p1, _ := step_brep.analytic_surface_eval(s, sketch2d.grid_to_mm(tri[1].x, scale_inv), sketch2d.grid_to_mm(tri[1].y, scale_inv))
 		p2, _ := step_brep.analytic_surface_eval(s, sketch2d.grid_to_mm(tri[2].x, scale_inv), sketch2d.grid_to_mm(tri[2].y, scale_inv))
-		append(out, orient_tri_to_normal(p0, p1, p2, tn))
+		append_oriented_tri(out, p0, p1, p2, tn)
 	}
 	return true
 }
@@ -140,35 +253,40 @@ tessellate_curved_analytic_face :: proc(
 ) -> bool {
 	wrap_v := s.kind == .Torus
 	uv_loops := make([][][2]f64, len(rf.loops), context.temp_allocator)
-	umin := math.F64_MAX
-	umax := -math.F64_MAX
-	vmin := math.F64_MAX
-	vmax := -math.F64_MAX
 	for loop, li in rf.loops {
 		uvs := make([][2]f64, len(loop.pts), context.temp_allocator)
+		prev: [2]f64
+		have_prev := false
 		for p, pi in loop.pts {
-			uvs[pi] = analytic_project_uv(s, p)
+			uvs[pi] = analytic_project_uv_carry(s, p, prev, have_prev)
+			prev = uvs[pi]
+			have_prev = true
 		}
-		unwrap_angle_seq(uvs, wrap_v)
+		_ = unwrap_angle_seq(uvs, wrap_v)
 		uv_loops[li] = uvs
-		for uv in uvs {
-			if uv[0] < umin { umin = uv[0] }
-			if uv[0] > umax { umax = uv[0] }
-			if uv[1] < vmin { vmin = uv[1] }
-			if uv[1] > vmax { vmax = uv[1] }
-		}
 	}
-	// Shift inner loops near outer loop's mean angle so hole rings align across the +/-pi seam.
+	// A2: shift inner loops near the reference loop's mean angle so hole rings align across the
+	// +/-pi seam. The reference is the declared FACE_OUTER_BOUND when present (fallback: loop 0).
 	if len(uv_loops) > 1 {
+		ref_li := 0
+		for loop, li in rf.loops {
+			if loop.is_outer {
+				ref_li = li
+				break
+			}
+		}
 		ref_u := 0.0
 		ref_v := 0.0
-		for uv in uv_loops[0] {
-			ref_u += uv[0]
-			ref_v += uv[1]
+		if len(uv_loops[ref_li]) > 0 {
+			for uv in uv_loops[ref_li] {
+				ref_u += uv[0]
+				ref_v += uv[1]
+			}
+			ref_u /= f64(len(uv_loops[ref_li]))
+			ref_v /= f64(len(uv_loops[ref_li]))
 		}
-		ref_u /= f64(len(uv_loops[0]))
-		ref_v /= f64(len(uv_loops[0]))
-		for li := 1; li < len(uv_loops); li += 1 {
+		for li := 0; li < len(uv_loops); li += 1 {
+			if li == ref_li || len(uv_loops[li]) == 0 { continue }
 			mu := 0.0
 			mv := 0.0
 			for uv in uv_loops[li] {
@@ -185,6 +303,22 @@ tessellate_curved_analytic_face :: proc(
 			}
 		}
 	}
+	// A9: recompute the extent AFTER the inner loops were shifted, otherwise the shifted holes
+	// fall outside the pre-shift rectangle and get clipped away by the parity grid.
+	ext := UV_Extent{umin = math.F64_MAX, umax = -math.F64_MAX, vmin = math.F64_MAX, vmax = -math.F64_MAX}
+	for uvs in uv_loops {
+		for uv in uvs {
+			if uv[0] < ext.umin { ext.umin = uv[0] }
+			if uv[0] > ext.umax { ext.umax = uv[0] }
+			if uv[1] < ext.vmin { ext.vmin = uv[1] }
+			if uv[1] > ext.vmax { ext.vmax = uv[1] }
+		}
+	}
+	umin := ext.umin
+	umax := ext.umax
+	vmin := ext.vmin
+	vmax := ext.vmax
+	if !(umin <= umax && vmin <= vmax) { return false }
 
 	// Special case 1: Cone/Sphere cap with 1 edge loop + 1 VERTEX_LOOP pole (e.g. nist_ctc_02).
 	if rf.has_vertex_loop && len(uv_loops) == 1 && (s.kind == .Cone || s.kind == .Sphere) {
@@ -199,10 +333,46 @@ tessellate_curved_analytic_face :: proc(
 				vm := (uv_loops[0][i][1] + uv_loops[0][(i + 1) % n_ring][1]) * 0.5
 				_, nm := step_brep.analytic_surface_eval(s, um, vm)
 				tn := nm if rf.same_sense else [3]f64{-nm[0], -nm[1], -nm[2]}
-				append(out, orient_tri_to_normal(p0, p1, apex, tn))
+				append_oriented_tri(out, p0, p1, apex, tn)
 			}
 			return true
 		}
+	}
+
+	// Special case 2b: Full closed 360-degree torus bounded by a single minor-circle loop at constant u
+	// (no major seam edge, e.g. SolidWorks PCB pad fillets / solder rings in EC_FPC_PCB.step).
+	if len(uv_loops) == 1 && s.kind == .Torus && (umax - umin) < 1e-3 && (vmax - vmin) > 1.8 * math.PI {
+		nu := clamp(max(grid_res, 12) * 2, 16, 48)
+		nv := clamp(max(grid_res, 10), 12, 32)
+		stride := nu + 1
+		pos_grid := make([][3]f64, stride * (nv + 1), context.temp_allocator)
+		nrm_grid := make([][3]f64, stride * (nv + 1), context.temp_allocator)
+		step_u := 2.0 * math.PI / f64(nu)
+		step_v := 2.0 * math.PI / f64(nv)
+		for iv := 0; iv <= nv; iv += 1 {
+			vv := f64(iv) * step_v
+			row := iv * stride
+			for iu := 0; iu <= nu; iu += 1 {
+				gp, gn := step_brep.analytic_surface_eval(s, f64(iu) * step_u, vv)
+				pos_grid[row + iu] = gp
+				nrm_grid[row + iu] = gn
+			}
+		}
+		for iv := 0; iv < nv; iv += 1 {
+			r0 := iv * stride
+			r1 := r0 + stride
+			for iu := 0; iu < nu; iu += 1 {
+				p00 := pos_grid[r0 + iu]
+				p10 := pos_grid[r0 + iu + 1]
+				p11 := pos_grid[r1 + iu + 1]
+				p01 := pos_grid[r1 + iu]
+				n00 := nrm_grid[r0 + iu]
+				tn := n00 if rf.same_sense else [3]f64{-n00[0], -n00[1], -n00[2]}
+				append_oriented_tri(out, p00, p10, p11, tn)
+				append_oriented_tri(out, p00, p11, p01, tn)
+			}
+		}
+		return true
 	}
 
 	// Special case 2: Closed full-turn cylinder/cone/sphere/torus band bounded by two parallel constant-v loops
@@ -243,8 +413,8 @@ tessellate_curved_analytic_face :: proc(
 					p11, _ := step_brep.analytic_surface_eval(s, ub, vb)
 					p01, _ := step_brep.analytic_surface_eval(s, ua, vb)
 					tn := n00 if rf.same_sense else [3]f64{-n00[0], -n00[1], -n00[2]}
-					append(out, orient_tri_to_normal(p00, p10, p11, tn))
-					append(out, orient_tri_to_normal(p00, p11, p01, tn))
+					append_oriented_tri(out, p00, p10, p11, tn)
+					append_oriented_tri(out, p00, p11, p01, tn)
 				}
 			}
 			return true
@@ -278,8 +448,8 @@ tessellate_curved_analytic_face :: proc(
 					p11, _ := step_brep.analytic_surface_eval(s, ub, vb)
 					p01, _ := step_brep.analytic_surface_eval(s, ua, vb)
 					tn := n00 if rf.same_sense else [3]f64{-n00[0], -n00[1], -n00[2]}
-					append(out, orient_tri_to_normal(p00, p10, p11, tn))
-					append(out, orient_tri_to_normal(p00, p11, p01, tn))
+					append_oriented_tri(out, p00, p10, p11, tn)
+					append_oriented_tri(out, p00, p11, p01, tn)
 				}
 			}
 			return true
@@ -308,8 +478,8 @@ tessellate_curved_analytic_face :: proc(
 						p11, _ := step_brep.analytic_surface_eval(s, ub, vb)
 						p01, _ := step_brep.analytic_surface_eval(s, ua, vb)
 						tn := n00 if rf.same_sense else [3]f64{-n00[0], -n00[1], -n00[2]}
-						append(out, orient_tri_to_normal(p00, p10, p11, tn))
-						append(out, orient_tri_to_normal(p00, p11, p01, tn))
+						append_oriented_tri(out, p00, p10, p11, tn)
+						append_oriented_tri(out, p00, p11, p01, tn)
 					}
 				}
 				return true
@@ -317,15 +487,8 @@ tessellate_curved_analytic_face :: proc(
 		}
 	}
 
-	// Build full-turn detection: for closed cylindrical/conical/spherical rings whose loop only wraps
-	// near 0 with small span, also handle the standard CDT polygon triangulation directly in (u, v).
-	scale_inv := i64(100_000)
-	paths := make(poly.Paths64, len(uv_loops), context.temp_allocator)
-	for uvs, li in uv_loops {
-		paths[li] = sketch2d.loop_to_path64(uvs, scale_inv, context.temp_allocator)
-	}
-	// Subdivide long u-edges for smooth cylinders/cones/spheres/tori via an adaptive CDT?
-	// First check if a simple UV grid clipped by Even-Odd parity matches better for non-tiny spans.
+	// Wide angular spans (e.g. a full cylinder sleeve) are sampled with an interior UV grid clipped
+	// by Even-Odd parity; narrow spans fall through to the hw_polygon CDT of the loop polygons.
 	du := umax - umin
 	dv := vmax - vmin
 	if !(du > 1e-6 && dv > 1e-6) {
@@ -341,32 +504,60 @@ tessellate_curved_analytic_face :: proc(
 		if s.kind == .Sphere || s.kind == .Torus {
 			nv = clamp(int(math.ceil(dv / math.PI * f64(max(grid_res, 10)))), 4, 32)
 		}
-		// Classify each grid node with Even-Odd parity across all boundary loops.
+		// P4: per-loop UV bounds let the Even-Odd test skip most point-in-ring walks.
+		lbmin := make([][2]f64, len(uv_loops), context.temp_allocator)
+		lbmax := make([][2]f64, len(uv_loops), context.temp_allocator)
+		for uvs, li in uv_loops {
+			lbmin[li] = {math.F64_MAX, math.F64_MAX}
+			lbmax[li] = {-math.F64_MAX, -math.F64_MAX}
+			for uv in uvs {
+				if uv[0] < lbmin[li][0] { lbmin[li][0] = uv[0] }
+				if uv[0] > lbmax[li][0] { lbmax[li][0] = uv[0] }
+				if uv[1] < lbmin[li][1] { lbmin[li][1] = uv[1] }
+				if uv[1] > lbmax[li][1] { lbmax[li][1] = uv[1] }
+			}
+		}
 		step_u := du / f64(nu)
 		step_v := dv / f64(nv)
+		// P3: evaluate the surface once per grid node (cols*(nv+1)) instead of four times per quad,
+		// which cuts the sin/cos work of analytic_surface_eval by roughly 4x.
+		cols := nu + 1
+		grid_pos := make([][3]f64, cols * (nv + 1), context.temp_allocator)
+		grid_nrm := make([][3]f64, cols * (nv + 1), context.temp_allocator)
+		for iv := 0; iv <= nv; iv += 1 {
+			vv := vmin + f64(iv) * step_v
+			for iu := 0; iu <= nu; iu += 1 {
+				gp, gn := step_brep.analytic_surface_eval(s, umin + f64(iu) * step_u, vv)
+				grid_pos[iv * cols + iu] = gp
+				grid_nrm[iv * cols + iu] = gn
+			}
+		}
 		for iv := 0; iv < nv; iv += 1 {
-			v0 := vmin + f64(iv) * step_v
-			v1 := v0 + step_v
-			vm := (v0 + v1) * 0.5
+			vm := vmin + (f64(iv) + 0.5) * step_v
 			for iu := 0; iu < nu; iu += 1 {
-				u0 := umin + f64(iu) * step_u
-				u1 := u0 + step_u
-				um := (u0 + u1) * 0.5
+				um := umin + (f64(iu) + 0.5) * step_u
 				inside := false
-				for uvs in uv_loops {
+				for uvs, li in uv_loops {
+					if um < lbmin[li][0] || um > lbmax[li][0] || vm < lbmin[li][1] || vm > lbmax[li][1] {
+						continue
+					}
 					if point_in_ring_2d({um, vm}, uvs) {
 						inside = !inside
 					}
 				}
 				if !inside { continue }
-				p00, n00 := step_brep.analytic_surface_eval(s, u0, v0)
-				p10, _ := step_brep.analytic_surface_eval(s, u1, v0)
-				p11, _ := step_brep.analytic_surface_eval(s, u1, v1)
-				p01, _ := step_brep.analytic_surface_eval(s, u0, v1)
+				i00 := iv * cols + iu
+				i10 := i00 + 1
+				i01 := i00 + cols
+				i11 := i01 + 1
+				n00 := grid_nrm[i00]
 				tn := n00 if rf.same_sense else [3]f64{-n00[0], -n00[1], -n00[2]}
-				append(out, orient_tri_to_normal(p00, p10, p11, tn))
-				append(out, orient_tri_to_normal(p00, p11, p01, tn))
-				emitted += 2
+				if append_oriented_tri(out, grid_pos[i00], grid_pos[i10], grid_pos[i11], tn) {
+					emitted += 1
+				}
+				if append_oriented_tri(out, grid_pos[i00], grid_pos[i11], grid_pos[i01], tn) {
+					emitted += 1
+				}
 			}
 		}
 	}
@@ -374,6 +565,13 @@ tessellate_curved_analytic_face :: proc(
 		return true
 	}
 
+	// P1: the scaled CDT paths are only needed on this fallback branch, so build them here
+	// instead of paying the loop_to_path64 cost on every curved face.
+	scale_inv := i64(100_000)
+	paths := make(poly.Paths64, len(uv_loops), context.temp_allocator)
+	for uvs, li in uv_loops {
+		paths[li] = sketch2d.loop_to_path64(uvs, scale_inv, context.temp_allocator)
+	}
 	unioned, ok_u := poly.boolean(.Union, .Even_Odd, paths, nil, context.temp_allocator)
 	if !ok_u || len(unioned) == 0 {
 		return false
@@ -394,7 +592,7 @@ tessellate_curved_analytic_face :: proc(
 		p1, _ := step_brep.analytic_surface_eval(s, u1, v1)
 		p2, _ := step_brep.analytic_surface_eval(s, u2, v2)
 		tn := n0 if rf.same_sense else [3]f64{-n0[0], -n0[1], -n0[2]}
-		append(out, orient_tri_to_normal(p0, p1, p2, tn))
+		append_oriented_tri(out, p0, p1, p2, tn)
 	}
 	return true
 }
@@ -406,7 +604,9 @@ try_trim_bspline_face :: proc(
 	res: int,
 	out: ^[dynamic][3][3]f32,
 ) -> bool {
-	MAX_LOOP_POINTS :: 128
+	// Perf: 64 boundary samples already exceed the grid density used below; the old 128 cap
+	// doubled the Newton projection cost for no visible accuracy gain.
+	MAX_LOOP_POINTS :: 64
 	MAX_FACE_POINTS :: 512
 	if len(rf.loops) == 0 || len(rf.loops) > MAX_FACE_POINTS / 3 { return false }
 	if nurbs.validate_tess_grid(bsurf, res, res) != .None { return false }
@@ -425,9 +625,18 @@ try_trim_bspline_face :: proc(
 		if count < 3 || count > remaining { return false }
 		remaining -= count
 		n := 0
+		prev_pt: [3]f64
+		have_prev := false
 		for i in 0 ..< count {
-			// Use a small seed grid before Newton refinement for each boundary sample.
-			p, err := nurbs.surface_closest_point(bsurf, pts[i * len(pts) / count], 4, 4)
+			src := pts[i * len(pts) / count]
+			// Perf: subsampling can repeat a point on dense loops; skip the projection entirely.
+			if have_prev && src == prev_pt {
+				continue
+			}
+			prev_pt = src
+			have_prev = true
+			// Perf: a 3x3 seed grid (16 evals) is enough to seed Newton on a trimmed patch.
+			p, err := nurbs.surface_closest_point(bsurf, src, grid_u = 3, grid_v = 3)
 			if err != .None || !p.converged {
 				if (i + 1 - n) * 4 > count { return false }
 				continue
@@ -460,7 +669,7 @@ try_trim_bspline_face :: proc(
 		a, b, c := tri[0], tri[1], tri[2]
 		normal := norms[a] + norms[b] + norms[c]
 		if !rf.same_sense { normal = -normal }
-		append(out, orient_tri_to_normal(verts[a], verts[b], verts[c], normal))
+		append_oriented_tri(out, verts[a], verts[b], verts[c], normal)
 	}
 	return true
 }
@@ -475,11 +684,12 @@ tessellate_bspline_face :: proc(
 	if try_trim_bspline_face(bsurf, rf, res, out) { return true }
 	tb, err := nurbs.surface_tessellate_grid(bsurf, res, res, context.temp_allocator)
 	if err != .None || len(tb.tris) == 0 { return false }
+	// The grid tessellation carries no surface normals; the A8 guards are applied per triangle.
 	for tri in tb.tris {
 		if rf.same_sense {
-			append(out, tri)
+			append_tri_self(out, tri)
 		} else {
-			append(out, [3][3]f32{tri[0], tri[2], tri[1]})
+			append_tri_self(out, [3][3]f32{tri[0], tri[2], tri[1]})
 		}
 	}
 	return true

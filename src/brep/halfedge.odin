@@ -55,7 +55,10 @@ HE_Validation :: struct {
 	non_manifold_edges: int,
 	twin_mismatch:      int,
 	loop_broken:        int,
-	genus_hint:         int,
+	// Geometry defects. Both are zero-defaulted and both fail `valid`.
+	bad_geometry:    int, // Vertices with a non-finite coordinate.
+	duplicate_edges: int, // Edge pairs joining the same unordered vertex pair.
+	genus_hint:      int,
 }
 
 he_init :: proc(b: ^HE_BRep, allocator := context.allocator) {
@@ -149,25 +152,45 @@ he_cross :: proc(a, b: [3]f64) -> [3]f64 {
 
 // Reassign the split ring and sum oriented triangles relative to its first corner.
 he_refresh :: proc(b: ^HE_BRep, l: u32) {
+	if int(l) >= len(b.loops) {
+		return
+	}
 	first := b.loops[l].halfedge
+	if int(first) >= len(b.halfedges) {
+		return
+	}
+	if int(b.halfedges[first].vertex) >= len(b.verts) {
+		return
+	}
 	base := b.verts[b.halfedges[first].vertex].pos
 	sum: [3]f64
 	h := first
-	for {
-		b.halfedges[h].loop = l
-		p := b.verts[b.halfedges[h].vertex].pos
-		h = b.halfedges[h].next
-		q := b.verts[b.halfedges[h].vertex].pos
+	for n := 0; n < len(b.halfedges); n += 1 {
+		x := &b.halfedges[h]
+		if int(x.vertex) >= len(b.verts) || int(x.next) >= len(b.halfedges) {
+			return
+		}
+		x.loop = l
+		p := b.verts[x.vertex].pos
+		next := x.next
+		if int(b.halfedges[next].vertex) >= len(b.verts) {
+			return
+		}
+		q := b.verts[b.halfedges[next].vertex].pos
 		sum += he_cross(p - base, q - base)
+		h = next
 		if h == first {
 			break
 		}
 	}
 	size := math.sqrt(sum[0]*sum[0] + sum[1]*sum[1] + sum[2]*sum[2])
+	if int(b.loops[l].face) >= len(b.faces) {
+		return
+	}
 	face := &b.faces[b.loops[l].face]
 	face.area = size * 0.5
 	face.plane_normal = {}
-	if size > 0 {
+	if size > 0 && !math.is_nan(size) && !math.is_inf(size, 0) {
 		face.plane_normal = sum / size
 	}
 }
@@ -175,25 +198,20 @@ he_refresh :: proc(b: ^HE_BRep, l: u32) {
 he_mev :: proc(
 	b: ^HE_BRep, loop_idx: u32, v_from: u32, pos_new: [3]f64,
 ) -> (v_new, e, he_out, he_in: u32, ok: bool) {
+	for x in pos_new {
+		if math.is_nan(x) || math.is_inf(x, 0) {
+			return HE_NONE, HE_NONE, HE_NONE, HE_NONE, false
+		}
+	}
 	if int(loop_idx) >= len(b.loops) || int(v_from) >= len(b.verts) {
 		return HE_NONE, HE_NONE, HE_NONE, HE_NONE, false
 	}
 	empty := b.loops[loop_idx].halfedge == HE_NONE
 	_, at := he_ring(b, loop_idx, v_from)
 	if empty {
-		// MVFS appends isolated vertices and empty loops in matching order.
-		rank := 0
-		for x in b.loops[:loop_idx] {
-			if x.halfedge == HE_NONE {
-				rank += 1
-			}
-		}
-		for v in b.verts[:v_from] {
-			if v.halfedge == HE_NONE {
-				rank -= 1
-			}
-		}
-		if rank != 0 || b.verts[v_from].halfedge != HE_NONE {
+		// The first edge of an isolated vertex/loop pair only needs its own slots free.
+		// MVFS pairs may therefore be consumed in any order.
+		if b.verts[v_from].halfedge != HE_NONE {
 			return HE_NONE, HE_NONE, HE_NONE, HE_NONE, false
 		}
 	} else if at == HE_NONE {
@@ -279,29 +297,44 @@ he_make_box :: proc(b: ^HE_BRep, sx, sy, sz: f64, origin: [3]f64 = {}) -> bool {
 he_from_mesh :: proc(
 	b: ^HE_BRep, m: ^mesh.Tri_Mesh, quant_inv := 1000.0,
 ) -> (ok: bool, open_edges: int, non_manifold: int) {
+	if b == nil || b.allocator.procedure == nil {
+		return
+	}
 	if m == nil || !(quant_inv > 0) || math.is_inf(quant_inv, 0) ||
 	   len(m.vx) != len(m.vy) || len(m.vx) != len(m.vz) ||
 	   len(m.idx) % 3 != 0 || len(m.idx) >= int(HE_NONE) {
+		// A failed import must not leave the previous B-rep looking valid.
+		he_clear(b)
 		return
 	}
 	for idx in m.idx {
 		if int(idx) >= len(m.vx) || !mesh.repair_coord_weldable(m.vx[idx], quant_inv) ||
 		   !mesh.repair_coord_weldable(m.vy[idx], quant_inv) ||
 		   !mesh.repair_coord_weldable(m.vz[idx], quant_inv) {
+			he_clear(b)
 			return
 		}
 	}
 	he_clear(b)
+	// Quantize each vertex once; triangles index into the shared key table.
+	grid := make([]mesh.Repair_Key, len(m.vx), context.temp_allocator)
+	for x, i in m.vx {
+		grid[i] = mesh.repair_quantize(x, m.vy[i], m.vz[i], quant_inv)
+	}
 	vertices := make(map[mesh.Repair_Key]u32, b.allocator)
 	defer delete(vertices)
+	reserve(&vertices, len(m.vx))
 	edges := make(map[[2]u32]u32, b.allocator)
 	defer delete(edges)
+	reserve(&edges, len(m.idx))
+	reserve(&b.verts, len(m.vx))
+	reserve(&b.halfedges, len(m.idx))
+	reserve(&b.edges, len(m.idx))
 	for t := 0; t < len(m.idx); t += 3 {
 		keys: [3]mesh.Repair_Key
 		points: [3][3]f64
 		for j in 0 ..< 3 {
-			idx := m.idx[t + j]
-			keys[j] = mesh.repair_quantize(m.vx[idx], m.vy[idx], m.vz[idx], quant_inv)
+			keys[j] = grid[m.idx[t + j]]
 			for value, axis in keys[j] {
 				points[j][axis] = f64(value) / quant_inv
 			}
@@ -375,7 +408,13 @@ he_vertex_valence :: proc(b: ^HE_BRep, v_idx: u32) -> int {
 	// Count incident edges once, including incoming boundary edges.
 	n := 0
 	for edge in b.edges {
+		if int(edge.halfedge) >= len(b.halfedges) {
+			continue
+		}
 		h := b.halfedges[edge.halfedge]
+		if int(h.next) >= len(b.halfedges) || int(h.vertex) >= len(b.verts) {
+			continue
+		}
 		if h.vertex == v_idx || b.halfedges[h.next].vertex == v_idx {
 			n += 1
 		}
@@ -385,6 +424,18 @@ he_vertex_valence :: proc(b: ^HE_BRep, v_idx: u32) -> int {
 
 he_validate :: proc(b: ^HE_BRep) -> HE_Validation {
 	r := HE_Validation{euler_chi = len(b.verts) - len(b.edges) + len(b.faces)}
+	for v in b.verts {
+		finite := true
+		for x in v.pos {
+			if math.is_nan(x) || math.is_inf(x, 0) {
+				finite = false
+				break
+			}
+		}
+		if !finite {
+			r.bad_geometry += 1
+		}
+	}
 	total := 0
 	for l, i in b.loops {
 		n, _ := he_ring(b, u32(i))
@@ -397,10 +448,9 @@ he_validate :: proc(b: ^HE_BRep) -> HE_Validation {
 	if total != len(b.halfedges) || len(b.loops) != len(b.faces) {
 		r.loop_broken += 1
 	}
-	uses := make([]int, len(b.edges), b.allocator)
-	defer delete(uses, b.allocator)
-	degree := make([]int, len(b.verts), b.allocator)
-	defer delete(degree, b.allocator)
+	// Scratch lives in the temp arena; it is released with the caller's frame.
+	uses := make([]int, len(b.edges), context.temp_allocator)
+	degree := make([]int, len(b.verts), context.temp_allocator)
 	for h, i in b.halfedges {
 		if int(h.edge) >= len(b.edges) || int(h.vertex) >= len(b.verts) ||
 		   int(h.next) >= len(b.halfedges) {
@@ -438,16 +488,35 @@ he_validate :: proc(b: ^HE_BRep) -> HE_Validation {
 			r.twin_mismatch += 1
 		}
 	}
-	if len(b.faces) == 0 || r.loop_broken + r.twin_mismatch +
-	   r.boundary_halfedges + r.non_manifold_edges != 0 {
+	// Two edges between the same unordered vertex pair are never a valid B-rep edge.
+	pairs := make(map[[2]u32]u32, context.temp_allocator)
+	for edge in b.edges {
+		if int(edge.halfedge) >= len(b.halfedges) {
+			continue
+		}
+		h := b.halfedges[edge.halfedge]
+		if int(h.vertex) >= len(b.verts) || int(h.next) >= len(b.halfedges) {
+			continue
+		}
+		a, z := h.vertex, b.halfedges[h.next].vertex
+		if int(z) >= len(b.verts) {
+			continue
+		}
+		key := [2]u32{min(a, z), max(a, z)}
+		if _, found := pairs[key]; found {
+			r.duplicate_edges += 1
+		} else {
+			pairs[key] = edge.halfedge
+		}
+	}
+	if len(b.faces) == 0 || r.bad_geometry != 0 || r.duplicate_edges != 0 ||
+	   r.loop_broken + r.twin_mismatch + r.boundary_halfedges + r.non_manifold_edges != 0 {
 		return r
 	}
 
 	// Each closed vertex must have exactly one fan, even when all twins match.
-	parent := make([]u32, len(b.verts), b.allocator)
-	defer delete(parent, b.allocator)
-	sizes := make([]u32, len(b.verts), b.allocator)
-	defer delete(sizes, b.allocator)
+	parent := make([]u32, len(b.verts), context.temp_allocator)
+	sizes := make([]u32, len(b.verts), context.temp_allocator)
 	for v, i in b.verts {
 		parent[i], sizes[i] = u32(i), 1
 		h := v.halfedge
@@ -474,6 +543,7 @@ he_validate :: proc(b: ^HE_BRep) -> HE_Validation {
 		}
 	}
 	r.genus_hint = components - r.euler_chi / 2
-	r.valid = r.loop_broken == 0 && r.euler_chi % 2 == 0 && r.genus_hint >= 0
+	r.valid = r.loop_broken == 0 && r.duplicate_edges == 0 && r.bad_geometry == 0 &&
+		r.euler_chi % 2 == 0 && r.genus_hint >= 0
 	return r
 }

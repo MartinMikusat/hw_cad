@@ -26,6 +26,16 @@ TOOLPATH_MIN_INFILL_RATIO :: f64(0.01)
 // allocating millions of segments, so runtime stays bounded and deterministic.
 TOOLPATH_MAX_SCANLINES_PER_LAYER :: 8192
 
+// Hard cap on the requested layer count. A tiny `layer_height_mm` on a tall part would otherwise
+// ask slice_stack_z for a multi-gigabyte Slice_Result array before any geometry is even read, so
+// the request is rejected up front instead of becoming an allocation DoS.
+TOOLPATH_MAX_LAYERS :: 10_000
+
+// Straight-line bound on the emitted program (header + one wall + one infill line per layer).
+TOOLPATH_GCODE_BYTES_PER_LAYER :: 512
+TOOLPATH_GCODE_MIN_CAPACITY :: 4096
+TOOLPATH_GCODE_MAX_CAPACITY :: 1 << 20
+
 // G-code feed rates are millimetres per minute.
 TOOLPATH_SECONDS_PER_MINUTE :: f64(60.0)
 
@@ -176,7 +186,8 @@ toolpath_sort_f64 :: proc(values: []f64) {
 
 // Even-odd scanline fill: intersect the sweep line with every loop edge, sort the crossings, and
 // pair them (0-1, 2-3, ...). Parity already excludes holes, so the strokes stay inside the walls and
-// out of every bore. Even layers sweep along X, odd layers along Y.
+// out of every bore. Even layers sweep along X, odd layers along Y, and every other scanline is
+// reversed so consecutive strokes zig-zag instead of jumping back to the same side.
 toolpath_layer_infill :: proc(
 	loops: [][][2]f64,
 	layer_index: int,
@@ -233,8 +244,13 @@ toolpath_layer_infill :: proc(
 		toolpath_sort_f64(xs[:])
 		for i := 0; i + 1 < crossing_count; i += 2 {
 			s0, s1 := xs[i], xs[i + 1]
-			run := s1 - s0
-			if !(run > 0) {
+			// Serpentine: reverse every odd scanline so the head finishes where the next stroke
+			// starts, and the layer is laid down as one continuous zig-zag.
+			if k % 2 == 1 {
+				s0, s1 = s1, s0
+			}
+			run := math.abs(s1 - s0)
+			if !(run > 0) || !toolpath_finite(run) {
 				continue
 			}
 			total_mm += run
@@ -273,6 +289,15 @@ toolpath_run :: proc(
 	allocator: mem.Allocator,
 	sb: ^strings.Builder,
 ) -> (stats: Toolpath_Stats, ok: bool) {
+	// Reject an absurd layer request before slicing: a sub-micron layer height on a tall part would
+	// otherwise allocate a multi-gigabyte Slice_Result stack in slice_stack_z.
+	height := f64(m.bounds_max[2]) - f64(m.bounds_min[2])
+	if !toolpath_finite(height) || !(height >= 0) {
+		return {}, false
+	}
+	if height / c.layer_height_mm > f64(TOOLPATH_MAX_LAYERS) {
+		return {}, false
+	}
 	stack := slice_stack_z(m, c.layer_height_mm, allocator)
 	if stack == nil {
 		return {}, false
@@ -294,7 +319,9 @@ toolpath_run :: proc(
 
 	crossings := make([dynamic]f64, 0, 64, allocator)
 	defer delete(crossings)
-	segments := make([dynamic]Toolpath_Segment, 0, 256, allocator)
+	// The stroke list is kept in both modes: measure and emit must agree on the travel between
+	// consecutive infill strokes, so the endpoints have to exist even when nothing is written.
+	segments := make([dynamic]Toolpath_Segment, 0, sb != nil ? 256 : 0, allocator)
 	defer delete(segments)
 
 	e_total: f64
@@ -306,11 +333,16 @@ toolpath_run :: proc(
 		if len(layer.loops) == 0 {
 			continue
 		}
-		bed_z := layer.z_mm + z_shift
+		// slice_stack_z cuts at mid-planes `bottom + (k + 0.5) * lh`, so layer k physically occupies
+		// `[k * lh, (k + 1) * lh]` and its centre is one full layer above the slice plane.
+		bed_z := layer.z_mm + z_shift + c.layer_height_mm * 0.5
 		if sb != nil {
 			fmt.sbprintf(sb, ";LAYER_CHANGE\n;Z:%.3f\nG0 Z%.3f F%.1f\n", bed_z, bed_z, travel_feed)
 		}
 		for loop in layer.loops {
+			if len(loop) < 2 {
+				continue // A stray single point cannot be travelled to or extruded along.
+			}
 			loop_len := toolpath_loop_length_mm(loop) * TOOLPATH_INNER_PERIMETER_SCALE
 			stats.perimeter_len_mm += loop_len * f64(c.perimeters)
 			// Repeated wall passes restart at the loop seam; the head is already there, so the
@@ -318,15 +350,19 @@ toolpath_run :: proc(
 			for pass := 0; pass < c.perimeters; pass += 1 {
 				start := loop[0]
 				seam := [3]f64{start[0], start[1], bed_z}
+				needs_move := true
 				if have_last {
 					stats.travel_len_mm += toolpath_distance3(last, seam)
+					needs_move = last[0] != seam[0] || last[1] != seam[1]
 				}
 				have_last = true
+				last = seam
 				if sb == nil {
-					last = seam
 					continue
 				}
-				fmt.sbprintf(sb, "G0 X%.3f Y%.3f F%.1f\n", start[0], start[1], travel_feed)
+				if needs_move {
+					fmt.sbprintf(sb, "G0 X%.3f Y%.3f F%.1f\n", start[0], start[1], travel_feed)
+				}
 				at := start
 				for i in 1 ..< len(loop) {
 					to := loop[i]
@@ -347,12 +383,23 @@ toolpath_run :: proc(
 				return {}, false
 			}
 			stats.infill_len_mm += infill
-			if sb != nil {
-				for seg in segments {
-					fmt.sbprintf(sb, "G0 X%.3f Y%.3f F%.1f\n", seg.a[0], seg.a[1], travel_feed)
-					toolpath_gcode_extrude(sb, seg.a, seg.b, e_per_mm, print_feed, &e_total)
-					last = {seg.b[0], seg.b[1], bed_z}
+			for seg in segments {
+				// Travel is accumulated in both modes so measure and emit report the same number.
+				stroke := [3]f64{seg.a[0], seg.a[1], bed_z}
+				needs_move := true
+				if have_last {
+					stats.travel_len_mm += toolpath_distance3(last, stroke)
+					needs_move = last[0] != stroke[0] || last[1] != stroke[1]
 				}
+				have_last = true
+				last = {seg.b[0], seg.b[1], bed_z}
+				if sb == nil {
+					continue
+				}
+				if needs_move {
+					fmt.sbprintf(sb, "G0 X%.3f Y%.3f F%.1f\n", seg.a[0], seg.a[1], travel_feed)
+				}
+				toolpath_gcode_extrude(sb, seg.a, seg.b, e_per_mm, print_feed, &e_total)
 			}
 		}
 	}
@@ -388,7 +435,8 @@ toolpath_stats_finite :: proc(stats: Toolpath_Stats) -> bool {
 	return true
 }
 
-// Measure only: one slicing pass, no string building.
+// Measure only: one slicing pass, no string building. The numbers are byte-identical to
+// toolpath_emit_gcode because both modes walk the same stroke list.
 toolpath_estimate :: proc(
 	m: ^mesh.Tri_Mesh,
 	cfg := DEFAULT_TOOLPATH_CONFIG,
@@ -411,10 +459,21 @@ toolpath_emit_gcode :: proc(
 		return "", {}, false
 	}
 	c := toolpath_config_normalize(cfg)
-	sb := strings.builder_make(allocator)
-	// The builder's buffer carries spare capacity, so the returned program is cloned to exact size:
-	// the caller can then `delete(gcode, allocator)` without a size-mismatched free.
-	defer strings.builder_destroy(&sb)
+	z_shift := -f64(m.bounds_min[2])
+	// Modest pre-size from the expected layer count so the builder rarely regrows; the exact layer
+	// count is only known after slicing, so this stays a heuristic and is clamped hard.
+	height := f64(m.bounds_max[2]) - f64(m.bounds_min[2])
+	expected_layers := 1
+	if toolpath_finite(height) && height > 0 {
+		// Clamp before the int cast so an extreme height/layer ratio cannot overflow.
+		ratio := height / c.layer_height_mm
+		if toolpath_finite(ratio) && ratio > 0 {
+			expected_layers = int(clamp(ratio, 1, f64(TOOLPATH_MAX_LAYERS))) + 1
+		}
+	}
+	capacity := expected_layers * TOOLPATH_GCODE_BYTES_PER_LAYER
+	capacity = clamp(capacity, TOOLPATH_GCODE_MIN_CAPACITY, TOOLPATH_GCODE_MAX_CAPACITY)
+	sb := strings.builder_make_len_cap(0, capacity, allocator)
 
 	strings.write_string(&sb, "; hw_cad FDM toolpath\n")
 	fmt.sbprintf(&sb, "; layer_height=%.4f nozzle_d=%.3f filament_d=%.3f\n", c.layer_height_mm, c.nozzle_d_mm, c.filament_d_mm)
@@ -424,21 +483,28 @@ toolpath_emit_gcode :: proc(
 	fmt.sbprintf(&sb, "M140 S%d\nM104 S%d\n", c.bed_temp_c, c.nozzle_temp_c)
 	strings.write_string(&sb, "G28 X Y Z\n")
 	fmt.sbprintf(&sb, "M190 S%d\nM109 S%d\n", c.bed_temp_c, c.nozzle_temp_c)
+	// Reset the absolute-E origin once homing and heating are done so the first move starts at E0.
+	strings.write_string(&sb, "G92 E0\n")
 
 	run_stats, run_ok := toolpath_run(m, c, allocator, &sb)
 	if !run_ok {
+		strings.builder_destroy(&sb)
 		return "", {}, false
 	}
 	stats = run_stats
 
-	lift := f64(m.bounds_max[2]) + 2.0
+	// The emitted layers live in the bed-shifted frame (lowest point on Z=0), so the final lift must
+	// use the same shift or it would send the head to the original part height.
+	lift := f64(m.bounds_max[2]) + z_shift + 2.0
 	if !toolpath_finite(lift) {
 		lift = f64(stats.layer_count) * c.layer_height_mm + 2.0
 	}
 	fmt.sbprintf(&sb, "G0 Z%.3f F%.1f\n", lift, c.travel_speed_mm_s * TOOLPATH_SECONDS_PER_MINUTE)
 	strings.write_string(&sb, "M104 S0\nM140 S0\nM84\n")
-	program := strings.clone(strings.to_string(sb), allocator)
-	if program == "" {
+	// Ownership of the builder's buffer transfers to the caller: no clone, no double free.
+	program := strings.to_string(sb)
+	if len(program) == 0 {
+		strings.builder_destroy(&sb)
 		return "", {}, false
 	}
 	gcode = program

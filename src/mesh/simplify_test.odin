@@ -178,6 +178,122 @@ test_simplify_rejects_invalid :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_simplify_rejects_out_of_range_index :: proc(t: ^testing.T) {
+	// One index pointing one past the last vertex used to walk off `vcell[...]` / the SoA arrays.
+	src := make_box_mesh(10, 20, 30)
+	defer mesh_destroy(&src)
+	last := u32(len(src.vx))
+	for bad in ([2]u32{last, last + 4096}) {
+		src.idx[0] = bad
+		cluster, cluster_ok := mesh_simplify_cluster(&src, 1.0)
+		defer mesh_destroy(&cluster.mesh)
+		testing.expectf(t, !cluster_ok, "index %v out of range must be rejected by the cluster simplifier", bad)
+
+		target, target_ok := mesh_simplify_target(&src, 2)
+		defer mesh_destroy(&target.mesh)
+		testing.expectf(t, !target_ok, "index %v out of range must be rejected by the target simplifier", bad)
+	}
+
+	// The same mesh with in-range indices still simplifies.
+	src.idx[0] = 0
+	repaired, repaired_ok := mesh_simplify_cluster(&src, 1.0)
+	defer mesh_destroy(&repaired.mesh)
+	testing.expect(t, repaired_ok, "repaired indices must simplify again")
+}
+
+@(test)
+test_simplify_welded_box_keeps_watertight :: proc(t: ^testing.T) {
+	src := make_box_mesh(10, 20, 30)
+	defer mesh_destroy(&src)
+	testing.expect(t, src.watertight, "test box must be watertight")
+	testing.expect_value(t, src.tri_count, 12)
+	testing.expect_value(t, len(src.vx), 36) // triangle soup before welding
+
+	// A cell far smaller than the box keeps every corner in its own cell, so only the duplicated
+	// soup vertices are welded: 36 -> 8 vertices, still 12 watertight triangles.
+	res, ok := mesh_simplify_cluster(&src, 0.5)
+	defer mesh_destroy(&res.mesh)
+	if !testing.expect(t, ok, "cluster simplify must accept the box") {
+		return
+	}
+	testing.expect_value(t, res.dst_tris, src.tri_count)
+	testing.expect_value(t, res.mesh.tri_count, 12)
+	testing.expect_value(t, len(res.mesh.vx), 8)
+	testing.expect_value(t, len(res.mesh.idx), 36)
+	testing.expectf(t, len(res.mesh.vx) < len(src.vx), "welded output must use fewer vertices than the soup")
+	for i in res.mesh.idx {
+		testing.expectf(t, int(i) < len(res.mesh.vx), "welded index %v out of range", i)
+	}
+	testing.expect(t, res.mesh.watertight, "welded closed box must stay watertight")
+	testing.expectf(
+		t,
+		math.abs(res.mesh.volume_mm3 - src.volume_mm3) < 1e-6 * math.abs(src.volume_mm3),
+		"welding must not change the box volume: got %v want %v",
+		res.mesh.volume_mm3,
+		src.volume_mm3,
+	)
+}
+
+@(test)
+test_simplify_drops_duplicate_and_collinear_faces :: proc(t: ^testing.T) {
+	a := [3]f32{0, 0, 0}
+	b := [3]f32{10, 0, 0}
+	c := [3]f32{0, 10, 0}
+	d := [3]f32{5, 0, 0} // lies on edge a-b, so {a,d,b} is collinear (zero area)
+	tris := [3][3][3]f32{
+		{a, b, c},
+		{b, c, a}, // same face, rotated: must deduplicate to one triangle
+		{a, d, b}, // collinear: must be dropped
+	}
+	src := mesh_from_triangles(tris[:], context.allocator, false)
+	defer mesh_destroy(&src)
+
+	res, ok := mesh_simplify_cluster(&src, 1.0)
+	defer mesh_destroy(&res.mesh)
+	if !testing.expect(t, ok, "cluster simplify must accept a soup with duplicates") {
+		return
+	}
+	testing.expect_value(t, res.src_tris, 3)
+	testing.expect_value(t, res.dst_tris, 1)
+	testing.expect_value(t, res.mesh.tri_count, 1)
+	testing.expect_value(t, len(res.mesh.vx), 3) // only referenced cells are kept
+	testing.expectf(
+		t,
+		math.abs(res.mesh.surface_area_mm2 - 50.0) < 1e-4,
+		"the single surviving face must keep its area, got %v",
+		res.mesh.surface_area_mm2,
+	)
+}
+
+@(test)
+test_simplify_target_high_ratio_stays_accurate :: proc(t: ^testing.T) {
+	dense := simplify_test_sphere(10.0, 16, 32)
+	defer mesh_destroy(&dense)
+	src_tris := dense.tri_count
+	testing.expectf(t, src_tris > 900, "test sphere must be dense, got %v tris", src_tris)
+
+	// 80% of the source: a high ratio needs the geometric bracket to resolve finely instead of
+	// collapsing the whole range in a couple of probes.
+	target := src_tris * 4 / 5
+	res, ok := mesh_simplify_target(&dense, target)
+	defer mesh_destroy(&res.mesh)
+	if !testing.expect(t, ok, "high-ratio target simplify must succeed") {
+		return
+	}
+	testing.expect_value(t, res.src_tris, src_tris)
+	testing.expect_value(t, res.dst_tris, res.mesh.tri_count)
+	testing.expectf(t, res.dst_tris <= target, "budget of %v triangles violated: got %v", target, res.dst_tris)
+	testing.expectf(
+		t,
+		res.dst_tris * 10 >= target * 6,
+		"high-ratio result is too coarse: got %v of the %v budget",
+		res.dst_tris,
+		target,
+	)
+	testing.expectf(t, res.reduction_ratio > 0.5 && res.reduction_ratio < 1.0, "ratio out of range: %v", res.reduction_ratio)
+}
+
+@(test)
 test_simplify_no_leaks :: proc(t: ^testing.T) {
 	tracker: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&tracker, context.allocator)
