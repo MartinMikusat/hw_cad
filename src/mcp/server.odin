@@ -1098,7 +1098,7 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"description":"Solve a 2D parametric constraint sketch with the native analytical-Jacobian Levenberg-Marquardt solver (15 constraint kinds), report status, DOF, iterations and residual, and optionally write a Swiss-Grid constraint-sketch SVG sheet.",`,
 		`"inputSchema":{"type":"object","properties":{`,
 		`"points":{"type":"array","description":"Sketch points: objects with numeric x and y, optional fixed (boolean) and label (string)"},`,
-		`"constraints":{"type":"array","description":"Constraint objects: kind plus optional p0, p1, line0, line1, circle0, circle1, value, value2. Kinds: fixed_point, coincident, horizontal, vertical, distance_pp, parallel, perpendicular, equal_length, angle, radius, point_on_line, point_on_circle, tangent_lc, tangent_cc, midpoint"},`,
+		`"constraints":{"type":"array","description":"Constraint objects: kind plus optional p0, p1, line0, line1, circle0, circle1, value (angle in radians), value2. Kinds: fixed_point, coincident, horizontal, vertical, distance_pp, parallel, perpendicular, equal_length, angle, radius, point_on_line, point_on_circle, tangent_lc, tangent_cc, midpoint"},`,
 		`"lines":{"type":"array","description":"Optional line objects: {p0, p1} point indices"},`,
 		`"circles":{"type":"array","description":"Optional circle objects: {center (point index), radius, fixed_r (boolean)}"},`,
 		`"title":{"type":"string","description":"Optional SVG sheet title (default Constraint Sketch)"},`,
@@ -2611,7 +2611,9 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if guard := tool_file_check(pa); len(guard) > 0 { return wrap(guard, true, allocator) }
 		if guard := tool_file_check(pb); len(guard) > 0 { return wrap(guard, true, allocator) }
 		samp_req := get_f64_arg(args, "samples", f64(DEVIATION_DEFAULT_SAMPLES))
-		if !f64_is_finite(samp_req) { samp_req = f64(DEVIATION_DEFAULT_SAMPLES) }
+		if !f64_is_finite(samp_req) {
+			return wrap(fmt.tprintf("invalid samples %g (must be finite)", samp_req), true, allocator)
+		}
 		samples := int(clamp(samp_req, f64(DEVIATION_MIN_SAMPLES), f64(DEVIATION_MAX_SAMPLES)))
 		ma, ma_msg, oka := load_mesh_any(pa, context.temp_allocator, false)
 		if !oka { return wrap(ma_msg, true, allocator) }
@@ -2751,10 +2753,9 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if berr.kind != .None { return wrap(berr.message, true, allocator) }
 		defer mesh.mesh_destroy(&m)
 		bin := mesh.stl_encode_binary(&m, "hw_cad sheet bracket", context.temp_allocator)
-		if werr := os.write_entire_file_from_bytes(out_stl, bin); werr != nil {
-			return wrap(fmt.tprintf("write failed for '%s': %v", out_stl, werr), true, allocator)
-		}
+		defer delete(bin, context.temp_allocator)
 		out_dxf := get_str_arg(args, "out_dxf")
+		dxf_text := ""
 		wrote_dxf := false
 		if len(out_dxf) > 0 {
 			bend, bend_ok := brep.sheet_bend_calc(spec)
@@ -2769,7 +2770,13 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 				return wrap(fmt.tprintf(
 					"flat-pattern DXF export failed (bend line x=%.4f mm outside 0..%.4f mm)", bend_line_x, flat_len_mm), true, allocator)
 			}
-			if werr := os.write_entire_file_from_string(out_dxf, dxf); werr != nil {
+			dxf_text = dxf
+		}
+		if werr := os.write_entire_file_from_bytes(out_stl, bin); werr != nil {
+			return wrap(fmt.tprintf("write failed for '%s': %v", out_stl, werr), true, allocator)
+		}
+		if len(out_dxf) > 0 {
+			if werr := os.write_entire_file_from_string(out_dxf, dxf_text); werr != nil {
 				return wrap(fmt.tprintf("write failed for '%s': %v", out_dxf, werr), true, allocator)
 			}
 			wrote_dxf = true
@@ -2880,6 +2887,11 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 				return wrap(fmt.tprintf("invalid minor_r_mm %g (must be finite and > 0 mm)", minor_r), true, allocator)
 			}
 			minor_r = clamp(minor_r, f64(PRIMITIVE_MIN_MM), f64(PRIMITIVE_MAX_MM))
+			if !(minor_r < radius) {
+				return wrap(fmt.tprintf(
+					"invalid minor_r_mm %g (must be strictly less than radius_mm %g)", minor_r, radius),
+					true, allocator)
+			}
 			srf, nerr = nurbs.surface_torus_rational(center, axis, x_axis, radius, minor_r, context.temp_allocator)
 		}
 		if nerr != .None {
@@ -3170,9 +3182,9 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		// The hole count is validated in f64 space BEFORE narrowing, so NaN/Inf/huge requests can never
 		// saturate the int cast.
 		hole_count_req := get_f64_arg(args, "hole_count", 0.0)
-		if !f64_is_finite(hole_count_req) || hole_count_req < 0 || hole_count_req > f64(brep.PLATE_MAX_BOLTS) {
+		if !f64_is_finite(hole_count_req) || hole_count_req != math.floor(hole_count_req) || hole_count_req < 0 || hole_count_req > f64(brep.PLATE_MAX_BOLTS) {
 			return wrap(fmt.tprintf(
-				"invalid hole_count %g (must be finite and in 0..%d)", hole_count_req, brep.PLATE_MAX_BOLTS), true, allocator)
+				"invalid hole_count %g (must be an integer in 0..%d)", hole_count_req, brep.PLATE_MAX_BOLTS), true, allocator)
 		}
 		hole_count := int(hole_count_req)
 		hole_r := get_f64_arg(args, "hole_r_mm", 0.0)
@@ -3218,6 +3230,7 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if !plate_ok { return wrap(plate_msg, true, allocator) }
 		defer mesh.mesh_destroy(&m)
 		bin := mesh.stl_encode_binary(&m, "hw_cad bolt plate", context.temp_allocator)
+		defer delete(bin, context.temp_allocator)
 		if werr := os.write_entire_file_from_bytes(out_stl, bin); werr != nil {
 			return wrap(fmt.tprintf("write failed for '%s': %v", out_stl, werr), true, allocator)
 		}
@@ -3251,12 +3264,12 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		}
 		// Column and row counts are range-checked in f64 space BEFORE narrowing to int.
 		cols_req := get_f64_arg(args, "cols", 0.0)
-		if !f64_is_finite(cols_req) || cols_req < 1 || cols_req > f64(brep.PLATE_MAX_GRID) {
-			return wrap(fmt.tprintf("invalid cols %g (must be finite and in 1..%d)", cols_req, brep.PLATE_MAX_GRID), true, allocator)
+		if !f64_is_finite(cols_req) || cols_req != math.floor(cols_req) || cols_req < 1 || cols_req > f64(brep.PLATE_MAX_GRID) {
+			return wrap(fmt.tprintf("invalid cols %g (must be an integer in 1..%d)", cols_req, brep.PLATE_MAX_GRID), true, allocator)
 		}
 		rows_req := get_f64_arg(args, "rows", 0.0)
-		if !f64_is_finite(rows_req) || rows_req < 1 || rows_req > f64(brep.PLATE_MAX_GRID) {
-			return wrap(fmt.tprintf("invalid rows %g (must be finite and in 1..%d)", rows_req, brep.PLATE_MAX_GRID), true, allocator)
+		if !f64_is_finite(rows_req) || rows_req != math.floor(rows_req) || rows_req < 1 || rows_req > f64(brep.PLATE_MAX_GRID) {
+			return wrap(fmt.tprintf("invalid rows %g (must be an integer in 1..%d)", rows_req, brep.PLATE_MAX_GRID), true, allocator)
 		}
 		cols := int(cols_req)
 		rows := int(rows_req)
@@ -3297,6 +3310,7 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if !plate_ok { return wrap(plate_msg, true, allocator) }
 		defer mesh.mesh_destroy(&m)
 		bin := mesh.stl_encode_binary(&m, "hw_cad grid plate", context.temp_allocator)
+		defer delete(bin, context.temp_allocator)
 		if werr := os.write_entire_file_from_bytes(out_stl, bin); werr != nil {
 			return wrap(fmt.tprintf("write failed for '%s': %v", out_stl, werr), true, allocator)
 		}
@@ -3380,6 +3394,7 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if !enc_ok { return wrap(enc_msg, true, allocator) }
 		defer mesh.mesh_destroy(&m)
 		bin := mesh.stl_encode_binary(&m, "hw_cad enclosure", context.temp_allocator)
+		defer delete(bin, context.temp_allocator)
 		if werr := os.write_entire_file_from_bytes(out_stl, bin); werr != nil {
 			return wrap(fmt.tprintf("write failed for '%s': %v", out_stl, werr), true, allocator)
 		}
@@ -3416,12 +3431,14 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		defer dfm.all_reports_destroy(&ar)
 		v1_report, v1 := dfm.check_v1_metrics(&m, &b, .CNC, dfm.DEFAULT_CONFIG, dfm.DEFAULT_V1_CONFIG, context.allocator)
 		defer dfm.destroy_v1_report(&v1_report)
-		ts := dfm.sample_wall_thickness_stats(&m, &b, dfm.DEFAULT_CONFIG.max_thickness_rays, context.allocator)
-		defer if len(ts.samples) > 0 { delete(ts.samples, context.allocator) }
+		// Reuse wall-thickness stats already computed inside check_all instead of running a third full ray pass.
+		t_min := f64(ar.printing.thickness_min_mm) if ar.printing.thickness_samples > 0 else 0.0
+		t_med := f64(ar.printing.thickness_med_mm) if ar.printing.thickness_samples > 0 else 0.0
+		t_p95 := f64(ar.printing.thickness_p95_mm) if ar.printing.thickness_samples > 0 else 0.0
 
-		// A card fails on any error finding, warns on any warning, and otherwise passes; the detail
-		// line is the first finding message so the sheet explains itself.
+		// A card fails on any error finding, warns on any warning or unavailable check, and otherwise passes.
 		card_status :: proc(r: ^dfm.Report) -> render.DFM_Scorecard_Status {
+			if !r.ok { return .Warn }
 			for f in r.findings {
 				if f.severity == .Error { return .Fail }
 			}
@@ -3431,6 +3448,7 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			return .Pass
 		}
 		card_detail :: proc(r: ^dfm.Report) -> string {
+			if !r.ok { return "Check unavailable" }
 			if len(r.findings) == 0 { return "No issues detected" }
 			return r.findings[0].message
 		}
@@ -3445,9 +3463,9 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			tri_count        = m.tri_count,
 			watertight       = m.watertight,
 			volume_mm3       = m.volume_mm3,
-			thickness_min_mm = f64(ts.min_mm),
-			thickness_med_mm = f64(ts.med_mm),
-			thickness_p95_mm = f64(ts.p95_mm),
+			thickness_min_mm = t_min,
+			thickness_med_mm = t_med,
+			thickness_p95_mm = t_p95,
 			overhang_ratio   = v1.overhang_area_ratio,
 			bed_area_mm2     = v1.bed_contact_area_mm2,
 			processes = {
@@ -3464,11 +3482,11 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		strings.write_string(&sb, `{"out_svg":`)
 		strings.write_string(&sb, json_quote(out_svg, allocator))
 		fmt.sbprintf(&sb, `,"triangles":%d,"watertight":%v,"finding_count":%d,"thickness_min_mm":`, m.tri_count, m.watertight, finding_total)
-		strings.write_string(&sb, json_f64_3(f64(ts.min_mm), allocator))
+		strings.write_string(&sb, json_f64_3(t_min, allocator))
 		strings.write_string(&sb, `,"thickness_med_mm":`)
-		strings.write_string(&sb, json_f64_3(f64(ts.med_mm), allocator))
+		strings.write_string(&sb, json_f64_3(t_med, allocator))
 		strings.write_string(&sb, `,"thickness_p95_mm":`)
-		strings.write_string(&sb, json_f64_3(f64(ts.p95_mm), allocator))
+		strings.write_string(&sb, json_f64_3(t_p95, allocator))
 		strings.write_string(&sb, `,"bed_area_mm2":`)
 		strings.write_string(&sb, json_f64_3(v1.bed_contact_area_mm2, allocator))
 		strings.write_byte(&sb, '}')
@@ -3499,6 +3517,9 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		belt_width := get_f64_arg(args, "belt_width_mm", 0.0)
 		if !f64_is_finite(belt_width) || !(belt_width > 0) {
 			return wrap(fmt.tprintf("invalid belt_width_mm %g (must be finite and > 0 mm)", belt_width), true, allocator)
+		}
+		if _, has_bore := args["bore_r_mm"]; !has_bore {
+			return wrap("missing required parameter 'bore_r_mm' (use 0 for a solid pulley)", true, allocator)
 		}
 		bore_r := get_f64_arg(args, "bore_r_mm", -1.0)
 		if !f64_is_finite(bore_r) || bore_r < 0 {
@@ -3544,6 +3565,7 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if !pulley_ok { return wrap(pulley_msg, true, allocator) }
 		defer mesh.mesh_destroy(&m)
 		bin := mesh.stl_encode_binary(&m, "hw_cad gt2 pulley", context.temp_allocator)
+		defer delete(bin, context.temp_allocator)
 		if werr := os.write_entire_file_from_bytes(out_stl, bin); werr != nil {
 			return wrap(fmt.tprintf("write failed for '%s': %v", out_stl, werr), true, allocator)
 		}
@@ -3613,14 +3635,14 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		// saturate a cast, and the maxima keep the collocation matrix inside the cubic range.
 		max_deg_u := min(min_pts - 1, MCP_SKIN_MAX_DEGREE)
 		deg_u_req := get_f64_arg(args, "deg_u", f64(max_deg_u))
-		if !f64_is_finite(deg_u_req) {
-			return wrap(fmt.tprintf("invalid deg_u %g (must be finite)", deg_u_req), true, allocator)
+		if !f64_is_finite(deg_u_req) || deg_u_req != math.floor(deg_u_req) {
+			return wrap(fmt.tprintf("invalid deg_u %g (must be a finite integer)", deg_u_req), true, allocator)
 		}
 		deg_u := int(clamp(deg_u_req, 1, f64(max_deg_u)))
 		max_deg_v := min(len(secs) - 1, MCP_SKIN_MAX_DEGREE)
 		deg_v_req := get_f64_arg(args, "deg_v", f64(max_deg_v))
-		if !f64_is_finite(deg_v_req) {
-			return wrap(fmt.tprintf("invalid deg_v %g (must be finite)", deg_v_req), true, allocator)
+		if !f64_is_finite(deg_v_req) || deg_v_req != math.floor(deg_v_req) {
+			return wrap(fmt.tprintf("invalid deg_v %g (must be a finite integer)", deg_v_req), true, allocator)
 		}
 		deg_v := int(clamp(deg_v_req, 1, f64(max_deg_v)))
 
@@ -3974,8 +3996,8 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		smooth_deg = clamp(smooth_deg, FEATURE_MIN_SMOOTH_DEG, FEATURE_MAX_SMOOTH_DEG)
 		// The cap is narrowed only after the finite check so NaN/Inf can never reach the int cast.
 		max_raw := get_f64_arg(args, "max_features", f64(FEATURE_DEFAULT_MAX))
-		if !f64_is_finite(max_raw) {
-			return wrap(fmt.tprintf("invalid max_features %g (must be finite)", max_raw), true, allocator)
+		if !f64_is_finite(max_raw) || max_raw != math.floor(max_raw) {
+			return wrap(fmt.tprintf("invalid max_features %g (must be a finite integer)", max_raw), true, allocator)
 		}
 		max_features := int(clamp(max_raw, f64(FEATURE_MIN_MAX), f64(FEATURE_MAX_MAX)))
 		m, load_msg, ok := load_mesh_any(path, context.temp_allocator, false)
@@ -4017,7 +4039,8 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			strings.write_string(&sb, json_quote(brep.format_rec_feature(f, allocator), allocator))
 			strings.write_byte(&sb, '}')
 		}
-		strings.write_string(&sb, `]}`)
+		omitted := len(fr.features) - emitted
+		fmt.sbprintf(&sb, `],"features_omitted":%d,"truncated":%v}`, omitted, omitted > 0)
 		return wrap(strings.to_string(sb), false, allocator)
 
 	case "cad_ssi_exact":
@@ -4354,6 +4377,9 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			if tool_same_path(path, out_neg) {
 				return wrap(tool_overwrite_msg("path", path, "out_neg_stl", allocator), true, allocator)
 			}
+		}
+		if len(out_pos) > 0 && len(out_neg) > 0 && tool_same_path(out_pos, out_neg) {
+			return wrap(tool_overwrite_msg("out_pos_stl", out_pos, "out_neg_stl", allocator), true, allocator)
 		}
 		eps := get_f64_arg(args, "eps", 1e-7)
 		if !f64_is_finite(eps) || !(eps > 0) {
@@ -4964,7 +4990,7 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		// The post-processor cuts the outer contour first and then every hole ring inside the same
 		// step-down sequence, so one sketch yields one complete program.
 		loops := make([][][2]f64, 1 + ml.hole_count, context.temp_allocator)
-		defer delete(loops)
+		defer delete(loops, context.temp_allocator)
 		loops[0] = ml.outer
 		for hole, hi in ml.holes {
 			loops[1 + hi] = hole
@@ -5031,16 +5057,9 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		_, base := os.split_path(path)
 		opts.program_name = base
 
-		lower_in := strings.to_lower(path, context.temp_allocator)
-		m: mesh.Tri_Mesh
-		msg: string
-		ok: bool
-		switch {
-		case strings.has_suffix(lower_in, ".obj"): m, msg, ok = mesh.obj_load_file(path, context.temp_allocator, true)
-		case strings.has_suffix(lower_in, ".3mf"): m, msg, ok = mesh.threemf_load_file(path, context.temp_allocator, true)
-		case:                                      m, msg, ok = mesh.stl_load_file(path, context.temp_allocator, true)
-		}
-		if !ok { return wrap(msg, true, allocator) }
+		m, load_msg, ok := load_mesh_any(path, context.allocator, true)
+		if !ok { return wrap(load_msg, true, allocator) }
+		defer mesh.mesh_destroy(&m)
 
 		z_mm: f64 = 0
 		has_z := false
@@ -5059,6 +5078,7 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			return wrap(fmt.tprintf("invalid z_mm %g (must be finite)", z_mm), true, allocator)
 		}
 		sr, sok := brep.slice_mesh_z(&m, z_mm, allocator = context.temp_allocator)
+		defer brep.slice_result_destroy(&sr)
 		if !sok || len(sr.loops) == 0 {
 			return wrap(fmt.tprintf("slice plane z=%.4f mm did not intersect mesh '%s'", z_mm, path), true, allocator)
 		}
@@ -5108,7 +5128,11 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if !o_ok { return wrap(oerr, true, allocator) }
 		_, base := os.split_path(path)
 		opts.program_name = base
-		arc_segs := clamp(int(get_f64_arg(args, "arc_segs", 32)), 4, 1024)
+		arc_segs_req := get_f64_arg(args, "arc_segs", 32)
+		if !f64_is_finite(arc_segs_req) {
+			return wrap(fmt.tprintf("invalid arc_segs %g (must be finite)", arc_segs_req), true, allocator)
+		}
+		arc_segs := clamp(int(arc_segs_req), 4, 1024)
 		data, rmsg := tool_file_read(path, context.temp_allocator)
 		if len(rmsg) > 0 { return wrap(rmsg, true, allocator) }
 		dres, dmsg, dok := sketch2d.dxf_parse_bytes(data, arc_segs, context.temp_allocator)
@@ -5195,6 +5219,7 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			return wrap("solved sketch yielded no closed outer contour", true, allocator)
 		}
 		loops := make([][][2]f64, 1 + ml.hole_count, context.temp_allocator)
+		defer delete(loops, context.temp_allocator)
 		loops[0] = ml.outer
 		for hole, hi in ml.holes {
 			loops[1 + hi] = hole
@@ -5306,9 +5331,11 @@ handle_request :: proc(line: string, allocator := context.temp_allocator) -> str
 		tname := get_str_arg(params, "name")
 		args_obj: json.Object
 		if av, has_a := params["arguments"]; has_a {
-			if ao, ok_a := av.(json.Object); ok_a {
-				args_obj = ao
+			ao, ok_a := av.(json.Object)
+			if !ok_a {
+				return make_error_json(id_raw, -32602, "params.arguments must be an object", allocator)
 			}
+			args_obj = ao
 		}
 		tr := exec_tool(tname, args_obj, allocator)
 		tr_bytes, m_err := json.marshal(tr, allocator = allocator)

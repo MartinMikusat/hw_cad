@@ -136,8 +136,7 @@ summarize :: proc(f: ^p21.File) -> Summary {
 		case "OPEN_SHELL":                    s.open_shells += 1
 		case "MANIFOLD_SOLID_BREP",
 		     "BREP_WITH_VOIDS",
-		     "FACETED_BREP",
-		     "SHELL_BASED_SURFACE_MODEL":
+		     "FACETED_BREP":
 			s.manifold_solids += 1
 		case "NEXT_ASSEMBLY_USAGE_OCCURRENCE": s.occurrences += 1
 		case "PLANE":                         s.planes += 1
