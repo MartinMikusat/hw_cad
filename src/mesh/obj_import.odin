@@ -71,6 +71,31 @@ obj_import_resolve_index :: proc(raw: int, vertex_count: int) -> int {
 // Upper bound on the OBJ filesize we are willing to slurp, matching the MCP tool-read guard.
 OBJ_IMPORT_MAX_FILE_BYTES :: 512 << 20
 
+// Hard caps on parsed topology. A hostile OBJ can otherwise drive the fan triangulation's
+// `len(tris) + len(face_idx)` arithmetic past int range and commit unbounded host memory
+// (one 8-byte `f` line can add a megabyte of corners). 32 Mi vertices / 32 Mi triangles is
+// already far beyond anything the mesh kernel or viewer can display.
+OBJ_IMPORT_MAX_VERTICES :: 32 << 20
+OBJ_IMPORT_MAX_TRIANGLES :: 32 << 20
+OBJ_IMPORT_MAX_FACE_CORNERS :: 1 << 20
+
+// Cheap up-front capacity hint derived from the byte count: a textual OBJ `v` line is at least
+// ~8 bytes and a triangulated corner at least ~2 bytes, but real exporters use ~24-32 bytes per
+// record, so these divisors deliberately under-hint to keep the speculative allocation modest.
+// The result is clamped both ways so a tiny file still gets usable slack and a huge-but-sparse
+// payload cannot demand a gigantic allocation before the first real record is seen.
+@(private = "file")
+obj_import_reserve_hint :: proc(byte_count: int, per_item: int, cap_limit: int) -> int {
+	hint := byte_count / per_item
+	if hint < 64 {
+		hint = 64
+	}
+	if hint > cap_limit {
+		hint = cap_limit
+	}
+	return hint
+}
+
 // Parse Wavefront ASCII OBJ bytes into a Tri_Mesh.
 // On failure returns a zero mesh, a descriptive `err_msg` naming the offending line, and
 // ok == false. Never panics: every index is range-checked before use.
@@ -79,23 +104,55 @@ obj_load_bytes :: proc(
 	allocator := context.allocator,
 	compute_watertight := false,
 ) -> (m: Tri_Mesh, err_msg: string, ok: bool) {
+	if len(data) > OBJ_IMPORT_MAX_FILE_BYTES {
+		// Post-read guard: `obj_load_file` stats before slurping, but a file can grow between
+		// stat and read, and callers may hand us arbitrary bytes from IPC/network buffers.
+		return {}, fmt.tprintf(
+			"obj_load_bytes: input is too large (%d bytes, limit %d bytes); split the mesh or raise OBJ_IMPORT_MAX_FILE_BYTES",
+			len(data),
+			OBJ_IMPORT_MAX_FILE_BYTES,
+		), false
+	}
+
 	// Scratch buffers use `context.allocator` (never the temp allocator) so the `defer delete`
 	// below really releases them on every call; a looping loader would otherwise grow temp memory.
-	verts := make([dynamic][3]f32, 0, 1024, context.allocator)
+	// Capacities come from the payload size so a big file does not pay for repeated regrowth.
+	verts := make(
+		[dynamic][3]f32,
+		0,
+		obj_import_reserve_hint(len(data), 64, OBJ_IMPORT_MAX_VERTICES),
+		context.allocator,
+	)
 	defer delete(verts)
 
-	tris := make([dynamic][3][3]f32, 0, 2048, context.allocator)
+	tris := make(
+		[dynamic][3][3]f32,
+		0,
+		obj_import_reserve_hint(len(data), 96, OBJ_IMPORT_MAX_TRIANGLES),
+		context.allocator,
+	)
 	defer delete(tris)
 
 	face_idx := make([dynamic]int, 0, 16, context.allocator)
 	defer delete(face_idx)
 
+	// One []byte -> string view for the whole parse (no per-line conversion).
+	text := string(data)
+
+	// Some legacy exporters emit bare-CR line breaks. Only treat '\r' as the record separator
+	// when the payload has no '\n' at all, so CRLF files keep exact 1-based line numbers in
+	// the error messages below.
+	line_break: byte = '\n'
+	if strings.index_byte(text, '\n') < 0 && strings.index_byte(text, '\r') >= 0 {
+		line_break = '\r'
+	}
+
 	line_no := 0
-	rest := string(data)
+	rest := text
 	for len(rest) > 0 {
 		line_no += 1
 
-		nl := strings.index_byte(rest, '\n')
+		nl := strings.index_byte(rest, line_break)
 		line: string
 		if nl < 0 {
 			line = rest
@@ -127,12 +184,8 @@ obj_load_bytes :: proc(
 			for have < 3 {
 				tok, next := obj_import_next_token(rem)
 				rem = next
-				if len(tok) == 0 {
-					return {}, fmt.tprintf(
-						"obj_load_bytes: line %d: `v` needs 3 coordinates, found %d",
-						line_no,
-						have,
-					), false
+				if len(tok) == 0 || tok[0] == '#' {
+					break
 				}
 				val, pok := strconv.parse_f32(tok)
 				if !pok {
@@ -143,15 +196,31 @@ obj_load_bytes :: proc(
 					), false
 				}
 				// `nan`/`inf` parse successfully but poison every later bounds/volume/boolean op.
-				if math.is_nan(f64(val)) || math.is_inf(f64(val), 0) {
+				// `parse_f32` yields ±Inf when the magnitude overflows f32, so this single
+				// finiteness test also rejects out-of-range coordinates.
+				if math.is_nan(val) || math.is_inf(val, 0) {
 					return {}, fmt.tprintf(
-						"obj_load_bytes: line %d: non-finite `v` coordinate %q (NaN/Inf cannot be modeled; fix the exporter or filter the vertex)",
+						"obj_load_bytes: line %d: non-finite or out-of-range `v` coordinate %q (NaN/Inf cannot be modeled; fix the exporter or filter the vertex)",
 						line_no,
 						tok,
 					), false
 				}
 				coord[have] = val
 				have += 1
+			}
+			if have < 3 {
+				return {}, fmt.tprintf(
+					"obj_load_bytes: line %d: `v` needs 3 coordinates, found %d",
+					line_no,
+					have,
+				), false
+			}
+			if len(verts) >= OBJ_IMPORT_MAX_VERTICES {
+				return {}, fmt.tprintf(
+					"obj_load_bytes: line %d: vertex count exceeds the %d vertex cap; simplify or split the mesh",
+					line_no,
+					OBJ_IMPORT_MAX_VERTICES,
+				), false
 			}
 			// A trailing 4th component (`w`) is permitted and ignored.
 			append(&verts, coord)
@@ -188,12 +257,29 @@ obj_load_bytes :: proc(
 					), false
 				}
 				append(&face_idx, vi)
+				if len(face_idx) >= OBJ_IMPORT_MAX_FACE_CORNERS {
+					return {}, fmt.tprintf(
+						"obj_load_bytes: line %d: face exceeds the %d corner cap; a single polygon that large is a pathological or malformed n-gon",
+						line_no,
+						OBJ_IMPORT_MAX_FACE_CORNERS,
+					), false
+				}
 			}
 			if len(face_idx) < 3 {
 				return {}, fmt.tprintf(
 					"obj_load_bytes: line %d: face needs at least 3 vertices, found %d",
 					line_no,
 					len(face_idx),
+				), false
+			}
+			// i64 arithmetic keeps `len(tris) + corners - 2` from overflowing int on a hostile file.
+			tris_after := i64(len(tris)) + i64(len(face_idx)) - 2
+			if tris_after > i64(OBJ_IMPORT_MAX_TRIANGLES) {
+				return {}, fmt.tprintf(
+					"obj_load_bytes: line %d: face triangulation would reach %d triangles (cap %d); simplify or split the mesh",
+					line_no,
+					tris_after,
+					OBJ_IMPORT_MAX_TRIANGLES,
 				), false
 			}
 			// Fan triangulation: valid for the convex n-gons OBJ files carry in practice.
@@ -262,6 +348,16 @@ obj_load_file :: proc(
 		return {}, fmt.tprintf("obj_load_file: cannot read %q: %v", path, read_err), false
 	}
 	defer delete(data)
+
+	// Re-check after the read: the file may have grown or been swapped between stat and read.
+	if len(data) > OBJ_IMPORT_MAX_FILE_BYTES {
+		return {}, fmt.tprintf(
+			"obj_load_file: %q grew past the %d byte limit while reading (%d bytes read); split the mesh or raise OBJ_IMPORT_MAX_FILE_BYTES",
+			path,
+			OBJ_IMPORT_MAX_FILE_BYTES,
+			len(data),
+		), false
+	}
 
 	m, err_msg, ok = obj_load_bytes(data, allocator, compute_watertight)
 	return

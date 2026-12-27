@@ -45,6 +45,10 @@ STEP_AP242_MIN_NORMAL_LEN2 :: 1e-24
 // reached through different vertex arithmetic (or a non-axis-aligned plane) share one PLANE.
 STEP_AP242_PLANE_DIST_QUANTUM :: 1e6
 
+// Conservative bytes of DATA text one surviving facet contributes (POLY_LOOP + FACE_OUTER_BOUND +
+// FACE_SURFACE + the scan of the emitted references). Only used to pre-size the document builder.
+STEP_AP242_BYTES_PER_FACET :: 130
+
 // Plane dedup key: unit normal entity id plus the plane's quantized signed distance to the origin.
 Step_AP242_Plane_Key :: struct {
 	dir:  u32,
@@ -117,13 +121,31 @@ step_ap242_write_hex4 :: proc(sb: ^strings.Builder, v: u16) {
 	}
 }
 
-// Writes a STEP string literal (ISO 10303-21 6.4.3 / 6.4.4):
-//   - apostrophes are doubled ('') and backslashes are doubled (\\) so the control directives
-//     below survive a round-trip;
-//   - non-ASCII code points are emitted as \X2\<uppercase UTF-16 hex>\X0\, with surrogate pairs
-//     for characters above the BMP (astral planes).
+// A rune that a Part 21 string literal must never carry verbatim: C0 controls (NUL, TAB, CR, LF...),
+// DEL, the C1 range and the two Unicode line separators. Any of them would terminate the enclosing
+// P21 record early, so an unsanitized part name could inject arbitrary entities into the DATA block.
+step_ap242_rune_forbidden :: proc(r: rune) -> bool {
+	return r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F) || r == 0x2028 || r == 0x2029
+}
+
+// Writes one STEP \\X2\\<hex>\\X0\\ escape group for a single 16-bit code unit.
+step_ap242_write_escape_unit :: proc(sb: ^strings.Builder, unit: u16) {
+	strings.write_string(sb, "\\X2\\")
+	step_ap242_write_hex4(sb, unit)
+	strings.write_string(sb, "\\X0\\")
+}
+
+// Writes a complete apostrophe-delimited STEP string literal.
 step_ap242_write_escaped :: proc(sb: ^strings.Builder, s: string) {
 	strings.write_byte(sb, '\'')
+	step_ap242_write_escaped_body(sb, s)
+	strings.write_byte(sb, '\'')
+}
+
+// Writes the body of a STEP string literal (no enclosing apostrophes), so a caller can append a
+// suffix such as a FILE_NAME extension inside the same literal. Control runes are dropped and
+// malformed UTF-8 bytes are escaped, so the document always stays inside the 7-bit P21 charset.
+step_ap242_write_escaped_body :: proc(sb: ^strings.Builder, s: string) {
 	i := 0
 	for i < len(s) {
 		b := s[i]
@@ -134,17 +156,23 @@ step_ap242_write_escaped :: proc(sb: ^strings.Builder, s: string) {
 			strings.write_string(sb, "\\\\")
 			i += 1
 		} else if b < 0x80 {
-			strings.write_byte(sb, b)
+			if !step_ap242_rune_forbidden(rune(b)) {
+				strings.write_byte(sb, b)
+			}
 			i += 1
 		} else {
 			r, size := utf8.decode_rune(s[i:])
 			if size <= 0 {
 				size = 1
 			}
-			if r < 0x10000 {
-				strings.write_string(sb, "\\X2\\")
-				step_ap242_write_hex4(sb, u16(r))
-				strings.write_string(sb, "\\X0\\")
+			if size == 1 && r == utf8.RUNE_ERROR {
+				// Malformed UTF-8: escape the exact byte as its own code point instead of leaking a
+				// raw high byte into the document. A genuine U+FFFD decodes with size 3 and is kept.
+				step_ap242_write_escape_unit(sb, u16(b))
+			} else if step_ap242_rune_forbidden(r) {
+				// Dropped: a C1 control or Unicode line separator would still break record framing.
+			} else if r < 0x10000 {
+				step_ap242_write_escape_unit(sb, u16(r))
 			} else {
 				u := u32(r) - 0x10000
 				hi := u16(0xD800 + (u >> 10))
@@ -157,7 +185,6 @@ step_ap242_write_escaped :: proc(sb: ^strings.Builder, s: string) {
 			i += size
 		}
 	}
-	strings.write_byte(sb, '\'')
 }
 
 // Writes a STEP REAL. `%.9g` keeps 9 significant digits, so tiny/huge values neither collapse to
@@ -171,6 +198,22 @@ step_ap242_write_real :: proc(sb: ^strings.Builder, v: f64) {
 	}
 	if val == 0 {
 		val = 0.0 // also collapses -0.0 -> +0.0
+	}
+
+	// Fast path for the overwhelmingly common case (axis-aligned / quantized coordinates): an
+	// integral magnitude below 1e9 prints identically as "<digits>.0" and "%.9g" (which only falls
+	// back to exponent form at 9+ integer digits), so it can skip fmt's varargs machinery entirely.
+	if math.abs(val) <= 999_999_999 {
+		if iv := i64(val); f64(iv) == val {
+			mag := iv
+			if mag < 0 {
+				strings.write_byte(sb, '-')
+				mag = -mag
+			}
+			step_ap242_write_u32(sb, u32(mag))
+			strings.write_string(sb, ".0")
+			return
+		}
 	}
 
 	buf: [48]u8
@@ -470,34 +513,53 @@ export_step_ap242_faceted :: proc(
 	part_name := "hw_cad_part",
 	allocator := context.allocator,
 ) -> string {
-	// Defensive: honour the cached tri_count but never index past the raw index/vertex buffers.
-	tri_count := m.tri_count
-	if idx_tris := len(m.idx) / 3; tri_count <= 0 || idx_tris < tri_count {
-		tri_count = idx_tris
-	}
-	if tri_count < 0 {
-		tri_count = 0
-	}
-	vertex_count := len(m.vx)
-	if len(m.vy) < vertex_count {
-		vertex_count = len(m.vy)
-	}
-	if len(m.vz) < vertex_count {
-		vertex_count = len(m.vz)
+	// Defensive: a nil mesh encodes as an empty (geometry-free) document, and the cached tri_count is
+	// honoured only as far as the raw index/vertex buffers actually reach.
+	tri_count := 0
+	vertex_count := 0
+	if m != nil {
+		tri_count = m.tri_count
+		if idx_tris := len(m.idx) / 3; tri_count <= 0 || idx_tris < tri_count {
+			tri_count = idx_tris
+		}
+		if tri_count < 0 {
+			tri_count = 0
+		}
+		vertex_count = len(m.vx)
+		if len(m.vy) < vertex_count {
+			vertex_count = len(m.vy)
+		}
+		if len(m.vz) < vertex_count {
+			vertex_count = len(m.vz)
+		}
 	}
 
 	// Pre-size the builder so a large mesh no longer walks the growth path ~log2(n) times; the
-	// buffer is handed to the caller (strings.to_string) instead of being cloned.
-	capacity := 512 + len(m.vx) * 64 + tri_count * 120 + tri_count * 10
+	// buffer is handed to the caller (strings.to_string) instead of being cloned. Each term is
+	// bounds-checked before the multiply so a corrupt vertex/index count cannot overflow int and
+	// request a nonsense (or negative) capacity.
+	capacity := 512
+	if vertex_count > 0 && vertex_count <= (max(int) - capacity) / 64 {
+		capacity += vertex_count * 64
+	}
+	if tri_count > 0 && tri_count <= (max(int) - capacity) / STEP_AP242_BYTES_PER_FACET {
+		capacity += tri_count * STEP_AP242_BYTES_PER_FACET
+	}
 	sb := strings.builder_make_len_cap(0, capacity, allocator)
 
-	verts := make(map[[3]f32]Step_AP242_Vertex, 0, max(16, len(m.vx)), allocator)
+	verts := make(map[[3]f32]Step_AP242_Vertex, 0, max(16, vertex_count), allocator)
 	defer delete(verts)
 	dir_ids := make(map[[3]i32]u32, 0, 64, allocator)
 	defer delete(dir_ids)
 	plane_ids := make(map[Step_AP242_Plane_Key]u32, 0, 64, allocator)
 	defer delete(plane_ids)
-	edges := make(map[Step_AP242_Edge_Key]Step_AP242_Edge_Stat, 0, max(16, tri_count * 3), allocator)
+	// Half-edge map: at most three directed edges per surviving facet, sized with the same overflow
+	// guard so a corrupt tri_count cannot wrap the capacity negative.
+	edge_cap := 16
+	if tri_count > 0 && tri_count <= (max(int) - edge_cap) / 3 {
+		edge_cap = max(16, tri_count * 3)
+	}
+	edges := make(map[Step_AP242_Edge_Key]Step_AP242_Edge_Stat, 0, edge_cap, allocator)
 	defer delete(edges)
 	face_ids := make([dynamic]u32, 0, tri_count, allocator)
 	defer delete(face_ids)
@@ -512,10 +574,11 @@ export_step_ap242_faceted :: proc(
 	strings.write_string(&sb, "HEADER;\n")
 	strings.write_string(&sb, "FILE_DESCRIPTION(('hw_cad AP242 faceted brep'),'2;1');\n")
 	strings.write_string(&sb, "FILE_NAME(")
-	// The file name is one STEP string literal, so the extension belongs inside the quotes.
-	file_name := strings.concatenate([]string{name, ".step"}, allocator)
-	defer delete(file_name, allocator)
-	step_ap242_write_escaped(&sb, file_name)
+	// The file name is one STEP string literal, so the extension belongs inside the quotes. The
+	// escaped body is written directly (no concatenated name+".step" temporary to escape and free).
+	strings.write_byte(&sb, '\'')
+	step_ap242_write_escaped_body(&sb, name)
+	strings.write_string(&sb, ".step'")
 	strings.write_byte(&sb, ',')
 	step_ap242_write_escaped(&sb, STEP_AP242_TIMESTAMP)
 	strings.write_string(&sb, ",(''),(''),'hw_cad','hw_cad_step_export','');\n")
@@ -677,9 +740,14 @@ export_step_ap242_faceted :: proc(
 	return strings.to_string(sb)
 }
 
-// Writes the AP242 encoding of m to path. Returns false when the file cannot be
+// Writes the AP242 encoding of m to path. Returns false when path is empty or the file cannot be
 // created/written; the caller keeps ownership of m and of any error reporting.
 write_step_ap242_file :: proc(path: string, m: ^mesh.Tri_Mesh, part_name := "hw_cad_part") -> bool {
+	// Reject an empty path before encoding: otherwise the whole document would be built and handed
+	// to the OS for a target that can never be opened.
+	if len(path) == 0 {
+		return false
+	}
 	txt := export_step_ap242_faceted(m, part_name, context.allocator)
 	defer delete(txt)
 	return os.write_entire_file_from_string(path, txt) == nil

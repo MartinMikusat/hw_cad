@@ -52,6 +52,7 @@ HE_Validation :: struct {
 	valid:              bool,
 	euler_chi:          int,
 	boundary_halfedges: int,
+	boundary_loops:     int, // Distinct boundary cycles the open half-edges form.
 	non_manifold_edges: int,
 	twin_mismatch:      int,
 	loop_broken:        int,
@@ -62,13 +63,18 @@ HE_Validation :: struct {
 }
 
 he_init :: proc(b: ^HE_BRep, allocator := context.allocator) {
+	// A nil allocator would make the container allocations below fault.
+	alloc := allocator
+	if alloc.procedure == nil {
+		alloc = context.allocator
+	}
 	b^ = HE_BRep{
-		verts     = make([dynamic]HE_Vertex, allocator),
-		halfedges = make([dynamic]HE_Half_Edge, allocator),
-		edges     = make([dynamic]HE_Edge, allocator),
-		loops     = make([dynamic]HE_Loop, allocator),
-		faces     = make([dynamic]HE_Face, allocator),
-		allocator = allocator,
+		verts     = make([dynamic]HE_Vertex, alloc),
+		halfedges = make([dynamic]HE_Half_Edge, alloc),
+		edges     = make([dynamic]HE_Edge, alloc),
+		loops     = make([dynamic]HE_Loop, alloc),
+		faces     = make([dynamic]HE_Face, alloc),
+		allocator = alloc,
 	}
 }
 
@@ -89,7 +95,22 @@ he_clear :: proc(b: ^HE_BRep) {
 	clear(&b.faces)
 }
 
+// Ids are u32 with HE_NONE as the ceiling sentinel, so growth must stay clear of it.
+he_has_capacity :: proc(
+	b: ^HE_BRep,
+	verts, halfedges, edges, faces, loops: int,
+) -> bool {
+	return len(b.verts) + verts <= int(HE_NONE) &&
+	       len(b.halfedges) + halfedges <= int(HE_NONE) &&
+	       len(b.edges) + edges <= int(HE_NONE) &&
+	       len(b.faces) + faces <= int(HE_NONE) &&
+	       len(b.loops) + loops <= int(HE_NONE)
+}
+
 he_add_face :: proc(b: ^HE_BRep, first: u32) -> (f, l: u32) {
+	if !he_has_capacity(b, 0, 0, 0, 1, 1) {
+		return HE_NONE, HE_NONE
+	}
 	f, l = u32(len(b.faces)), u32(len(b.loops))
 	append(&b.faces, HE_Face{outer_loop = l})
 	append(&b.loops, HE_Loop{first, f, true})
@@ -97,6 +118,9 @@ he_add_face :: proc(b: ^HE_BRep, first: u32) -> (f, l: u32) {
 }
 
 he_mvfs :: proc(b: ^HE_BRep, pos: [3]f64) -> (v, f, l: u32) {
+	if !he_has_capacity(b, 1, 0, 0, 1, 1) {
+		return HE_NONE, HE_NONE, HE_NONE
+	}
 	v = u32(len(b.verts))
 	append(&b.verts, HE_Vertex{pos, HE_NONE})
 	f, l = he_add_face(b, HE_NONE)
@@ -109,6 +133,9 @@ he_link :: proc(b: ^HE_BRep, left, right: u32) {
 }
 
 he_pair :: proc(b: ^HE_BRep, a, z, l: u32) -> (e, h, k: u32) {
+	if !he_has_capacity(b, 0, 2, 1, 0, 0) {
+		return HE_NONE, HE_NONE, HE_NONE
+	}
 	e, h = u32(len(b.edges)), u32(len(b.halfedges))
 	k = h + 1
 	append(&b.edges, HE_Edge{h})
@@ -218,6 +245,9 @@ he_mev :: proc(
 		return HE_NONE, HE_NONE, HE_NONE, HE_NONE, false
 	}
 	v_new = u32(len(b.verts))
+	if !he_has_capacity(b, 1, 2, 1, 0, 0) {
+		return HE_NONE, HE_NONE, HE_NONE, HE_NONE, false
+	}
 	e, he_out, he_in = he_pair(b, v_from, v_new, loop_idx)
 	append(&b.verts, HE_Vertex{pos_new, he_in})
 	if empty {
@@ -242,7 +272,13 @@ he_mef :: proc(
 		return HE_NONE, HE_NONE, HE_NONE, false
 	}
 	pa, pz := b.halfedges[a].prev, b.halfedges[z].prev
+	if !he_has_capacity(b, 0, 2, 1, 1, 1) {
+		return HE_NONE, HE_NONE, HE_NONE, false
+	}
 	f_new, l_new = he_add_face(b, z)
+	if int(l_new) >= len(b.loops) {
+		return HE_NONE, HE_NONE, HE_NONE, false
+	}
 	b.loops[loop_idx].halfedge = a
 	forward, reverse: u32
 	e_new, forward, reverse = he_pair(b, v1, v2, loop_idx)
@@ -300,9 +336,14 @@ he_from_mesh :: proc(
 	if b == nil || b.allocator.procedure == nil {
 		return
 	}
+	// Bounds first: every id derived below is a u32 that must stay below HE_NONE.
+	// `tri_count`'s product with 3 is never formed; the loop is driven by len(m.idx),
+	// and a mesh that claims more triangles than indices is rejected instead.
 	if m == nil || !(quant_inv > 0) || math.is_inf(quant_inv, 0) ||
 	   len(m.vx) != len(m.vy) || len(m.vx) != len(m.vz) ||
-	   len(m.idx) % 3 != 0 || len(m.idx) >= int(HE_NONE) {
+	   len(m.idx) % 3 != 0 || len(m.idx) >= int(HE_NONE) ||
+	   len(m.vx) >= int(HE_NONE) || m.tri_count < 0 ||
+	   m.tri_count > len(m.idx) / 3 {
 		// A failed import must not leave the previous B-rep looking valid.
 		he_clear(b)
 		return
@@ -326,10 +367,13 @@ he_from_mesh :: proc(
 	reserve(&vertices, len(m.vx))
 	edges := make(map[[2]u32]u32, b.allocator)
 	defer delete(edges)
-	reserve(&edges, len(m.idx))
+	// A closed manifold carries roughly half as many edges as corner indices.
+	reserve(&edges, len(m.idx) / 2 + 1)
 	reserve(&b.verts, len(m.vx))
 	reserve(&b.halfedges, len(m.idx))
-	reserve(&b.edges, len(m.idx))
+	reserve(&b.edges, len(m.idx) / 2 + 1)
+	reserve(&b.loops, len(m.idx) / 3)
+	reserve(&b.faces, len(m.idx) / 3)
 	for t := 0; t < len(m.idx); t += 3 {
 		keys: [3]mesh.Repair_Key
 		points: [3][3]f64
@@ -344,6 +388,10 @@ he_from_mesh :: proc(
 		}
 		first := u32(len(b.halfedges))
 		_, l := he_add_face(b, first)
+		if int(l) >= len(b.loops) {
+			// Out of addressable u32 ids; stop rather than emit truncated topology.
+			break
+		}
 		ids: [3]u32
 		for key, j in keys {
 			id, found := vertices[key]
@@ -422,6 +470,29 @@ he_vertex_valence :: proc(b: ^HE_BRep, v_idx: u32) -> int {
 	return n
 }
 
+// One step along an open boundary: rotate around the destination vertex until the next
+// missing twin. Returns HE_NONE when the fan does not settle inside the array.
+he_boundary_step :: proc(b: ^HE_BRep, h: u32) -> u32 {
+	if int(h) >= len(b.halfedges) {
+		return HE_NONE
+	}
+	next := b.halfedges[h].next
+	for _ in 0 ..= len(b.halfedges) {
+		if int(next) >= len(b.halfedges) {
+			return HE_NONE
+		}
+		if b.halfedges[next].twin == HE_NONE {
+			return next
+		}
+		t := b.halfedges[next].twin
+		if int(t) >= len(b.halfedges) {
+			return HE_NONE
+		}
+		next = b.halfedges[t].next
+	}
+	return HE_NONE
+}
+
 he_validate :: proc(b: ^HE_BRep) -> HE_Validation {
 	r := HE_Validation{euler_chi = len(b.verts) - len(b.edges) + len(b.faces)}
 	for v in b.verts {
@@ -451,6 +522,12 @@ he_validate :: proc(b: ^HE_BRep) -> HE_Validation {
 	// Scratch lives in the temp arena; it is released with the caller's frame.
 	uses := make([]int, len(b.edges), context.temp_allocator)
 	degree := make([]int, len(b.verts), context.temp_allocator)
+	// A second half-edge leaving the same origin along an edge is a directed duplicate.
+	edge_origin := make([]u32, len(b.edges), context.temp_allocator)
+	edge_dup := make([]bool, len(b.edges), context.temp_allocator)
+	for &origin in edge_origin {
+		origin = HE_NONE
+	}
 	for h, i in b.halfedges {
 		if int(h.edge) >= len(b.edges) || int(h.vertex) >= len(b.verts) ||
 		   int(h.next) >= len(b.halfedges) {
@@ -459,6 +536,12 @@ he_validate :: proc(b: ^HE_BRep) -> HE_Validation {
 		}
 		uses[h.edge] += 1
 		degree[h.vertex] += 1
+		if edge_origin[h.edge] == HE_NONE {
+			edge_origin[h.edge] = h.vertex
+		} else if edge_origin[h.edge] == h.vertex && !edge_dup[h.edge] {
+			edge_dup[h.edge] = true
+			r.non_manifold_edges += 1
+		}
 		dest := b.halfedges[h.next].vertex
 		if dest == h.vertex || int(dest) >= len(b.verts) {
 			r.loop_broken += 1
@@ -477,6 +560,38 @@ he_validate :: proc(b: ^HE_BRep) -> HE_Validation {
 			r.twin_mismatch += 1
 		}
 	}
+	// Count the boundary cycles so open input reports loops, not just corner counts.
+	// Every step is guarded: a fan that never returns to its first corner cannot spin.
+	if r.boundary_halfedges > 0 && len(b.halfedges) > 0 {
+		seen := make([]bool, len(b.halfedges), context.temp_allocator)
+		for h, i in b.halfedges {
+			if h.twin != HE_NONE || seen[i] {
+				continue
+			}
+			r.boundary_loops += 1
+			cur := u32(i)
+			closed := false
+			for _ in 0 ..= len(b.halfedges) {
+				if int(cur) >= len(b.halfedges) || seen[cur] {
+					break
+				}
+				seen[cur] = true
+				next := he_boundary_step(b, cur)
+				if next == u32(i) {
+					closed = true
+					break
+				}
+				if int(next) >= len(b.halfedges) || seen[next] {
+					break
+				}
+				cur = next
+			}
+			if !closed {
+				r.loop_broken += 1
+				break
+			}
+		}
+	}
 	for edge, i in b.edges {
 		if uses[i] > 2 {
 			r.non_manifold_edges += 1
@@ -490,6 +605,7 @@ he_validate :: proc(b: ^HE_BRep) -> HE_Validation {
 	}
 	// Two edges between the same unordered vertex pair are never a valid B-rep edge.
 	pairs := make(map[[2]u32]u32, context.temp_allocator)
+	reserve(&pairs, len(b.edges))
 	for edge in b.edges {
 		if int(edge.halfedge) >= len(b.halfedges) {
 			continue
@@ -525,7 +641,19 @@ he_validate :: proc(b: ^HE_BRep) -> HE_Validation {
 			continue
 		}
 		for j in 0 ..< degree[i] {
-			h = b.halfedges[b.halfedges[h].twin].next
+			// Both hops were range-checked above, but re-check so a corrupted twin or
+			// next can never index past the array while the fan rotates.
+			t := b.halfedges[h].twin
+			if int(t) >= len(b.halfedges) {
+				r.loop_broken += 1
+				break
+			}
+			next := b.halfedges[t].next
+			if int(next) >= len(b.halfedges) {
+				r.loop_broken += 1
+				break
+			}
+			h = next
 			if (h == v.halfedge) != (j + 1 == degree[i]) {
 				r.loop_broken += 1
 				break
@@ -533,7 +661,13 @@ he_validate :: proc(b: ^HE_BRep) -> HE_Validation {
 		}
 	}
 	for edge in b.edges {
+		if int(edge.halfedge) >= len(b.halfedges) {
+			continue
+		}
 		h := b.halfedges[edge.halfedge]
+		if int(h.vertex) >= len(b.verts) || int(h.next) >= len(b.halfedges) {
+			continue
+		}
 		mesh.repair_uf_union(parent, sizes, h.vertex, b.halfedges[h.next].vertex)
 	}
 	components := 0

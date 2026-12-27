@@ -14,12 +14,25 @@ import "core:strings"
 //         the recorded IEEE CRC-32 exactly, and the `<vertex>` / `<triangle>` elements are
 //         parsed into a triangle soup handed to mesh_from_triangles (one explicit allocator,
 //         no globals). Every offset, length, count, and vertex index is bounds-checked.
+// Scope: geometry is collected from every `<object>` in object-local coordinates and merged;
+//        `<build>` `<item transform>` / `<components>` `<component transform>` placement is not
+//        composed yet, so multi-part assemblies import as a superposition of their parts at the
+//        origin rather than in their placed positions.
 
 THREEMF_ZIP_METHOD_DEFLATE :: u16(8)
 THREEMF_ZIP_CD_FILE_HDR    :: u32(0x02014b50)
 THREEMF_ZIP64_EOCD_LOC     :: u32(0x07064b50)
 THREEMF_ZIP64_EOCD         :: u32(0x06064b50)
 MAX_THREEMF_MODEL_BYTES    :: 256 * 1024 * 1024
+// Whole-archive cap for the path entry point: a hostile `.3mf` on disk must not be slurped into
+// memory only to discover that its model part is oversized.
+MAX_THREEMF_ARCHIVE_BYTES  :: i64(512 * 1024 * 1024)
+// Upper bound on the speculative inflate reservation, so a ZIP-bomb header cannot force a
+// 256 MB up-front allocation before a single byte has been inflated.
+THREEMF_INFLATE_PREALLOC   :: 8 * 1024 * 1024
+// Largest coordinate magnitude accepted after unit scaling. 1e12 mm is 1e9 m, far beyond any
+// printable part, so this only rejects hostile payloads that would poison bounds/volume math.
+MAX_THREEMF_COORD          :: f64(1.0e12)
 // Hard element caps: the model payload is attacker-controlled, so counts are bounded before
 // any append so a tiny archive cannot drive unbounded allocation.
 MAX_THREEMF_VERTS          :: 16_000_000
@@ -147,6 +160,25 @@ threemf_find_model_via_cd :: proc(data: []byte) -> ThreeMf_CD_Entry {
 					threemf_import_method_name(local_method),
 				)}
 			}
+			// The local header must also name the same part: a central directory entry that
+			// points at another member's payload would otherwise be inflated and CRC-checked as
+			// if it were the model payload.
+			local_name_len := int(threemf_import_u16(data, int(local_off) + 26))
+			if u64(local_name_len) > u64(n) - local_off - u64(THREEMF_LOCAL_HEADER_BYTES) {
+				return ThreeMf_CD_Entry{err_msg = fmt.tprintf(
+					"threemf_load_bytes: local header for %q declares a %d-byte name that runs past the %d-byte archive end",
+					THREEMF_PART_MODEL,
+					local_name_len,
+					n,
+				)}
+			}
+			local_name_off := int(local_off) + THREEMF_LOCAL_HEADER_BYTES
+			if !threemf_import_is_model_part(data[local_name_off:local_name_off + local_name_len]) {
+				return ThreeMf_CD_Entry{err_msg = fmt.tprintf(
+					"threemf_load_bytes: central directory lists %q but its local header names a different archive member; the archive is corrupt",
+					THREEMF_PART_MODEL,
+				)}
+			}
 			return ThreeMf_CD_Entry{
 				found     = true,
 				method    = method,
@@ -198,6 +230,27 @@ threemf_import_eq_ci :: proc(a, b: string) -> bool {
 	return true
 }
 
+// Case-insensitive ASCII substring test (no allocation, used for DTD/entity screening).
+@(private = "file")
+threemf_import_contains_ci :: proc(s: string, lit: string) -> bool {
+	if len(lit) == 0 || len(s) < len(lit) {
+		return false
+	}
+	for i := 0; i + len(lit) <= len(s); i += 1 {
+		match := true
+		for k := 0; k < len(lit); k += 1 {
+			if threemf_import_lower(s[i + k]) != threemf_import_lower(lit[k]) {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
 // Case-insensitive ASCII comparison of a raw ZIP entry name against a literal path.
 // `\` and `/` are treated as the same separator so Windows-produced archives still load.
 @(private = "file")
@@ -223,13 +276,18 @@ threemf_import_is_model_part :: proc(name: []byte) -> bool {
 	if threemf_import_name_eq(name, THREEMF_PART_MODEL) {
 		return true
 	}
-	// Some producers prefix the part with a package root (`/3D/3dmodel.model`); accept any
-	// path that ends in the model part name.
+	// Some producers prefix the part with a package root (`/3D/3dmodel.model`); accept any path
+	// that ends in the model part name, but only at a real path boundary so entries such as
+	// `not3dmodel.model` or `evil3dmodel.model` are not mistaken for the model part.
 	suffix := "3dmodel.model"
-	if len(name) < len(suffix) {
+	if len(name) <= len(suffix) {
 		return false
 	}
-	return threemf_import_name_eq(name[len(name) - len(suffix):], suffix)
+	if !threemf_import_name_eq(name[len(name) - len(suffix):], suffix) {
+		return false
+	}
+	sep := name[len(name) - len(suffix) - 1]
+	return sep == '/' || sep == '\\'
 }
 
 // Human-readable ZIP compression method, so "not STORED" errors name what was found.
@@ -486,10 +544,19 @@ threemf_import_parse_model :: proc(
 			), false
 		}
 
+		tag_start := i
 		body := xml[i + 1:j]
 		i = j + 1
 		if len(body) == 0 || body[0] == '!' {
-			// Declaration or DOCTYPE: no geometry to collect.
+			// Declaration, DOCTYPE or CDATA trailer: no geometry to collect. Entity declarations
+			// are refused outright so the parser has no expansion path to be tricked into.
+			if threemf_import_contains_ci(body, "ENTITY") {
+				return fmt.tprintf(
+					"threemf_load_bytes: part %q declares an XML entity at payload byte %d; 3MF forbids DTD entity declarations, so the payload is not a supported model part",
+					THREEMF_PART_MODEL,
+					tag_start,
+				), false
+			}
 			continue
 		}
 		if body[0] == '/' {
@@ -635,12 +702,12 @@ threemf_import_parse_model :: proc(
 						v3,
 					), false
 				}
-				// Indices are local to the enclosing `<object>`: lift them into the shared array.
-				i1 := obj_base_v + v1
-				i2 := obj_base_v + v2
-				i3 := obj_base_v + v3
-				obj_v_end := len(s.verts)
-				if obj_v_end > obj_base_v && (i1 >= obj_v_end || i2 >= obj_v_end || i3 >= obj_v_end) {
+				// Indices are local to the enclosing `<object>`: validate them against that
+				// object's vertex count *before* adding the base. Comparing the parsed index
+				// (never `base + idx`) keeps a hostile near-max index from overflowing into a
+				// negative shared-array index that every later bounds test would pass.
+				obj_v_count := len(s.verts) - obj_base_v
+				if v1 >= obj_v_count || v2 >= obj_v_count || v3 >= obj_v_count {
 					return fmt.tprintf(
 						"threemf_load_bytes: part %q: triangle #%d references object-local vertices (v1=%d v2=%d v3=%d) but that object only defines %d vertices",
 						THREEMF_PART_MODEL,
@@ -648,9 +715,12 @@ threemf_import_parse_model :: proc(
 						v1,
 						v2,
 						v3,
-						obj_v_end - obj_base_v,
+						obj_v_count,
 					), false
 				}
+				i1 := obj_base_v + v1
+				i2 := obj_base_v + v2
+				i3 := obj_base_v + v3
 				// Degenerate triangles (a repeated index) have no area; dropping them keeps
 				// zero-length edges out of the half-edge and simplifier passes.
 				if i1 != i2 && i2 != i3 && i1 != i3 {
@@ -665,15 +735,25 @@ threemf_import_parse_model :: proc(
 	}
 
 	// Apply the `<model unit="...">` scale once the whole part has been scanned, so the result is
-	// independent of where the unit attribute appeared in the payload.
-	if unit_scale != 1.0 {
-		for v_idx := 0; v_idx < len(s.verts); v_idx += 1 {
-			v := s.verts[v_idx]
-			s.verts[v_idx] = [3]f32{
-				f32(f64(v[0]) * unit_scale),
-				f32(f64(v[1]) * unit_scale),
-				f32(f64(v[2]) * unit_scale),
+	// independent of where the unit attribute appeared in the payload, and re-validate every
+	// coordinate in the final millimetre domain: a hostile unit/coordinate pair (e.g. `foot` with
+	// 3e38) overflows f32 to Inf even though every parsed coordinate was finite, and an
+	// out-of-range magnitude would poison every downstream bounds/volume computation.
+	for &v, v_idx in s.verts {
+		for k := 0; k < 3; k += 1 {
+			scaled := f64(v[k]) * unit_scale
+			if math.is_nan(scaled) || math.is_inf(scaled, 0) || math.abs(scaled) > MAX_THREEMF_COORD {
+				return fmt.tprintf(
+					"threemf_load_bytes: part %q: vertex #%d coordinate %v scaled by the model unit factor %v is %v, outside the supported range +/-%v",
+					THREEMF_PART_MODEL,
+					v_idx,
+					v[k],
+					unit_scale,
+					scaled,
+					MAX_THREEMF_COORD,
+				), false
 			}
+			v[k] = f32(scaled)
 		}
 	}
 
@@ -694,7 +774,9 @@ threemf_import_parse_model :: proc(
 	for tri, t in s.tris {
 		for k := 0; k < 3; k += 1 {
 			vi := tri[k]
-			if vi >= len(s.verts) {
+			// Negative indices are rejected too: a negative index passes a `>= len` test and
+			// would then read out of bounds while flattening the triangle soup.
+			if vi < 0 || vi >= len(s.verts) {
 				return fmt.tprintf(
 					"threemf_load_bytes: part %q: triangle #%d references vertex %d but the part only defines %d vertices",
 					THREEMF_PART_MODEL,
@@ -724,6 +806,15 @@ threemf_load_bytes :: proc(
 	if len(data) == 0 {
 		err_msg = "threemf_load_bytes: archive is empty (0 bytes); expected a ZIP local file header signature 0x04034b50"
 		return {}, err_msg, false
+	}
+	// Enforce the archive cap here too: callers may hand over a slice read straight from disk, and
+	// every later walk is linear in this length.
+	if i64(len(data)) > MAX_THREEMF_ARCHIVE_BYTES {
+		return {}, fmt.tprintf(
+			"threemf_load_bytes: archive is %d bytes, exceeding the %d-byte safety limit",
+			len(data),
+			MAX_THREEMF_ARCHIVE_BYTES,
+		), false
 	}
 
 	model_data_off := -1
@@ -870,8 +961,11 @@ threemf_load_bytes :: proc(
 	if model_method == THREEMF_ZIP_METHOD_DEFLATE {
 		// The declared uncompressed size comes from an untrusted header, so never eagerly reserve
 		// it (up to 256 MB); pre-allocate a bounded estimate and let `model_usize` stay the hard
-		// inflate cap enforced by deflate.decompress_raw.
-		prealloc := min(model_usize, max(4096, model_csize * 32))
+		// inflate cap enforced by deflate.decompress_raw. The estimate is derived from the
+		// *compressed* length with subtraction-free arithmetic and then clamped, so a bomb header
+		// cannot turn into a giant up-front reservation.
+		prealloc := min(model_usize, max(4096, model_csize))
+		prealloc = min(prealloc, THREEMF_INFLATE_PREALLOC)
 		inflated = make([dynamic]byte, 0, prealloc, context.allocator)
 		d_err := deflate.decompress_raw(&inflated, data[model_data_off:model_data_off + model_csize], model_usize)
 		if d_err != nil {
@@ -908,9 +1002,15 @@ threemf_load_bytes :: proc(
 		), false
 	}
 
+	// Reserve from a payload-size estimate so the common case never regrows: a `<vertex>` element
+	// takes at least ~30 bytes of XML and a `<triangle>` at least ~40, so the payload length is a
+	// sound upper bound. The estimate is capped so a bomb-shaped part cannot drive a huge
+	// up-front allocation; it is only ever a starting capacity, never a limit.
 	scratch: ThreeMf_Import_Scratch
-	scratch.verts = make([dynamic][3]f32, 0, 256, context.temp_allocator)
-	scratch.tris = make([dynamic][3]int, 0, 512, context.temp_allocator)
+	est_v := min(max(len(model_xml) / 30, 256), 1 << 16)
+	est_t := min(max(len(model_xml) / 40, 512), 1 << 17)
+	scratch.verts = make([dynamic][3]f32, 0, est_v, context.temp_allocator)
+	scratch.tris = make([dynamic][3]int, 0, est_t, context.temp_allocator)
 	defer threemf_import_scratch_destroy(&scratch)
 
 	parse_err, parse_ok := threemf_import_parse_model(model_xml, &scratch)
@@ -918,8 +1018,10 @@ threemf_load_bytes :: proc(
 		return {}, parse_err, false
 	}
 
+	// `flat` is a plain slice, so it must be freed through the very allocator that produced it
+	// (a default `delete(flat)` would report the temp-arena block to `context.allocator`).
 	flat := make([][3][3]f32, len(scratch.tris), context.temp_allocator)
-	defer delete(flat)
+	defer delete(flat, context.temp_allocator)
 	for tri, t in scratch.tris {
 		flat[t] = [3][3]f32{scratch.verts[tri[0]], scratch.verts[tri[1]], scratch.verts[tri[2]]}
 	}
@@ -939,11 +1041,37 @@ threemf_load_file :: proc(
 	err_msg: string,
 	ok: bool,
 ) {
+	// Stat first: refuse directories, FIFOs and device nodes (reading them can block forever or
+	// stream unbounded data) and reject an oversized archive before a byte is loaded.
+	fi, stat_err := os.stat(path, context.temp_allocator)
+	if stat_err != nil {
+		return {}, fmt.tprintf("threemf_load_file: cannot stat %q: %v", path, stat_err), false
+	}
+	if fi.type != .Regular {
+		return {}, fmt.tprintf("threemf_load_file: %q is not a regular file", path), false
+	}
+	if fi.size > MAX_THREEMF_ARCHIVE_BYTES {
+		return {}, fmt.tprintf(
+			"threemf_load_file: %q is %d bytes, exceeding the %d-byte archive safety limit",
+			path,
+			fi.size,
+			MAX_THREEMF_ARCHIVE_BYTES,
+		), false
+	}
 	data, read_err := os.read_entire_file_from_path(path, context.allocator)
 	if read_err != nil {
 		return {}, fmt.tprintf("threemf_load_file: cannot read %q: %v", path, read_err), false
 	}
 	defer delete(data)
+	// Re-check after the read: the file may have grown between stat and read.
+	if i64(len(data)) > MAX_THREEMF_ARCHIVE_BYTES {
+		return {}, fmt.tprintf(
+			"threemf_load_file: %q grew to %d bytes during the read, exceeding the %d-byte archive safety limit",
+			path,
+			len(data),
+			MAX_THREEMF_ARCHIVE_BYTES,
+		), false
+	}
 
 	m, err_msg, ok = threemf_load_bytes(data, allocator, compute_watertight)
 	return

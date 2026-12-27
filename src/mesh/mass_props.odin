@@ -86,10 +86,33 @@ mp_vertex_finite :: #force_inline proc(m: ^Tri_Mesh, i: u32) -> bool {
 	return mp_finite(f64(m.vx[i]), f64(m.vy[i]), f64(m.vz[i]))
 }
 
+// Folded reciprocals for the tetrahedral moment integrals (no per-triangle division).
+@(private)
+MP_INV6 :: 1.0 / 6.0
+@(private)
+MP_INV24 :: 1.0 / 24.0
+@(private)
+MP_INV120 :: 1.0 / 120.0
+
+// Fetch triangle `t`'s vertex indices, rejecting any reference outside [0, vc).
+// `vc` is the minimum vertex-array length, so a success implies all three `m.vx/vy/vz` reads are in range.
+@(private)
+mp_tri_indices :: #force_inline proc(m: ^Tri_Mesh, t: int, vc: int) -> (i0, i1, i2: u32, ok: bool) {
+	base := t * 3
+	i0 = m.idx[base + 0]
+	i1 = m.idx[base + 1]
+	i2 = m.idx[base + 2]
+	ok = int(i0) < vc && int(i1) < vc && int(i2) < vc
+	return
+}
+
 // Exact signed-tetrahedron integration over all triangles.
 // Returns valid = false (and all-zero fields) for empty, non-finite or degenerate (sheet-like) meshes.
 compute_mass_properties :: proc(m: ^Tri_Mesh) -> Mass_Properties {
 	res: Mass_Properties
+	if m == nil {
+		return res
+	}
 	tc := len(m.idx) / 3
 	vc := min(len(m.vx), min(len(m.vy), len(m.vz)))
 	if tc == 0 || vc == 0 {
@@ -102,13 +125,11 @@ compute_mass_properties :: proc(m: ^Tri_Mesh) -> Mass_Properties {
 	ref := [3]f64{}
 	have_ref := false
 	for t in 0 ..< tc {
-		i0 := m.idx[t * 3 + 0]
-		i1 := m.idx[t * 3 + 1]
-		i2 := m.idx[t * 3 + 2]
-		if int(i0) >= vc || int(i1) >= vc || int(i2) >= vc {
+		i0, _, _, ok := mp_tri_indices(m, t, vc)
+		if !ok {
 			continue
 		}
-		if !mp_vertex_finite(m, i0) || !mp_vertex_finite(m, i1) || !mp_vertex_finite(m, i2) {
+		if !mp_vertex_finite(m, i0) {
 			continue
 		}
 		ref = [3]f64{f64(m.vx[i0]), f64(m.vy[i0]), f64(m.vz[i0])}
@@ -127,10 +148,8 @@ compute_mass_properties :: proc(m: ^Tri_Mesh) -> Mass_Properties {
 	m2 := [3][3]f64{}
 
 	for t in 0 ..< tc {
-		i0 := m.idx[t * 3 + 0]
-		i1 := m.idx[t * 3 + 1]
-		i2 := m.idx[t * 3 + 2]
-		if int(i0) >= vc || int(i1) >= vc || int(i2) >= vc {
+		i0, i1, i2, ok := mp_tri_indices(m, t, vc)
+		if !ok {
 			continue
 		}
 
@@ -164,11 +183,19 @@ compute_mass_properties :: proc(m: ^Tri_Mesh) -> Mass_Properties {
 			continue
 		}
 
-		vol += det / 6.0
+		vol += det * MP_INV6
+
+		// Vertex sums s = v0 + v1 + v2 are shared by both moment integrals below.
+		sv := [3]f64{
+			v[0][0] + v[1][0] + v[2][0],
+			v[0][1] + v[1][1] + v[2][1],
+			v[0][2] + v[1][2] + v[2][2],
+		}
 
 		// integral(x_i dV) = det/24 * sum of the three non-apex vertex coordinates.
+		dt24 := det * MP_INV24
 		for i in 0 ..< 3 {
-			m1[i] += det * (v[0][i] + v[1][i] + v[2][i]) / 24.0
+			m1[i] += dt24 * sv[i]
 		}
 
 		// Exact tetrahedral second moments:
@@ -176,16 +203,11 @@ compute_mass_properties :: proc(m: ^Tri_Mesh) -> Mass_Properties {
 		// The double sum folds into  sum(v_k[i]*v_k[j]) + s[i]*s[j]  where s = v0 + v1 + v2
 		// (81 multiply-adds collapse to 6 per component); the matrix is symmetric, so only i <= j
 		// is evaluated and mirrored after the loop.
-		s0 := v[0][0] + v[1][0] + v[2][0]
-		s1 := v[0][1] + v[1][1] + v[2][1]
-		s2 := v[0][2] + v[1][2] + v[2][2]
-		sv := [3]f64{s0, s1, s2}
-		d120 := det / 120.0
+		d120 := det * MP_INV120
 		for i in 0 ..< 3 {
 			for j in i ..< 3 {
 				m2[i][j] +=
-					d120 *
-					(v[0][i] * v[0][j] + v[1][i] * v[1][j] + v[2][i] * v[2][j] + sv[i] * sv[j])
+					d120 * (v[0][i] * v[0][j] + v[1][i] * v[1][j] + v[2][i] * v[2][j] + sv[i] * sv[j])
 			}
 		}
 	}
@@ -218,16 +240,21 @@ compute_mass_properties :: proc(m: ^Tri_Mesh) -> Mass_Properties {
 
 	// Degeneracy floor: an absolute allowance keeps legitimate micro-parts (sub-micron features) valid,
 	// while the relative term area^(3/2) * 1e-12 rejects flat sheets whose signed tetrahedra cancel.
+	// area_sum * sqrt(area_sum) is used instead of area_sum^3: it still overflows only beyond
+	// area_sum ~ 1e205 (versus 1e102) and the overflow is rejected below instead of silently flooring.
 	vol_floor := 1e-18
 	if area_sum > 0 {
-		vol_floor = max(vol_floor, math.sqrt(area_sum * area_sum * area_sum) * 1e-12)
+		vol_floor = max(vol_floor, area_sum * math.sqrt(area_sum) * 1e-12)
 	}
-	if !(vol > vol_floor) {
+	if !(vol_floor >= 0) || !mp_finite(vol_floor, 0, 0) || !(vol > vol_floor) {
 		return res
 	}
 
 	// Centroid in local (reference-relative) and world coordinates.
 	c := [3]f64{m1[0] / vol, m1[1] / vol, m1[2] / vol}
+	if !mp_finite(c[0], c[1], c[2]) {
+		return res
+	}
 
 	// Parallel-axis shift of the second moments from `ref` to the exact centroid:
 	// integral((x_i - c_i)(x_j - c_j) dV) = integral(x_i x_j dV) - V * c_i * c_j.
@@ -238,14 +265,44 @@ compute_mass_properties :: proc(m: ^Tri_Mesh) -> Mass_Properties {
 		}
 	}
 
-	res.volume_mm3 = vol
-	res.surface_area_mm2 = area_sum
-	res.centroid_mm = [3]f64{c[0] + ref[0], c[1] + ref[1], c[2] + ref[2]}
-	res.inertia_com = [3][3]f64{
+	tensor := [3][3]f64{
 		{q[1][1] + q[2][2], -q[0][1], -q[0][2]},
 		{-q[1][0], q[0][0] + q[2][2], -q[1][2]},
 		{-q[2][0], -q[2][1], q[0][0] + q[1][1]},
 	}
+
+	// Physical sanity: the tensor must be finite, symmetric (it is by construction, verified here so a
+	// future edit cannot silently break it) and positive semi-definite on its diagonal.
+	// Ixx = integral(y^2 + z^2 dV) >= 0, so a negative diagonal means cancellation won over the data.
+	trace := tensor[0][0] + tensor[1][1] + tensor[2][2]
+	if !mp_finite(trace, 0, 0) || !(trace > 0) {
+		return res
+	}
+	// Relative slack absorbs rounding in the parallel-axis subtraction, not real cancellation.
+	diag_floor := -1e-9 * trace
+	for i in 0 ..< 3 {
+		for j in 0 ..< 3 {
+			if !mp_finite(tensor[i][j], 0, 0) {
+				return res
+			}
+			if i != j && math.abs(tensor[i][j] - tensor[j][i]) > 1e-9 * trace {
+				return res
+			}
+		}
+		if !(tensor[i][i] > diag_floor) {
+			return res
+		}
+	}
+
+	world_c := [3]f64{c[0] + ref[0], c[1] + ref[1], c[2] + ref[2]}
+	if !mp_finite(world_c[0], world_c[1], world_c[2]) {
+		return res
+	}
+
+	res.volume_mm3 = vol
+	res.surface_area_mm2 = area_sum
+	res.centroid_mm = world_c
+	res.inertia_com = tensor
 	res.valid = true
 	return res
 }
@@ -271,14 +328,27 @@ estimate_material :: proc(mp: Mass_Properties, preset: Material_Preset) -> Mater
 
 	// mm^3 -> cm^3 is /1000; density is g/cm^3, so g/mm^3 is density/1000.
 	rho_g_mm3 := density * 0.001
-	res.mass_g = mp.volume_mm3 * rho_g_mm3
-	res.mass_kg = res.mass_g * 0.001
-	res.est_cost_usd = res.mass_kg * cost_usd_per_kg
+	mass_g := mp.volume_mm3 * rho_g_mm3
+	mass_kg := mass_g * 0.001
+	cost_usd := mass_kg * cost_usd_per_kg
+	// Absurdly large (or already non-finite) inputs would overflow the f64 range: report nothing rather
+	// than handing an Inf mass/cost to engineering reports.
+	if !mp_finite(mass_g, mass_kg, cost_usd) {
+		return res
+	}
 	// Unit-density inertia (mm^5) * g/mm^3 -> g*mm^2.
+	inertia := [3][3]f64{}
 	for i in 0 ..< 3 {
 		for j in 0 ..< 3 {
-			res.inertia_g_mm2[i][j] = mp.inertia_com[i][j] * rho_g_mm3
+			inertia[i][j] = mp.inertia_com[i][j] * rho_g_mm3
+			if !mp_finite(inertia[i][j], 0, 0) {
+				return res
+			}
 		}
 	}
+	res.mass_g = mass_g
+	res.mass_kg = mass_kg
+	res.est_cost_usd = cost_usd
+	res.inertia_g_mm2 = inertia
 	return res
 }
