@@ -1257,18 +1257,27 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`{"name":"cad_export_analytic_step",`,
 		`"description":"Export a lossless ISO 10303-21 AP242 ADVANCED_FACE / MANIFOLD_SOLID_BREP STEP solid (no tessellation) for an analytic box, cylinder, sphere, or box-with-through-hole, optionally writing it to disk.",`,
 		`"inputSchema":{"type":"object","properties":{`,
-		`"shape":{"type":"string","enum":["box","cylinder","sphere","box-hole"],"description":"Analytic solid kind"},`,
+		`"shape":{"type":"string","enum":["box","cylinder","sphere","cone","frustum","box-hole"],"description":"Analytic solid kind"},`,
 		`"name":{"type":"string","description":"STEP part name (default hw_cad_brep)"},`,
 		`"out_step":{"type":"string","description":"Optional output .step file path"},`,
 		`"sx":{"type":"number","description":"Box X size in mm"},`,
 		`"sy":{"type":"number","description":"Box Y size in mm"},`,
 		`"sz":{"type":"number","description":"Box Z size in mm"},`,
 		`"r":{"type":"number","description":"Cylinder or sphere radius in mm"},`,
-		`"h":{"type":"number","description":"Cylinder height in mm"},`,
+		`"h":{"type":"number","description":"Cylinder, cone, or frustum height in mm"},`,
+		`"r_top":{"type":"number","description":"Top radius in mm (for frustum)"},`,
 		`"hole_x":{"type":"number","description":"Through-hole X center in mm (for box-hole)"},`,
 		`"hole_y":{"type":"number","description":"Through-hole Y center in mm (for box-hole)"},`,
 		`"hole_r":{"type":"number","description":"Through-hole radius in mm (for box-hole)"}},`,
 		`"required":["shape"]}}`,
+		`,`,
+		`{"name":"cad_reverse_brep_step",`,
+		`"description":"Reverse-engineer a prismatic mesh (.stl, .obj, or .3mf) directly into a lossless ISO 10303-21 AP242 ADVANCED_FACE STEP solid, recovering vertical corner fillets and +Z cylindrical holes.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"path":{"type":"string","description":"Input .stl, .obj, or .3mf mesh path"},`,
+		`"out_step":{"type":"string","description":"Output .step file path"},`,
+		`"name":{"type":"string","description":"STEP part name (default reversed_brep)"}},`,
+		`"required":["path","out_step"]}}`,
 		`]}`,
 	}
 	return strings.concatenate(parts[:], allocator)
@@ -5306,8 +5315,12 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			step_txt, ok = brep.export_analytic_sphere_step(part_name, {0, 0, 0}, get_f64_arg(args, "r", 0), allocator)
 		case "box-hole":
 			step_txt, ok = brep.export_analytic_box_with_hole_step(part_name, {0, 0, 0}, {get_f64_arg(args, "sx", 0), get_f64_arg(args, "sy", 0), get_f64_arg(args, "sz", 0)}, {get_f64_arg(args, "hole_x", 0), get_f64_arg(args, "hole_y", 0)}, get_f64_arg(args, "hole_r", 0), allocator)
+		case "cone":
+			step_txt, ok = brep.export_analytic_cone_step(part_name, {0, 0, 0}, get_f64_arg(args, "r", 0), get_f64_arg(args, "h", 0), allocator)
+		case "frustum":
+			step_txt, ok = brep.export_analytic_frustum_step(part_name, {0, 0, 0}, get_f64_arg(args, "r", 0), get_f64_arg(args, "r_top", 0), get_f64_arg(args, "h", 0), allocator)
 		case:
-			return wrap(fmt.tprintf("unknown analytic shape '%s' (expected box|cylinder|sphere|box-hole)", shape), true, allocator)
+			return wrap(fmt.tprintf("unknown analytic shape '%s' (expected box|cylinder|sphere|cone|frustum|box-hole)", shape), true, allocator)
 		}
 		if !ok {
 			return wrap(fmt.tprintf("invalid geometry parameters for analytic shape '%s'", shape), true, allocator)
@@ -5324,6 +5337,56 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		strings.write_string(&sb, json_quote(shape, allocator))
 		fmt.sbprintf(&sb, `,"bytes":%d,"advanced_face_count":%d,"out_step":`,
 			len(step_txt), strings.count(step_txt, "ADVANCED_FACE"))
+		strings.write_string(&sb, json_quote(out_step, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_reverse_brep_step":
+		path := get_str_arg(args, "path")
+		out_step := get_str_arg(args, "out_step")
+		part_name := get_str_arg(args, "name")
+		if len(path) == 0 || len(out_step) == 0 {
+			return wrap("missing required parameter 'path' or 'out_step'", true, allocator)
+		}
+		if len(part_name) == 0 { part_name = "reversed_brep" }
+		m, lmsg, lok := load_mesh_any(path, context.temp_allocator, true)
+		if !lok { return wrap(lmsg, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		lo := [3]f64{f64(m.bounds_min[0]), f64(m.bounds_min[1]), f64(m.bounds_min[2])}
+		w := f64(m.bounds_max[0] - m.bounds_min[0])
+		d := f64(m.bounds_max[1] - m.bounds_min[1])
+		h := f64(m.bounds_max[2] - m.bounds_min[2])
+		corner := brep.detect_vertical_corner_radius(&m)
+		fr := brep.recognize_mesh_features(&m)
+		defer brep.feature_recognition_destroy(&fr)
+		holes := make([dynamic]brep.TBRep_Hole, 0, 8, context.temp_allocator)
+		for f in fr.features {
+			if f.kind != .Cylinder_Hole { continue }
+			if math.abs(f.normal[2]) < 0.999 { continue }
+			append(&holes, brep.TBRep_Hole{center = {f.centroid[0], f.centroid[1]}, radius = f.radius})
+		}
+		solid: brep.TBRep_Solid
+		berr := ""
+		bok := false
+		if corner.detected {
+			solid, berr, bok = brep.tbrep_make_rounded_plate_with_holes(part_name, lo, w, d, h, corner.radius_mm, holes[:], 12, 32, allocator)
+		} else {
+			solid, berr, bok = brep.tbrep_make_plate_with_holes(part_name, lo, {w, d, h}, holes[:], 32, allocator)
+		}
+		if !bok {
+			return wrap(fmt.tprintf("reverse-brep solid build failed: %s", berr), true, allocator)
+		}
+		defer brep.tbrep_destroy(&solid)
+		step_txt, eok := brep.export_tbrep_solid_step(&solid, allocator)
+		if !eok {
+			return wrap("AP242 ADVANCED_FACE export failed", true, allocator)
+		}
+		defer delete(step_txt, allocator)
+		werr, wok := brep.write_analytic_step_file(out_step, step_txt)
+		if !wok { return wrap(werr, true, allocator) }
+		sb := strings.builder_make(allocator)
+		fmt.sbprintf(&sb, `{"faces":%d,"holes":%d,"corner_r_mm":%.4f,"bytes":%d,"out_step":`,
+			len(solid.faces), len(holes), corner.radius_mm if corner.detected else 0.0, len(step_txt))
 		strings.write_string(&sb, json_quote(out_step, allocator))
 		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)

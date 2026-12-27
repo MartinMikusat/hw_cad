@@ -34,7 +34,8 @@ print_usage :: proc() {
 	fmt.println("  hw_cad pmi <file.step>")
 	fmt.println("  hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--glb out.glb] [--3mf out.3mf] [--step out.step] [--svg out.svg] [--hwcb out.hwcb]")
 	fmt.println("  hw_cad export-step <in.stl> <out.step> [--name PART]")
-	fmt.println("  hw_cad export-brep <box sx sy sz | cylinder r h | sphere r | box-hole sx sy sz hx hy hr> <out.step> [--name PART]")
+	fmt.println("  hw_cad export-brep <box sx sy sz | cylinder r h | sphere r | cone r h | frustum rb rt h | box-hole sx sy sz hx hy hr> <out.step> [--name PART]")
+	fmt.println("  hw_cad reverse-brep <in.stl|in.obj|in.3mf> <out.step> [--name PART]")
 	fmt.println("  hw_cad export-glb <in.stl|in.obj> <out.glb> [--flat]")
 	fmt.println("  hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]")
 	fmt.println("  hw_cad gear <teeth> <module_mm> <width_mm> <bore_r_mm> <out.stl>")
@@ -2761,6 +2762,68 @@ cmd_export_step :: proc(args: []string) -> int {
 	return 0
 }
 
+cmd_reverse_brep :: proc(args: []string) -> int {
+	if len(args) < 2 {
+		fmt.eprintln("usage: hw_cad reverse-brep <in.stl|in.obj|in.3mf> <out.step> [--name PART]")
+		return 2
+	}
+	in_path := args[0]
+	out_path := args[1]
+	part_name := "reversed_brep"
+	for i := 2; i < len(args); i += 1 {
+		if args[i] == "--name" && i + 1 < len(args) {
+			part_name = args[i + 1]
+			i += 1
+		}
+	}
+	m, lmsg, lok := cli_load_mesh_any(in_path)
+	if !lok {
+		fmt.eprintln("error:", lmsg)
+		return 1
+	}
+	defer mesh.mesh_destroy(&m)
+	lo := [3]f64{f64(m.bounds_min[0]), f64(m.bounds_min[1]), f64(m.bounds_min[2])}
+	w := f64(m.bounds_max[0] - m.bounds_min[0])
+	d := f64(m.bounds_max[1] - m.bounds_min[1])
+	h := f64(m.bounds_max[2] - m.bounds_min[2])
+	corner := brep.detect_vertical_corner_radius(&m)
+	fr := brep.recognize_mesh_features(&m)
+	defer brep.feature_recognition_destroy(&fr)
+	holes := make([dynamic]brep.TBRep_Hole, 0, 8, context.temp_allocator)
+	for f in fr.features {
+		if f.kind != .Cylinder_Hole { continue }
+		if math.abs(f.normal[2]) < 0.999 { continue }
+		append(&holes, brep.TBRep_Hole{center = {f.centroid[0], f.centroid[1]}, radius = f.radius})
+	}
+	solid: brep.TBRep_Solid
+	berr := ""
+	bok := false
+	if corner.detected {
+		solid, berr, bok = brep.tbrep_make_rounded_plate_with_holes(part_name, lo, w, d, h, corner.radius_mm, holes[:], 12, 32)
+	} else {
+		solid, berr, bok = brep.tbrep_make_plate_with_holes(part_name, lo, {w, d, h}, holes[:], 32)
+	}
+	if !bok {
+		fmt.eprintln("error: reverse-brep solid build failed:", berr)
+		return 1
+	}
+	defer brep.tbrep_destroy(&solid)
+	step_txt, eok := brep.export_tbrep_solid_step(&solid)
+	if !eok {
+		fmt.eprintln("error: AP242 ADVANCED_FACE export failed")
+		return 1
+	}
+	defer delete(step_txt)
+	werr, wok := brep.write_analytic_step_file(out_path, step_txt)
+	if !wok {
+		fmt.eprintln("error:", werr)
+		return 1
+	}
+	fmt.printf("Wrote reversed AP242 B-rep: %s (%d faces, corner_r=%.2f mm, holes=%d, %d bytes)\n",
+		out_path, len(solid.faces), corner.radius_mm if corner.detected else 0.0, len(holes), len(step_txt))
+	return 0
+}
+
 cmd_export_brep :: proc(args: []string) -> int {
 	if len(args) < 3 {
 		fmt.eprintln("usage: hw_cad export-brep <box sx sy sz | cylinder r h | sphere r | box-hole sx sy sz hx hy hr> <out.step> [--name PART]")
@@ -2833,8 +2896,29 @@ cmd_export_brep :: proc(args: []string) -> int {
 		out_path = clean[6]
 		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 { fmt.eprintln("error: box-hole parameters must be finite numbers"); return 2 }
 		step_txt, ok = brep.export_analytic_box_with_hole_step(part_name, {0, 0, 0}, {sx, sy, sz}, {hx, hy}, hr)
+	case "cone":
+		if len(clean) != 3 {
+			fmt.eprintln("usage: hw_cad export-brep cone <r> <h> <out.step> [--name PART]")
+			return 2
+		}
+		r, ok1 := parse_arg(clean[0])
+		h, ok2 := parse_arg(clean[1])
+		out_path = clean[2]
+		if !ok1 || !ok2 { fmt.eprintln("error: cone dimensions must be finite numbers"); return 2 }
+		step_txt, ok = brep.export_analytic_cone_step(part_name, {0, 0, 0}, r, h)
+	case "frustum":
+		if len(clean) != 4 {
+			fmt.eprintln("usage: hw_cad export-brep frustum <r_bot> <r_top> <h> <out.step> [--name PART]")
+			return 2
+		}
+		rb, ok1 := parse_arg(clean[0])
+		rt, ok2 := parse_arg(clean[1])
+		h, ok3 := parse_arg(clean[2])
+		out_path = clean[3]
+		if !ok1 || !ok2 || !ok3 { fmt.eprintln("error: frustum dimensions must be finite numbers"); return 2 }
+		step_txt, ok = brep.export_analytic_frustum_step(part_name, {0, 0, 0}, rb, rt, h)
 	case:
-		fmt.eprintln("error: unknown export-brep shape (expected box|cylinder|sphere|box-hole):", shape)
+		fmt.eprintln("error: unknown export-brep shape (expected box|cylinder|sphere|cone|frustum|box-hole):", shape)
 		return 2
 	}
 	if !ok {
@@ -2950,6 +3034,8 @@ main :: proc() {
 		code = cmd_export_step(os.args[2:])
 	case "export-brep":
 		code = cmd_export_brep(os.args[2:])
+	case "reverse-brep":
+		code = cmd_reverse_brep(os.args[2:])
 	case "export-glb":
 		code = cmd_export_glb(os.args[2:])
 	case "export-3mf":
