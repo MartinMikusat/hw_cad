@@ -188,7 +188,7 @@ test_mtp_export_torus_invalid_guards :: proc(t: ^testing.T) {
 	testing.expect(t, !os.exists(out_step), "a rejected torus export must not write out_step")
 }
 
-// tools/list must advertise exactly 69 tools, each with a non-empty name and description, an
+// tools/list must advertise exactly 70 tools, each with a non-empty name and description, an
 // object inputSchema, and no duplicate names.
 @(test)
 test_mtp_all_65_tools_schema_unique_and_valid :: proc(t: ^testing.T) {
@@ -213,9 +213,9 @@ test_mtp_all_65_tools_schema_unique_and_valid :: proc(t: ^testing.T) {
 		testing.expect(t, false, "tools/list result must carry a tools array")
 		return
 	}
-	testing.expect_value(t, len(tools), 69)
+	testing.expect_value(t, len(tools), 70)
 
-	seen := make(map[string]bool, 69, context.temp_allocator)
+	seen := make(map[string]bool, 70, context.temp_allocator)
 	for tool_v, i in tools {
 		tool_obj, tool_ok := tool_v.(json.Object)
 		if !tool_ok {

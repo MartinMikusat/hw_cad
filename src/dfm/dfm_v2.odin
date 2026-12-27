@@ -261,7 +261,30 @@ dfm_optimal_pull_axis :: proc(m: ^mesh.Tri_Mesh, b: ^mesh.BVH, max_rays := 512) 
 				continue
 			}
 			dir := [3]f32{f32(d[0]), f32(d[1]), f32(d[2])}
+			hits := 0
 			if mesh.bvh_ray_occluded(b, m, orig, dir, max_dist, u32(t)) {
+				hits += 1
+			}
+			if tri_n <= 512 && 3 * t + 2 < len(m.idx) {
+				// On coarse CAD meshes (e.g. T-slot/dovetail floors), a single centroid ray can
+				// slip out the narrow opening while the corners stay shadowed under the lips.
+				for k in 0 ..< 3 {
+					vi := int(m.idx[3 * t + k])
+					if vi < 0 || vi >= len(m.vx) || vi >= len(m.vy) || vi >= len(m.vz) {
+						continue
+					}
+					px := 0.75 * f64(m.vx[vi]) + 0.25 * cx + f64(eps) * n[0]
+					py := 0.75 * f64(m.vy[vi]) + 0.25 * cy + f64(eps) * n[1]
+					pz := 0.75 * f64(m.vz[vi]) + 0.25 * cz + f64(eps) * n[2]
+					po := [3]f32{f32(px), f32(py), f32(pz)}
+					if dfm_vec3_finite(po) && mesh.bvh_ray_occluded(b, m, po, dir, max_dist, u32(t)) {
+						hits += 1
+					}
+				}
+				if hits > 0 {
+					res.undercut_area_mm2[a] += area * (f64(hits) / 4.0)
+				}
+			} else if hits > 0 {
 				res.undercut_area_mm2[a] += area
 			}
 		}

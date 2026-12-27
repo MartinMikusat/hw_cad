@@ -1301,9 +1301,9 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"required":["path"]}}`,
 		`,`,
 		`{"name":"cad_export_mech_step",`,
-		`"description":"Export a lossless ISO 10303-21 AP242 ADVANCED_FACE STEP solid for a mechanical analytic part (tube, flange-bushing, l-bracket, u-channel, pocket-plate, counterbore-plate, tslot-plate, or stair-block), optionally writing it to disk.",`,
+		`"description":"Export a lossless ISO 10303-21 AP242 ADVANCED_FACE STEP solid for a mechanical analytic part (tube, flange-bushing, l-bracket, u-channel, pocket-plate, counterbore-plate, tslot-plate, stair-block, dovetail-plate, or rib-plate), optionally writing it to disk.",`,
 		`"inputSchema":{"type":"object","properties":{`,
-		`"shape":{"type":"string","enum":["tube","flange-bushing","l-bracket","u-channel","pocket-plate","counterbore-plate","tslot-plate","stair-block"],"description":"Mechanical solid kind"},`,
+		`"shape":{"type":"string","enum":["tube","flange-bushing","l-bracket","u-channel","pocket-plate","counterbore-plate","tslot-plate","stair-block","dovetail-plate","rib-plate"],"description":"Mechanical solid kind"},`,
 		`"name":{"type":"string","description":"STEP part name (default hw_cad_mech)"},`,
 		`"out_step":{"type":"string","description":"Optional output .step file path"},`,
 		`"outer_r":{"type":"number","description":"Tube outer radius in mm"},`,
@@ -1339,13 +1339,29 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"slot_h":{"type":"number","description":"T-slot plate undercut slot height in mm"},`,
 		`"run_x":{"type":"number","description":"Stair-block tread run in mm"},`,
 		`"rise_z":{"type":"number","description":"Stair-block riser rise in mm"},`,
-		`"steps":{"type":"integer","description":"Stair-block step count (2..8)"}},`,
+		`"steps":{"type":"integer","description":"Stair-block step count (2..8)"},`,
+		`"top_w":{"type":"number","description":"Dovetail-plate slot mouth width in mm"},`,
+		`"bot_w":{"type":"number","description":"Dovetail-plate slot floor width in mm"},`,
+		`"slot_depth":{"type":"number","description":"Dovetail-plate slot depth in mm"},`,
+		`"base_h":{"type":"number","description":"Rib-plate base slab height in mm"},`,
+		`"rib_t":{"type":"number","description":"Rib-plate rib thickness in mm"},`,
+		`"rib_h":{"type":"number","description":"Rib-plate rib height above the base in mm"}},`,
 		`"required":["shape"]}}`,
+		`,`,
+		`{"name":"cad_dfm_matrix",`,
+		`"description":"Run the DFM v2 rule engine for all four manufacturing processes (CNC, sheet, molding, printing) on one STL, OBJ, or 3MF mesh, sharing one mesh load, one BVH build, one wall-thickness sample, and one v1 metrics pass, and returning per-process ok/error/warning counts and key metrics as JSON.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"path":{"type":"string","description":"Input .stl, .obj, or .3mf mesh path"},`,
+		`"resin":{"type":"string","description":"Optional resin/material lookup key for molding clamp and wall limits (e.g. nylon_gf)"},`,
+		`"tech":{"type":"string","enum":["fdm","sla","sls","mjf","pbf"],"description":"Additive print technology (default fdm)"},`,
+		`"cavities":{"type":"integer","description":"Molding cavity count (default 1)"},`,
+		`"nozzle_mm":{"type":"number","description":"FDM nozzle diameter in mm (default 0.4)"}},`,
+		`"required":["path"]}}`,
 		`,`,
 		`{"name":"cad_tbrep_euler_check",`,
 		`"description":"Bridge a trimmed analytic B-Rep solid to the oriented half-edge mesh and report its Euler characteristic, genus (for closed connected manifolds), vertex/edge/face counts, and validity, returning JSON.",`,
 		`"inputSchema":{"type":"object","properties":{`,
-		`"shape":{"type":"string","enum":["box","cylinder","tube","flange-bushing","l-bracket","u-channel","pocket-plate","chamfered-plate","rounded-plate","tslot-plate","stair-block"],"description":"Solid kind to build and check"},`,
+		`"shape":{"type":"string","enum":["box","cylinder","tube","flange-bushing","l-bracket","u-channel","pocket-plate","chamfered-plate","rounded-plate","tslot-plate","stair-block","dovetail-plate","rib-plate"],"description":"Solid kind to build and check"},`,
 		`"name":{"type":"string","description":"Solid name (default hw_cad_euler)"},`,
 		`"grid_res":{"type":"integer","description":"Tessellation grid resolution for the half-edge bridge (default 16)"},`,
 		`"sx":{"type":"number","description":"Box or plate X size in mm"},`,
@@ -1379,11 +1395,32 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"slot_h":{"type":"number","description":"T-slot plate undercut slot height in mm"},`,
 		`"run_x":{"type":"number","description":"Stair-block tread run in mm"},`,
 		`"rise_z":{"type":"number","description":"Stair-block riser rise in mm"},`,
-		`"steps":{"type":"integer","description":"Stair-block step count (2..8)"}},`,
+		`"steps":{"type":"integer","description":"Stair-block step count (2..8)"},`,
+		`"top_w":{"type":"number","description":"Dovetail-plate slot mouth width in mm"},`,
+		`"bot_w":{"type":"number","description":"Dovetail-plate slot floor width in mm"},`,
+		`"slot_depth":{"type":"number","description":"Dovetail-plate slot depth in mm"},`,
+		`"base_h":{"type":"number","description":"Rib-plate base slab height in mm"},`,
+		`"rib_t":{"type":"number","description":"Rib-plate rib thickness in mm"},`,
+		`"rib_h":{"type":"number","description":"Rib-plate rib height above the base in mm"}},`,
 		`"required":["shape"]}}`,
 		`]}`,
 	}
 	return strings.concatenate(parts[:], allocator)
+}
+
+// Emits `"errors":N,"warnings":M` for one DFM finding slice so each matrix process row carries
+// the same severity census.
+dfm_matrix_write_counts :: proc(sb: ^strings.Builder, findings: []dfm.Finding) {
+	errors := 0
+	warnings := 0
+	for f in findings {
+		switch f.severity {
+		case .Info:
+		case .Warning: warnings += 1
+		case .Error:   errors += 1
+		}
+	}
+	fmt.sbprintf(sb, `"errors":%d,"warnings":%d`, errors, warnings)
 }
 
 exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_allocator) -> Tool_Result {
@@ -5627,6 +5664,98 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		return wrap(strings.to_string(sb), false, allocator)
 	}
 
+	case "cad_dfm_matrix": {
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		cfg := dfm.DEFAULT_V2_CONFIG
+		tech_str := get_str_arg(args, "tech", "fdm")
+		switch tech_str {
+		case "fdm": cfg.tech = .FDM
+		case "sla": cfg.tech = .SLA
+		case "sls": cfg.tech = .SLS
+		case "mjf": cfg.tech = .MJF
+		case "pbf": cfg.tech = .PBF
+		case: return wrap(fmt.tprintf("unknown tech '%s' (expected fdm|sla|sls|mjf|pbf)", tech_str), true, allocator)
+		}
+		cfg.resin = get_str_arg(args, "resin", "")
+		cav_req := get_f64_arg(args, "cavities", f64(cfg.cavities))
+		if !f64_is_finite(cav_req) || cav_req != math.floor(cav_req) || cav_req < 1 || cav_req > 1_000_000 {
+			return wrap(fmt.tprintf("invalid cavities %g (must be a finite integer in 1..1000000)", cav_req), true, allocator)
+		}
+		cfg.cavities = int(cav_req)
+		nozzle_req := get_f64_arg(args, "nozzle_mm", cfg.nozzle_mm)
+		if !f64_is_finite(nozzle_req) || !(nozzle_req > 0) {
+			return wrap(fmt.tprintf("invalid nozzle_mm %g (must be finite and > 0 mm)", nozzle_req), true, allocator)
+		}
+		cfg.nozzle_mm = nozzle_req
+
+		m, load_msg, load_ok := load_mesh_any(path, context.temp_allocator, true)
+		if !load_ok { return wrap(load_msg, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		b := mesh.bvh_build(&m, context.temp_allocator)
+		defer mesh.bvh_destroy(&b)
+		thick := dfm.sample_wall_thickness_stats(&m, &b, dfm.DEFAULT_CONFIG.max_thickness_rays, context.temp_allocator)
+		defer delete(thick.samples, context.temp_allocator)
+		v1_report, v1 := dfm.check_v1_metrics(&m, &b, .Printing, dfm.DEFAULT_CONFIG, dfm.DEFAULT_V1_CONFIG, context.allocator)
+		defer dfm.destroy_v1_report(&v1_report)
+		rcnc := dfm.check_v2(&m, &b, .CNC, thick, v1, cfg, context.allocator)
+		defer dfm.v2_report_destroy(&rcnc)
+		rsheet := dfm.check_v2(&m, &b, .Sheet, thick, v1, cfg, context.allocator)
+		defer dfm.v2_report_destroy(&rsheet)
+		rmolding := dfm.check_v2(&m, &b, .Molding, thick, v1, cfg, context.allocator)
+		defer dfm.v2_report_destroy(&rmolding)
+		rprint := dfm.check_v2(&m, &b, .Printing, thick, v1, cfg, context.allocator)
+		defer dfm.v2_report_destroy(&rprint)
+		all_ok := rcnc.ok && rsheet.ok && rmolding.ok && rprint.ok
+
+		sb := strings.builder_make(allocator)
+		strings.write_byte(&sb, '{')
+		strings.write_string(&sb, `"path":`)
+		strings.write_string(&sb, json_quote(path, allocator))
+		fmt.sbprintf(&sb, `,"tri_count":%d,"volume_mm3":`, rcnc.tri_count)
+		strings.write_string(&sb, json_f64_3(rcnc.volume_mm3, allocator))
+		strings.write_string(&sb, `,"all_ok":`)
+		strings.write_string(&sb, "true" if all_ok else "false")
+		strings.write_string(&sb, `,"results":{`)
+
+		strings.write_string(&sb, `"cnc":{"ok":`)
+		strings.write_string(&sb, "true" if rcnc.ok else "false")
+		strings.write_byte(&sb, ',')
+		dfm_matrix_write_counts(&sb, rcnc.findings)
+		fmt.sbprintf(&sb, `,"setups":%d,"unreachable_area_mm2":`, rcnc.cnc_setups_needed)
+		strings.write_string(&sb, json_f64_3(rcnc.cnc_unreachable_area_mm2, allocator))
+		strings.write_byte(&sb, '}')
+
+		strings.write_string(&sb, `,"sheet":{"ok":`)
+		strings.write_string(&sb, "true" if rsheet.ok else "false")
+		strings.write_byte(&sb, ',')
+		dfm_matrix_write_counts(&sb, rsheet.findings)
+		strings.write_byte(&sb, '}')
+
+		strings.write_string(&sb, `,"molding":{"ok":`)
+		strings.write_string(&sb, "true" if rmolding.ok else "false")
+		strings.write_byte(&sb, ',')
+		dfm_matrix_write_counts(&sb, rmolding.findings)
+		strings.write_string(&sb, `,"clamp_tons":`)
+		strings.write_string(&sb, json_f64_3(rmolding.est_clamp_tons, allocator))
+		strings.write_string(&sb, `,"clamp_kn":`)
+		strings.write_string(&sb, json_f64_3(rmolding.est_clamp_kn, allocator))
+		fmt.sbprintf(&sb, `,"pull_axis_index":%d,"undercut_mm2":`, rmolding.pull.best_axis_index)
+		strings.write_string(&sb, json_f64_3(rmolding.pull.best_undercut_area_mm2, allocator))
+		strings.write_byte(&sb, '}')
+
+		strings.write_string(&sb, `,"printing":{"ok":`)
+		strings.write_string(&sb, "true" if rprint.ok else "false")
+		strings.write_byte(&sb, ',')
+		dfm_matrix_write_counts(&sb, rprint.findings)
+		strings.write_string(&sb, `,"warp_diag_xy_mm":`)
+		strings.write_string(&sb, json_f64_3(rprint.warp_diag_xy_mm, allocator))
+		strings.write_byte(&sb, '}')
+
+		strings.write_string(&sb, `}}`)
+		return wrap(strings.to_string(sb), false, allocator)
+	}
+
 	case "cad_optimal_pull_axis": {
 		path := get_str_arg(args, "path")
 		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
@@ -5748,8 +5877,25 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 				int(steps_req),
 				allocator)
 		}
+		case "dovetail-plate":
+			solid, ok = brep.tbrep_make_dovetail_plate(part_name, {0, 0, 0},
+				get_f64_arg(args, "length", 0),
+				get_f64_arg(args, "width", 0),
+				get_f64_arg(args, "height", 0),
+				get_f64_arg(args, "top_w", 0),
+				get_f64_arg(args, "bot_w", 0),
+				get_f64_arg(args, "slot_depth", 0),
+				allocator)
+		case "rib-plate":
+			solid, ok = brep.tbrep_make_rib_plate(part_name, {0, 0, 0},
+				get_f64_arg(args, "length", 0),
+				get_f64_arg(args, "width", 0),
+				get_f64_arg(args, "base_h", 0),
+				get_f64_arg(args, "rib_t", 0),
+				get_f64_arg(args, "rib_h", 0),
+				allocator)
 		case:
-			return wrap(fmt.tprintf("unknown mechanical shape '%s' (expected tube|flange-bushing|l-bracket|u-channel|pocket-plate|counterbore-plate|tslot-plate|stair-block)", shape), true, allocator)
+			return wrap(fmt.tprintf("unknown mechanical shape '%s' (expected tube|flange-bushing|l-bracket|u-channel|pocket-plate|counterbore-plate|tslot-plate|stair-block|dovetail-plate|rib-plate)", shape), true, allocator)
 		}
 		if !ok {
 			return wrap(fmt.tprintf("invalid geometry parameters for mechanical shape '%s'", shape), true, allocator)
@@ -5869,8 +6015,25 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 				int(steps_req),
 				allocator)
 		}
+		case "dovetail-plate":
+			solid, ok = brep.tbrep_make_dovetail_plate(part_name, {0, 0, 0},
+				get_f64_arg(args, "length", 0),
+				get_f64_arg(args, "width", 0),
+				get_f64_arg(args, "height", 0),
+				get_f64_arg(args, "top_w", 0),
+				get_f64_arg(args, "bot_w", 0),
+				get_f64_arg(args, "slot_depth", 0),
+				allocator)
+		case "rib-plate":
+			solid, ok = brep.tbrep_make_rib_plate(part_name, {0, 0, 0},
+				get_f64_arg(args, "length", 0),
+				get_f64_arg(args, "width", 0),
+				get_f64_arg(args, "base_h", 0),
+				get_f64_arg(args, "rib_t", 0),
+				get_f64_arg(args, "rib_h", 0),
+				allocator)
 		case:
-			return wrap(fmt.tprintf("unknown shape '%s' (expected box|cylinder|tube|flange-bushing|l-bracket|u-channel|pocket-plate|chamfered-plate|rounded-plate|tslot-plate|stair-block)", shape), true, allocator)
+			return wrap(fmt.tprintf("unknown shape '%s' (expected box|cylinder|tube|flange-bushing|l-bracket|u-channel|pocket-plate|chamfered-plate|rounded-plate|tslot-plate|stair-block|dovetail-plate|rib-plate)", shape), true, allocator)
 		}
 		if !ok {
 			if len(make_err) > 0 {

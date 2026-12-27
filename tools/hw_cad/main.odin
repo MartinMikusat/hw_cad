@@ -34,7 +34,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad pmi <file.step>")
 	fmt.println("  hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--glb out.glb] [--3mf out.3mf] [--step out.step] [--svg out.svg] [--hwcb out.hwcb]")
 	fmt.println("  hw_cad export-step <in.stl> <out.step> [--name PART]")
-	fmt.println("  hw_cad export-brep <box sx sy sz | cylinder r h | sphere r | cone r h | frustum rb rt h | torus R r | rounded-plate w d h r | chamfered-plate w d h c | box-hole sx sy sz hx hy hr | tube outer_r inner_r h | flange-bushing flange_r boss_r bore_r flange_h boss_h | l-bracket width leg_x leg_z t | u-channel length width height t | pocket-plate w d h px py pw pd pdepth | tslot-plate length width height mouth_w neck_h slot_w slot_h | stair-block width run_x rise_z steps> <out.step> [--name PART]")
+	fmt.println("  hw_cad export-brep <box sx sy sz | cylinder r h | sphere r | cone r h | frustum rb rt h | torus R r | rounded-plate w d h r | chamfered-plate w d h c | box-hole sx sy sz hx hy hr | tube outer_r inner_r h | flange-bushing flange_r boss_r bore_r flange_h boss_h | l-bracket width leg_x leg_z t | u-channel length width height t | pocket-plate w d h px py pw pd pdepth | tslot-plate length width height mouth_w neck_h slot_w slot_h | dovetail-plate length width height top_w bot_w slot_depth | rib-plate w d base_h rib_t rib_h | counterbore-plate w d h hx hy hole_r cb_r cb_depth | boss-plate w d h bx by boss_r boss_h bore_r | stair-block width run_x rise_z steps> <out.step> [--name PART]")
 	fmt.println("  hw_cad reverse-brep <in.stl|in.obj|in.3mf> <out.step> [--name PART]")
 	fmt.println("  hw_cad export-glb <in.stl|in.obj> <out.glb> [--flat]")
 	fmt.println("  hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]")
@@ -2974,7 +2974,7 @@ cmd_reverse_brep :: proc(args: []string) -> int {
 
 cmd_export_brep :: proc(args: []string) -> int {
 	if len(args) < 3 {
-		fmt.eprintln("usage: hw_cad export-brep <box sx sy sz | cylinder r h | sphere r | cone r h | frustum rb rt h | torus R r | rounded-plate w d h r | chamfered-plate w d h c | box-hole sx sy sz hx hy hr | tube outer_r inner_r h | flange-bushing flange_r boss_r bore_r flange_h boss_h | l-bracket width leg_x leg_z t | u-channel length width height t | pocket-plate w d h px py pw pd pdepth | tslot-plate length width height mouth_w neck_h slot_w slot_h | stair-block width run_x rise_z steps> <out.step> [--name PART]")
+		fmt.eprintln("usage: hw_cad export-brep <box sx sy sz | cylinder r h | sphere r | cone r h | frustum rb rt h | torus R r | rounded-plate w d h r | chamfered-plate w d h c | box-hole sx sy sz hx hy hr | tube outer_r inner_r h | flange-bushing flange_r boss_r bore_r flange_h boss_h | l-bracket width leg_x leg_z t | u-channel length width height t | pocket-plate w d h px py pw pd pdepth | tslot-plate length width height mouth_w neck_h slot_w slot_h | dovetail-plate length width height top_w bot_w slot_depth | rib-plate w d base_h rib_t rib_h | counterbore-plate w d h hx hy hole_r cb_r cb_depth | boss-plate w d h bx by boss_r boss_h bore_r | stair-block width run_x rise_z steps> <out.step> [--name PART]")
 		return 2
 	}
 	shape := args[0]
@@ -3213,6 +3213,88 @@ cmd_export_brep :: proc(args: []string) -> int {
 			defer brep.tbrep_destroy(&ts_solid)
 			step_txt, ok = brep.export_tbrep_solid_step(&ts_solid)
 		}
+	case "dovetail-plate":
+		if len(clean) != 7 {
+			fmt.eprintln("usage: hw_cad export-brep dovetail-plate <length> <width> <height> <top_w> <bot_w> <slot_depth> <out.step> [--name PART]")
+			return 2
+		}
+		dt_length, ok1 := parse_arg(clean[0])
+		dt_width, ok2 := parse_arg(clean[1])
+		dt_height, ok3 := parse_arg(clean[2])
+		dt_top_w, ok4 := parse_arg(clean[3])
+		dt_bot_w, ok5 := parse_arg(clean[4])
+		dt_slot_depth, ok6 := parse_arg(clean[5])
+		out_path = clean[6]
+		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 { fmt.eprintln("error: dovetail-plate dimensions must be finite numbers"); return 2 }
+		dt_solid, dt_ok := brep.tbrep_make_dovetail_plate(part_name, {0, 0, 0}, dt_length, dt_width, dt_height, dt_top_w, dt_bot_w, dt_slot_depth)
+		if dt_ok {
+			defer brep.tbrep_destroy(&dt_solid)
+			step_txt, ok = brep.export_tbrep_solid_step(&dt_solid)
+		}
+	case "rib-plate":
+		if len(clean) != 6 {
+			fmt.eprintln("usage: hw_cad export-brep rib-plate <w> <d> <base_h> <rib_t> <rib_h> <out.step> [--name PART]")
+			return 2
+		}
+		rb_w, ok1 := parse_arg(clean[0])
+		rb_d, ok2 := parse_arg(clean[1])
+		rb_base_h, ok3 := parse_arg(clean[2])
+		rb_rib_t, ok4 := parse_arg(clean[3])
+		rb_rib_h, ok5 := parse_arg(clean[4])
+		out_path = clean[5]
+		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 { fmt.eprintln("error: rib-plate dimensions must be finite numbers"); return 2 }
+		rb_solid, rb_ok := brep.tbrep_make_rib_plate(part_name, {0, 0, 0}, rb_w, rb_d, rb_base_h, rb_rib_t, rb_rib_h)
+		if rb_ok {
+			defer brep.tbrep_destroy(&rb_solid)
+			step_txt, ok = brep.export_tbrep_solid_step(&rb_solid)
+		}
+	case "counterbore-plate":
+		if len(clean) != 9 {
+			fmt.eprintln("usage: hw_cad export-brep counterbore-plate <w> <d> <h> <hx> <hy> <hole_r> <cb_r> <cb_depth> <out.step> [--name PART]")
+			return 2
+		}
+		cb_w, ok1 := parse_arg(clean[0])
+		cb_d, ok2 := parse_arg(clean[1])
+		cb_h, ok3 := parse_arg(clean[2])
+		cb_hx, ok4 := parse_arg(clean[3])
+		cb_hy, ok5 := parse_arg(clean[4])
+		cb_hole_r, ok6 := parse_arg(clean[5])
+		cb_cb_r, ok7 := parse_arg(clean[6])
+		cb_cb_depth, ok8 := parse_arg(clean[7])
+		out_path = clean[8]
+		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 { fmt.eprintln("error: counterbore-plate dimensions must be finite numbers"); return 2 }
+		cb_cbores := [1]brep.TBRep_Counterbore{{center = {cb_hx, cb_hy}, hole_r = cb_hole_r, cb_r = cb_cb_r, cb_depth = cb_cb_depth}}
+		cb_solid, cb_err, cb_ok := brep.tbrep_make_counterbore_plate(part_name, {0, 0, 0}, {cb_w, cb_d, cb_h}, cb_cbores[:])
+		if cb_ok {
+			defer brep.tbrep_destroy(&cb_solid)
+			step_txt, ok = brep.export_tbrep_solid_step(&cb_solid)
+		} else if len(cb_err) > 0 {
+			fmt.eprintln("error:", cb_err)
+			return 1
+		}
+	case "boss-plate":
+		if len(clean) != 9 {
+			fmt.eprintln("usage: hw_cad export-brep boss-plate <w> <d> <h> <bx> <by> <boss_r> <boss_h> <bore_r> <out.step> [--name PART]")
+			return 2
+		}
+		bs_w, ok1 := parse_arg(clean[0])
+		bs_d, ok2 := parse_arg(clean[1])
+		bs_h, ok3 := parse_arg(clean[2])
+		bs_bx, ok4 := parse_arg(clean[3])
+		bs_by, ok5 := parse_arg(clean[4])
+		bs_boss_r, ok6 := parse_arg(clean[5])
+		bs_boss_h, ok7 := parse_arg(clean[6])
+		bs_bore_r, ok8 := parse_arg(clean[7])
+		out_path = clean[8]
+		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 { fmt.eprintln("error: boss-plate dimensions must be finite numbers"); return 2 }
+		bs_solid, bs_err, bs_ok := brep.tbrep_make_boss_plate(part_name, {0, 0, 0}, {bs_w, bs_d, bs_h}, {bs_bx, bs_by}, bs_boss_r, bs_boss_h, bs_bore_r)
+		if bs_ok {
+			defer brep.tbrep_destroy(&bs_solid)
+			step_txt, ok = brep.export_tbrep_solid_step(&bs_solid)
+		} else if len(bs_err) > 0 {
+			fmt.eprintln("error:", bs_err)
+			return 1
+		}
 	case "stair-block":
 		if len(clean) != 5 {
 			fmt.eprintln("usage: hw_cad export-brep stair-block <width> <run_x> <rise_z> <steps> <out.step> [--name PART]")
@@ -3231,7 +3313,7 @@ cmd_export_brep :: proc(args: []string) -> int {
 			step_txt, ok = brep.export_tbrep_solid_step(&sb_solid)
 		}
 	case:
-		fmt.eprintln("error: unknown export-brep shape (expected box|cylinder|sphere|cone|frustum|torus|rounded-plate|chamfered-plate|box-hole|tube|flange-bushing|l-bracket|u-channel|pocket-plate|tslot-plate|stair-block):", shape)
+		fmt.eprintln("error: unknown export-brep shape (expected box|cylinder|sphere|cone|frustum|torus|rounded-plate|chamfered-plate|box-hole|tube|flange-bushing|l-bracket|u-channel|pocket-plate|tslot-plate|dovetail-plate|rib-plate|counterbore-plate|boss-plate|stair-block):", shape)
 		return 2
 	}
 	if !ok {
