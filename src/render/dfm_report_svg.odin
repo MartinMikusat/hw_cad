@@ -31,6 +31,11 @@ DFM_REPORT_FAIL :: "#ef4444"
 
 DFM_REPORT_DEFAULT_PART :: "Unnamed Part"
 
+// Share of the surface past the 45 degree support limit (0..1): emerald while
+// printable, amber above the warn threshold, rose above the fail threshold.
+DFM_REPORT_OVERHANG_WARN :: 0.3
+DFM_REPORT_OVERHANG_FAIL :: 0.5
+
 // Rune budgets keep a runaway label from overrunning its box; the truncation is
 // applied after escaping, so an entity is never cut in half.
 DFM_REPORT_PART_MAX_RUNES :: 44
@@ -70,8 +75,8 @@ dfm_report_finite :: proc(v: f64, fallback: f64) -> f64 {
 	return v
 }
 
-// A metric that cannot be negative (volume, thickness, area) becomes `fallback`
-// when it is non-finite and `0` when it is merely out of range.
+// A metric that cannot be negative (volume, thickness, area) becomes `0` when it
+// is non-finite or merely out of range: a poisoned reading never widens a box.
 dfm_report_non_negative :: proc(v: f64) -> f64 {
 	value := dfm_report_finite(v, 0)
 	if !(value > 0) {
@@ -80,9 +85,30 @@ dfm_report_non_negative :: proc(v: f64) -> f64 {
 	return value
 }
 
+// Above this magnitude a metric is printed with `%g` instead of fixed-point:
+// a value near 1e9 would otherwise spill a 300-digit string over its box.
+// Everything a reader actually meets keeps the exact `%.1f` / `%.2f` digits.
+DFM_REPORT_METRIC_COMPACT_AT :: 1.0e9
+
+dfm_report_write_metric :: proc(sb: ^strings.Builder, value: f64, digits: int) {
+	v := dfm_report_finite(value, 0)
+	if v >= DFM_REPORT_METRIC_COMPACT_AT || v <= -DFM_REPORT_METRIC_COMPACT_AT {
+		fmt.sbprintf(sb, "%g", v)
+		return
+	}
+	switch digits {
+	case 1:
+		fmt.sbprintf(sb, "%.1f", v)
+	case:
+		fmt.sbprintf(sb, "%.2f", v)
+	}
+}
+
 // Escape the five XML metacharacters so a part name such as `<tag>&"name"`
-// cannot break the sheet. C0 controls, DEL/C1 (0x7F..0x9F) and XML
-// noncharacters (*FFFE / *FFFF in any plane) are dropped rather than emitted.
+// cannot break the sheet. Anything outside the XML 1.0 `Char` production is
+// dropped rather than emitted: C0 controls (including tab/LF/CR, which would
+// break the one-line label), DEL/C1 (0x7F..0x9F), UTF-16 surrogates,
+// U+FDD0..U+FDEF and the *FFFE / *FFFF noncharacters of every plane.
 dfm_report_escape :: proc(sb: ^strings.Builder, value: string, max_runes: int) {
 	if max_runes <= 0 {
 		return
@@ -105,7 +131,11 @@ dfm_report_escape :: proc(sb: ^strings.Builder, value: string, max_runes: int) {
 		case '\'':
 			strings.write_string(sb, "&apos;")
 		case:
-			if ch >= ' ' && ch <= 0x10FFFF && (ch & 0xFFFF) < 0xFFFE && !(ch >= 0x7F && ch <= 0x9F) {
+			// `noncharacter` covers U+FDD0..U+FDEF and the last two runes of
+			// every plane; surrogates would decode to an invalid XML document.
+			noncharacter := (ch & 0xFFFE) == 0xFFFE || (ch >= 0xFDD0 && ch <= 0xFDEF)
+			surrogate := ch >= 0xD800 && ch <= 0xDFFF
+			if ch >= ' ' && ch <= 0x10FFFF && !noncharacter && !surrogate && !(ch >= 0x7F && ch <= 0x9F) {
 				strings.write_rune(sb, ch)
 			} else {
 				emit = false
@@ -223,6 +253,10 @@ dfm_report_card :: proc(sb: ^strings.Builder, card: DFM_Process_Card, x: f64, y:
 	fmt.sbprintf(sb, `<text x="%.2f" y="%.2f" font-size="9" fill="%s">`, x + 16.0, y + 100.0, DFM_REPORT_TEXT)
 	if len(card.detail) > 0 {
 		dfm_report_escape(sb, card.detail, DFM_REPORT_DETAIL_MAX_RUNES)
+	} else if findings > 0 {
+		// A verdict with findings but no prose still points at the count instead
+		// of contradicting its own FAIL/WARN badge.
+		fmt.sbprintf(sb, "SEE %d %s", findings, finding_label)
 	} else {
 		strings.write_string(sb, "NO FINDINGS RECORDED")
 	}
@@ -313,28 +347,34 @@ dfm_report_footer :: proc(
 	}
 	fmt.sbprintf(
 		sb,
-		`<text x="%.2f" y="%.2f" font-size="8" fill="%s">MIN %.2f</text>`,
+		`<text x="%.2f" y="%.2f" font-size="8" fill="%s">MIN `,
 		th_x0,
 		bar_y + 42.0,
 		DFM_REPORT_MUTED,
-		t_min,
 	)
+	dfm_report_write_metric(sb, t_min, 2)
+	strings.write_string(sb, "</text>")
+	// The median label rides its own tick, but stays clear of the MIN/P95 end
+	// labels so a lopsided distribution cannot stack three numbers in one spot.
+	med_label_x := clamp(th_x0 + frac_med * th_w, th_x0 + 52.0, th_x1 - 56.0)
 	fmt.sbprintf(
 		sb,
-		`<text x="%.2f" y="%.2f" text-anchor="middle" font-size="8" fill="%s">MED %.2f</text>`,
-		th_x0 + th_w * 0.5,
+		`<text x="%.2f" y="%.2f" text-anchor="middle" font-size="8" fill="%s">MED `,
+		med_label_x,
 		bar_y + 42.0,
 		DFM_REPORT_MUTED,
-		t_med,
 	)
+	dfm_report_write_metric(sb, t_med, 2)
+	strings.write_string(sb, "</text>")
 	fmt.sbprintf(
 		sb,
-		`<text x="%.2f" y="%.2f" text-anchor="end" font-size="8" fill="%s">P95 %.2f</text>`,
+		`<text x="%.2f" y="%.2f" text-anchor="end" font-size="8" fill="%s">P95 `,
 		th_x1,
 		bar_y + 42.0,
 		DFM_REPORT_MUTED,
-		t_p95,
 	)
+	dfm_report_write_metric(sb, t_p95, 2)
+	strings.write_string(sb, "</text>")
 
 	// Overhang: share of the surface past the 45 degree support limit.
 	oh_x0, oh_x1 := 356.0, 548.0
@@ -355,9 +395,9 @@ dfm_report_footer :: proc(
 		DFM_REPORT_BG,
 	)
 	oh_color := DFM_REPORT_PASS
-	if overhang > 0.5 {
+	if overhang > DFM_REPORT_OVERHANG_FAIL {
 		oh_color = DFM_REPORT_FAIL
-	} else if overhang > 0.3 {
+	} else if overhang > DFM_REPORT_OVERHANG_WARN {
 		oh_color = DFM_REPORT_ACCENT
 	}
 	fmt.sbprintf(
@@ -389,12 +429,13 @@ dfm_report_footer :: proc(
 	)
 	fmt.sbprintf(
 		sb,
-		`<text x="%.2f" y="%.2f" font-size="14" font-weight="700" fill="%s">%.1f MM&#178;</text>`,
+		`<text x="%.2f" y="%.2f" font-size="14" font-weight="700" fill="%s">`,
 		bed_x,
 		bar_y + 38.0,
 		DFM_REPORT_ACCENT,
-		bed_area,
 	)
+	dfm_report_write_metric(sb, bed_area, 1)
+	strings.write_string(sb, " MM&#178;</text>")
 }
 
 // Caller owns the returned SVG string (`delete(svg, allocator)`).
@@ -455,14 +496,15 @@ render_dfm_scorecard_svg :: proc(
 	strings.write_string(&sb, "</text>")
 	fmt.sbprintf(
 		&sb,
-		`<text x="%.2f" y="%.2f" font-size="9" letter-spacing="1.2" fill="%s">%d TRIANGLES &#183; %s &#183; VOLUME %.1f MM&#179;</text>`,
+		`<text x="%.2f" y="%.2f" font-size="9" letter-spacing="1.2" fill="%s">%d TRIANGLES &#183; %s &#183; VOLUME `,
 		margin,
 		62.0,
 		DFM_REPORT_MUTED,
 		tri,
 		data.watertight ? "WATERTIGHT" : "OPEN MESH",
-		volume,
 	)
+	dfm_report_write_metric(&sb, volume, 1)
+	strings.write_string(&sb, " MM&#179;</text>")
 	fmt.sbprintf(
 		&sb,
 		`<line x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f" stroke="%s" stroke-width="1"/>`,
@@ -502,8 +544,16 @@ write_dfm_scorecard_svg :: proc(
 	path: string,
 	data: DFM_Scorecard_Data,
 ) -> bool {
+	// Reject a missing destination before rendering: no point allocating a
+	// multi-kilobyte sheet that can never be written.
+	if len(path) == 0 {
+		return false
+	}
 	doc, ok := render_dfm_scorecard_svg(data)
-	if !ok {
+	if !ok || len(doc) == 0 {
+		if len(doc) > 0 {
+			delete(doc)
+		}
 		return false
 	}
 	defer delete(doc)

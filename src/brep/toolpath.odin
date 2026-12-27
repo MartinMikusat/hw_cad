@@ -13,7 +13,9 @@ import "hwcad:mesh"
 //         perimeter lengths + rectilinear scanline infill -> Toolpath_Stats / gcode string.
 // Note:   Every transient buffer is owned by the caller-supplied allocator and freed before return,
 //         so a tracking allocator sees zero leaks. Config values are validated (never patched
-//         silently) and only then normalized (infill clamped, perimeters >= 1).
+//         silently: out-of-range geometry, feeds, and temperatures are rejected) and only then
+//         normalized (infill clamped to 0..1, perimeters to 1..TOOLPATH_MAX_PERIMETERS, heater
+//         setpoints to a printable window, density to >= 0).
 
 // Conservative inner-wall factor: inner perimeters are modelled at exactly the outer loop length
 // (factor 1.0) so the estimate can only over-report material, never go negative or optimistic.
@@ -31,25 +33,47 @@ TOOLPATH_MAX_SCANLINES_PER_LAYER :: 8192
 // the request is rejected up front instead of becoming an allocation DoS.
 TOOLPATH_MAX_LAYERS :: 10_000
 
-// Straight-line bound on the emitted program (header + one wall + one infill line per layer).
+// Straight-line bound on the emitted program: layer-change header, the Z move, and one infill stroke
+// per layer (the wall passes are added separately, once per perimeter).
 TOOLPATH_GCODE_BYTES_PER_LAYER :: 512
+// One closed wall pass: a quantized loop is ~100 points at 3 decimals, ~35 bytes per move.
+TOOLPATH_GCODE_BYTES_PER_WALL :: 3_584
 TOOLPATH_GCODE_MIN_CAPACITY :: 4096
 TOOLPATH_GCODE_MAX_CAPACITY :: 1 << 20
+
+// Sane physical envelopes. Anything outside is rejected up front instead of being formatted into
+// the program: a 1e300 nozzle/filament diameter squares to Inf, which would turn the filament
+// cross-section, the E word, and every derived length into NaN/Inf G-code.
+TOOLPATH_MAX_LAYER_HEIGHT_MM :: f64(100.0)
+TOOLPATH_MAX_TOOL_MM :: f64(10.0)
+TOOLPATH_MAX_SPEED_MM_S :: f64(10_000.0)
+TOOLPATH_MAX_DENSITY_G_CM3 :: f64(100.0)
+
+// Wall passes and heater setpoints are normalized (not rejected) into these windows so a caller
+// cannot turn `perimeters = 10^9` into an effectively unbounded emit loop, or `M104 S-40` into an
+// invalid program.
+TOOLPATH_MAX_PERIMETERS :: 64
+TOOLPATH_MAX_BED_TEMP_C :: 150
+TOOLPATH_MAX_NOZZLE_TEMP_C :: 350
+
+// Initial stroke-list capacity: kept in both modes so the measure-only pass never regrows the
+// buffer on the first layer (the strokes are needed for travel parity even when nothing is written).
+TOOLPATH_INFILL_SEGMENT_CAPACITY :: 256
 
 // G-code feed rates are millimetres per minute.
 TOOLPATH_SECONDS_PER_MINUTE :: f64(60.0)
 
 Toolpath_Config :: struct {
-	layer_height_mm:        f64, // Slicing plane spacing (mm).
-	nozzle_d_mm:            f64, // Extrusion width and nozzle diameter (mm).
-	filament_d_mm:          f64, // Feedstock filament diameter (mm).
-	material_density_g_cm3: f64, // Bulk density of the extruded plastic (g/cm3).
+	layer_height_mm:        f64, // Slicing plane spacing (mm), validated to (0, 100].
+	nozzle_d_mm:            f64, // Extrusion width and nozzle diameter (mm), validated to (0, 10].
+	filament_d_mm:          f64, // Feedstock filament diameter (mm), validated to (0, 10].
+	material_density_g_cm3: f64, // Bulk density of the extruded plastic (g/cm3), clamped to 0 .. 100.
 	infill_ratio:           f64, // 0 .. 1, clamped. 0 disables infill entirely.
-	perimeters:             int, // Closed wall passes per layer, >= 1.
-	print_speed_mm_s:       f64, // Extrusion feed rate (mm/s).
-	travel_speed_mm_s:      f64, // Non-extruding feed rate (mm/s).
-	bed_temp_c:             int, // Heated bed setpoint (C).
-	nozzle_temp_c:          int, // Hotend setpoint (C).
+	perimeters:             int, // Closed wall passes per layer, clamped to 1 .. 64.
+	print_speed_mm_s:       f64, // Extrusion feed rate (mm/s), validated to (0, 10_000].
+	travel_speed_mm_s:      f64, // Non-extruding feed rate (mm/s), validated to (0, 10_000].
+	bed_temp_c:             int, // Heated bed setpoint (C), clamped to 0 .. 150.
+	nozzle_temp_c:          int, // Hotend setpoint (C), clamped to 0 .. 350.
 }
 
 DEFAULT_TOOLPATH_CONFIG :: Toolpath_Config{
@@ -93,7 +117,8 @@ toolpath_distance3 :: proc(a, b: [3]f64) -> f64 {
 	return math.sqrt(dx*dx + dy*dy + dz*dz)
 }
 
-// Reject caller input before any slicing so a zero feed rate can never divide into the estimate.
+// Reject caller input before any slicing so a zero feed rate can never divide into the estimate and
+// an oversized tool/feed can never overflow the filament cross-section into Inf.
 toolpath_config_sane :: proc(cfg: Toolpath_Config) -> bool {
 	positive := [5]f64{
 		cfg.layer_height_mm,
@@ -102,25 +127,36 @@ toolpath_config_sane :: proc(cfg: Toolpath_Config) -> bool {
 		cfg.print_speed_mm_s,
 		cfg.travel_speed_mm_s,
 	}
-	for v in positive {
-		if !toolpath_finite(v) || !(v > 0) {
+	upper := [5]f64{
+		TOOLPATH_MAX_LAYER_HEIGHT_MM,
+		TOOLPATH_MAX_TOOL_MM,
+		TOOLPATH_MAX_TOOL_MM,
+		TOOLPATH_MAX_SPEED_MM_S,
+		TOOLPATH_MAX_SPEED_MM_S,
+	}
+	for v, i in positive {
+		if !toolpath_finite(v) || !(v > 0) || v > upper[i] {
 			return false
 		}
 	}
 	return toolpath_finite(cfg.infill_ratio) && toolpath_finite(cfg.material_density_g_cm3)
 }
 
-// Clamp the ranges that stay meaningful instead of failing: 0..1 infill, >= 1 perimeters, and a
-// non-negative density (a negative density would otherwise produce negative filament mass).
+// Clamp the ranges that stay meaningful instead of failing: 0..1 infill, 1..64 perimeters, a
+// non-negative bounded density (a negative density would otherwise produce negative filament mass,
+// an Inf one a NaN mass), and printable heater setpoints.
 toolpath_config_normalize :: proc(cfg: Toolpath_Config) -> Toolpath_Config {
 	c := cfg
 	c.infill_ratio = clamp(c.infill_ratio, 0.0, 1.0)
 	if c.perimeters < 1 {
 		c.perimeters = 1
 	}
-	if c.material_density_g_cm3 < 0 {
-		c.material_density_g_cm3 = 0
+	if c.perimeters > TOOLPATH_MAX_PERIMETERS {
+		c.perimeters = TOOLPATH_MAX_PERIMETERS
 	}
+	c.material_density_g_cm3 = clamp(c.material_density_g_cm3, 0.0, TOOLPATH_MAX_DENSITY_G_CM3)
+	c.bed_temp_c = clamp(c.bed_temp_c, 0, TOOLPATH_MAX_BED_TEMP_C)
+	c.nozzle_temp_c = clamp(c.nozzle_temp_c, 0, TOOLPATH_MAX_NOZZLE_TEMP_C)
 	return c
 }
 
@@ -172,15 +208,21 @@ toolpath_loops_bounds :: proc(loops: [][][2]f64) -> (lo: [2]f64, hi: [2]f64, ok:
 }
 
 toolpath_sort_f64 :: proc(values: []f64) {
-	// Insertion sort: a handful of crossings per scanline, and it keeps the pass allocation-free.
-	for i in 1 ..< len(values) {
-		v := values[i]
-		j := i - 1
-		for j >= 0 && values[j] > v {
-			values[j + 1] = values[j]
-			j -= 1
+	// Shell sort with a halving gap sequence: strictly in place, allocation-free, and ~O(n^1.3) on
+	// the long crossing lists a dense layer produces, where plain insertion sort degrades to O(n^2).
+	// The final gap is 1, so the result is fully ordered (equal crossings are interchangeable, so the
+	// output stays deterministic).
+	n := len(values)
+	for gap := n / 2; gap > 0; gap /= 2 {
+		for i in gap ..< n {
+			v := values[i]
+			j := i
+			for j >= gap && values[j - gap] > v {
+				values[j] = values[j - gap]
+				j -= gap
+			}
+			values[j] = v
 		}
-		values[j + 1] = v
 	}
 }
 
@@ -195,7 +237,7 @@ toolpath_layer_infill :: proc(
 	segments: ^[dynamic]Toolpath_Segment,
 	crossings: ^[dynamic]f64,
 ) -> (total_mm: f64, ok: bool) {
-	if !(spacing_mm > 0) || !toolpath_finite(spacing_mm) {
+	if crossings == nil || !(spacing_mm > 0) || !toolpath_finite(spacing_mm) {
 		return 0, false
 	}
 	lo, hi, bounded := toolpath_loops_bounds(loops)
@@ -205,17 +247,32 @@ toolpath_layer_infill :: proc(
 	along_x := layer_index % 2 == 0
 	axis := along_x ? 1 : 0 // Constant coordinate of each scanline.
 	span := hi[axis] - lo[axis]
-	if !(span > 0) {
+	if !(span > 0) || !toolpath_finite(span) {
 		return 0, true // Degenerate (zero-thickness) layer: no infill to place.
 	}
-	step := spacing_mm
-	count := int(math.floor(span / step)) + 1
-	if count < 1 {
-		count = 1
+	// One crossing per loop vertex is a hard upper bound, so the scratch buffer is sized once for the
+	// whole layer instead of regrowing scanline by scanline.
+	edges := 0
+	for loop in loops {
+		if len(loop) >= 2 {
+			edges += len(loop)
+		}
 	}
-	if count > TOOLPATH_MAX_SCANLINES_PER_LAYER {
-		count = TOOLPATH_MAX_SCANLINES_PER_LAYER
-		step = span / f64(count)
+	reserve(crossings, edges)
+	// Stroke count: one scanline per `spacing_mm` of span, widened only when the cap is hit so a
+	// pathological spacing cannot ask for millions of passes. The ratio is clamped in f64 *before*
+	// the int cast: converting an infinite/out-of-range float to int is undefined.
+	ratio := span / spacing_mm
+	if !toolpath_finite(ratio) {
+		ratio = f64(TOOLPATH_MAX_SCANLINES_PER_LAYER)
+	}
+	count := int(clamp(math.floor(ratio), 1.0, f64(TOOLPATH_MAX_SCANLINES_PER_LAYER)))
+	// Distribute the strokes uniformly over the span: every centre stays strictly inside (lo, hi), so
+	// no pass is emitted outside the part, and the far edge is still reached when the cap widens the
+	// step (the final pass is never dropped).
+	step := span / f64(count)
+	if segments != nil {
+		reserve(segments, count)
 	}
 	for k in 0 ..< count {
 		c := lo[axis] + (f64(k) + 0.5) * step
@@ -274,11 +331,25 @@ toolpath_gcode_extrude :: proc(
 	feed_mm_min: f64,
 	e_total: ^f64,
 ) {
+	if sb == nil || e_total == nil {
+		return
+	}
 	run := math.hypot(to[0] - from[0], to[1] - from[1])
 	if !(run > 0) || !toolpath_finite(run) {
 		return // Zero-length moves would repeat E and break monotonic absolute extrusion.
 	}
-	e_total^ += run * e_per_mm
+	// Never let an unvalidated multiplier or endpoint reach the program as `Enan` / `Xinf` / `Finf`.
+	if !(e_per_mm > 0) || !toolpath_finite(e_per_mm) || !(feed_mm_min > 0) || !toolpath_finite(feed_mm_min) {
+		return
+	}
+	if !toolpath_finite(to[0]) || !toolpath_finite(to[1]) {
+		return
+	}
+	next_e := e_total^ + run * e_per_mm
+	if !toolpath_finite(next_e) || next_e < e_total^ {
+		return // Absolute extrusion must stay finite and monotonic.
+	}
+	e_total^ = next_e
 	fmt.sbprintf(sb, "G1 X%.3f Y%.3f E%.5f F%.1f\n", to[0], to[1], e_total^, feed_mm_min)
 }
 
@@ -291,9 +362,10 @@ toolpath_run :: proc(
 ) -> (stats: Toolpath_Stats, ok: bool) {
 	// Reject an absurd layer request before slicing: a sub-micron layer height on a tall part would
 	// otherwise allocate a multi-gigabyte Slice_Result stack in slice_stack_z.
-	height := f64(m.bounds_max[2]) - f64(m.bounds_min[2])
-	if !toolpath_finite(height) || !(height >= 0) {
-		return {}, false
+	bottom := f64(m.bounds_min[2])
+	height := f64(m.bounds_max[2]) - bottom
+	if !toolpath_finite(bottom) || !toolpath_finite(height) || !(height > 0) {
+		return {}, false // A NaN/Inf bounding box must not invent a layer count or a Z frame.
 	}
 	if height / c.layer_height_mm > f64(TOOLPATH_MAX_LAYERS) {
 		return {}, false
@@ -321,13 +393,16 @@ toolpath_run :: proc(
 	defer delete(crossings)
 	// The stroke list is kept in both modes: measure and emit must agree on the travel between
 	// consecutive infill strokes, so the endpoints have to exist even when nothing is written.
-	segments := make([dynamic]Toolpath_Segment, 0, sb != nil ? 256 : 0, allocator)
+	segments := make([dynamic]Toolpath_Segment, 0, TOOLPATH_INFILL_SEGMENT_CAPACITY, allocator)
 	defer delete(segments)
 
 	e_total: f64
 	last: [3]f64
 	have_last: bool
-	z_shift := -f64(m.bounds_min[2])
+	// The whole program is emitted in the bed-shifted frame (lowest vertex on Z=0) and every layer is
+	// half a layer above its slice plane, so both offsets are hoisted out of the layer loop.
+	z_shift := -bottom
+	half_layer := c.layer_height_mm * 0.5
 	for layer_index in 0 ..< len(stack) {
 		layer := &stack[layer_index]
 		if len(layer.loops) == 0 {
@@ -335,7 +410,10 @@ toolpath_run :: proc(
 		}
 		// slice_stack_z cuts at mid-planes `bottom + (k + 0.5) * lh`, so layer k physically occupies
 		// `[k * lh, (k + 1) * lh]` and its centre is one full layer above the slice plane.
-		bed_z := layer.z_mm + z_shift + c.layer_height_mm * 0.5
+		bed_z := layer.z_mm + z_shift + half_layer
+		if !toolpath_finite(bed_z) {
+			return {}, false // Never emit `G0 Znan` even if a slice plane came back non-finite.
+		}
 		if sb != nil {
 			fmt.sbprintf(sb, ";LAYER_CHANGE\n;Z:%.3f\nG0 Z%.3f F%.1f\n", bed_z, bed_z, travel_feed)
 		}
@@ -383,7 +461,7 @@ toolpath_run :: proc(
 				return {}, false
 			}
 			stats.infill_len_mm += infill
-			for seg in segments {
+			for &seg in segments {
 				// Travel is accumulated in both modes so measure and emit report the same number.
 				stroke := [3]f64{seg.a[0], seg.a[1], bed_z}
 				needs_move := true
@@ -459,19 +537,22 @@ toolpath_emit_gcode :: proc(
 		return "", {}, false
 	}
 	c := toolpath_config_normalize(cfg)
-	z_shift := -f64(m.bounds_min[2])
-	// Modest pre-size from the expected layer count so the builder rarely regrows; the exact layer
-	// count is only known after slicing, so this stays a heuristic and is clamped hard.
-	height := f64(m.bounds_max[2]) - f64(m.bounds_min[2])
+	bottom := f64(m.bounds_min[2])
+	z_shift := -bottom
+	// Modest pre-size from the expected layer count and wall passes so the builder rarely regrows;
+	// the exact layer count is only known after slicing, so this stays a heuristic and is clamped
+	// hard (a huge pre-allocation would itself be a memory DoS).
+	height := f64(m.bounds_max[2]) - bottom
 	expected_layers := 1
 	if toolpath_finite(height) && height > 0 {
 		// Clamp before the int cast so an extreme height/layer ratio cannot overflow.
 		ratio := height / c.layer_height_mm
 		if toolpath_finite(ratio) && ratio > 0 {
-			expected_layers = int(clamp(ratio, 1, f64(TOOLPATH_MAX_LAYERS))) + 1
+			expected_layers = int(clamp(ratio, 1.0, f64(TOOLPATH_MAX_LAYERS))) + 1
 		}
 	}
-	capacity := expected_layers * TOOLPATH_GCODE_BYTES_PER_LAYER
+	bytes_per_layer := TOOLPATH_GCODE_BYTES_PER_LAYER + c.perimeters * TOOLPATH_GCODE_BYTES_PER_WALL
+	capacity := expected_layers * bytes_per_layer
 	capacity = clamp(capacity, TOOLPATH_GCODE_MIN_CAPACITY, TOOLPATH_GCODE_MAX_CAPACITY)
 	sb := strings.builder_make_len_cap(0, capacity, allocator)
 
@@ -494,10 +575,12 @@ toolpath_emit_gcode :: proc(
 	stats = run_stats
 
 	// The emitted layers live in the bed-shifted frame (lowest point on Z=0), so the final lift must
-	// use the same shift or it would send the head to the original part height.
-	lift := f64(m.bounds_max[2]) + z_shift + 2.0
-	if !toolpath_finite(lift) {
-		lift = f64(stats.layer_count) * c.layer_height_mm + 2.0
+	// use the same shift or it would send the head to the original part height. It must also clear the
+	// highest printed layer plane, never just the (possibly stale) bounding box.
+	top_plane := f64(stats.layer_count) * c.layer_height_mm
+	lift := max(f64(m.bounds_max[2]) + z_shift, top_plane) + 2.0
+	if !toolpath_finite(lift) || !(lift > top_plane) {
+		lift = top_plane + 2.0
 	}
 	fmt.sbprintf(&sb, "G0 Z%.3f F%.1f\n", lift, c.travel_speed_mm_s * TOOLPATH_SECONDS_PER_MINUTE)
 	strings.write_string(&sb, "M104 S0\nM140 S0\nM84\n")

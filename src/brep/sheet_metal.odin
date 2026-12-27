@@ -19,18 +19,36 @@ sheet_finite :: proc(x: f64) -> bool {
 	return !math.is_nan(x) && !math.is_inf(x, 0)
 }
 
+// tan(angle/2) diverges towards a full fold, so cap the half-angle tangent
+// long before it can swamp every flange length. 1e6 corresponds to a bend of
+// roughly 179.9999 degrees, far past any real sheet-metal form.
+SHEET_MAX_TAN_HALF :: 1.0e6
+
+// Extruded sheet coordinates are stored as f32, so keep every dimension well
+// inside the range where f32 still resolves millimetres (10 km of sheet metal).
+SHEET_MAX_DIM_MM :: 1.0e7
+
 sheet_bend_calc :: proc(spec: Sheet_Bend_Spec) -> (res: Sheet_Bend_Result, ok: bool) {
 	r, t := spec.inner_radius_mm, spec.thickness_mm
 	if !sheet_finite(r) || !sheet_finite(t) || r <= 0 || t <= 0 ||
-	   !(spec.k_factor > 0 && spec.k_factor <= 1) ||
+	   !sheet_finite(spec.k_factor) || !(spec.k_factor > 0 && spec.k_factor <= 1) ||
+	   !sheet_finite(spec.bend_angle_deg) ||
 	   !(spec.bend_angle_deg > 0 && spec.bend_angle_deg < 180) {
 		return {}, false
 	}
-	rad := spec.bend_angle_deg * math.PI / 180
+	rad := spec.bend_angle_deg * (math.PI / 180)
+	// Hoist the single tangent evaluation and reject a degenerate angular range
+	// before it can produce a non-finite outside setback.
+	tan_half := math.tan(0.5 * rad)
+	if !sheet_finite(tan_half) || math.abs(tan_half) > SHEET_MAX_TAN_HALF {
+		return {}, false
+	}
 	res.bend_allowance_mm = rad * (r + spec.k_factor * t)
-	res.outside_setback_mm = (r + t) * math.tan(rad * 0.5)
+	res.outside_setback_mm = (r + t) * tan_half
 	res.bend_deduction_mm = 2 * res.outside_setback_mm - res.bend_allowance_mm
-	if !sheet_finite(res.bend_deduction_mm) {
+	if !sheet_finite(res.bend_allowance_mm) ||
+	   !sheet_finite(res.outside_setback_mm) ||
+	   !sheet_finite(res.bend_deduction_mm) {
 		return {}, false
 	}
 	return res, true
@@ -45,10 +63,13 @@ sheet_flat_length :: proc(
 		return 0, false
 	}
 	for length in flange_lengths_mm {
-		if !(length > 0) || !sheet_finite(length) {
+		if !sheet_finite(length) || !(length > 0) {
 			return 0, false
 		}
 		flat_len_mm += length
+		if !sheet_finite(flat_len_mm) {
+			return 0, false
+		}
 	}
 	for spec in bends {
 		bend, valid := sheet_bend_calc(spec)
@@ -56,6 +77,9 @@ sheet_flat_length :: proc(
 			return 0, false
 		}
 		flat_len_mm -= bend.bend_deduction_mm
+		if !sheet_finite(flat_len_mm) {
+			return 0, false
+		}
 	}
 	if !(flat_len_mm > 0) || !sheet_finite(flat_len_mm) {
 		return 0, false
@@ -94,18 +118,27 @@ make_sheet_u_channel_mesh :: proc(
 
 // Walk the right bend CCW from the outside bottom tangent to the inside bottom
 // tangent. Mirroring and reversing this walk gives the left side of a channel.
-sheet_right_bend :: proc(points: [][2]f64, base, height, r, t: f64, segs: int) {
+// Returns false (writing nothing) unless the destination is exactly the
+// 2*segs+4 point layout this walk fills.
+sheet_right_bend :: proc(points: [][2]f64, base, height, r, t: f64, segs: int) -> bool {
 	outer := r + t
+	if segs < 1 || len(points) != 2 * segs + 4 ||
+	   !sheet_finite(base) || !sheet_finite(height) ||
+	   !sheet_finite(r) || !sheet_finite(t) || !(outer > 0) {
+		return false
+	}
 	cx := base - outer
 	last := len(points) - 1
+	step := 0.5 * math.PI / f64(segs)
 	for i in 0 ..= segs {
-		angle := 0.5 * math.PI * f64(i) / f64(segs)
+		angle := step * f64(i)
 		s, c := math.sin(angle), math.cos(angle)
 		points[i] = {cx + outer * s, outer - outer * c}
 		points[last - i] = {cx + r * s, outer - r * c}
 	}
 	points[segs + 1] = {base, height}
 	points[segs + 2] = {base - t, height}
+	return true
 }
 
 sheet_section_mesh :: proc(
@@ -123,6 +156,22 @@ sheet_section_mesh :: proc(
 			message = "supply a document, finite positive sheet width and 1 to 65536 segments per bend",
 		}
 	}
+	// The profile walker models square bends only; reject any other angle instead
+	// of publishing a flat pattern that disagrees with the extruded solid.
+	if !sheet_finite(spec.bend_angle_deg) || math.abs(spec.bend_angle_deg - 90) > 1e-9 {
+		return {}, 0, 0, 0, ir.Eval_Error{
+			kind = .Param_Out_Of_Range,
+			message = "sheet sections are built from 90 degree bends, pass bend_angle_deg = 90",
+		}
+	}
+	// Two flanges give an L bracket, three give a channel; anything else would
+	// index or slice the bend table out of bounds.
+	if len(flanges) < 2 || len(flanges) > 3 {
+		return {}, 0, 0, 0, ir.Eval_Error{
+			kind = .Param_Out_Of_Range,
+			message = "supply two flanges for an L bracket or three flanges for a U channel",
+		}
+	}
 	bends := [2]Sheet_Bend_Spec{spec, spec}
 	length, valid := sheet_flat_length(flanges, bends[:len(flanges) - 1])
 	if !valid {
@@ -135,19 +184,37 @@ sheet_section_mesh :: proc(
 	channel := len(flanges) == 3
 	base, right := flanges[len(flanges) - 2], flanges[len(flanges) - 1]
 	outer := r + t
-	if flanges[0] <= outer || right <= outer || (channel && base <= 2 * outer) {
+	if !sheet_finite(outer) || !(outer > 0) ||
+	   flanges[0] <= outer || right <= outer || (channel && base <= 2 * outer) {
 		return {}, 0, 0, 0, ir.Eval_Error{
 			kind = .Param_Out_Of_Range,
 			message = "extend each leg beyond the outside radius and the channel base beyond two outside radii",
+		}
+	}
+	// Mesh coordinates are f32: reject dimensions that would lose millimetre
+	// precision (or overflow) once cast, instead of shipping a corrupt solid.
+	oversized := width > SHEET_MAX_DIM_MM || outer > SHEET_MAX_DIM_MM
+	for flange in flanges {
+		oversized = oversized || flange > SHEET_MAX_DIM_MM
+	}
+	if oversized {
+		return {}, 0, 0, 0, ir.Eval_Error{
+			kind = .Param_Out_Of_Range,
+			message = "keep every sheet dimension at or below 1e7 mm so f32 mesh coordinates stay exact",
 		}
 	}
 	n := 2 * segs + 4
 	count := 2 * n if channel else n + 2
 	loop := make([][2]f64, count, allocator)
 	defer delete(loop, allocator)
-	sheet_right_bend(loop[:n], base, right, r, t, segs)
+	if !sheet_right_bend(loop[:n], base, right, r, t, segs) ||
+	   (channel && !sheet_right_bend(loop[n:], base, flanges[0], r, t, segs)) {
+		return {}, 0, 0, 0, ir.Eval_Error{
+			kind = .Param_Out_Of_Range,
+			message = "bend profile rejection: check the segment count, radius, thickness and flange lengths",
+		}
+	}
 	if channel {
-		sheet_right_bend(loop[n:], base, flanges[0], r, t, segs)
 		for i in 0 ..< n / 2 {
 			j, k := n + i, count - 1 - i
 			a, b := loop[j], loop[k]
@@ -188,7 +255,7 @@ export_sheet_flat_dxf :: proc(
 		return "", false
 	}
 	for x in bend_lines_x {
-		if !(x > 0 && x < flat_len_mm) {
+		if !sheet_finite(x) || !(x > 0 && x < flat_len_mm) {
 			return "", false
 		}
 	}
@@ -202,7 +269,10 @@ export_sheet_flat_dxf :: proc(
 	if !strings.has_suffix(cut, footer) {
 		return "", false
 	}
-	b := strings.builder_make(allocator)
+	// Reserve the whole document once: every bend line prints three coordinates
+	// and appending after a reallocation copy would dominate the export cost.
+	capacity := len(cut) + len(footer) + len(bend_lines_x) * 256
+	b := strings.builder_make_len_cap(0, capacity, allocator)
 	strings.write_string(&b, cut[:len(cut) - len(footer)])
 	for x in bend_lines_x {
 		fmt.sbprintf(&b, "0\nLINE\n8\nBEND\n10\n%.6f\n20\n0\n11\n%.6f\n21\n%.6f\n", x, x, flat_width_mm)

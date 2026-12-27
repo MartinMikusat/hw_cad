@@ -13,6 +13,11 @@ import "hwcad:nurbs"
 
 Mass_Props :: Mass_Properties
 
+// Upper bound on the corner-lattice resolution. Each corner contributes
+// (n + 1)*(n + 2)/2 vertices, so an unbounded arc_segs would overflow the u32
+// index space (8*stride > 2^32) and request an unbounded allocation.
+BLEND_MAX_ARC_SEGS :: 512
+
 Box_Fillet_Solid :: struct {
 	origin: [3]f64,
 	size:   [3]f64,
@@ -23,8 +28,18 @@ blend_dot :: proc(a, b: [3]f64) -> f64 {
 	return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
 }
 
+// core:math has no is_finite; NaN fails every comparison and infinity is caught
+// by the sign-agnostic is_inf.
+blend_finite :: proc(x: f64) -> bool {
+	return !math.is_nan(x) && !math.is_inf(x, 0)
+}
+
 blend_positive :: proc(x: f64) -> bool {
-	return x > 0 && !math.is_inf(x, 0)
+	return x > 0 && blend_finite(x)
+}
+
+blend_vec_finite :: proc(v: [3]f64) -> bool {
+	return blend_finite(v[0]) && blend_finite(v[1]) && blend_finite(v[2])
 }
 
 blend_unit :: proc(v: [3]f64) -> [3]f64 {
@@ -33,7 +48,13 @@ blend_unit :: proc(v: [3]f64) -> [3]f64 {
 		return {}
 	}
 	p := v / scale
-	return p / math.sqrt(blend_dot(p, p))
+	d := blend_dot(p, p)
+	// The largest component of p is 1 in magnitude, so d is in [1, 3]: the
+	// division below cannot see a zero or negative radicand.
+	if !(d > 0) {
+		return {}
+	}
+	return p / math.sqrt(d)
 }
 
 make_fillet_surface_between_planes :: proc(
@@ -53,22 +74,29 @@ make_chamfer_surface_between_planes :: proc(
 blend_patch :: proc(
 	origin, axis_dir, n1, n2: [3]f64, d1, d2, length: f64, circular: bool, allocator: type_of(context.allocator),
 ) -> (surf: nurbs.Surface, err: ir.Eval_Error) {
-	if !blend_positive(d1) || !blend_positive(d2) || !blend_positive(length) {
-		return {}, {kind = .Param_Out_Of_Range, message = "Use finite positive blend distances and edge length"}
+	if !blend_vec_finite(origin) || !blend_positive(d1) || !blend_positive(d2) || !blend_positive(length) {
+		return {}, {kind = .Param_Out_Of_Range, message = "Use a finite origin and finite positive blend distances and edge length"}
 	}
-	if circular && d1 != d2 {
-		return {}, {kind = .Param_Out_Of_Range, measured = d1, limit = d2,
-		            message = "Use one radius for a circular blend; call the chamfer builder for symmetric or asymmetric setbacks"}
-	}
-	axis, a, b := blend_unit(axis_dir), blend_unit(n1), blend_unit(n2)
-	c := blend_dot(a, b)
-	t1, t2 := a*c - b, b*c - a
-	sine := math.sqrt(blend_dot(t1, t1))
+	// Every tolerance below applies to dot products of unit vectors, so it is
+	// dimensionless and therefore independent of the model scale.
 	EPS :: 1e-12
 	// A near-parallel or near-antiparallel pair is a flat or folded corner,
 	// not a blend, so the dihedral guard is far looser than the unit tolerance.
 	MIN_SINE :: 1e-6
 	MIN_WEIGHT :: 1e-6
+	// A circular blend has one radius; allow only rounding-level asymmetry so a
+	// caller passing the same radius twice is never rejected by a last-bit diff.
+	if circular && math.abs(d1 - d2) > EPS*max(d1, d2) {
+		return {}, {kind = .Param_Out_Of_Range, measured = d1, limit = d2,
+		            message = "Use one radius for a circular blend; call the chamfer builder for symmetric or asymmetric setbacks"}
+	}
+	axis, a, b := blend_unit(axis_dir), blend_unit(n1), blend_unit(n2)
+	// Clamp the cosine: rounding on a nearly parallel pair can push the dot
+	// product outside [-1, 1] and make 1 - c^2 negative, which would turn the
+	// sine into NaN and silently reject valid blends.
+	c := clamp(blend_dot(a, b), -1, 1)
+	t1, t2 := a*c - b, b*c - a
+	sine := math.sqrt(1 - c*c)
 	if !(blend_dot(axis, axis) > 0 && blend_dot(a, a) > 0 && blend_dot(b, b) > 0 &&
 	     sine > MIN_SINE && math.abs(blend_dot(axis, a)) < EPS && math.abs(blend_dot(axis, b)) < EPS) {
 		return {}, {kind = .Param_Out_Of_Range, message = "Use independent plane normals perpendicular to the blend axis"}
@@ -81,9 +109,12 @@ blend_patch :: proc(
 		// Intersect the inward offset planes, then project back onto each plane.
 		bisector := a + b
 		den := blend_dot(bisector, bisector)
-		center := origin - bisector*(2*d1/den)
+		// den = 2*(1 + c) collapses to zero for folded normals; the weight gate
+		// below rejects that case, and the guard keeps the offset finite so no
+		// NaN is formed while evaluating it.
+		center := origin if !(den > 0) else origin - bisector*(2*d1/den)
 		p0, p1 = center + a*d1, center + b*d1
-		weight = 0.5 * math.sqrt(den)
+		weight = 0.5 * math.sqrt(max(den, 0))
 	} else {
 		// Both endpoint tangents intersect on the original edge, so the
 		// conical section needs its two rail points and unit middle weight.
@@ -92,6 +123,15 @@ blend_patch :: proc(
 	if !(weight > MIN_WEIGHT) {
 		return {}, {kind = .Param_Out_Of_Range, measured = weight, limit = MIN_WEIGHT,
 		            message = "Use plane normals that meet at a dihedral angle wide enough to blend"}
+	}
+	// A near-folded dihedral pushes the arc center (and with it both rails) far
+	// outside the model; reject instead of emitting non-finite control points.
+	top := origin + axis*length
+	hi0, hi1 := p0 + axis*length, p1 + axis*length
+	if !blend_vec_finite(p0) || !blend_vec_finite(p1) || !blend_vec_finite(top) ||
+	   !blend_vec_finite(hi0) || !blend_vec_finite(hi1) {
+		return {}, {kind = .Param_Out_Of_Range, measured = length,
+		            message = "Reduce the blend distance or edge length; the blend control points are not finite"}
 	}
 	surf = nurbs.Surface{
 		deg_u = nu - 1, deg_v = 1, nu = nu, nv = 2,
@@ -104,13 +144,13 @@ blend_patch :: proc(
 	surf.knots_v[2], surf.knots_v[3] = 1, 1
 	for u in 0 ..< nu {
 		surf.knots_u[nu + u] = 1
-		p, w := origin, weight
+		p, w, q := origin, weight, top
 		if u == 0 {
-			p, w = p0, 1
+			p, w, q = p0, 1, hi0
 		} else if u == nu - 1 {
-			p, w = p1, 1
+			p, w, q = p1, 1, hi1
 		}
-		surf.ctrl[2*u], surf.ctrl[2*u + 1] = p, p + axis*length
+		surf.ctrl[2*u], surf.ctrl[2*u + 1] = p, q
 		surf.weights[2*u], surf.weights[2*u + 1] = w, w
 	}
 	return surf, {}
@@ -121,7 +161,13 @@ blend_box_valid :: proc(box: Box_Fillet_Solid) -> bool {
 		return false
 	}
 	for dim, i in box.size {
-		if !blend_positive(dim) || !(2*box.radius < dim) || !blend_positive((box.origin[i] + dim) - box.origin[i]) {
+		// 2*radius overflows to +Inf for absurd radii, and Inf < dim is false, so
+		// this single comparison covers both the range and the overflow case.
+		if !blend_positive(dim) || !(2*box.radius < dim) || !blend_finite(box.origin[i]) {
+			return false
+		}
+		// Reject placements whose far face is lost in the ulp of the origin.
+		if !blend_positive((box.origin[i] + dim) - box.origin[i]) {
 			return false
 		}
 	}
@@ -273,20 +319,34 @@ blend_mass_props :: proc(box: Box_Fillet_Solid, circular: bool) -> Mass_Props {
 		mp.volume_mm3 += r*r*(edges/2 + 2*r)
 		mp.surface_area_mm2 += math.sqrt(2.0)*r*edges + 6*math.sqrt(2.0)*r*r
 	}
+	// Extreme but individually finite inputs can still overflow the products
+	// above; report a zeroed result instead of an infinite volume.
+	if !blend_finite(mp.volume_mm3) || !blend_finite(mp.surface_area_mm2) ||
+	   !blend_vec_finite(mp.centroid) || !blend_vec_finite(mp.bmax) {
+		return {}
+	}
 	return mp
 }
 
 box_all_edges_fillet_signed_distance :: proc(sx, sy, sz, radius: f64, origin, pt: [3]f64) -> f64 {
-	half := [3]f64{sx, sy, sz} * 0.5
+	box := Box_Fillet_Solid{origin, {sx, sy, sz}, radius}
+	// An invalid radius has no offset surface, and folding the cube distance with
+	// a negative or oversized radius inverts the sign; report "outside" instead.
+	if !blend_box_valid(box) || !blend_vec_finite(pt) {
+		return math.inf_f64(+1)
+	}
+	half := box.size * 0.5
 	q, outside: [3]f64
 	for h, i in half {
-		q[i] = math.abs(pt[i] - origin[i] - h) - (h - radius)
+		q[i] = math.abs(pt[i] - box.origin[i] - h) - (h - radius)
 		outside[i] = max(q[i], 0)
 	}
 	return math.sqrt(blend_dot(outside, outside)) + min(max(q[0], q[1], q[2]), 0) - radius
 }
 
 // Pack the triangular lattice x + y + z = n in rows of decreasing length.
+// Must stay in sync with the lattice loops and BLEND_MAX_ARC_SEGS: with n
+// capped, corner*stride + x*(2n + 3 - x)/2 + y cannot overflow u32.
 blend_index :: proc(n, corner, x, y: int) -> u32 {
 	return u32(corner*((n + 1)*(n + 2)/2) + x*(2*n + 3 - x)/2 + y)
 }
@@ -307,6 +367,11 @@ blend_pole :: proc(n, corner, axis: int) -> u32 {
 
 blend_triangle :: proc(m: ^mesh.Tri_Mesh, a, b, c: u32, flip: bool) {
 	i := 3*m.tri_count
+	// Defensive bounds: a miscounted lattice drops the triangle, which the
+	// watertightness check then rejects, instead of corrupting the buffers.
+	if i + 2 >= len(m.idx) || int(max(a, b, c)) >= len(m.vx) {
+		return
+	}
 	m.idx[i] = a
 	m.idx[i + 1] = c if flip else b
 	m.idx[i + 2] = b if flip else c
@@ -325,7 +390,7 @@ box_all_edges_fillet_mesh :: proc(
 	if !blend_box_valid(box) {
 		return {}
 	}
-	n := max(1, arc_segs)
+	n := clamp(arc_segs, 1, BLEND_MAX_ARC_SEGS)
 	// One chord per quadrant is a flat bevel. Its three bevel planes meet at the
 	// triple point center + (r/2)*sign, which lies off the chord plane through
 	// the three poles, so a bevel corner needs one apex vertex and three
@@ -335,6 +400,12 @@ box_all_edges_fillet_mesh :: proc(
 	stride := (n + 1)*(n + 2)/2
 	vc := 8*stride + (8 if bevel else 0)
 	tc := 8*corner_tris + 24*n + 12
+	// The clamp above already keeps these in range; assert it here so a drift
+	// between the count formulas and the loops below fails fast instead of
+	// wrapping a vertex index modulo 2^32.
+	if vc <= 0 || tc <= 0 || u64(vc) > u64(0xFFFF_FFFF) {
+		return {}
+	}
 	m := mesh.Tri_Mesh{
 		vx = make([]f32, vc, allocator), vy = make([]f32, vc, allocator),
 		vz = make([]f32, vc, allocator), idx = make([]u32, 3*tc, allocator),
@@ -363,7 +434,14 @@ box_all_edges_fillet_mesh :: proc(
 			for y in 0 ..= n - x {
 				i := blend_index(n, corner, x, y)
 				v := [3]f64{sines[x], sines[y], sines[n - x - y]}
-				p := center + sign*v*(radius/math.sqrt(blend_dot(v, v)))
+				// n >= 1 keeps at least one sine positive, so the radicand is
+				// never zero; the guard is a cheap invariant check for the
+				// division below.
+				norm := math.sqrt(blend_dot(v, v))
+				if !(norm > 0) {
+					continue
+				}
+				p := center + sign*v*(radius/norm)
 				m.vx[i], m.vy[i], m.vz[i] = f32(p[0]), f32(p[1]), f32(p[2])
 				if bevel || x + y >= n {
 					continue
@@ -435,8 +513,12 @@ make_box_all_edges_chamfer_mesh :: proc(
 	fid := blend_feature(doc, label, box, .Chamfer)
 	body := ir.derive_entity_id(fid, ir.ROLE_BODY, 0, 0)
 	ir.document_record_provenance(doc, fid, .Created, .Body, body, nil, ir.ROLE_BODY)
-	for i in 0 ..< 26 {
-		role := ir.ROLE_SIDE_WALL if i < 6 else ir.ROLE_CHAMFER_FACE
+	// Six box faces stay planar; the twelve edge bevels and eight corner patches
+	// replace the fillet surfaces.
+	SIDE_FACES :: 6
+	BEVEL_FACES :: 20
+	for i in 0 ..< SIDE_FACES + BEVEL_FACES {
+		role := ir.ROLE_SIDE_WALL if i < SIDE_FACES else ir.ROLE_CHAMFER_FACE
 		id := ir.derive_entity_id(fid, role, 0, u32(i))
 		ir.document_record_provenance(doc, fid, .Created, .Face, id, nil, role)
 	}
