@@ -610,8 +610,30 @@ tbrep_cut_plane :: proc(
 				append(&cut_pts, p3)
 			}
 		}
-		if len(clipped) >= 3 {
-			tbrep_add_plane_face(&out, fr.origin, fr.x_dir, fr.z_dir, clipped[:], nil, f.same_sense, f.id)
+		// Deduplicate consecutive identical points so a face grazing the cut plane along
+		// a single edge does not survive as a degenerate zero-area face.
+		dedup := make([dynamic][2]f64, 0, len(clipped), context.temp_allocator)
+		for p in clipped {
+			if len(dedup) > 0 {
+				du := p[0] - dedup[len(dedup) - 1][0]
+				dv := p[1] - dedup[len(dedup) - 1][1]
+				if du * du + dv * dv <= 1e-12 {
+					continue
+				}
+			}
+			append(&dedup, p)
+		}
+		for len(dedup) > 1 {
+			du := dedup[0][0] - dedup[len(dedup) - 1][0]
+			dv := dedup[0][1] - dedup[len(dedup) - 1][1]
+			if du * du + dv * dv <= 1e-12 {
+				pop(&dedup)
+			} else {
+				break
+			}
+		}
+		if len(dedup) >= 3 {
+			tbrep_add_plane_face(&out, fr.origin, fr.x_dir, fr.z_dir, dedup[:], nil, f.same_sense, f.id)
 		}
 	}
 

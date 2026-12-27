@@ -62,8 +62,10 @@ App :: struct {
 	hud_params:   [dynamic]string,
 	clip_frac:    f32, // 1.0 = disabled, < 1.0 = slice at bounds_min.z + frac * extent_z
 	step_res:     int,
-	dragging:     bool,
-	panning:      bool,
+	dragging:        bool,
+	dragging_slider: bool,
+	slider_rect:     [4]f32, // x, y, w, h in drawable pixels (valid when show_hud)
+	panning:         bool,
 	down_pos:     [2]f32,
 	last_mouse:   [2]f32,
 	title:        string,
@@ -887,8 +889,13 @@ build_hud_verts :: proc(app: ^App, w, h: int, allocator := context.temp_allocato
 	hud_push_text(&verts, line_mode, tx, ty, scale, fw, fh, HUD_DIM)
 	ty += lh + 4.0
 
-	// Compact Z-clip slider track inside the HUD card.
-	hud_push_slider(&verts, tx, ty, card_w - pad * 2.0, 6.0, app.clip_frac, fw, fh, HUD_BORDER, HUD_ACCENT, HUD_TEXT)
+	// Compact Z-clip slider track inside the HUD card (record pixel rect for drag hit-testing).
+	sx := tx
+	sy := ty
+	sw := card_w - pad * 2.0
+	sh: f32 = 6.0
+	app.slider_rect = {sx, sy - 6.0, sw, sh + 12.0}
+	hud_push_slider(&verts, sx, sy, sw, sh, app.clip_frac, fw, fh, HUD_BORDER, HUD_ACCENT, HUD_TEXT)
 	ty += 12.0
 
 	if len(app.hud_params) > 0 {
@@ -940,15 +947,27 @@ on_frame :: proc(f: ^platform.Frame) -> bool {
 		switch ev.kind {
 		case .Mouse_Down:
 			if ev.button == .Left {
-				app.dragging = true
-				app.down_pos = ev.pos
-				app.last_mouse = ev.pos
+				px := ev.pos.x * app.view_scale
+				py := ev.pos.y * app.view_scale
+				sr := app.slider_rect
+				if app.show_hud && sr[2] > 0 && px >= sr[0] && px <= sr[0] + sr[2] && py >= sr[1] && py <= sr[1] + sr[3] {
+					app.dragging_slider = true
+					app.clip_frac = clamp((px - sr[0]) / sr[2], 0.05, 1.0)
+				} else {
+					app.dragging = true
+					app.down_pos = ev.pos
+					app.last_mouse = ev.pos
+				}
 			} else if ev.button == .Right {
 				app.panning = true
 				app.last_mouse = ev.pos
 			}
 		case .Mouse_Up:
 			if ev.button == .Left {
+				if app.dragging_slider {
+					app.dragging_slider = false
+					continue
+				}
 				moved := linalg.length(ev.pos - app.down_pos)
 				app.dragging = false
 				if moved < 4.0 && app.view_w > 0 && app.view_h > 0 {
@@ -1004,7 +1023,10 @@ on_frame :: proc(f: ^platform.Frame) -> bool {
 				app.panning = false
 			}
 		case .Mouse_Move:
-			if app.dragging {
+			if app.dragging_slider && app.slider_rect[2] > 0 {
+				px := ev.pos.x * app.view_scale
+				app.clip_frac = clamp((px - app.slider_rect[0]) / app.slider_rect[2], 0.05, 1.0)
+			} else if app.dragging {
 				d := ev.pos - app.last_mouse
 				app.last_mouse = ev.pos
 				app.azimuth_deg -= d.x * 0.45
