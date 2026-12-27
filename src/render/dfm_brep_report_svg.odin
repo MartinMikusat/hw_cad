@@ -368,10 +368,10 @@ render_dfm_brep_report_svg :: proc(inp: DFM_BRep_Report_SVG_Input, allocator := 
 			ry + 12, DBS_BG, DBS_FONT, pill_text)
 
 		fmt.sbprintf(&sb, `<text x="114" y="%d" fill="%s" font-family="%s" font-size="11" font-weight="700">`, base, DBS_ACCENT, DBS_FONT)
-		dbs_write_escaped(&sb, f.code, 20)
+		dbs_write_escaped(&sb, f.code, 24)
 		strings.write_string(&sb, "</text>\n")
 
-		fmt.sbprintf(&sb, `<text x="260" y="%d" fill="%s" font-family="%s" font-size="11">`, base, DBS_INK, DBS_FONT)
+		fmt.sbprintf(&sb, `<text x="292" y="%d" fill="%s" font-family="%s" font-size="11">`, base, DBS_INK, DBS_FONT)
 		dbs_write_escaped(&sb, f.message, 68)
 		strings.write_string(&sb, "</text>\n")
 
