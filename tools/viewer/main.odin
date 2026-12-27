@@ -48,6 +48,7 @@ App :: struct {
 	zoom:         f32,
 	pan:          [2]f32,
 	mode:         u32, // 0=studio, 1=normal, 2=overhang
+	material_idx: int,
 	smooth:       bool,
 	wireframe:    bool,
 	show_grid:    bool,
@@ -274,13 +275,62 @@ ensure_depth :: proc(app: ^App, w, h: int) {
 	app.depth_h = h
 }
 
-make_uniforms :: proc(app: ^App, w, h: int) -> Uniforms {
+Material_Preset :: struct {
+	name: string,
+	rgb:  [3]f32,
+}
+
+MATERIAL_PRESETS := [7]Material_Preset{
+	{"aluminum", {0.72, 0.71, 0.68}},
+	{"titanium", {0.58, 0.60, 0.63}},
+	{"steel",    {0.48, 0.50, 0.54}},
+	{"brass",    {0.78, 0.63, 0.30}},
+	{"copper",   {0.76, 0.45, 0.32}},
+	{"pla",      {0.86, 0.85, 0.82}},
+	{"slate",    {0.28, 0.32, 0.38}},
+}
+
+apply_view_preset :: proc(app: ^App, name: string) -> bool {
+	switch name {
+	case "iso":    app.azimuth_deg = 42.0;   app.elevation_deg = 24.0
+	case "front":  app.azimuth_deg = 0.0;    app.elevation_deg = 0.0
+	case "back":   app.azimuth_deg = 180.0;  app.elevation_deg = 0.0
+	case "right":  app.azimuth_deg = 90.0;   app.elevation_deg = 0.0
+	case "left":   app.azimuth_deg = -90.0;  app.elevation_deg = 0.0
+	case "top":    app.azimuth_deg = 0.0;    app.elevation_deg = 85.0
+	case "bottom": app.azimuth_deg = 0.0;    app.elevation_deg = -85.0
+	case:
+		return false
+	}
+	return true
+}
+
+apply_material_preset :: proc(app: ^App, name: string) -> bool {
+	lower := strings.to_lower(name, context.temp_allocator)
+	for preset, i in MATERIAL_PRESETS {
+		if preset.name == lower {
+			app.material_idx = i
+			return true
+		}
+	}
+	return false
+}
+
+camera_basis :: proc(app: ^App) -> (cam_dir, right, up: [3]f32) {
 	az := app.azimuth_deg * math.PI / 180.0
 	el := clamp(app.elevation_deg, -85.0, 85.0) * math.PI / 180.0
+	cam_dir = {math.cos(el) * math.cos(az), math.cos(el) * math.sin(az), math.sin(el)}
+	fwd := -cam_dir
+	right = linalg.normalize(linalg.cross(fwd, [3]f32{0, 0, 1}))
+	up = linalg.cross(right, fwd)
+	return
+}
+
+make_uniforms :: proc(app: ^App, w, h: int) -> Uniforms {
 	fov := f32(35.0 * math.PI / 180.0)
 	dist := app.radius / math.sin(fov * 0.5) * 1.25 * max(app.zoom, 0.15)
-	cam_dir := [3]f32{math.cos(el) * math.cos(az), math.cos(el) * math.sin(az), math.sin(el)}
-	target := app.center + [3]f32{app.pan[0], app.pan[1], 0}
+	cam_dir, cam_right, cam_up := camera_basis(app)
+	target := app.center + cam_right * app.pan[0] + cam_up * app.pan[1]
 	cam_pos := target + cam_dir * dist
 
 	aspect := f32(max(w, 1)) / f32(max(h, 1))
@@ -331,13 +381,14 @@ make_uniforms :: proc(app: ^App, w, h: int) -> Uniforms {
 	clip_z := z_min + clamp(app.clip_frac, 0.02, 1.0) * z_ext
 	band_mm := max(z_ext * 0.015, 0.12)
 
+	mat_rgb := MATERIAL_PRESETS[clamp(app.material_idx, 0, len(MATERIAL_PRESETS) - 1)].rgb
 	return Uniforms{
 		mvp          = mvp,
 		key_overhang = {kdir.x, kdir.y, kdir.z, -math.sin(f32(45.0 * math.PI / 180.0))},
 		fill_zfloor  = {fdir.x, fdir.y, fdir.z, app.mesh_data.bounds_min[2] + 0.05},
 		rim_mode     = {rdir.x, rdir.y, rdir.z, f32(app.mode)},
 		cam_pos      = {cam_pos.x, cam_pos.y, cam_pos.z, grid_step},
-		base_color   = {0.72, 0.71, 0.68, grid_rad},
+		base_color   = {mat_rgb[0], mat_rgb[1], mat_rgb[2], grid_rad},
 		clip_params  = {clip_z, clip_on, band_mm, 0},
 	}
 }
@@ -425,6 +476,12 @@ on_frame :: proc(f: ^platform.Frame) -> bool {
 			case .S: app.smooth = !app.smooth
 			case .W: app.wireframe = !app.wireframe
 			case .G: app.show_grid = !app.show_grid
+			case .M: app.material_idx = (app.material_idx + 1) % len(MATERIAL_PRESETS)
+			case .F: _ = apply_view_preset(app, "front")
+			case .B: _ = apply_view_preset(app, "back")
+			case .T: _ = apply_view_preset(app, "top")
+			case .L: _ = apply_view_preset(app, "left")
+			case .I: _ = apply_view_preset(app, "iso")
 			case .Left_Bracket:  app.clip_frac = clamp(app.clip_frac - 0.05, 0.05, 1.0)
 			case .Right_Bracket: app.clip_frac = clamp(app.clip_frac + 0.05, 0.05, 1.0)
 			case .R:
@@ -492,7 +549,7 @@ render_headless_png :: proc(app: ^App, out_path: string, w, h: int) -> bool {
 
 main :: proc() {
 	if len(os.args) < 2 {
-		fmt.eprintln("usage: viewer <file.stl|file.step> [--png out.png] [--width W] [--height H] [--mode studio|normal|overhang] [--az DEG] [--el DEG]")
+		fmt.eprintln("usage: viewer <file.stl|file.obj|file.3mf|file.step|file.stp> [--png out.png] [--width W] [--height H] [--mode studio|normal|overhang] [--view iso|front|back|left|right|top|bottom] [--material aluminum|titanium|steel|brass|copper|pla|slate] [--az DEG] [--el DEG] [--clip-z FRAC]")
 		os.exit(2)
 	}
 	in_path := os.args[1]
@@ -521,6 +578,8 @@ main :: proc() {
 		case "--step-res": if i + 1 < len(os.args) { app.step_res, _ = strconv.parse_int(os.args[i + 1]); i += 1 }
 		case "--az":       if i + 1 < len(os.args) { app.azimuth_deg, _ = strconv.parse_f32(os.args[i + 1]); i += 1 }
 		case "--el":       if i + 1 < len(os.args) { app.elevation_deg, _ = strconv.parse_f32(os.args[i + 1]); i += 1 }
+		case "--view":     if i + 1 < len(os.args) { _ = apply_view_preset(&app, strings.to_lower(os.args[i + 1], context.temp_allocator)); i += 1 }
+		case "--material": if i + 1 < len(os.args) { _ = apply_material_preset(&app, os.args[i + 1]); i += 1 }
 		case "--mode":
 			if i + 1 < len(os.args) {
 				switch os.args[i + 1] {
