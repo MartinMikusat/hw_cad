@@ -1347,6 +1347,9 @@ tessellate_step_file :: proc(
 	}
 
 	if len(tris) == 0 {
+		if fm, fstats, fok := tessellate_faceted_step_file(f, allocator); fok {
+			return fm, fstats, true
+		}
 		return {}, stats, false
 	}
 	m = mesh.mesh_from_triangles(tris[:], allocator, false)
