@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "command": "./scripts/test.sh",
+  "suites": [
+    { "name": "ir", "path": "src/ir" },
+    { "name": "hwcb", "path": "src/hwcb" },
+    { "name": "hwcad_text", "path": "src/hwcad_text" },
+    { "name": "sketch2d", "path": "src/sketch2d" }
+  ]
+}

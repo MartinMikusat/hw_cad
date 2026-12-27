@@ -1,0 +1,430 @@
+package ir
+
+import "core:fmt"
+import "core:math"
+import "core:strings"
+
+// Role: Document lifecycle, RPN expression evaluator, provenance tracking, cache hashing, and selector resolution.
+// Wiring: Operates strictly over Document's explicit-allocator dynamic arrays (zero hidden global state).
+
+document_init :: proc(doc: ^Document, name: string, tolerance := DEFAULT_TOLERANCE, allocator := context.allocator) {
+	doc^ = Document{
+		name         = strings.clone(name, allocator),
+		tolerance    = tolerance,
+		params       = make([dynamic]Param, allocator),
+		expr_ops     = make([dynamic]Expr_Op, allocator),
+		pts_2d       = make([dynamic][2]f64, allocator),
+		sketch_segs  = make([dynamic]Sketch_Seg, allocator),
+		sketch_ops   = make([dynamic]Sketch_Op, allocator),
+		sketches     = make([dynamic]Sketch, allocator),
+		feature_deps = make([dynamic]Feature_Id, allocator),
+		features     = make([dynamic]Feature, allocator),
+		prov_in_ids  = make([dynamic]Entity_Id, allocator),
+		provenance   = make([dynamic]Provenance_Entry, allocator),
+		materials    = make([dynamic]Material_Spec, allocator),
+		nodes        = make([dynamic]Assembly_Node, allocator),
+	}
+}
+
+document_destroy :: proc(doc: ^Document) {
+	alloc := doc.params.allocator
+	if alloc.procedure == nil {
+		return
+	}
+	delete(doc.name, alloc)
+	for p in doc.params {
+		delete(p.key, alloc)
+		delete(p.str_val, alloc)
+		delete(p.unit, alloc)
+	}
+	for sk in doc.sketches {
+		delete(sk.name, alloc)
+	}
+	for f in doc.features {
+		delete(f.label, alloc)
+		delete(f.ref_path, alloc)
+	}
+	for m in doc.materials {
+		delete(m.key, alloc)
+		delete(m.process_hint, alloc)
+	}
+	for n in doc.nodes {
+		delete(n.label, alloc)
+	}
+	delete(doc.params)
+	delete(doc.expr_ops)
+	delete(doc.pts_2d)
+	delete(doc.sketch_segs)
+	delete(doc.sketch_ops)
+	delete(doc.sketches)
+	delete(doc.feature_deps)
+	delete(doc.features)
+	delete(doc.prov_in_ids)
+	delete(doc.provenance)
+	delete(doc.materials)
+	delete(doc.nodes)
+	doc^ = {}
+}
+
+UNSET_F64 :: transmute(f64)u64(0x7ff8_0000_0000_0000)
+
+document_add_param_float :: proc(
+	doc: ^Document,
+	key: string,
+	val: f64,
+	min_val := UNSET_F64,
+	max_val := UNSET_F64,
+	unit := "mm",
+) -> (Param_Id, Eval_Error) {
+	if !math.is_nan(min_val) && val < min_val {
+		return 0, Eval_Error{
+			kind     = .Param_Out_Of_Range,
+			measured = val,
+			limit    = min_val,
+			message  = fmt.tprintf("param '%s' value %.4f is below minimum %.4f %s", key, val, min_val, unit),
+		}
+	}
+	if !math.is_nan(max_val) && val > max_val {
+		return 0, Eval_Error{
+			kind     = .Param_Out_Of_Range,
+			measured = val,
+			limit    = max_val,
+			message  = fmt.tprintf("param '%s' value %.4f exceeds maximum %.4f %s", key, val, max_val, unit),
+		}
+	}
+	alloc := doc.params.allocator
+	id := Param_Id(len(doc.params))
+	append(&doc.params, Param{
+		key       = strings.clone(key, alloc),
+		kind      = .Float,
+		float_val = val,
+		min_val   = min_val,
+		max_val   = max_val,
+		unit      = strings.clone(unit, alloc),
+	})
+	return id, {}
+}
+
+document_find_param :: proc(doc: ^Document, key: string) -> (Param_Id, bool) {
+	for p, i in doc.params {
+		if p.key == key {
+			return Param_Id(i), true
+		}
+	}
+	return 0, false
+}
+
+document_push_expr_ops :: proc(doc: ^Document, ops: []Expr_Op) -> Span_U32 {
+	offset := u32(len(doc.expr_ops))
+	for op in ops {
+		append(&doc.expr_ops, op)
+	}
+	return Span_U32{offset = offset, count = u32(len(ops))}
+}
+
+// Evaluates a linear RPN bytecode span with zero heap allocation (fixed stack of 64 f64 values).
+document_eval_expr :: proc(doc: ^Document, span: Span_U32) -> (f64, Eval_Error) {
+	stack: [64]f64
+	sp := 0
+	end := int(span.offset) + int(span.count)
+	if span.count == 0 || end > len(doc.expr_ops) {
+		return 0, Eval_Error{kind = .Expr_Invalid, message = "expression span is empty or out of bounds"}
+	}
+	for i := int(span.offset); i < end; i += 1 {
+		op := doc.expr_ops[i]
+		switch op.kind {
+		case .Push_Lit:
+			if sp >= len(stack) {
+				return 0, Eval_Error{kind = .Expr_Invalid, message = "expression stack overflow"}
+			}
+			stack[sp] = op.lit
+			sp += 1
+		case .Push_Param:
+			idx := int(op.param_id)
+			if idx < 0 || idx >= len(doc.params) || sp >= len(stack) {
+				return 0, Eval_Error{kind = .Expr_Invalid, message = "expression references invalid param"}
+			}
+			stack[sp] = doc.params[idx].float_val
+			sp += 1
+		case .Add:
+			if sp < 2 { return 0, Eval_Error{kind = .Expr_Invalid, message = "stack underflow in add"} }
+			sp -= 1
+			stack[sp - 1] += stack[sp]
+		case .Sub:
+			if sp < 2 { return 0, Eval_Error{kind = .Expr_Invalid, message = "stack underflow in sub"} }
+			sp -= 1
+			stack[sp - 1] -= stack[sp]
+		case .Mul:
+			if sp < 2 { return 0, Eval_Error{kind = .Expr_Invalid, message = "stack underflow in mul"} }
+			sp -= 1
+			stack[sp - 1] *= stack[sp]
+		case .Div:
+			if sp < 2 { return 0, Eval_Error{kind = .Expr_Invalid, message = "stack underflow in div"} }
+			sp -= 1
+			if stack[sp] == 0 {
+				return 0, Eval_Error{kind = .Expr_Invalid, message = "division by zero in expression"}
+			}
+			stack[sp - 1] /= stack[sp]
+		case .Neg:
+			if sp < 1 { return 0, Eval_Error{kind = .Expr_Invalid, message = "stack underflow in neg"} }
+			stack[sp - 1] = -stack[sp - 1]
+		case .Abs:
+			if sp < 1 { return 0, Eval_Error{kind = .Expr_Invalid, message = "stack underflow in abs"} }
+			stack[sp - 1] = math.abs(stack[sp - 1])
+		case .Min:
+			if sp < 2 { return 0, Eval_Error{kind = .Expr_Invalid, message = "stack underflow in min"} }
+			sp -= 1
+			stack[sp - 1] = min(stack[sp - 1], stack[sp])
+		case .Max:
+			if sp < 2 { return 0, Eval_Error{kind = .Expr_Invalid, message = "stack underflow in max"} }
+			sp -= 1
+			stack[sp - 1] = max(stack[sp - 1], stack[sp])
+		case .Sqrt:
+			if sp < 1 || stack[sp - 1] < 0 {
+				return 0, Eval_Error{kind = .Expr_Invalid, message = "invalid sqrt operand"}
+			}
+			stack[sp - 1] = math.sqrt(stack[sp - 1])
+		case .Sin:
+			if sp < 1 { return 0, Eval_Error{kind = .Expr_Invalid, message = "stack underflow in sin"} }
+			stack[sp - 1] = math.sin(stack[sp - 1])
+		case .Cos:
+			if sp < 1 { return 0, Eval_Error{kind = .Expr_Invalid, message = "stack underflow in cos"} }
+			stack[sp - 1] = math.cos(stack[sp - 1])
+		case .Tan:
+			if sp < 1 { return 0, Eval_Error{kind = .Expr_Invalid, message = "stack underflow in tan"} }
+			stack[sp - 1] = math.tan(stack[sp - 1])
+		}
+	}
+	if sp != 1 {
+		return 0, Eval_Error{kind = .Expr_Invalid, message = "expression did not reduce to a single value"}
+	}
+	return stack[0], {}
+}
+
+document_add_pts_2d :: proc(doc: ^Document, pts: [][2]f64) -> Span_U32 {
+	offset := u32(len(doc.pts_2d))
+	for p in pts {
+		append(&doc.pts_2d, p)
+	}
+	return Span_U32{offset = offset, count = u32(len(pts))}
+}
+
+document_add_sketch :: proc(doc: ^Document, name: string, plane: Plane_Ref, closed: bool, segs: []Sketch_Seg, ops: []Sketch_Op = nil) -> Sketch_Id {
+	seg_off := u32(len(doc.sketch_segs))
+	for s in segs {
+		append(&doc.sketch_segs, s)
+	}
+	op_off := u32(len(doc.sketch_ops))
+	for o in ops {
+		append(&doc.sketch_ops, o)
+	}
+	alloc := doc.sketches.allocator
+	id := Sketch_Id(len(doc.sketches))
+	append(&doc.sketches, Sketch{
+		name   = strings.clone(name, alloc),
+		plane  = plane,
+		closed = closed,
+		segs   = Span_U32{offset = seg_off, count = u32(len(segs))},
+		ops    = Span_U32{offset = op_off, count = u32(len(ops))},
+	})
+	return id
+}
+
+document_tolerance_hash :: proc(tol: Tolerance_Config) -> u64 {
+	h := hash64_f64(HASH_TAG_CACHE, tol.linear_mm)
+	h = hash64_f64(h, tol.angular_rad)
+	h = hash64_f64(h, tol.chordal_mm)
+	h = hash64_combine(h, u64(tol.polygon_scale_inv))
+	return h
+}
+
+document_find_feature :: proc(doc: ^Document, id: Feature_Id) -> (int, bool) {
+	for f, i in doc.features {
+		if f.id == id {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+document_compute_feature_cache_key :: proc(doc: ^Document, f: Feature) -> u64 {
+	h := hash64_combine(HASH_TAG_CACHE, u64(f.id))
+	h = hash64_combine(h, u64(f.kind))
+	h = hash64_combine(h, document_tolerance_hash(doc.tolerance))
+	for v in f.params {
+		h = hash64_f64(h, v)
+	}
+	h = hash64_combine(h, u64(f.sketch))
+	h = hash64_combine(h, hash64_string(f.ref_path))
+	dep_end := int(f.deps.offset) + int(f.deps.count)
+	for i := int(f.deps.offset); i < dep_end && i < len(doc.feature_deps); i += 1 {
+		dep_id := doc.feature_deps[i]
+		h = hash64_combine(h, u64(dep_id))
+		if idx, ok := document_find_feature(doc, dep_id); ok {
+			h = hash64_combine(h, doc.features[idx].cache_key)
+		}
+	}
+	return h
+}
+
+document_add_feature :: proc(
+	doc: ^Document,
+	label: string,
+	kind: Feature_Kind,
+	params: [6]f64,
+	deps: []Feature_Id = nil,
+	sketch := Sketch_Id(0),
+	ref_path := "",
+	scope_id: u64 = 0,
+) -> Feature_Id {
+	alloc := doc.features.allocator
+	dep_off := u32(len(doc.feature_deps))
+	for d in deps {
+		append(&doc.feature_deps, d)
+	}
+	id := derive_feature_id(scope_id, label)
+	f := Feature{
+		id       = id,
+		label    = strings.clone(label, alloc),
+		kind     = kind,
+		deps     = Span_U32{offset = dep_off, count = u32(len(deps))},
+		params   = params,
+		sketch   = sketch,
+		ref_path = strings.clone(ref_path, alloc),
+	}
+	f.cache_key = document_compute_feature_cache_key(doc, f)
+	append(&doc.features, f)
+	return id
+}
+
+document_record_provenance :: proc(
+	doc: ^Document,
+	feature_id: Feature_Id,
+	op: Prov_Op,
+	kind: Entity_Kind,
+	out_id: Entity_Id,
+	in_ids: []Entity_Id = nil,
+	role_tag := ROLE_NONE,
+) {
+	in_off := u32(len(doc.prov_in_ids))
+	for id in in_ids {
+		append(&doc.prov_in_ids, id)
+	}
+	append(&doc.provenance, Provenance_Entry{
+		feature_id = feature_id,
+		op         = op,
+		kind       = kind,
+		out_id     = out_id,
+		in_ids     = Span_U32{offset = in_off, count = u32(len(in_ids))},
+		role_tag   = role_tag,
+	})
+}
+
+// Resolves deterministic provenance or ID selectors into caller-provided/allocated output slice.
+document_resolve_selector :: proc(
+	doc: ^Document,
+	sel: Selector,
+	allocator := context.temp_allocator,
+) -> ([]Entity_Id, Eval_Error) {
+	out := make([dynamic]Entity_Id, allocator)
+	switch sel.kind {
+	case .By_Entity_Id:
+		if sel.entity_id == 0 {
+			return nil, Eval_Error{kind = .Selector_Empty, message = "selector entity_id is 0"}
+		}
+		append(&out, sel.entity_id)
+	case .By_Provenance:
+		for entry in doc.provenance {
+			if entry.op == .Deleted || entry.out_id == 0 {
+				continue
+			}
+			if entry.feature_id == sel.feature_id && entry.role_tag == sel.role_tag {
+				append(&out, entry.out_id)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil, Eval_Error{
+			kind       = .Selector_Empty,
+			feature_id = sel.feature_id,
+			message    = fmt.tprintf("selector matched 0 entities (feature=0x%x role=%d)", u64(sel.feature_id), sel.role_tag),
+		}
+	}
+	if sel.expect_one && len(out) > 1 {
+		return out[:], Eval_Error{
+			kind       = .Selector_Ambiguous,
+			feature_id = sel.feature_id,
+			measured   = f64(len(out)),
+			limit      = 1,
+			message    = fmt.tprintf("selector expected 1 entity but matched %d (feature=0x%x role=%d)", len(out), u64(sel.feature_id), sel.role_tag),
+		}
+	}
+	return out[:], {}
+}
+
+document_add_material :: proc(doc: ^Document, key: string, color_rgba: [4]f32, density_kg_m3: f64, process_hint: string) -> u32 {
+	alloc := doc.materials.allocator
+	idx := u32(len(doc.materials))
+	append(&doc.materials, Material_Spec{
+		key           = strings.clone(key, alloc),
+		color_rgba    = color_rgba,
+		density_kg_m3 = density_kg_m3,
+		process_hint  = strings.clone(process_hint, alloc),
+	})
+	return idx
+}
+
+document_add_node :: proc(
+	doc: ^Document,
+	label: string,
+	parent: u32 = 0,
+	body_feature := Feature_Id(0),
+	transform := IDENTITY_MAT4,
+	material_idx: u32 = 0,
+	explode_vec := [3]f64{0, 0, 0},
+) -> Node_Id {
+	alloc := doc.nodes.allocator
+	parent_id := doc.nodes[parent - 1].id if (parent > 0 && int(parent) <= len(doc.nodes)) else Node_Id(0)
+	id := derive_node_id(parent_id, label, u32(len(doc.nodes)))
+	append(&doc.nodes, Assembly_Node{
+		id           = id,
+		label        = strings.clone(label, alloc),
+		parent       = parent,
+		body_feature = body_feature,
+		transform    = transform,
+		material_idx = material_idx,
+		explode_vec  = explode_vec,
+	})
+	return id
+}
+
+// Sanity helper: verify document spans stay strictly within backing array bounds.
+document_validate_spans :: proc(doc: ^Document) -> Eval_Error {
+	for sk in doc.sketches {
+		if u64(sk.segs.offset) + u64(sk.segs.count) > u64(len(doc.sketch_segs)) {
+			return Eval_Error{kind = .Topology_Invalid, message = "sketch segs span out of bounds"}
+		}
+		if u64(sk.ops.offset) + u64(sk.ops.count) > u64(len(doc.sketch_ops)) {
+			return Eval_Error{kind = .Topology_Invalid, message = "sketch ops span out of bounds"}
+		}
+	}
+	for seg in doc.sketch_segs {
+		if u64(seg.pts.offset) + u64(seg.pts.count) > u64(len(doc.pts_2d)) {
+			return Eval_Error{kind = .Topology_Invalid, message = "segment pts span out of bounds"}
+		}
+		if u64(seg.tangents.offset) + u64(seg.tangents.count) > u64(len(doc.pts_2d)) {
+			return Eval_Error{kind = .Topology_Invalid, message = "segment tangents span out of bounds"}
+		}
+	}
+	for f in doc.features {
+		if u64(f.deps.offset) + u64(f.deps.count) > u64(len(doc.feature_deps)) {
+			return Eval_Error{kind = .Topology_Invalid, message = "feature deps span out of bounds"}
+		}
+	}
+	for p in doc.provenance {
+		if u64(p.in_ids.offset) + u64(p.in_ids.count) > u64(len(doc.prov_in_ids)) {
+			return Eval_Error{kind = .Topology_Invalid, message = "provenance in_ids span out of bounds"}
+		}
+	}
+	return {}
+}

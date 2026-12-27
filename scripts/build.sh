@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$REPO_ROOT"
+
+MODE="${1:-debug}"
+OUT_DIR="build/$MODE"
+mkdir -p "$OUT_DIR"
+
+FLAGS=(-collection:hwcad=src -collection:polygon=../hw_polygon -collection:rune=../hw_odin_rune -vet -strict-style)
+case "$MODE" in
+  debug)   FLAGS+=(-debug) ;;
+  release) FLAGS+=(-o:speed) ;;
+  *) echo "usage: $0 [debug|release]" >&2; exit 2 ;;
+esac
+
+hw-odin check src/ir -no-entry-point "${FLAGS[@]}"
+hw-odin check src/hwcb -no-entry-point "${FLAGS[@]}"
+hw-odin check src/hwcad_text -no-entry-point "${FLAGS[@]}"
+hw-odin check src/sketch2d -no-entry-point "${FLAGS[@]}"
+hw-odin check tools/corpus_check -vet -strict-style
+hw-odin check tools/fetch_corpus -vet -strict-style
+
+echo "build check ok ($MODE)"
