@@ -64,9 +64,11 @@ test_extract_analytic_surfaces_from_real_nist_file :: proc(t: ^testing.T) {
 	defer p21.file_destroy(&f)
 
 	sum := summarize(&f)
+	testing.expect(t, math.abs(sum.length_scale_mm - 25.4) < 1e-6, "NIST FTC-06 must resolve inch length scale (25.4 mm)")
+	testing.expect(t, math.abs(sum.angle_scale_rad - math.PI / 180.0) < 1e-9, "NIST FTC-06 must resolve degree angle scale")
 	extracted := 0
 	for &ent in f.entities {
-		if s, ok := extract_analytic_surface(&f, &ent, sum.length_scale_mm); ok {
+		if s, ok := extract_analytic_surface(&f, &ent, sum.length_scale_mm, sum.angle_scale_rad); ok {
 			p, _ := analytic_surface_eval(&s, 0.3, 0.5)
 			sd := analytic_surface_signed_distance(&s, p)
 			testing.expect(t, math.abs(sd) < 1e-9, "real NIST analytic surface eval drift")
@@ -74,4 +76,14 @@ test_extract_analytic_surfaces_from_real_nist_file :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect(t, extracted > 0, "expected analytic surfaces in NIST FTC-06")
+
+	// Single-nappe cone signed distance beyond apex must return distance to apex (1.0), not infinite cone line (0.707).
+	cone := Analytic_Surface{
+		kind       = .Cone,
+		frame      = build_ortho_frame({0, 0, 0}, {0, 0, 1}, {1, 0, 0}, true),
+		radius     = 1.0,
+		semi_angle = math.PI * 0.25,
+	}
+	sd_apex := analytic_surface_signed_distance(&cone, {0, 0, -2.0})
+	testing.expect(t, math.abs(sd_apex - 1.0) < 1e-9, "single-nappe cone distance beyond apex must be 1.0")
 }

@@ -81,3 +81,18 @@ test_surface_eval_and_newton_inversion :: proc(t: ^testing.T) {
 	testing.expect(t, dist < 1e-9, "inversion residual must be < 1e-9")
 	testing.expect(t, math.abs(u - 0.42) < 1e-8 && math.abs(v - 0.63) < 1e-8, "recovered (u,v) mismatch")
 }
+
+@(test)
+test_unclamped_basis_matches_derivatives_at_endpoint :: proc(t: ^testing.T) {
+	knots := [6]f64{0, 1, 2, 3, 4, 5}
+	n_buf: [3]f64
+	_, err := basis_eval(knots[:], 2, 2.0, n_buf[:])
+	testing.expect_value(t, err, Basis_Error.None)
+	ders: [MAX_DERIV + 1][MAX_DEGREE + 1]f64
+	_, derr := basis_derivs(knots[:], 2, 2.0, 1, &ders)
+	testing.expect_value(t, derr, Basis_Error.None)
+	for k in 0 ..= 2 {
+		testing.expect(t, math.abs(n_buf[k] - ders[0][k]) < 1e-12, "unclamped basis_eval must match basis_derivs")
+	}
+	testing.expect(t, math.abs(n_buf[0] - 0.5) < 1e-12 && math.abs(n_buf[1] - 0.5) < 1e-12, "expected [0.5, 0.5, 0]")
+}

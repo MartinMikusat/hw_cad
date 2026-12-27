@@ -162,24 +162,40 @@ resolve_axis2_placement :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> (Axis2_
 	if !ok_o { return {}, false }
 
 	z := [3]f64{0, 0, 1}
-	if pa.top.count >= 3 && pa.values[pa.top.offset + 2].kind == .Ref {
-		if dz, ok_z := resolve_direction(f, pa.values[pa.top.offset + 2].ref_id); ok_z {
+	if pa.top.count >= 3 {
+		zv := &pa.values[pa.top.offset + 2]
+		if zv.kind == .Ref {
+			dz, ok_z := resolve_direction(f, zv.ref_id)
+			if !ok_z { return {}, false }
 			z = dz
+		} else if zv.kind != .Null {
+			return {}, false
 		}
 	}
 	x := [3]f64{1, 0, 0}
 	has_x := false
-	if pa.top.count >= 4 && pa.values[pa.top.offset + 3].kind == .Ref {
-		if dx, ok_x := resolve_direction(f, pa.values[pa.top.offset + 3].ref_id); ok_x {
+	if pa.top.count >= 4 {
+		xv := &pa.values[pa.top.offset + 3]
+		if xv.kind == .Ref {
+			dx, ok_x := resolve_direction(f, xv.ref_id)
+			if !ok_x { return {}, false }
 			x = dx
 			has_x = true
+		} else if xv.kind != .Null {
+			return {}, false
 		}
 	}
 	return build_ortho_frame(origin, z, x, has_x), true
 }
 
-extract_analytic_surface :: proc(f: ^p21.File, ent: ^p21.Entity, scale_mm := 1.0) -> (Analytic_Surface, bool) {
+extract_analytic_surface :: proc(f: ^p21.File, ent: ^p21.Entity, scale_mm := 1.0, angle_scale_rad := 1.0) -> (Analytic_Surface, bool) {
 	if ent.is_complex { return {}, false }
+	// Filter entity kind BEFORE parsing arguments (skips ~97% of entities on typical STEP files).
+	switch ent.type_name {
+	case "PLANE", "CYLINDRICAL_SURFACE", "CONICAL_SURFACE", "SPHERICAL_SURFACE", "TOROIDAL_SURFACE":
+	case:
+		return {}, false
+	}
 	pa := p21.parse_args(ent.args_raw, context.temp_allocator)
 	if pa.top.count < 2 || pa.values[pa.top.offset + 1].kind != .Ref {
 		return {}, false
@@ -187,39 +203,37 @@ extract_analytic_surface :: proc(f: ^p21.File, ent: ^p21.Entity, scale_mm := 1.0
 	frame, ok_f := resolve_axis2_placement(f, pa.values[pa.top.offset + 1].ref_id, scale_mm)
 	if !ok_f { return {}, false }
 
+	is_pos_fin :: proc(v: f64) -> bool {
+		return v > 0 && v * 0.0 == 0.0
+	}
+
 	switch ent.type_name {
 	case "PLANE":
 		return Analytic_Surface{kind = .Plane, frame = frame}, true
 	case "CYLINDRICAL_SURFACE":
 		if pa.top.count < 3 { return {}, false }
-		return Analytic_Surface{
-			kind   = .Cylinder,
-			frame  = frame,
-			radius = pa.values[pa.top.offset + 2].real_val * scale_mm,
-		}, true
+		r := pa.values[pa.top.offset + 2].real_val * scale_mm
+		if !is_pos_fin(r) { return {}, false }
+		return Analytic_Surface{kind = .Cylinder, frame = frame, radius = r}, true
 	case "CONICAL_SURFACE":
 		if pa.top.count < 4 { return {}, false }
-		return Analytic_Surface{
-			kind       = .Cone,
-			frame      = frame,
-			radius     = pa.values[pa.top.offset + 2].real_val * scale_mm,
-			semi_angle = pa.values[pa.top.offset + 3].real_val,
-		}, true
+		r := pa.values[pa.top.offset + 2].real_val * scale_mm
+		ang := pa.values[pa.top.offset + 3].real_val * angle_scale_rad
+		if !(r >= 0 && r * 0.0 == 0.0) || !(ang > 0 && ang < math.PI * 0.5) {
+			return {}, false
+		}
+		return Analytic_Surface{kind = .Cone, frame = frame, radius = r, semi_angle = ang}, true
 	case "SPHERICAL_SURFACE":
 		if pa.top.count < 3 { return {}, false }
-		return Analytic_Surface{
-			kind   = .Sphere,
-			frame  = frame,
-			radius = pa.values[pa.top.offset + 2].real_val * scale_mm,
-		}, true
+		r := pa.values[pa.top.offset + 2].real_val * scale_mm
+		if !is_pos_fin(r) { return {}, false }
+		return Analytic_Surface{kind = .Sphere, frame = frame, radius = r}, true
 	case "TOROIDAL_SURFACE":
 		if pa.top.count < 4 { return {}, false }
-		return Analytic_Surface{
-			kind         = .Torus,
-			frame        = frame,
-			radius       = pa.values[pa.top.offset + 2].real_val * scale_mm,
-			radius_minor = pa.values[pa.top.offset + 3].real_val * scale_mm,
-		}, true
+		rmaj := pa.values[pa.top.offset + 2].real_val * scale_mm
+		rmin := pa.values[pa.top.offset + 3].real_val * scale_mm
+		if !is_pos_fin(rmaj) || !is_pos_fin(rmin) { return {}, false }
+		return Analytic_Surface{kind = .Torus, frame = frame, radius = rmaj, radius_minor = rmin}, true
 	}
 	return {}, false
 }
@@ -284,10 +298,17 @@ analytic_surface_signed_distance :: proc(s: ^Analytic_Surface, p: [3]f64) -> f64
 		q := rho - s.radius
 		return math.sqrt(q * q + lz * lz) - s.radius_minor
 	case .Cone:
-		// Distance along surface normal for a cone with radius `s.radius` at z=0 and half-angle `s.semi_angle`.
+		// Exact distance to the single positive-radius nappe (r(t) = s.radius + t*sa >= 0).
 		ca := math.cos(s.semi_angle)
 		sa := math.sin(s.semi_angle)
-		return (rho - s.radius) * ca - lz * sa
+		dr := rho - s.radius
+		// Projection along generator ray from (s.radius, 0) in (rho, z) plane.
+		s_proj := dr * sa + lz * ca
+		s_apex := -s.radius / sa if sa > 1e-12 else -1e308
+		if s_proj < s_apex {
+			return math.sqrt(rho * rho + (lz - (-s.radius * ca / sa)) * (lz - (-s.radius * ca / sa)))
+		}
+		return dr * ca - lz * sa
 	}
 	return 0
 }

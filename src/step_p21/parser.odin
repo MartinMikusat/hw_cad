@@ -7,6 +7,13 @@ import "core:strings"
 // Role: Streaming zero-copy ISO-10303-21 lexer, HEADER/DATA parser, and lazy argument-list decoder.
 // Wiring: Handles comments, escaped strings, complex entities, AP242 DATA(...) sections, and SwSTEP spacing.
 
+// Hard ceiling for nested `((((...` argument lists; deeper input is reported as malformed
+// instead of overflowing the stack on adversarial files.
+MAX_LIST_DEPTH :: 64
+
+// Initial scratch capacity for one argument list (values only live until the list closes).
+LIST_SCRATCH_CAP :: 16
+
 is_ws :: proc(b: byte) -> bool {
 	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
@@ -168,18 +175,23 @@ parse_ident :: proc(src: []byte, pos: ^int) -> string {
 	return string(src[start:pos^])
 }
 
+// Consumes every digit, reporting failure on an empty run or on u32 overflow.
+// The cursor always advances past the whole digit run so callers never re-lex mid-number.
 parse_u32 :: proc(src: []byte, pos: ^int) -> (u32, bool) {
 	start := pos^
 	n := len(src)
 	val: u64 = 0
+	overflow := false
 	for pos^ < n && is_digit(src[pos^]) {
-		val = val * 10 + u64(src[pos^] - '0')
-		if val > u64(max(u32)) {
-			return 0, false
+		if !overflow {
+			val = val * 10 + u64(src[pos^] - '0')
+			if val > u64(max(u32)) {
+				overflow = true
+			}
 		}
 		pos^ += 1
 	}
-	if pos^ == start {
+	if pos^ == start || overflow {
 		return 0, false
 	}
 	return u32(val), true
@@ -247,8 +259,9 @@ parse_complex_parts :: proc(f: ^File, inner: string, base_offset: int, src: []by
 }
 
 parse :: proc(src: []byte, out: ^File, allocator := context.allocator, build_id_map := true) -> Parse_Error {
-	// Pre-estimate entity count (~85 bytes/entity average) to avoid repeated map/array resizes.
-	est := max(16, len(src) / 96)
+	// Pre-estimate entity count (~80 bytes/entity) capped so a huge file cannot force a
+	// multi-hundred-megabyte up-front reservation before the first entity is read.
+	est := min(max(16, len(src) / 80), 1 << 20)
 	f := File{
 		source        = src,
 		entities      = make([dynamic]Entity, 0, est, allocator),
@@ -266,6 +279,10 @@ parse :: proc(src: []byte, out: ^File, allocator := context.allocator, build_id_
 
 	p := 0
 	n := len(src)
+	// Tolerate a UTF-8 BOM written by Windows tools in front of the magic line.
+	if n >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF {
+		p = 3
+	}
 	skip_ws_and_comments(src, &p)
 	if !strings.has_prefix(string(src[p:]), "ISO-10303-21;") {
 		return fail(&f, src, p, "missing ISO-10303-21; header")
@@ -360,9 +377,12 @@ parse :: proc(src: []byte, out: ^File, allocator := context.allocator, build_id_
 		for p < n {
 			skip_ws_and_comments(src, &p)
 			if p >= n {
-				return fail(&f, src, p, "unexpected EOF inside DATA section")
+				return fail(&f, src, p, "unexpected EOF inside DATA section (missing ENDSEC;)")
 			}
 			if src[p] != '#' {
+				if strings.has_prefix(string(src[p:]), "END-ISO-10303-21;") {
+					return fail(&f, src, p, "found END-ISO-10303-21; inside DATA before ENDSEC; (missing ENDSEC;)")
+				}
 				tok := parse_ident(src, &p)
 				if tok == "ENDSEC" {
 					skip_ws_and_comments(src, &p)
@@ -372,12 +392,18 @@ parse :: proc(src: []byte, out: ^File, allocator := context.allocator, build_id_
 					p += 1
 					break
 				}
+				if tok == "" {
+					return fail(&f, src, p, fmt.tprintf("expected '#' or ENDSEC in DATA, got '%c'", src[p]))
+				}
 				return fail(&f, src, p, fmt.tprintf("expected '#' or ENDSEC in DATA, got '%s'", tok))
 			}
 			p += 1
 			eid, ok_id := parse_u32(src, &p)
 			if !ok_id {
 				return fail(&f, src, p, "invalid entity id after '#'")
+			}
+			if eid == 0 {
+				return fail(&f, src, p, "entity id #0 is invalid (P21 instance ids start at #1)")
 			}
 			skip_ws_and_comments(src, &p)
 			if p >= n || src[p] != '=' {
@@ -427,6 +453,11 @@ parse :: proc(src: []byte, out: ^File, allocator := context.allocator, build_id_
 			}
 			p += 1
 
+			if build_id_map {
+				if _, dup := f.id_to_index[eid]; dup {
+					return fail(&f, src, p, fmt.tprintf("duplicate entity id #%d in DATA section", eid))
+				}
+			}
 			idx := u32(len(f.entities))
 			append(&f.entities, ent)
 			if build_id_map {
@@ -441,17 +472,39 @@ parse :: proc(src: []byte, out: ^File, allocator := context.allocator, build_id_
 	if !saw_end {
 		return fail(&f, src, p, "missing END-ISO-10303-21; terminator")
 	}
+	// Never leak a previously populated `out` when the same File is reused across parses.
+	if out.allocator.procedure != nil {
+		file_destroy(out)
+	}
 	out^ = f
 	return {}
 }
 
-parse_list_into :: proc(src: []byte, pos: ^int, out: ^[dynamic]Value) -> Span_U32 {
-	// Parse comma-separated values into a local buffer first so nested lists produce contiguous spans.
-	local := make([dynamic]Value, context.temp_allocator)
+// Parses a comma-separated value run starting at src[pos^] up to the closing ')'.
+// Values are buffered on the caller-owned `scratch` stack and only copied into `out` when the
+// list closes, so a nested list costs zero allocations instead of one temp array per level.
+// `bad^` reports that the run hit a malformed token, an unterminated string, or too much nesting.
+parse_list_into :: proc(
+	src: []byte,
+	pos: ^int,
+	out: ^[dynamic]Value,
+	scratch: ^[dynamic]Value,
+	depth: int,
+	bad: ^bool,
+) -> Span_U32 {
+	if depth > MAX_LIST_DEPTH {
+		bad^ = true
+		return Span_U32{}
+	}
+	mark := len(scratch^)
 	n := len(src)
-	for {
+	outer: for {
 		skip_ws_and_comments(src, pos)
-		if pos^ >= n || src[pos^] == ')' {
+		if pos^ >= n {
+			bad^ = true // unterminated list
+			break
+		}
+		if src[pos^] == ')' {
 			break
 		}
 		b := src[pos^]
@@ -466,50 +519,111 @@ parse_list_into :: proc(src: []byte, pos: ^int, out: ^[dynamic]Value) -> Span_U3
 		case b == '\'':
 			pos^ += 1
 			s_start := pos^
+			closed := false
 			for pos^ < n {
 				if src[pos^] == '\'' {
 					if pos^ + 1 < n && src[pos^ + 1] == '\'' {
 						pos^ += 2
 						continue
 					}
+					closed = true
 					break
 				}
 				pos^ += 1
 			}
+			if !closed {
+				bad^ = true // unterminated string at EOF
+				break outer
+			}
 			val.kind = .String
 			val.str_val = string(src[s_start:pos^])
-			if pos^ < n { pos^ += 1 }
+			pos^ += 1
+		case b == '"':
+			// Part 21 binary literal ("0F1A..."): kept as a raw string payload.
+			pos^ += 1
+			bin_start := pos^
+			closed := false
+			for pos^ < n {
+				if src[pos^] == '"' {
+					closed = true
+					break
+				}
+				pos^ += 1
+			}
+			if !closed {
+				bad^ = true
+				break outer
+			}
+			val.kind = .String
+			val.str_val = string(src[bin_start:pos^])
+			pos^ += 1
 		case b == '.':
 			pos^ += 1
 			e_start := pos^
-			for pos^ < n && src[pos^] != '.' { pos^ += 1 }
+			for pos^ < n && is_ident(src[pos^]) {
+				pos^ += 1
+			}
+			if pos^ == e_start || pos^ >= n || src[pos^] != '.' {
+				bad^ = true // malformed enumeration
+				break outer
+			}
 			val.kind = .Enum
 			val.str_val = string(src[e_start:pos^])
-			if pos^ < n { pos^ += 1 }
+			pos^ += 1
 		case b == '#':
 			pos^ += 1
-			rid, _ := parse_u32(src, pos)
+			rid, ok_ref := parse_u32(src, pos)
+			if !ok_ref || rid == 0 {
+				bad^ = true // missing/overflowing/zero reference
+				break outer
+			}
 			val.kind = .Ref
 			val.ref_id = rid
 		case b == '(':
 			pos^ += 1
 			val.kind = .List
-			val.list = parse_list_into(src, pos, out)
+			val.list = parse_list_into(src, pos, out, scratch, depth + 1, bad)
+			if bad^ {
+				break outer
+			}
 			skip_ws_and_comments(src, pos)
-			if pos^ < n && src[pos^] == ')' { pos^ += 1 }
+			if pos^ >= n || src[pos^] != ')' {
+				bad^ = true
+				break outer
+			}
+			pos^ += 1
 		case is_digit(b) || b == '-' || b == '+':
 			num_start := pos^
+			if b == '-' || b == '+' {
+				pos^ += 1
+			}
+			dig_start := pos^
+			for pos^ < n && is_digit(src[pos^]) {
+				pos^ += 1
+			}
+			if pos^ == dig_start {
+				bad^ = true
+				break outer
+			}
 			is_real := false
-			pos^ += 1
-			for pos^ < n {
-				c := src[pos^]
-				if is_digit(c) {
+			if pos^ < n && src[pos^] == '.' {
+				is_real = true
+				pos^ += 1
+				for pos^ < n && is_digit(src[pos^]) {
 					pos^ += 1
-				} else if c == '.' || c == 'E' || c == 'e' || c == '+' || c == '-' {
+				}
+			}
+			if pos^ < n && (src[pos^] == 'E' || src[pos^] == 'e') {
+				ep := pos^ + 1
+				if ep < n && (src[ep] == '+' || src[ep] == '-') {
+					ep += 1
+				}
+				if ep < n && is_digit(src[ep]) {
 					is_real = true
-					pos^ += 1
-				} else {
-					break
+					for ep < n && is_digit(src[ep]) {
+						ep += 1
+					}
+					pos^ = ep
 				}
 			}
 			tok := string(src[num_start:pos^])
@@ -523,29 +637,52 @@ parse_list_into :: proc(src: []byte, pos: ^int, out: ^[dynamic]Value) -> Span_U3
 			}
 		case:
 			kw := parse_ident(src, pos)
+			if len(kw) == 0 {
+				bad^ = true // unrecognized byte: report instead of silently truncating the list
+				break outer
+			}
 			val.kind = .Typed
 			val.str_val = kw
 			skip_ws_and_comments(src, pos)
 			if pos^ < n && src[pos^] == '(' {
 				pos^ += 1
-				val.list = parse_list_into(src, pos, out)
+				val.list = parse_list_into(src, pos, out, scratch, depth + 1, bad)
+				if bad^ {
+					break outer
+				}
 				skip_ws_and_comments(src, pos)
-				if pos^ < n && src[pos^] == ')' { pos^ += 1 }
+				if pos^ >= n || src[pos^] != ')' {
+					bad^ = true
+					break outer
+				}
+				pos^ += 1
 			}
 		}
-		append(&local, val)
+		append(scratch, val)
 		skip_ws_and_comments(src, pos)
-		if pos^ < n && src[pos^] == ',' {
+		if pos^ >= n {
+			bad^ = true
+			break
+		}
+		if src[pos^] == ',' {
 			pos^ += 1
 			continue
 		}
+		if src[pos^] == ')' {
+			break
+		}
+		bad^ = true // trailing garbage between values
 		break
 	}
+
+	count := len(scratch^) - mark
 	offset := u32(len(out^))
-	for v in local {
-		append(out, v)
+	if count > 0 {
+		tail := scratch^[mark:]
+		append(out, ..tail)
 	}
-	return Span_U32{offset = offset, count = u32(len(local))}
+	resize(scratch, mark)
+	return Span_U32{offset = offset, count = u32(count)}
 }
 
 // Lazily parse a single entity's raw argument string into a flat contiguous Parsed_Args buffer.
@@ -554,7 +691,10 @@ parse_args :: proc(args_raw: string, allocator := context.allocator) -> Parsed_A
 	if len(args_raw) == 0 {
 		return pa
 	}
+	// One reusable stack for every nesting level of this argument string.
+	scratch := make([dynamic]Value, 0, LIST_SCRATCH_CAP, context.temp_allocator)
 	p := 0
-	pa.top = parse_list_into(transmute([]byte)args_raw, &p, &pa.values)
+	bad := false
+	pa.top = parse_list_into(transmute([]byte)args_raw, &p, &pa.values, &scratch, 1, &bad)
 	return pa
 }

@@ -161,6 +161,7 @@ main :: proc() {
 				continue
 			}
 			total_surfs_found += 1
+			free_all(context.temp_allocator)
 
 			surf, ex_err, ex_ok := step_brep.extract_bspline_surface(
 				&f,
@@ -246,6 +247,7 @@ main :: proc() {
 			}
 
 			nurbs.surface_destroy(&surf)
+			free_all(context.temp_allocator)
 		}
 
 		p21.file_destroy(&f)

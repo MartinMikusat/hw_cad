@@ -14,7 +14,7 @@ make_box :: proc(
 	origin := [3]f64{0, 0, 0},
 	allocator := context.allocator,
 ) -> (s: Solid, err: ir.Eval_Error) {
-	if sx <= 0 || sy <= 0 || sz <= 0 {
+	if !(sx > 0 && sy > 0 && sz > 0) || math.is_inf(sx, 0) || math.is_inf(sy, 0) || math.is_inf(sz, 0) {
 		return {}, ir.Eval_Error{
 			kind     = .Param_Out_Of_Range,
 			measured = min(sx, min(sy, sz)),
@@ -85,7 +85,7 @@ make_cylinder :: proc(
 	origin := [3]f64{0, 0, 0},
 	allocator := context.allocator,
 ) -> (s: Solid, err: ir.Eval_Error) {
-	if radius <= 0 || height <= 0 {
+	if !(radius > 0 && height > 0) || math.is_inf(radius, 0) || math.is_inf(height, 0) {
 		return {}, ir.Eval_Error{
 			kind     = .Param_Out_Of_Range,
 			measured = min(radius, height),
@@ -126,7 +126,7 @@ make_sphere :: proc(
 	origin := [3]f64{0, 0, 0},
 	allocator := context.allocator,
 ) -> (s: Solid, err: ir.Eval_Error) {
-	if radius <= 0 {
+	if !(radius > 0) || math.is_inf(radius, 0) {
 		return {}, ir.Eval_Error{kind = .Param_Out_Of_Range, measured = radius, limit = 0, message = "sphere radius must be > 0 mm"}
 	}
 	fid := ir.document_add_feature(doc, label, .Sphere, {radius, origin[0], origin[1], origin[2], 0, 0})
@@ -153,7 +153,8 @@ make_cone :: proc(
 	origin := [3]f64{0, 0, 0},
 	allocator := context.allocator,
 ) -> (s: Solid, err: ir.Eval_Error) {
-	if r_bottom < 0 || r_top < 0 || (r_bottom == 0 && r_top == 0) || height <= 0 {
+	if !(r_bottom >= 0 && r_top >= 0 && height > 0) || (r_bottom == 0 && r_top == 0) ||
+	   math.is_inf(r_bottom, 0) || math.is_inf(r_top, 0) || math.is_inf(height, 0) {
 		return {}, ir.Eval_Error{kind = .Param_Out_Of_Range, measured = height, limit = 0, message = "cone requires height > 0 and at least one radius > 0"}
 	}
 	fid := ir.document_add_feature(doc, label, .Cone, {r_bottom, r_top, height, origin[0], origin[1], origin[2]})
@@ -177,7 +178,7 @@ make_torus :: proc(
 	origin := [3]f64{0, 0, 0},
 	allocator := context.allocator,
 ) -> (s: Solid, err: ir.Eval_Error) {
-	if r_major <= 0 || r_minor <= 0 || r_minor >= r_major {
+	if !(r_major > 0 && r_minor > 0 && r_minor < r_major) || math.is_inf(r_major, 0) || math.is_inf(r_minor, 0) {
 		return {}, ir.Eval_Error{kind = .Param_Out_Of_Range, measured = r_minor, limit = r_major, message = "torus requires 0 < r_minor < r_major"}
 	}
 	fid := ir.document_add_feature(doc, label, .Torus, {r_major, r_minor, origin[0], origin[1], origin[2], 0})
@@ -243,9 +244,17 @@ solid_analytic_mass_props :: proc(s: ^Solid) -> Mass_Properties {
 			return mp
 		case .Cone:
 			rb := surf.radius; rt := surf.radius_top; h := surf.height
-			mp.volume_mm3 = (math.PI * h / 3.0) * (rb * rb + rb * rt + rt * rt)
+			denom := rb * rb + rb * rt + rt * rt
+			mp.volume_mm3 = (math.PI * h / 3.0) * denom
 			slant := math.sqrt((rb - rt) * (rb - rt) + h * h)
 			mp.surface_area_mm2 = math.PI * (rb * rb + rt * rt + (rb + rt) * slant)
+			if denom > 0 {
+				mp.centroid = {
+					surf.origin[0],
+					surf.origin[1],
+					surf.origin[2] + h * (rb * rb + 2.0 * rb * rt + 3.0 * rt * rt) / (4.0 * denom),
+				}
+			}
 			return mp
 		case .Torus:
 			R := surf.radius; r := surf.radius_minor

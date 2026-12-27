@@ -2,4 +2,16 @@
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
-exec hw-odin run tools/nurbs_sweep -collection:hwcad=src -o:speed -- "$@"
+BIN="build/release/nurbs_sweep"
+NEED_BUILD=0
+[[ ! -x "$BIN" ]] && NEED_BUILD=1
+if [[ "$NEED_BUILD" -eq 0 ]]; then
+  for f in tools/nurbs_sweep/*.odin src/nurbs/*.odin src/step_brep/*.odin src/step_p21/*.odin; do
+    if [[ "$f" -nt "$BIN" ]]; then NEED_BUILD=1; break; fi
+  done
+fi
+if [[ "$NEED_BUILD" -eq 1 ]]; then
+  mkdir -p build/release
+  hw-odin build tools/nurbs_sweep -collection:hwcad=src -o:speed -vet -strict-style -out:"$BIN"
+fi
+exec "$BIN" "$@"

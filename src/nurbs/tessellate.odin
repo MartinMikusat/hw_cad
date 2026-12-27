@@ -1,5 +1,7 @@
 package nurbs
 
+import "core:math"
+
 // Role: Sample curves and triangulate rectangular surface domains.
 // Wiring: eval.odin supplies positions and analytic normals. Callers own the output.
 
@@ -25,6 +27,10 @@ tess_parameter :: proc(lo, hi: f64, i, count: int) -> f64 {
 	return lo + (hi - lo) * (f64(i) / f64(count))
 }
 
+abs_sqrt_f64 :: #force_inline proc(x: f64) -> f64 {
+	return math.sqrt(x)
+}
+
 tess_dot :: proc(a, b: [3]f64) -> f64 {
 	return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -41,7 +47,22 @@ Tess_Vertex :: struct {
 tess_vertex :: proc(s: ^Surface, u, v: f64) -> (vertex: Tess_Vertex, err: Basis_Error) {
 	sample := surface_eval_sample(s, u, v) or_return
 	if !sample.has_norm || !(abs(tess_dot(sample.normal, sample.normal) - 1) < 1e-10) {
-		return {}, .Degenerate_Span
+		// Recover limiting normal near collapsed spherical poles by nudging slightly into domain.
+		umin := s.knots_u[s.deg_u]
+		umax := s.knots_u[s.nu]
+		vmin := s.knots_v[s.deg_v]
+		vmax := s.knots_v[s.nv]
+		eu := (umax - umin) * 1e-4
+		ev := (vmax - vmin) * 1e-4
+		uc := (umin + umax) * 0.5
+		vc := (vmin + vmax) * 0.5
+		un := u + eu if u < uc else u - eu
+		vn := v + ev if v < vc else v - ev
+		lim, lerr := surface_eval_sample(s, un, vn)
+		if lerr != .None || !lim.has_norm || !(abs(tess_dot(lim.normal, lim.normal) - 1) < 1e-10) {
+			return {}, .Degenerate_Span
+		}
+		sample.normal = lim.normal
 	}
 	for x in sample.pos {
 		if !(abs(x) <= f64(max(f32))) {
@@ -87,7 +108,8 @@ validate_tess_grid :: proc(s: ^Surface, nu, nv: int) -> Basis_Error {
 	return .None
 }
 
-// Reuse the previous U row in place. Each grid point is evaluated once.
+// Precompute U and V basis/derivative tables once per axis so a (segs_u+1)x(segs_v+1)
+// grid runs (segs_u+1)+(segs_v+1) basis calls instead of 2*(segs_u+1)*(segs_v+1).
 surface_tessellate_grid :: proc(
 	s: ^Surface,
 	segs_u, segs_v: int,
@@ -97,25 +119,85 @@ surface_tessellate_grid :: proc(
 	if err != .None {
 		return {}, err
 	}
-	tb := tess_create_buffer(segs_u * segs_v, allocator)
-	row := make([]Tess_Vertex, segs_v + 1, allocator)
-	defer delete(row, allocator)
+	Axis_Sample :: struct {
+		spn:  int,
+		ders: [MAX_DERIV + 1][MAX_DEGREE + 1]f64,
+	}
+	u_tabs := make([]Axis_Sample, segs_u + 1, context.temp_allocator)
+	v_tabs := make([]Axis_Sample, segs_v + 1, context.temp_allocator)
+	umin, umax := s.knots_u[s.deg_u], s.knots_u[s.nu]
+	vmin, vmax := s.knots_v[s.deg_v], s.knots_v[s.nv]
 	for i in 0 ..= segs_u {
-		u := tess_parameter(s.knots_u[s.deg_u], s.knots_u[s.nu], i, segs_u)
+		u := tess_parameter(umin, umax, i, segs_u)
+		spn, berr := basis_derivs(s.knots_u, s.deg_u, u, 1, &u_tabs[i].ders)
+		if berr != .None { return {}, berr }
+		u_tabs[i].spn = spn
+	}
+	for j in 0 ..= segs_v {
+		v := tess_parameter(vmin, vmax, j, segs_v)
+		spn, berr := basis_derivs(s.knots_v, s.deg_v, v, 1, &v_tabs[j].ders)
+		if berr != .None { return {}, berr }
+		v_tabs[j].spn = spn
+	}
+
+	tb := tess_create_buffer(segs_u * segs_v, allocator)
+	row := make([]Tess_Vertex, segs_v + 1, context.temp_allocator)
+	rational := len(s.weights) == len(s.ctrl)
+	for i in 0 ..= segs_u {
+		ut := &u_tabs[i]
 		prev: Tess_Vertex
 		for j in 0 ..= segs_v {
-			v := tess_parameter(s.knots_v[s.deg_v], s.knots_v[s.nv], j, segs_v)
-			pt, sample_err := tess_vertex(s, u, v)
-			if sample_err != .None {
+			vt := &v_tabs[j]
+			a00, a10, a01: [3]f64
+			w00, w10, w01: f64
+			for bi in 0 ..= s.deg_u {
+				iu := ut.spn - s.deg_u + bi
+				nu0 := ut.ders[0][bi]
+				nu1 := ut.ders[1][bi]
+				crow := iu * s.nv
+				for bj in 0 ..= s.deg_v {
+					iv := vt.spn - s.deg_v + bj
+					idx := crow + iv
+					w := s.weights[idx] if rational else 1.0
+					pt_c := s.ctrl[idx]
+					c00 := nu0 * vt.ders[0][bj] * w
+					c10 := nu1 * vt.ders[0][bj] * w
+					c01 := nu0 * vt.ders[1][bj] * w
+					a00[0] += c00 * pt_c[0]; a00[1] += c00 * pt_c[1]; a00[2] += c00 * pt_c[2]; w00 += c00
+					a10[0] += c10 * pt_c[0]; a10[1] += c10 * pt_c[1]; a10[2] += c10 * pt_c[2]; w10 += c10
+					a01[0] += c01 * pt_c[0]; a01[1] += c01 * pt_c[1]; a01[2] += c01 * pt_c[2]; w01 += c01
+				}
+			}
+			if abs(w00) < 1e-24 {
 				tri_buffer_destroy(&tb)
-				return {}, sample_err
+				return {}, .Degenerate_Span
+			}
+			inv := 1.0 / w00
+			pos := [3]f64{a00[0] * inv, a00[1] * inv, a00[2] * inv}
+			du := [3]f64{(a10[0] - w10 * pos[0]) * inv, (a10[1] - w10 * pos[1]) * inv, (a10[2] - w10 * pos[2]) * inv}
+			dv := [3]f64{(a01[0] - w01 * pos[0]) * inv, (a01[1] - w01 * pos[1]) * inv, (a01[2] - w01 * pos[2]) * inv}
+			cr := [3]f64{du[1] * dv[2] - du[2] * dv[1], du[2] * dv[0] - du[0] * dv[2], du[0] * dv[1] - du[1] * dv[0]}
+			nlen := tess_dot(cr, cr)
+			var_pt: Tess_Vertex
+			if nlen > 1e-36 {
+				il := 1.0 / abs_sqrt_f64(nlen)
+				var_pt = {pos, {cr[0] * il, cr[1] * il, cr[2] * il}}
+			} else {
+				u := tess_parameter(umin, umax, i, segs_u)
+				v := tess_parameter(vmin, vmax, j, segs_v)
+				sample_err: Basis_Error
+				var_pt, sample_err = tess_vertex(s, u, v)
+				if sample_err != .None {
+					tri_buffer_destroy(&tb)
+					return {}, sample_err
+				}
 			}
 			if i > 0 && j > 0 {
 				cell := (i - 1) * segs_v + j - 1
-				tess_write_quad(&tb, cell, {prev, row[j - 1], pt, row[j]})
+				tess_write_quad(&tb, cell, {prev, row[j - 1], var_pt, row[j]})
 			}
 			prev = row[j]
-			row[j] = pt
+			row[j] = var_pt
 		}
 	}
 	return tb, .None
@@ -221,7 +303,12 @@ tess_curve_interval :: proc(
 	um := (u0 + u1) * 0.5
 	if depth > 0 && u0 < um && um < u1 {
 		mid := tess_curve_point(c, um) or_return
-		if chord_exceeds_tol(a, b, mid, tol) {
+		q1 := tess_curve_point(c, u0 + (u1 - u0) * 0.25) or_return
+		q3 := tess_curve_point(c, u0 + (u1 - u0) * 0.75) or_return
+		// Test midpoint and both quarter points so S-curve inflections (zero midpoint sagitta) still refine.
+		if chord_exceeds_tol(a, b, mid, tol) ||
+		   chord_exceeds_tol(a, mid, q1, tol) ||
+		   chord_exceeds_tol(mid, b, q3, tol) {
 			tess_curve_interval(c, u0, um, a, mid, tol, depth - 1, points) or_return
 			return tess_curve_interval(c, um, u1, mid, b, tol, depth - 1, points)
 		}

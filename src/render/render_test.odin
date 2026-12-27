@@ -32,4 +32,12 @@ test_render_rgb_hits_box_and_produces_shading :: proc(t: ^testing.T) {
 	center_off := ((24 * 64) + 32) * 3
 	fg_sum := int(rgb[center_off]) + int(rgb[center_off + 1]) + int(rgb[center_off + 2])
 	testing.expect(t, fg_sum > bg_sum, "center pixel should hit lit CAD solid above background")
+
+	// Top-down +/-90 deg elevation must not gimbal-lock into a blank frame.
+	cfg.elevation_deg = 90.0
+	top_rgb := render_rgb(&m, &b, cfg)
+	defer delete(top_rgb)
+	top_bg := int(top_rgb[0]) + int(top_rgb[1]) + int(top_rgb[2])
+	top_fg := int(top_rgb[center_off]) + int(top_rgb[center_off + 1]) + int(top_rgb[center_off + 2])
+	testing.expect(t, top_fg > top_bg, "top-down 90 deg view must render shaded solid")
 }

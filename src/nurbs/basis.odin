@@ -92,27 +92,48 @@ basis_eval :: proc(knots: []f64, degree: int, u: f64, out_n: []f64) -> (spn: int
 	}
 
 	ZERO_TOL :: 1e-24
+	KNOT_TOL :: 1e-12
+	// Only take the endpoint Kronecker shortcut when the knot vector is actually clamped
+	// (multiplicity p+1 at that boundary). Unclamped vectors must run the full recurrence.
 	if u <= knots[p] {
-		spn = p
-		for spn < m - p - 1 && knots[spn + 1] - knots[spn] < 1e-12 {
-			spn += 1
+		clamped_lo := true
+		for k := 0; k < p; k += 1 {
+			if knots[k + 1] - knots[k] > KNOT_TOL {
+				clamped_lo = false
+				break
+			}
 		}
-		out_n[0] = 1.0
-		for k := 1; k <= p; k += 1 {
-			out_n[k] = 0.0
+		if clamped_lo {
+			spn = p
+			for spn < m - p - 1 && knots[spn + 1] - knots[spn] < KNOT_TOL {
+				spn += 1
+			}
+			out_n[0] = 1.0
+			for k := 1; k <= p; k += 1 {
+				out_n[k] = 0.0
+			}
+			return spn, .None
 		}
-		return spn, .None
 	}
 	if u >= knots[m - p] {
-		spn = m - p - 1
-		for spn > p && knots[spn + 1] - knots[spn] < 1e-12 {
-			spn -= 1
+		clamped_hi := true
+		for k := m - p; k < m; k += 1 {
+			if knots[k + 1] - knots[k] > KNOT_TOL {
+				clamped_hi = false
+				break
+			}
 		}
-		for k := 0; k < p; k += 1 {
-			out_n[k] = 0.0
+		if clamped_hi {
+			spn = m - p - 1
+			for spn > p && knots[spn + 1] - knots[spn] < KNOT_TOL {
+				spn -= 1
+			}
+			for k := 0; k < p; k += 1 {
+				out_n[k] = 0.0
+			}
+			out_n[p] = 1.0
+			return spn, .None
 		}
-		out_n[p] = 1.0
-		return spn, .None
 	}
 
 	spn, err = find_span(knots, p, u, false)

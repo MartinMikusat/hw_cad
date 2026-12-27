@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="$REPO_ROOT/build/release/hw_cad"
-mkdir -p "$REPO_ROOT/build/release"
-if [ ! -x "$BIN" ]; then
-  hw-odin build "$REPO_ROOT/tools/hw_cad" -collection:hwcad="$REPO_ROOT/src" -collection:polygon="$REPO_ROOT/../hw_polygon" -o:speed -out:"$BIN"
+cd "$REPO_ROOT"
+BIN="build/release/hw_cad"
+NEED_BUILD=0
+[[ ! -x "$BIN" ]] && NEED_BUILD=1
+if [[ "$NEED_BUILD" -eq 0 ]]; then
+  for f in tools/hw_cad/*.odin src/*/*.odin; do
+    if [[ "$f" -nt "$BIN" ]]; then NEED_BUILD=1; break; fi
+  done
+fi
+if [[ "$NEED_BUILD" -eq 1 ]]; then
+  mkdir -p build/release
+  hw-odin build tools/hw_cad -collection:hwcad=src -collection:polygon=../hw_polygon -o:speed -vet -strict-style -out:"$BIN"
 fi
 exec "$BIN" "$@"

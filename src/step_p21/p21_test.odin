@@ -67,3 +67,29 @@ DATA;
 	err := parse(transmute([]byte)bad, &f)
 	testing.expect(t, err.message != "", "truncated P21 must return an error")
 }
+
+@(test)
+test_p21_rejects_duplicate_and_zero_ids :: proc(t: ^testing.T) {
+	dup := `ISO-10303-21;
+HEADER;
+ENDSEC;
+DATA;
+#1 = CARTESIAN_POINT('', (0., 0., 0.));
+#1 = CARTESIAN_POINT('', (1., 0., 0.));
+ENDSEC;
+END-ISO-10303-21;`
+	f1: File
+	e1 := parse(transmute([]byte)dup, &f1)
+	testing.expect(t, e1.message != "", "duplicate #id must return an error")
+
+	zero := `ISO-10303-21;
+HEADER;
+ENDSEC;
+DATA;
+#0 = CARTESIAN_POINT('', (0., 0., 0.));
+ENDSEC;
+END-ISO-10303-21;`
+	f2: File
+	e2 := parse(transmute([]byte)zero, &f2)
+	testing.expect(t, e2.message != "", "#0 must return an error")
+}

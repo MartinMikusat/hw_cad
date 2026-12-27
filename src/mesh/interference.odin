@@ -4,6 +4,9 @@ import "core:math"
 
 // Role: Exact triangle-triangle and dual-BVH mesh-mesh interference queries for clash detection.
 // Wiring: Consumes Tri_Mesh and BVH from mesh.odin/bvh.odin; used by DFM and assembly checks.
+//
+// Precision: SAT math runs in f64 so near-parallel edges on mm-scale meshes do not degrade into
+// f32 cancellation noise. Degeneracy limits are relative to the participating edge/normal lengths.
 
 Tri_Pair :: struct {
 	a: u32,
@@ -14,17 +17,20 @@ Interference_Result :: struct {
 	intersects: bool,
 	pairs:      []Tri_Pair,
 	allocator:  type_of(context.allocator),
+	truncated:  bool, // true when max_pairs was reached and more clashes may exist
 }
 
-degen_axis_len_sq :: 1e-24
+// Relative degeneracy limits (squared). Absolute limits are meaningless across model scales.
+degen_rel_edge :: 1e-12 // axis = cross(edge_a, edge_b)
+degen_rel_normal :: 1e-18 // axis = cross(e1, e2) of a single triangle
 
 interference_destroy :: proc(r: ^Interference_Result) {
 	a := r.allocator
-	if a.procedure == nil {
-		return
-	}
-	delete(r.pairs, a)
+	pairs := r.pairs
 	r^ = {}
+	if a.procedure != nil {
+		delete(pairs, a)
+	}
 }
 
 aabb_overlap :: proc(a_min, a_max, b_min, b_max: [3]f32, tol: f32 = 0.0) -> bool {
@@ -36,95 +42,118 @@ aabb_overlap :: proc(a_min, a_max, b_min, b_max: [3]f32, tol: f32 = 0.0) -> bool
 	return true
 }
 
-iv_dot :: proc(a, b: [3]f32) -> f32 {
-	return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+ivd_sub :: proc(a, b: [3]f64) -> [3]f64 {
+	return [3]f64{a[0] - b[0], a[1] - b[1], a[2] - b[2]}
 }
 
-iv_sub :: proc(a, b: [3]f32) -> [3]f32 {
-	return [3]f32{a[0] - b[0], a[1] - b[1], a[2] - b[2]}
-}
-
-iv_cross :: proc(a, b: [3]f32) -> [3]f32 {
-	return [3]f32{
+ivd_cross :: proc(a, b: [3]f64) -> [3]f64 {
+	return [3]f64{
 		a[1] * b[2] - a[2] * b[1],
 		a[2] * b[0] - a[0] * b[2],
 		a[0] * b[1] - a[1] * b[0],
 	}
 }
 
+ivd_dot :: proc(a, b: [3]f64) -> f64 {
+	return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+ivd_from_f32 :: proc(v: [3]f32) -> [3]f64 {
+	return [3]f64{f64(v[0]), f64(v[1]), f64(v[2])}
+}
+
+// axis_separates projects both triangles onto `axis` (not normalized) and reports a strict
+// separation. Separation distances are scaled by |axis|, so the tolerance is compared as a square
+// to avoid a per-axis sqrt: d > eps * |axis|  <=>  d > 0 && d*d > eps*eps*len_sq.
+// `degen_sq` is the relative degeneracy limit for this axis (caller supplies len_a_sq * len_b_sq scale).
 axis_separates :: proc(
-	axis: [3]f32,
-	a0, a1, a2: [3]f32,
-	b0, b1, b2: [3]f32,
-	eps: f32,
+	axis: [3]f64,
+	a0, a1, a2: [3]f64,
+	b0, b1, b2: [3]f64,
+	eps: f64,
+	degen_sq: f64,
 ) -> bool {
-	len_sq := iv_dot(axis, axis)
-	if len_sq <= degen_axis_len_sq {
+	len_sq := ivd_dot(axis, axis)
+	if len_sq <= degen_sq {
 		return false
 	}
-	inv_len := 1.0 / math.sqrt(len_sq)
-	n := [3]f32{axis[0] * inv_len, axis[1] * inv_len, axis[2] * inv_len}
 
-	ad0 := f32(0.0)
-	ad1 := iv_dot(iv_sub(a1, a0), n)
-	ad2 := iv_dot(iv_sub(a2, a0), n)
-	bd0 := iv_dot(iv_sub(b0, a0), n)
-	bd1 := iv_dot(iv_sub(b1, a0), n)
-	bd2 := iv_dot(iv_sub(b2, a0), n)
+	ad0 := f64(0.0)
+	ad1 := ivd_dot(ivd_sub(a1, a0), axis)
+	ad2 := ivd_dot(ivd_sub(a2, a0), axis)
+	bd0 := ivd_dot(ivd_sub(b0, a0), axis)
+	bd1 := ivd_dot(ivd_sub(b1, a0), axis)
+	bd2 := ivd_dot(ivd_sub(b2, a0), axis)
 
 	amin := min(ad0, min(ad1, ad2))
 	amax := max(ad0, max(ad1, ad2))
 	bmin := min(bd0, min(bd1, bd2))
 	bmax := max(bd0, max(bd1, bd2))
-	return amax < bmin - eps || bmax < amin - eps
+
+	tol_sq := eps * eps * len_sq
+	d0 := bmin - amax
+	if d0 > 0.0 && d0 * d0 > tol_sq {
+		return true
+	}
+	d1 := amin - bmax
+	return d1 > 0.0 && d1 * d1 > tol_sq
 }
 
-// tri_tri_intersect uses a separating-axis test: 2 face normals + 9 edge-pair
-// cross products, with an in-plane edge-normal fallback for coplanar triangles.
+// tri_tri_intersect uses a separating-axis test: 2 face normals + 9 edge-pair cross products,
+// with an in-plane edge-normal fallback for coplanar triangles. All SAT math is f64.
 tri_tri_intersect :: proc(
-	a0, a1, a2, b0, b1, b2: [3]f32,
-	eps: f32 = 1e-6,
+	a0_in, a1_in, a2_in, b0_in, b1_in, b2_in: [3]f32,
+	eps_in: f32 = 1e-6,
 ) -> bool {
-	ea := [3][3]f32{iv_sub(a1, a0), iv_sub(a2, a1), iv_sub(a0, a2)}
-	eb := [3][3]f32{iv_sub(b1, b0), iv_sub(b2, b1), iv_sub(b0, b2)}
+	a0 := ivd_from_f32(a0_in)
+	a1 := ivd_from_f32(a1_in)
+	a2 := ivd_from_f32(a2_in)
+	b0 := ivd_from_f32(b0_in)
+	b1 := ivd_from_f32(b1_in)
+	b2 := ivd_from_f32(b2_in)
+	eps := f64(eps_in)
 
-	na_raw := iv_cross(ea[0], ea[1])
-	nb_raw := iv_cross(eb[0], eb[1])
-	na_sq := iv_dot(na_raw, na_raw)
-	nb_sq := iv_dot(nb_raw, nb_raw)
-	has_na := na_sq > degen_axis_len_sq
-	has_nb := nb_sq > degen_axis_len_sq
+	ea := [3][3]f64{ivd_sub(a1, a0), ivd_sub(a2, a1), ivd_sub(a0, a2)}
+	eb := [3][3]f64{ivd_sub(b1, b0), ivd_sub(b2, b1), ivd_sub(b0, b2)}
+	ea_sq := [3]f64{ivd_dot(ea[0], ea[0]), ivd_dot(ea[1], ea[1]), ivd_dot(ea[2], ea[2])}
+	eb_sq := [3]f64{ivd_dot(eb[0], eb[0]), ivd_dot(eb[1], eb[1]), ivd_dot(eb[2], eb[2])}
 
-	na: [3]f32
-	nb: [3]f32
+	na := ivd_cross(ea[0], ea[1])
+	nb := ivd_cross(eb[0], eb[1])
+	// Relative degeneracy: |e1 x e2|^2 <= 1e-18 * |e1|^2 * |e2|^2 means (near) collinear edges.
+	has_na := ivd_dot(na, na) > degen_rel_normal * ea_sq[0] * ea_sq[1]
+	has_nb := ivd_dot(nb, nb) > degen_rel_normal * eb_sq[0] * eb_sq[1]
+
 	if has_na {
-		inv := 1.0 / math.sqrt(na_sq)
-		na = [3]f32{na_raw[0] * inv, na_raw[1] * inv, na_raw[2] * inv}
+		inv := 1.0 / math.sqrt(ivd_dot(na, na))
+		na = [3]f64{na[0] * inv, na[1] * inv, na[2] * inv}
 	}
 	if has_nb {
-		inv := 1.0 / math.sqrt(nb_sq)
-		nb = [3]f32{nb_raw[0] * inv, nb_raw[1] * inv, nb_raw[2] * inv}
+		inv := 1.0 / math.sqrt(ivd_dot(nb, nb))
+		nb = [3]f64{nb[0] * inv, nb[1] * inv, nb[2] * inv}
 	}
 
-	db0: f32 = 0.0
-	db1: f32 = 0.0
-	db2: f32 = 0.0
-	da0: f32 = 0.0
-	da1: f32 = 0.0
-	da2: f32 = 0.0
+	db0 := f64(0.0)
+	db1 := f64(0.0)
+	db2 := f64(0.0)
+	da0 := f64(0.0)
+	da1 := f64(0.0)
+	da2 := f64(0.0)
 
+	// Face-normal axes: the vertex projections on a triangle's own plane normal are all zero, so
+	// the sign tests below are exactly the SAT separation tests for `na` and `nb` (no duplicates).
 	if has_na {
-		db0 = iv_dot(iv_sub(b0, a0), na)
-		db1 = iv_dot(iv_sub(b1, a0), na)
-		db2 = iv_dot(iv_sub(b2, a0), na)
+		db0 = ivd_dot(ivd_sub(b0, a0), na)
+		db1 = ivd_dot(ivd_sub(b1, a0), na)
+		db2 = ivd_dot(ivd_sub(b2, a0), na)
 		if (db0 > eps && db1 > eps && db2 > eps) || (db0 < -eps && db1 < -eps && db2 < -eps) {
 			return false
 		}
 	}
 	if has_nb {
-		da0 = iv_dot(iv_sub(a0, b0), nb)
-		da1 = iv_dot(iv_sub(a1, b0), nb)
-		da2 = iv_dot(iv_sub(a2, b0), nb)
+		da0 = ivd_dot(ivd_sub(a0, b0), nb)
+		da1 = ivd_dot(ivd_sub(a1, b0), nb)
+		da2 = ivd_dot(ivd_sub(a2, b0), nb)
 		if (da0 > eps && da1 > eps && da2 > eps) || (da0 < -eps && da1 < -eps && da2 < -eps) {
 			return false
 		}
@@ -132,34 +161,34 @@ tri_tri_intersect :: proc(
 
 	coplanar := has_na && has_nb
 	if coplanar {
-		if abs(db0) > eps || abs(db1) > eps || abs(db2) > eps || abs(da0) > eps || abs(da1) > eps || abs(da2) > eps {
+		if abs(db0) > eps ||
+		   abs(db1) > eps ||
+		   abs(db2) > eps ||
+		   abs(da0) > eps ||
+		   abs(da1) > eps ||
+		   abs(da2) > eps {
 			coplanar = false
 		}
 	}
 
-	if has_na && axis_separates(na, a0, a1, a2, b0, b1, b2, eps) {
-		return false
-	}
-	if has_nb && axis_separates(nb, a0, a1, a2, b0, b1, b2, eps) {
-		return false
-	}
 	for i in 0 ..< 3 {
 		for j in 0 ..< 3 {
-			axis := iv_cross(ea[i], eb[j])
-			if axis_separates(axis, a0, a1, a2, b0, b1, b2, eps) {
+			axis := ivd_cross(ea[i], eb[j])
+			if axis_separates(axis, a0, a1, a2, b0, b1, b2, eps, degen_rel_edge * ea_sq[i] * eb_sq[j]) {
 				return false
 			}
 		}
 	}
 
 	if coplanar {
+		// `na` is unit length here, so |ea[i] x na|^2 scales with |ea[i]|^2 only.
 		for i in 0 ..< 3 {
-			axis_a := iv_cross(ea[i], na)
-			if axis_separates(axis_a, a0, a1, a2, b0, b1, b2, eps) {
+			axis_a := ivd_cross(ea[i], na)
+			if axis_separates(axis_a, a0, a1, a2, b0, b1, b2, eps, degen_rel_edge * ea_sq[i]) {
 				return false
 			}
-			axis_b := iv_cross(eb[i], na)
-			if axis_separates(axis_b, a0, a1, a2, b0, b1, b2, eps) {
+			axis_b := ivd_cross(eb[i], na)
+			if axis_separates(axis_b, a0, a1, a2, b0, b1, b2, eps, degen_rel_edge * eb_sq[i]) {
 				return false
 			}
 		}
@@ -182,6 +211,31 @@ mesh_tri_verts :: proc(
 	return p0, p1, p2
 }
 
+// model_extent measures the largest world-space AABB side of both BVH roots (plus the applied
+// offset) so the SAT epsilon can scale with the model instead of being a fixed absolute constant.
+model_extent :: proc(bvh_a, bvh_b: ^BVH, offset_b: [3]f32) -> f32 {
+	ra := bvh_a.nodes[0]
+	rb := bvh_b.nodes[0]
+	ext := f32(0)
+	for i in 0 ..< 3 {
+		ext = max(ext, ra.bmax[i] - ra.bmin[i])
+	}
+	rb_min := [3]f32{
+		rb.bmin[0] + offset_b[0],
+		rb.bmin[1] + offset_b[1],
+		rb.bmin[2] + offset_b[2],
+	}
+	rb_max := [3]f32{
+		rb.bmax[0] + offset_b[0],
+		rb.bmax[1] + offset_b[1],
+		rb.bmax[2] + offset_b[2],
+	}
+	for i in 0 ..< 3 {
+		ext = max(ext, rb_max[i] - rb_min[i])
+	}
+	return ext
+}
+
 bvh_interference :: proc(
 	bvh_a: ^BVH,
 	mesh_a: ^Tri_Mesh,
@@ -193,32 +247,39 @@ bvh_interference :: proc(
 	allocator := context.allocator,
 ) -> Interference_Result {
 	r := Interference_Result{allocator = allocator}
-	if len(bvh_a.nodes) == 0 || len(bvh_b.nodes) == 0 || max_pairs <= 0 {
+	if len(bvh_a.nodes) == 0 || len(bvh_b.nodes) == 0 || len(bvh_a.tri_indices) == 0 || len(bvh_b.tri_indices) == 0 || max_pairs <= 0 {
 		return r
 	}
 
-	initial_cap := 16
-	if max_pairs < initial_cap {
-		initial_cap = max_pairs
+	// Pre-size the hit buffer: cap 16 forced ~6 reallocs per leaf pair in the hot loop.
+	cap_target := min(max_pairs, 1024)
+	if cap_target < 1 {
+		cap_target = 1
 	}
-	pairs := make([dynamic]Tri_Pair, 0, initial_cap, allocator)
+	pairs := make([dynamic]Tri_Pair, 0, cap_target, allocator)
 
-	tri_eps: f32 = 1e-6
-	if tol > tri_eps {
-		tri_eps = tol
-	}
+	// SAT epsilon: scale-aware (f32 ULP at ~1000 mm is ~1e-4, so a fixed 1e-6 is unreliable),
+	// kept strictly separate from the AABB clearance tolerance `tol`.
+	tri_eps := max(f32(1e-6), 1e-8 * model_extent(bvh_a, bvh_b, offset_b))
 
-	stack: [256][2]u32
-	top := 0
-	stack[0] = [2]u32{0, 0}
-	top = 1
-	done := false
+	a_count := u32(len(mesh_a.idx)) / 3
+	b_count := u32(len(mesh_b.idx)) / 3
+	a_tri_len := u32(len(bvh_a.tri_indices))
+	b_tri_len := u32(len(bvh_b.tri_indices))
 
-	for top > 0 && !done {
-		top -= 1
-		cur := stack[top]
+	// Growable DFS stack so deep traversals can never silently drop children.
+	stack := make([dynamic][2]u32, 0, 64, context.temp_allocator)
+	defer delete(stack)
+	append(&stack, [2]u32{0, 0})
+
+	truncated := false
+	for len(stack) > 0 && !truncated {
+		cur := pop(&stack)
 		na := cur[0]
 		nb := cur[1]
+		if na >= u32(len(bvh_a.nodes)) || nb >= u32(len(bvh_b.nodes)) {
+			continue
+		}
 
 		node_a := &bvh_a.nodes[na]
 		node_b := &bvh_b.nodes[nb]
@@ -239,20 +300,29 @@ bvh_interference :: proc(
 		a_leaf := node_a.tri_count > 0
 		b_leaf := node_b.tri_count > 0
 		if a_leaf && b_leaf {
-			a_start := int(node_a.left_first)
-			a_end := a_start + int(node_a.tri_count)
-			b_start := int(node_b.left_first)
-			b_end := b_start + int(node_b.tri_count)
-			for i := a_start; i < a_end && !done; i += 1 {
+			a_start := u32(node_a.left_first)
+			a_end := a_start + node_a.tri_count
+			b_start := u32(node_b.left_first)
+			b_end := b_start + node_b.tri_count
+			if a_end > a_tri_len || b_end > b_tri_len {
+				continue // malformed leaf range: never slice out of bounds
+			}
+			for i := a_start; i < a_end && !truncated; i += 1 {
 				ta := bvh_a.tri_indices[i]
+				if ta >= a_count {
+					continue
+				}
 				a0, a1, a2 := mesh_tri_verts(mesh_a, ta)
 				for j := b_start; j < b_end; j += 1 {
 					tb := bvh_b.tri_indices[j]
+					if tb >= b_count {
+						continue
+					}
 					b0, b1, b2 := mesh_tri_verts(mesh_b, tb, offset_b)
 					if tri_tri_intersect(a0, a1, a2, b0, b1, b2, tri_eps) {
 						append(&pairs, Tri_Pair{a = ta, b = tb})
 						if len(pairs) >= max_pairs {
-							done = true
+							truncated = true
 							break
 						}
 					}
@@ -260,17 +330,15 @@ bvh_interference :: proc(
 			}
 		} else if a_leaf {
 			left := node_b.left_first
-			if top + 2 <= len(stack) {
-				stack[top] = [2]u32{na, left}
-				stack[top + 1] = [2]u32{na, left + 1}
-				top += 2
+			if left + 1 < u32(len(bvh_b.nodes)) {
+				append(&stack, [2]u32{na, left})
+				append(&stack, [2]u32{na, left + 1})
 			}
 		} else if b_leaf {
 			left := node_a.left_first
-			if top + 2 <= len(stack) {
-				stack[top] = [2]u32{left, nb}
-				stack[top + 1] = [2]u32{left + 1, nb}
-				top += 2
+			if left + 1 < u32(len(bvh_a.nodes)) {
+				append(&stack, [2]u32{left, nb})
+				append(&stack, [2]u32{left + 1, nb})
 			}
 		} else {
 			ax := node_a.bmax[0] - node_a.bmin[0]
@@ -281,22 +349,24 @@ bvh_interference :: proc(
 			bz := node_b.bmax[2] - node_b.bmin[2]
 			area_a := ax * ay + ay * az + az * ax
 			area_b := bx * by + by * bz + bz * bx
-			if top + 2 <= len(stack) {
-				if area_a >= area_b {
-					left := node_a.left_first
-					stack[top] = [2]u32{left, nb}
-					stack[top + 1] = [2]u32{left + 1, nb}
-				} else {
-					left := node_b.left_first
-					stack[top] = [2]u32{na, left}
-					stack[top + 1] = [2]u32{na, left + 1}
+			if area_a >= area_b {
+				left := node_a.left_first
+				if left + 1 < u32(len(bvh_a.nodes)) {
+					append(&stack, [2]u32{left, nb})
+					append(&stack, [2]u32{left + 1, nb})
 				}
-				top += 2
+			} else {
+				left := node_b.left_first
+				if left + 1 < u32(len(bvh_b.nodes)) {
+					append(&stack, [2]u32{na, left})
+					append(&stack, [2]u32{na, left + 1})
+				}
 			}
 		}
 	}
 
 	r.pairs = pairs[:]
 	r.intersects = len(r.pairs) > 0
+	r.truncated = truncated
 	return r
 }

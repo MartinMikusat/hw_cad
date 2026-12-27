@@ -56,6 +56,12 @@ surface_destroy :: proc(s: ^Surface) {
 }
 
 curve_eval :: proc(c: ^Curve, u: f64) -> ([3]f64, Basis_Error) {
+	if c == nil || c.degree < 0 || c.degree > MAX_DEGREE {
+		return {}, .Invalid_Degree
+	}
+	if len(c.ctrl) <= c.degree || len(c.knots) != len(c.ctrl) + c.degree + 1 {
+		return {}, .Invalid_Knots
+	}
 	n_buf: [MAX_DEGREE + 1]f64
 	spn, err := basis_eval(c.knots, c.degree, u, n_buf[:c.degree + 1])
 	if err != .None {
@@ -82,6 +88,12 @@ curve_eval :: proc(c: ^Curve, u: f64) -> ([3]f64, Basis_Error) {
 
 // Evaluates rational curve position, 1st derivative, and 2nd derivative via quotient rule (Piegl & Tiller A4.2).
 curve_eval_derivs :: proc(c: ^Curve, u: f64) -> (p, d1, d2: [3]f64, err: Basis_Error) {
+	if c == nil || c.degree < 0 || c.degree > MAX_DEGREE {
+		return {}, {}, {}, .Invalid_Degree
+	}
+	if len(c.ctrl) <= c.degree || len(c.knots) != len(c.ctrl) + c.degree + 1 {
+		return {}, {}, {}, .Invalid_Knots
+	}
 	ders: [MAX_DERIV + 1][MAX_DEGREE + 1]f64
 	spn: int
 	spn, err = basis_derivs(c.knots, c.degree, u, 2, &ders)
@@ -121,7 +133,11 @@ curve_eval_derivs :: proc(c: ^Curve, u: f64) -> (p, d1, d2: [3]f64, err: Basis_E
 }
 
 surface_eval_sample :: proc(s: ^Surface, u, v: f64) -> (Surface_Sample, Basis_Error) {
-	if s.nu <= 0 || s.nv <= 0 || len(s.ctrl) != s.nu * s.nv {
+	if s == nil || s.deg_u < 0 || s.deg_u > MAX_DEGREE || s.deg_v < 0 || s.deg_v > MAX_DEGREE {
+		return {}, .Invalid_Degree
+	}
+	if s.nu <= s.deg_u || s.nv <= s.deg_v || len(s.ctrl) != s.nu * s.nv ||
+	   len(s.knots_u) != s.nu + s.deg_u + 1 || len(s.knots_v) != s.nv + s.deg_v + 1 {
 		return {}, .Invalid_Knots
 	}
 	du_tab: [MAX_DERIV + 1][MAX_DEGREE + 1]f64
