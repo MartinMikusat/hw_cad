@@ -469,6 +469,76 @@ evaluate_document :: proc(
 			consumed[src_id] = true
 			eval_append_body(&bodies, &body_index, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_m})
 
+		case .Extrude:
+			// Rounded rectangular plate: p = {w, d, h, corner_r, lo_x, lo_y} (z = 0..h; chain with Transform for Z offset).
+			// Keeps p[3] <= 0 rejected with .Topology_Invalid when no sketch is attached so unwired-extrude guards hold.
+			if feat.sketch != 0 || !(p[3] > 0) {
+				return {}, ir.Eval_Error{
+					kind       = .Topology_Invalid,
+					feature_id = feat.id,
+					message    = fmt.tprintf("extrude feature '%s' requires sketch=0 and corner_r > 0 (p=w,d,h,corner_r,lo_x,lo_y)", feat.label),
+				}
+			}
+			if !(p[0] > 0 && p[1] > 0 && p[2] > 0) || 2.0 * p[3] >= min(p[0], p[1]) {
+				return {}, ir.Eval_Error{
+					kind       = .Param_Out_Of_Range,
+					feature_id = feat.id,
+					message    = fmt.tprintf("extrude rounded plate '%s' requires w,d,h > 0 and 2*corner_r < min(w,d)", feat.label),
+				}
+			}
+			loop := reverse_build_rounded_plate_profile(p[0], p[1], p[3], RVX_PROFILE_DEFAULT_SEGS, scratch_alloc)
+			if len(loop) < 3 {
+				return {}, ir.Eval_Error{kind = .Topology_Invalid, feature_id = feat.id, message = fmt.tprintf("failed to build rounded plate profile for '%s'", feat.label)}
+			}
+			// Shift profile from centered [-w/2..w/2]x[-d/2..d/2] to [lo_x..lo_x+w]x[lo_y..lo_y+d].
+			cx := p[4] + p[0] * 0.5
+			cy := p[5] + p[1] * 0.5
+			for &pt in loop {
+				pt[0] += cx
+				pt[1] += cy
+			}
+			loops := [1][][2]f64{loop}
+			m_e, _, e_err := extrude_profile_mesh(&scratch, feat.label, loops[:], p[2], 0, doc.tolerance, allocator)
+			if e_err.kind != .None { return {}, e_err }
+			if verr := eval_validate_body(&m_e, feat.id, feat.label, true); verr.kind != .None {
+				mesh.mesh_destroy(&m_e)
+				return {}, verr
+			}
+			eval_append_body(&bodies, &body_index, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_e})
+
+		case .Transform:
+			// Translation: p = {dx, dy, dz, 0, 0, 0}, deps[0] = src
+			if dep_count < 1 || dep_off + 1 > len(doc.feature_deps) {
+				return {}, ir.Eval_Error{kind = .Topology_Invalid, feature_id = feat.id, message = "transform requires 1 dep"}
+			}
+			src_id := doc.feature_deps[dep_off]
+			if consumed[src_id] {
+				return {}, ir.Eval_Error{kind = .Topology_Invalid, feature_id = feat.id, message = fmt.tprintf("transform '%s' reuses a body an earlier op already consumed", feat.label)}
+			}
+			src_idx, src_ok := body_index[src_id]
+			if !src_ok {
+				return {}, ir.Eval_Error{kind = .Selector_Empty, feature_id = feat.id, message = "transform missing dep body"}
+			}
+			src_m := &bodies[src_idx].mesh_data
+			dx, dy, dz := f32(p[0]), f32(p[1]), f32(p[2])
+			tris := make([][3][3]f32, src_m.tri_count, scratch_alloc)
+			for ti in 0 ..< src_m.tri_count {
+				i0 := src_m.idx[ti * 3 + 0]
+				i1 := src_m.idx[ti * 3 + 1]
+				i2 := src_m.idx[ti * 3 + 2]
+				tris[ti][0] = {src_m.vx[i0] + dx, src_m.vy[i0] + dy, src_m.vz[i0] + dz}
+				tris[ti][1] = {src_m.vx[i1] + dx, src_m.vy[i1] + dy, src_m.vz[i1] + dz}
+				tris[ti][2] = {src_m.vx[i2] + dx, src_m.vy[i2] + dy, src_m.vz[i2] + dz}
+			}
+			src_watertight := src_m.watertight
+			m_t := mesh.mesh_from_triangles(tris, allocator, true)
+			if verr := eval_validate_body(&m_t, feat.id, feat.label, src_watertight); verr.kind != .None {
+				mesh.mesh_destroy(&m_t)
+				return {}, verr
+			}
+			consumed[src_id] = true
+			eval_append_body(&bodies, &body_index, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_t})
+
 		case .Sweep:
 			switch feat.ref_path {
 			case "thread":

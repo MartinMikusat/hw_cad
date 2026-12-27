@@ -198,3 +198,31 @@ fragment float4 overlay_fs(
     }
     return in.color;
 }
+
+// === Swiss Grid Dark 2D screen-space HUD overlay ===
+struct HudVertex {
+    packed_float2 pos;
+    packed_float4 color;
+};
+
+struct HudVaryings {
+    float4 clip_pos [[position]];
+    float4 color;
+};
+
+vertex HudVaryings hud_vs(
+    const device HudVertex* verts [[buffer(0)]],
+    uint vid                      [[vertex_id]])
+{
+    HudVaryings out;
+    out.clip_pos = float4(float2(verts[vid].pos), 0.0, 1.0);
+    out.color = float4(verts[vid].color);
+    return out;
+}
+
+fragment float4 hud_fs(HudVaryings in [[stage_in]])
+{
+    // HUD palette constants are authored as sRGB hex; convert to linear for the sRGB render target.
+    float3 lin = pow(max(in.color.rgb, float3(0.0)), float3(2.2));
+    return float4(lin, in.color.a);
+}

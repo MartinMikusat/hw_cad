@@ -57,7 +57,9 @@ App :: struct {
 	smooth:       bool,
 	wireframe:    bool,
 	show_grid:    bool,
+	show_hud:     bool,
 	color_parts:  bool,
+	hud_params:   [dynamic]string,
 	clip_frac:    f32, // 1.0 = disabled, < 1.0 = slice at bounds_min.z + frac * extent_z
 	step_res:     int,
 	dragging:     bool,
@@ -83,9 +85,11 @@ App :: struct {
 	pipeline:     ^MTL.RenderPipelineState,
 	grid_pipe:    ^MTL.RenderPipelineState,
 	overlay_pipe: ^MTL.RenderPipelineState,
+	hud_pipe:     ^MTL.RenderPipelineState,
 	depth_state:  ^MTL.DepthStencilState,
 	grid_depth:   ^MTL.DepthStencilState,
 	overlay_depth: ^MTL.DepthStencilState,
+	hud_depth:    ^MTL.DepthStencilState,
 	depth_tex:    ^MTL.Texture,
 	depth_w:      int,
 	depth_h:      int,
@@ -289,6 +293,24 @@ load_cad_file :: proc(path: string, app: ^App) -> bool {
 			return false
 		}
 		fmt.printf(".hwcad eval: %d bodies | %d tris | vol=%.2f mm^3\n", len(res.bodies), m.tri_count, res.total_vol)
+		for hp in app.hud_params {
+			delete(hp)
+		}
+		clear(&app.hud_params)
+		for param in doc.params {
+			if len(app.hud_params) >= 8 {
+				break
+			}
+			#partial switch param.kind {
+			case .Float:
+				unit := param.unit if len(param.unit) > 0 else "mm"
+				append(&app.hud_params, fmt.aprintf("%s: %.2f %s", param.key, param.float_val, unit))
+			case .Int:
+				append(&app.hud_params, fmt.aprintf("%s: %d", param.key, param.int_val))
+			case .Bool:
+				append(&app.hud_params, fmt.aprintf("%s: %v", param.key, param.bool_val))
+			}
+		}
 		app.mesh_data = m
 	} else {
 		fmt.eprintln("viewer: unsupported format (expected .stl, .obj, .3mf, .hwcad, .step, or .stp):", path)
@@ -491,6 +513,33 @@ init_metal :: proc(device: ^MTL.Device, format: MTL.PixelFormat, user: rawptr) -
 		opdesc->setDepthAttachmentPixelFormat(.Depth32Float)
 		opso, _ := device->newRenderPipelineStateWithDescriptor(opdesc)
 		app.overlay_pipe = opso
+	}
+
+	hds := MTL.DepthStencilDescriptor.alloc()->init()
+	defer hds->release()
+	hds->setDepthCompareFunction(.Always)
+	hds->setDepthWriteEnabled(false)
+	app.hud_depth = device->newDepthStencilStateWithDescriptor(hds)
+
+	hvs := lib->newFunctionWithName(NS.AT("hud_vs"))
+	hfs := lib->newFunctionWithName(NS.AT("hud_fs"))
+	if hvs != nil && hfs != nil {
+		defer hvs->release()
+		defer hfs->release()
+		hpdesc := MTL.RenderPipelineDescriptor.alloc()->init()
+		defer hpdesc->release()
+		hpdesc->setVertexFunction(hvs)
+		hpdesc->setFragmentFunction(hfs)
+		hca := hpdesc->colorAttachments()->object(0)
+		hca->setPixelFormat(format)
+		hca->setBlendingEnabled(true)
+		hca->setSourceRGBBlendFactor(.SourceAlpha)
+		hca->setDestinationRGBBlendFactor(.OneMinusSourceAlpha)
+		hca->setSourceAlphaBlendFactor(.One)
+		hca->setDestinationAlphaBlendFactor(.OneMinusSourceAlpha)
+		hpdesc->setDepthAttachmentPixelFormat(.Depth32Float)
+		hpso, _ := device->newRenderPipelineStateWithDescriptor(hpdesc)
+		app.hud_pipe = hpso
 	}
 
 	if app.vert_count > 0 {
@@ -751,7 +800,130 @@ encode_frame :: proc(app: ^App, cmd: ^MTL.CommandBuffer, target: ^MTL.Texture) {
 			enc->drawPrimitives(.Line, 0, NS.UInteger(app.overlay_line_count))
 		}
 	}
+	if app.show_hud && app.hud_pipe != nil && app.hud_depth != nil {
+		hud_verts := build_hud_verts(app, w, h, context.temp_allocator)
+		if len(hud_verts) > 0 {
+			enc->setTriangleFillMode(.Fill)
+			enc->setCullMode(.None)
+			enc->setRenderPipelineState(app.hud_pipe)
+			enc->setDepthStencilState(app.hud_depth)
+			hbuf := app.device->newBufferWithBytes(raw_data(hud_verts), NS.UInteger(len(hud_verts) * size_of(HUD_Vertex)), MTL.ResourceOptions{})
+			if hbuf != nil {
+				defer hbuf->release()
+				enc->setVertexBuffer(hbuf, 0, 0)
+				enc->drawPrimitives(.Triangle, 0, NS.UInteger(len(hud_verts)))
+			}
+		}
+	}
 	enc->endEncoding()
+}
+
+hud_basename :: proc(path: string) -> string {
+	idx := strings.last_index_byte(path, '/')
+	if idx >= 0 && idx + 1 < len(path) {
+		return path[idx + 1:]
+	}
+	return path
+}
+
+build_hud_verts :: proc(app: ^App, w, h: int, allocator := context.temp_allocator) -> []HUD_Vertex {
+	if w < 220 || h < 160 {
+		return nil
+	}
+	fw := f32(w)
+	fh := f32(h)
+	// Scale glyph size gently for Retina vs 1x headless PNGs.
+	scale: f32 = 2.0 if w >= 1200 else 1.5
+	pad: f32 = 12.0 * (scale / 1.5)
+	lh: f32 = HUD_LINE_ADV * scale
+	margin: f32 = 16.0
+
+	name := hud_basename(app.in_path)
+	if len(name) > 28 {
+		name = name[:28]
+	}
+	ext_x := app.mesh_data.bounds_max[0] - app.mesh_data.bounds_min[0]
+	ext_y := app.mesh_data.bounds_max[1] - app.mesh_data.bounds_min[1]
+	ext_z := app.mesh_data.bounds_max[2] - app.mesh_data.bounds_min[2]
+	mode_str := "STUDIO"
+	if app.mode == 1 {
+		mode_str = "NORMAL"
+	} else if app.mode == 2 {
+		mode_str = "OVERHANG"
+	}
+	wt_str := "WT" if app.mesh_data.watertight else "OPEN"
+
+	line_tris := fmt.tprintf("TRIS %d  [%s]", app.mesh_data.tri_count, wt_str)
+	line_dims := fmt.tprintf("DIM  %.1f x %.1f x %.1f mm", ext_x, ext_y, ext_z)
+	line_mode := fmt.tprintf("MODE %s  |  CLIP %.0f%%", mode_str, app.clip_frac * 100.0)
+
+	lines_n := 4 + len(app.hud_params)
+	if len(app.hud_params) > 0 {
+		lines_n += 1 // section divider spacer
+	}
+	card_w := max(hud_text_width(line_dims, scale), hud_text_width(name, scale))
+	card_w = max(card_w, hud_text_width(line_mode, scale))
+	card_w = max(card_w, hud_text_width(line_tris, scale))
+	for p in app.hud_params {
+		card_w = max(card_w, hud_text_width(p, scale))
+	}
+	card_w = clamp(card_w + pad * 2.0, 220.0, fw * 0.44)
+	card_h := pad * 2.0 + f32(lines_n) * lh + 18.0
+
+	verts := make([dynamic]HUD_Vertex, 0, 1024, allocator)
+	hud_push_rect(&verts, margin, margin, card_w, card_h, fw, fh, HUD_BG)
+	hud_push_border(&verts, margin, margin, card_w, card_h, 1.0, fw, fh, HUD_BORDER)
+	// Crisp amber Swiss-Grid top accent stripe.
+	hud_push_rect(&verts, margin, margin, card_w, 2.0, fw, fh, HUD_ACCENT)
+
+	tx := margin + pad
+	ty := margin + pad + 2.0
+	hud_push_text(&verts, name, tx, ty, scale, fw, fh, HUD_TEXT)
+	ty += lh + 2.0
+	hud_push_text(&verts, line_tris, tx, ty, scale, fw, fh, HUD_ACCENT if app.mesh_data.watertight else HUD_DIM)
+	ty += lh
+	hud_push_text(&verts, line_dims, tx, ty, scale, fw, fh, HUD_DIM)
+	ty += lh
+	hud_push_text(&verts, line_mode, tx, ty, scale, fw, fh, HUD_DIM)
+	ty += lh + 4.0
+
+	// Compact Z-clip slider track inside the HUD card.
+	hud_push_slider(&verts, tx, ty, card_w - pad * 2.0, 6.0, app.clip_frac, fw, fh, HUD_BORDER, HUD_ACCENT, HUD_TEXT)
+	ty += 12.0
+
+	if len(app.hud_params) > 0 {
+		hud_push_rect(&verts, tx, ty - 2.0, card_w - pad * 2.0, 1.0, fw, fh, HUD_BORDER)
+		ty += lh * 0.65
+		for p in app.hud_params {
+			hud_push_text(&verts, p, tx, ty, scale, fw, fh, HUD_TEXT)
+			ty += lh
+		}
+	}
+
+	// Bottom-left caliper readout pill when 2 points are picked.
+	if app.has_pick_a && app.has_pick_b {
+		dist := linalg.length(app.pick_b - app.pick_a)
+		cal_txt := fmt.tprintf("CALIPER  %.3f mm", dist)
+		cw := hud_text_width(cal_txt, scale) + pad * 2.0
+		ch := lh + 10.0
+		cy := fh - margin - ch
+		hud_push_rect(&verts, margin, cy, cw, ch, fw, fh, HUD_BG)
+		hud_push_border(&verts, margin, cy, cw, ch, 1.0, fw, fh, HUD_ACCENT)
+		hud_push_text(&verts, cal_txt, margin + pad, cy + 6.0, scale, fw, fh, HUD_ACCENT)
+	}
+
+	// Bottom-right subtle key legend pill.
+	hint := "1-3 MODE  S SMOOTH  W WIRE  G GRID  C CALIPER  [ ] CLIP  H HUD  R RESET"
+	hw := hud_text_width(hint, 1.0) + 18.0
+	if hw + margin * 2.0 < fw * 0.72 {
+		hh: f32 = 20.0
+		hx := fw - margin - hw
+		hy := fh - margin - hh
+		hud_push_rect(&verts, hx, hy, hw, hh, fw, fh, HUD_BG)
+		hud_push_border(&verts, hx, hy, hw, hh, 1.0, fw, fh, HUD_BORDER)
+		hud_push_text(&verts, hint, hx + 9.0, hy + 7.0, 1.0, fw, fh, HUD_DIM)
+	}
+	return verts[:]
 }
 
 on_frame :: proc(f: ^platform.Frame) -> bool {
@@ -855,6 +1027,7 @@ on_frame :: proc(f: ^platform.Frame) -> bool {
 			case .S: app.smooth = !app.smooth
 			case .W: app.wireframe = !app.wireframe
 			case .G: app.show_grid = !app.show_grid
+			case .H: app.show_hud = !app.show_hud
 			case .P: app.color_parts = !app.color_parts
 			case .C:
 				app.caliper_mode = !app.caliper_mode
@@ -956,6 +1129,7 @@ main :: proc() {
 		zoom            = 1.0,
 		smooth          = true,
 		show_grid       = true,
+		show_hud        = true,
 		clip_frac       = 1.0,
 		step_res        = 12,
 		picked_feat_idx = -1,
@@ -966,6 +1140,7 @@ main :: proc() {
 		case "--flat":     app.smooth = false
 		case "--wire":        app.wireframe = true
 		case "--no-grid":     app.show_grid = false
+		case "--no-hud":      app.show_hud = false
 		case "--color-parts": app.color_parts = true
 		case "--watch":       app.watch = true
 		case "--pick":

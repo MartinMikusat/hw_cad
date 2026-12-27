@@ -355,6 +355,13 @@ reverse_features_to_hwcad :: proc(
 		}
 	}
 
+	// Detect rounded vertical corners on prismatic plates (e.g. NEMA-17 mounting plates).
+	// When padded, the original corner radius is only accurate with zero stock padding.
+	cf := Corner_Fillet_Result{}
+	if pad == 0 {
+		cf = detect_vertical_corner_radius(m)
+	}
+
 	sb := strings.builder_make(alloc)
 	// No failure path after this point: the buffer is handed to the caller via to_string as-is.
 	strings.write_string(&sb, "# reversed part geometry: stock box + drilled holes\n")
@@ -369,28 +376,58 @@ reverse_features_to_hwcad :: proc(
 		rv_write_param(&sb, "stock_w", ext[0])
 		rv_write_param(&sb, "stock_d", ext[1])
 		rv_write_param(&sb, "stock_h", ext[2])
+		if cf.detected {
+			rv_write_param(&sb, "corner_r", cf.radius_mm)
+		}
 		for r, i in radii {
 			rv_write_param(&sb, radius_names[i], r)
 		}
 	}
 
-	strings.write_string(&sb, "feature \"stock\" box p=")
-	if opts.emit_params {
-		strings.write_string(&sb, "$stock_w,$stock_d,$stock_h,")
+	if cf.detected {
+		need_z_shift := math.abs(lo[2]) > 1.0e-6
+		stock_name := "stock_raw" if need_z_shift else "stock"
+		fmt.sbprintf(&sb, "feature \"%s\" extrude p=", stock_name)
+		if opts.emit_params {
+			strings.write_string(&sb, "$stock_w,$stock_d,$stock_h,$corner_r,")
+		} else {
+			rv_write_f64(&sb, ext[0])
+			strings.write_byte(&sb, ',')
+			rv_write_f64(&sb, ext[1])
+			strings.write_byte(&sb, ',')
+			rv_write_f64(&sb, ext[2])
+			strings.write_byte(&sb, ',')
+			rv_write_f64(&sb, cf.radius_mm)
+			strings.write_byte(&sb, ',')
+		}
+		rv_write_f64(&sb, lo[0])
+		strings.write_byte(&sb, ',')
+		rv_write_f64(&sb, lo[1])
+		strings.write_string(&sb, " sketch=0\n")
+		if need_z_shift {
+			strings.write_string(&sb, "feature \"stock\" transform p=0,0,")
+			rv_write_f64(&sb, lo[2])
+			strings.write_string(&sb, ",0,0,0 sketch=0 deps=\"stock_raw\"\n")
+		}
 	} else {
-		rv_write_f64(&sb, ext[0])
+		strings.write_string(&sb, "feature \"stock\" box p=")
+		if opts.emit_params {
+			strings.write_string(&sb, "$stock_w,$stock_d,$stock_h,")
+		} else {
+			rv_write_f64(&sb, ext[0])
+			strings.write_byte(&sb, ',')
+			rv_write_f64(&sb, ext[1])
+			strings.write_byte(&sb, ',')
+			rv_write_f64(&sb, ext[2])
+			strings.write_byte(&sb, ',')
+		}
+		rv_write_f64(&sb, lo[0])
 		strings.write_byte(&sb, ',')
-		rv_write_f64(&sb, ext[1])
+		rv_write_f64(&sb, lo[1])
 		strings.write_byte(&sb, ',')
-		rv_write_f64(&sb, ext[2])
-		strings.write_byte(&sb, ',')
+		rv_write_f64(&sb, lo[2])
+		strings.write_string(&sb, " sketch=0\n")
 	}
-	rv_write_f64(&sb, lo[0])
-	strings.write_byte(&sb, ',')
-	rv_write_f64(&sb, lo[1])
-	strings.write_byte(&sb, ',')
-	rv_write_f64(&sb, lo[2])
-	strings.write_string(&sb, " sketch=0\n")
 
 	// Unsupported features come out as comments (never as invalid syntax) before the feature list.
 	for note in notes {
