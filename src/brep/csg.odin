@@ -75,32 +75,104 @@ csg_snap :: #force_inline proc(v: [3]f64) -> [3]f64 {
 	return {f64(f32(v[0])), f64(f32(v[1])), f64(f32(v[2]))}
 }
 
+// Operand AABB in f64. Stored bounds are trusted only when finite and non-empty; a stale,
+// zeroed or hand-built mesh falls back to the vertex slab so the extent is never faked.
+csg_mesh_bounds :: proc(m: ^mesh.Tri_Mesh) -> (lo, hi: [3]f64, ok: bool) {
+	if m == nil {
+		return {}, {}, false
+	}
+	stored_lo := [3]f64{f64(m.bounds_min[0]), f64(m.bounds_min[1]), f64(m.bounds_min[2])}
+	stored_hi := [3]f64{f64(m.bounds_max[0]), f64(m.bounds_max[1]), f64(m.bounds_max[2])}
+	stored := csg_finite3(stored_lo) && csg_finite3(stored_hi)
+	if stored {
+		stored = false
+		for axis in 0 ..< 3 {
+			if stored_hi[axis] > stored_lo[axis] {
+				stored = true
+				break
+			}
+		}
+	}
+	if stored {
+		return stored_lo, stored_hi, true
+	}
+	count := min(len(m.vx), min(len(m.vy), len(m.vz)))
+	for i in 0 ..< count {
+		p := [3]f64{f64(m.vx[i]), f64(m.vy[i]), f64(m.vz[i])}
+		if !csg_finite3(p) {
+			continue
+		}
+		if !ok {
+			lo, hi, ok = p, p, true
+			continue
+		}
+		lo = csg_min3(lo, p)
+		hi = csg_max3(hi, p)
+	}
+	return lo, hi, ok
+}
+
 // Largest coordinate magnitude of an operand AABB; 0 when the mesh carries no usable bounds.
 csg_extent :: proc(m: ^mesh.Tri_Mesh) -> f64 {
-	if m == nil {
+	lo, hi, ok := csg_mesh_bounds(m)
+	if !ok {
 		return 0
 	}
 	extent: f64 = 0
 	for axis in 0 ..< 3 {
-		extent = max(extent, csg_magnitude(m.bounds_min[axis]))
-		extent = max(extent, csg_magnitude(m.bounds_max[axis]))
+		extent = max(extent, math.abs(lo[axis]))
+		extent = max(extent, math.abs(hi[axis]))
 	}
 	return extent
 }
 
-// One working tolerance for classification, splitting and T-junction snapping. Below the f32 grid at
-// this scale a millimetre tolerance is meaningless, so the grid wins for far-from-origin
-// and large-part inputs.
-csg_effective_eps :: proc(a, b: ^mesh.Tri_Mesh, eps: f64) -> f64 {
-	scale := max(csg_extent(a), csg_extent(b))
-	grid := 8.0 * f64(math.F32_EPSILON) * scale
+// Shared working frame: both operands are recentred on their common AABB centre before any BSP
+// work, so a millimetre part authored kilometres from the origin keeps full f64 (and later
+// f32) resolution and the working tolerance tracks part size instead of radius from the world
+// origin. `extent` is the local half-extent about that centre.
+csg_working_frame :: proc(a, b: ^mesh.Tri_Mesh) -> (center: [3]f64, extent: f64) {
+	lo, hi, ok := csg_mesh_bounds(a)
+	blo, bhi, bok := csg_mesh_bounds(b)
+	if bok {
+		if ok {
+			lo, hi = csg_min3(lo, blo), csg_max3(hi, bhi)
+		} else {
+			lo, hi, ok = blo, bhi, true
+		}
+	}
+	if !ok {
+		return {}, 0
+	}
+	center = (lo + hi) * 0.5
+	if !csg_finite3(center) {
+		return {}, 0
+	}
+	for axis in 0 ..< 3 {
+		extent = max(extent, max(hi[axis] - center[axis], center[axis] - lo[axis]))
+	}
+	if !csg_finite(extent) {
+		return center, 0
+	}
+	return center, extent
+}
+
+// One working tolerance for classification, splitting and T-junction snapping. Below the f32 grid
+// at the part's own size a millimetre tolerance is meaningless, so the grid wins for large parts.
+// `extent` is the local extent, never the world-space offset of the part.
+csg_effective_eps :: proc(extent, eps: f64) -> f64 {
+	// extent is half-extent; full diameter matches the f32 quantization span across the part.
+	grid := 16.0 * f64(math.F32_EPSILON) * extent
 	if !csg_finite(grid) {
 		return eps
 	}
 	return max(eps, grid)
 }
 
-csg_input :: proc(m: ^mesh.Tri_Mesh, allocator: mem.Allocator) -> []CSG_Poly {
+// `center` recentres the operand into the local working frame; the default keeps the point
+// coordinates untouched for callers that inspect the raw triangles.
+csg_input :: proc(
+	m: ^mesh.Tri_Mesh, allocator: mem.Allocator, center: [3]f64 = {},
+) -> []CSG_Poly {
 	if m == nil || m.tri_count <= 0 || m.tri_count != len(m.idx) / 3 ||
 	   len(m.vx) != len(m.vy) || len(m.vx) != len(m.vz) {
 		return nil
@@ -119,7 +191,7 @@ csg_input :: proc(m: ^mesh.Tri_Mesh, allocator: mem.Allocator) -> []CSG_Poly {
 				valid = false
 				break
 			}
-			point := [3]f64{f64(m.vx[j]), f64(m.vy[j]), f64(m.vz[j])}
+			point := [3]f64{f64(m.vx[j]), f64(m.vy[j]), f64(m.vz[j])} - center
 			if !csg_finite3(point) {
 				valid = false
 				break
@@ -179,27 +251,39 @@ csg_split_poly :: proc(
 	case CSG_BACK:
 		append(back, p)
 	case CSG_SPANNING:
-		f := make([dynamic][3]f64, 0, len(p.verts) + 2, allocator)
-		b := make([dynamic][3]f64, 0, len(p.verts) + 2, allocator)
+		// One arena slab feeds both halves: a split costs a single bump allocation with exact
+		// capacity (at most two vertices per input vertex per side) instead of two growing
+		// dynamic arrays, and the slices handed to the children stay stable.
+		side_cap := 2 * len(p.verts) + 4
+		slab := make([][3]f64, 2 * side_cap, allocator)
+		fn, bn := 0, 0
 		for v, i in p.verts {
 			next := p.verts[(i + 1) % len(p.verts)]
 			d := csg_dot(plane.normal, v) - plane.w
 			e := csg_dot(plane.normal, next) - plane.w
-			if d >= -eps {
-				append(&f, v)
+			if d >= -eps && fn < side_cap {
+				slab[fn] = v
+				fn += 1
 			}
-			if d <= eps {
-				append(&b, v)
+			if d <= eps && bn < side_cap {
+				slab[side_cap + bn] = v
+				bn += 1
 			}
 			// The crossing point is parameterized once from v; both sides share it exactly.
 			if (d > eps && e < -eps) || (d < -eps && e > eps) {
 				q := v + (next - v) * (d / (d - e))
-				append(&f, q)
-				append(&b, q)
+				if fn < side_cap {
+					slab[fn] = q
+					fn += 1
+				}
+				if bn < side_cap {
+					slab[side_cap + bn] = q
+					bn += 1
+				}
 			}
 		}
-		append(front, CSG_Poly{f[:], p.normal, p.w})
-		append(back, CSG_Poly{b[:], p.normal, p.w})
+		append(front, CSG_Poly{slab[:fn], p.normal, p.w})
+		append(back, CSG_Poly{slab[side_cap:side_cap + bn], p.normal, p.w})
 	}
 }
 
@@ -246,8 +330,11 @@ csg_build :: proc(
 		n.polys = make([dynamic]CSG_Poly, allocator)
 		slot^ = n
 	}
-	f := make([dynamic]CSG_Poly, 0, len(polys), allocator)
-	b := make([dynamic]CSG_Poly, 0, len(polys), allocator)
+	// A plane split never puts every polygon on one side: half the input is a realistic
+	// starting capacity, so the children rarely grow.
+	half := max(len(polys) / 2, 1)
+	f := make([dynamic]CSG_Poly, 0, half, allocator)
+	b := make([dynamic]CSG_Poly, 0, half, allocator)
 	for p in polys {
 		csg_split_poly(n.plane, p, eps, &n.polys, &n.polys, &f, &b, allocator)
 	}
@@ -285,8 +372,9 @@ csg_clip_polys :: proc(
 		append(out, ..polys)
 		return
 	}
-	f := make([dynamic]CSG_Poly, 0, len(polys), allocator)
-	b := make([dynamic]CSG_Poly, 0, len(polys), allocator)
+	half := max(len(polys) / 2, 1)
+	f := make([dynamic]CSG_Poly, 0, half, allocator)
+	b := make([dynamic]CSG_Poly, 0, half, allocator)
 	for p in polys {
 		csg_split_poly(n.plane, p, eps, &f, &b, &f, &b, allocator)
 	}
@@ -321,9 +409,10 @@ csg_all_polys :: proc(n: ^CSG_Node, out: ^[dynamic]CSG_Poly) {
 
 CSG_Cell :: [3]i64
 
-// Cap on grid cells walked per edge; a spanning edge falls back to a linear candidate scan.
-// Cell size keeps a whole-operand edge under ~17 cells per axis, so the cap is a safety net.
-CSG_GRID_CELL_CAP :: 65536
+// Cap on cells walked per edge. Cells are sized from the point density (~cbrt(N) per axis),
+// so any non-degenerate edge crosses only a handful of them; hitting the cap means the edge
+// spans the whole part, where a linear candidate scan is the cheaper fallback.
+CSG_GRID_CELL_CAP :: 4096
 
 csg_cell :: proc(v: [3]f64, inv: f64) -> CSG_Cell {
 	c: CSG_Cell
@@ -371,18 +460,38 @@ csg_grid_gather :: proc(
 	return true
 }
 
+// Corner test for one fan triangle: positive area, clearly above the quantization floor.
+csg_fan_turn_ok :: #force_inline proc(a, b, c, normal: [3]f64, eps: f64) -> bool {
+	u, v := b - a, c - a
+	area := csg_dot(csg_cross(u, v), normal)
+	return area > 0 && area * area > eps * eps * max(csg_dot(u, u), csg_dot(v, v))
+}
+
 // A fan diagonal along a subdivided edge would leave a flat triangle that
 // the next Boolean cannot use as a BSP plane. Check the snapped positions.
+// A strictly convex ring admits any vertex as the root, so the common case is an O(n) walk
+// instead of probing every candidate root against the whole ring.
 csg_fan_root :: proc(ring: []int, pts: [][3]f64, normal: [3]f64, eps: f64) -> int {
-	if len(ring) == 3 {
+	count := len(ring)
+	if count < 3 {
+		return -1
+	}
+	convex := true
+	for id, k in ring {
+		if !csg_fan_turn_ok(pts[id], pts[ring[(k + 1) % count]], pts[ring[(k + 2) % count]], normal, eps) {
+			convex = false
+			break
+		}
+	}
+	if convex {
 		return 0
 	}
 	for id, k in ring {
 		a := pts[id]
-		u := pts[ring[(k + 1) % len(ring)]] - a
+		u := pts[ring[(k + 1) % count]] - a
 		valid := true
-		for i in 2 ..< len(ring) {
-			v := pts[ring[(k + i) % len(ring)]] - a
+		for i in 2 ..< count {
+			v := pts[ring[(k + i) % count]] - a
 			area := csg_dot(csg_cross(u, v), normal)
 			if area <= 0 || area * area <= eps * eps * max(csg_dot(u, u), csg_dot(v, v)) {
 				valid = false
@@ -397,7 +506,42 @@ csg_fan_root :: proc(ring: []int, pts: [][3]f64, normal: [3]f64, eps: f64) -> in
 	return -1
 }
 
-csg_triangulate :: proc(polys: []CSG_Poly, eps: f64, allocator: mem.Allocator) -> [][3][3]f32 {
+// Working-frame AABB of a polygon soup; used for weld and grid cell sizing.
+csg_poly_bounds :: proc(polys: []CSG_Poly) -> (lo, hi: [3]f64) {
+	ok := false
+	for p in polys {
+		for v in p.verts {
+			if !ok {
+				lo, hi, ok = v, v, true
+				continue
+			}
+			lo = csg_min3(lo, v)
+			hi = csg_max3(hi, v)
+		}
+	}
+	return lo, hi
+}
+
+// Re-expand a working-frame point to world space before the single quantization to f32.
+csg_out_vert :: #force_inline proc(v, center: [3]f64) -> [3]f32 {
+	w := v + center
+	return {f32(w[0]), f32(w[1]), f32(w[2])}
+}
+
+// True when the ring already holds this vertex, adjacent or not: a non-adjacent repeat would
+// fold the fan over itself and emit overlapping triangles.
+csg_ring_holds :: #force_inline proc(ring: []int, id: int) -> bool {
+	for r in ring {
+		if r == id {
+			return true
+		}
+	}
+	return false
+}
+
+csg_triangulate :: proc(
+	polys: []CSG_Poly, eps: f64, allocator: mem.Allocator, center: [3]f64 = {},
+) -> [][3][3]f32 {
 	total := 0
 	for p in polys {
 		total += len(p.verts)
@@ -405,10 +549,18 @@ csg_triangulate :: proc(polys: []CSG_Poly, eps: f64, allocator: mem.Allocator) -
 	if total == 0 {
 		return nil
 	}
-	// Weld at least as coarsely as mesh_check_watertight. Keep the representative's
-	// actual f32 coordinates so the grid changes connectivity only.
-	MESH_QUANT_INV :: 1000.0
-	inv := min(MESH_QUANT_INV, 1.0 / eps)
+	// Weld at the working tolerance, floored by the f32 spacing at the *part's* own size
+	// instead of a hardcoded millimetre cap: vertices within eps collapse, and a seam the f32
+	// grid cannot resolve is never re-split by an over-fine weld grid.
+	lo, hi := csg_poly_bounds(polys)
+	diag := math.sqrt(max(csg_dot(hi - lo, hi - lo), 0))
+	weld := max(eps, 8.0 * f64(math.F32_EPSILON) * diag)
+	if !csg_finite(weld) || !(weld > 0) {
+		weld = max(eps, 1e-12)
+	}
+	// Match mesh_from_triangles' default 1e-3 mm weld grid when the part is millimetre-scale,
+	// while still scaling proportionally for micro-parts (< 10 mm) or large assemblies.
+	inv := 1.0 / max(weld, min(1e-3, diag * 1e-4))
 	space := make([dynamic][3]f64, 0, total, allocator)
 	cells := make(map[CSG_Cell]int, total, allocator)
 	indices := make([]int, total, allocator)
@@ -443,16 +595,17 @@ csg_triangulate :: proc(polys: []CSG_Poly, eps: f64, allocator: mem.Allocator) -
 		return nil
 	}
 
-	// Uniform spatial hash over the welded points for sub-edge T-junction lookups.
-	lo, hi := pts[0], pts[0]
-	for p in pts {
-		lo = csg_min3(lo, p)
-		hi = csg_max3(hi, p)
+	// Uniform spatial hash over the welded points for sub-edge T-junction lookups. Cell size
+	// follows the point *density* (~cbrt(N) cells per axis, anchored to the welded extent)
+	// instead of a fixed 16 per axis: dense soups keep short per-cell lists, sparse ones stop
+	// walking mostly empty cells.
+	axis_cells: f64 = 4
+	for axis_cells * axis_cells * axis_cells < f64(len(pts)) && axis_cells < 128 {
+		axis_cells *= 2
 	}
-	diag := math.sqrt(max(csg_dot(hi - lo, hi - lo), 0))
-	cell := max(eps * 8.0, diag / 16.0)
+	cell := max(eps * 8.0, diag / axis_cells)
 	if !csg_finite(cell) || !(cell > 0) {
-		cell = max(eps, 1.0)
+		cell = max(eps, 1e-12)
 	}
 	inv_cell := 1.0 / cell
 	grid := make(map[CSG_Cell][dynamic]int, len(pts), allocator)
@@ -490,7 +643,7 @@ csg_triangulate :: proc(polys: []CSG_Poly, eps: f64, allocator: mem.Allocator) -
 			if !(length_sq > 0) {
 				continue
 			}
-			if len(ring) == 0 || ring[len(ring) - 1] != ia {
+			if !csg_ring_holds(ring[:], ia) {
 				append(&ring, ia)
 				append(&ring_t, 0)
 			}
@@ -512,6 +665,9 @@ csg_triangulate :: proc(polys: []CSG_Poly, eps: f64, allocator: mem.Allocator) -
 				t := along / length_sq
 				offset := pts[qi] - (a + d * t)
 				if csg_dot(offset, offset) > eps * eps {
+					continue
+				}
+				if csg_ring_holds(ring[:], qi) {
 					continue
 				}
 				j := len(ring)
@@ -545,11 +701,6 @@ csg_triangulate :: proc(polys: []CSG_Poly, eps: f64, allocator: mem.Allocator) -
 		}
 		for i in first ..< end {
 			r1, r2 := pts[ring[(root + i) % size]], pts[ring[(root + i + 1) % size]]
-			tri := [3][3]f32{
-				{f32(r0[0]), f32(r0[1]), f32(r0[2])},
-				{f32(r1[0]), f32(r1[1]), f32(r1[2])},
-				{f32(r2[0]), f32(r2[1]), f32(r2[2])},
-			}
 			n := csg_cross(r1 - r0, r2 - r0)
 			area4 := csg_dot(n, n)
 			if !csg_finite(area4) {
@@ -560,15 +711,173 @@ csg_triangulate :: proc(polys: []CSG_Poly, eps: f64, allocator: mem.Allocator) -
 				max(csg_dot(r2 - r1, r2 - r1), csg_dot(r0 - r2, r0 - r2)),
 			)
 			// Relative area gate against the working tolerance instead of a hardcoded
-			// 4e-18: only a triangle clearly above the quantization noise floor has a
-			// meaningful orientation, and a reversed one is flipped rather than dropped.
-			if area4 > 4.0 * eps * eps * max_edge_sq && csg_dot(n, p.normal) < 0 {
+			// 4e-18. A triangle at or below the quantization floor has no usable
+			// orientation: emitting it only adds a zero-area sliver that breaks the
+			// watertight check, so drop it rather than flip it. A clearly larger
+			// reversed triangle is flipped instead of dropped.
+			if !(area4 > 4.0 * eps * eps * max_edge_sq) {
+				continue
+			}
+			tri := [3][3]f32{
+				csg_out_vert(r0, center),
+				csg_out_vert(r1, center),
+				csg_out_vert(r2, center),
+			}
+			if csg_dot(n, p.normal) < 0 {
 				tri[1], tri[2] = tri[2], tri[1]
 			}
 			append(&tris, tri)
 		}
 	}
 	return tris[:]
+}
+
+// Coincidence key for the flush-face cancellation: facing-canonical plane cell, centroid cell,
+// area cell and the original facing side (0 or 1). Both sides of one shared plane therefore
+// hash to the same cells and differ only in `side`.
+CSG_Flush_Key :: struct {
+	plane: CSG_Cell,
+	spot:  CSG_Cell,
+	area:  CSG_Cell,
+	side:  int,
+}
+
+csg_flush_key :: proc(p: CSG_Poly, inv: f64) -> (key: CSG_Flush_Key, ok: bool) {
+	if len(p.verts) < 3 {
+		return {}, false
+	}
+	spot: [3]f64
+	acc: [3]f64
+	for v, i in p.verts {
+		spot += v
+		acc += csg_cross(v, p.verts[(i + 1) % len(p.verts)])
+	}
+	spot = csg_snap(spot / f64(len(p.verts)))
+	area := 0.5 * math.sqrt(max(csg_dot(acc, acc), 0))
+	if !csg_finite3(spot) || !csg_finite(area) {
+		return {}, false
+	}
+	n := csg_snap(p.normal)
+	side := 1
+	// Canonicalize the facing so an opposing pair shares one plane bucket.
+	for axis in 0 ..< 3 {
+		if n[axis] > 0 {
+			break
+		}
+		if n[axis] < 0 {
+			n = -n
+			side = 0
+			break
+		}
+	}
+	key = CSG_Flush_Key{
+		plane = csg_cell(n, inv),
+		spot  = csg_cell(spot, inv),
+		area  = csg_cell({area, 0, 0}, inv),
+		side  = side,
+	}
+	return key, true
+}
+
+// Two polygons are one coincident, opposite-facing pair when every vertex of each lies in the
+// other's plane and the vertex sets coincide. Used as the exact test behind the hash probe.
+csg_flush_pair :: proc(a, b: CSG_Poly, tol: f64) -> bool {
+	if csg_dot(a.normal, b.normal) >= 0 {
+		return false
+	}
+	for v in a.verts {
+		if math.abs(csg_dot(b.normal, v) - b.w) > tol {
+			return false
+		}
+	}
+	for v in b.verts {
+		if math.abs(csg_dot(a.normal, v) - a.w) > tol {
+			return false
+		}
+	}
+	for va in a.verts {
+		found := false
+		for vb in b.verts {
+			if csg_dot(va - vb, va - vb) <= tol * tol {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	for vb in b.verts {
+		found := false
+		for va in a.verts {
+			if csg_dot(vb - va, vb - va) <= tol * tol {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// Flush coincident faces (two operands meeting exactly on one plane) survive both clips, so a
+// union/difference would keep a zero-thickness internal wall. Cancel each opposite-facing
+// coincident pair in place; the geometry test above makes the pass exact, so a cancellation
+// can never remove a real face. Returns the compacted slice.
+csg_cancel_flush :: proc(polys: []CSG_Poly, allocator: mem.Allocator) -> []CSG_Poly {
+	if len(polys) < 2 {
+		return polys
+	}
+	lo, hi := csg_poly_bounds(polys)
+	diag := math.sqrt(max(csg_dot(hi - lo, hi - lo), 0))
+	tol := 32.0 * f64(math.F32_EPSILON) * max(diag, 1.0)
+	if !csg_finite(tol) || !(tol > 0) {
+		return polys
+	}
+	inv := 1.0 / tol
+	pending := make(map[CSG_Flush_Key][dynamic]int, 16, allocator)
+	kept := 0
+	for p in polys {
+		key, ok := csg_flush_key(p, inv)
+		if !ok {
+			polys[kept] = p
+			kept += 1
+			continue
+		}
+		hit := false
+		other := key
+		other.side = 1 - key.side
+		if list, found := pending[other]; found {
+			for k := len(list) - 1; k >= 0; k -= 1 {
+				if csg_flush_pair(p, polys[list[k]], tol) {
+					hit = true
+					for m := k; m + 1 < len(list); m += 1 {
+						list[m] = list[m + 1]
+					}
+					pop(&list)
+					break
+				}
+			}
+			pending[other] = list
+		}
+		if hit {
+			continue
+		}
+		polys[kept] = p
+		kept += 1
+		list, found := pending[key]
+		if !found {
+			list = make([dynamic]int, allocator)
+		}
+		append(&list, kept - 1)
+		pending[key] = list
+	}
+	if kept == len(polys) {
+		return polys
+	}
+	return polys[:kept]
 }
 
 csg_boolean_mesh :: proc(
@@ -583,9 +892,11 @@ csg_boolean_mesh :: proc(
 	defer mem.dynamic_arena_destroy(&arena)
 	scratch := mem.dynamic_arena_allocator(&arena)
 
-	// One tolerance for both operands, bounded below by the f32 grid at their scale.
-	eps_eff := csg_effective_eps(a, b, eps)
-	left, right := csg_input(a, scratch), csg_input(b, scratch)
+	// One tolerance for both operands, bounded below by the f32 grid at the *part's* size, and
+	// one local frame centred on the shared bounding box so large world offsets cost nothing.
+	center, extent := csg_working_frame(a, b)
+	eps_eff := csg_effective_eps(extent, eps)
+	left, right := csg_input(a, scratch, center), csg_input(b, scratch, center)
 	if len(left) == 0 || len(right) == 0 {
 		return {}, {kind = .Topology_Invalid, message = "Supply two nonempty meshes with valid, nondegenerate triangles."}
 	}
@@ -621,10 +932,14 @@ csg_boolean_mesh :: proc(
 	}
 	clear(&polys)
 	csg_all_polys(x, &polys)
-	if len(polys) == 0 {
+	// Flush coincident faces (two operands meeting exactly on one plane) can leave both sheets
+	// in the soup; cancel each opposite-facing coincident pair so the result carries no
+	// zero-thickness internal wall.
+	final := csg_cancel_flush(polys[:], scratch)
+	if len(final) == 0 {
 		return {}, {}
 	}
-	tris := csg_triangulate(polys[:], eps_eff, scratch)
+	tris := csg_triangulate(final, eps_eff, scratch, center)
 	res = mesh.mesh_from_triangles(tris, allocator, true)
 	if !res.watertight || !(res.volume_mm3 > 0) {
 		mesh.mesh_destroy(&res)

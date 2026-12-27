@@ -22,7 +22,7 @@ test_step_bspline_square_trim :: proc(t: ^testing.T) {
 		clear(&tris)
 		rf.same_sense = sense
 		testing.expect(t, tessellate_bspline_face(&s, &rf, RES, &tris))
-		testing.expect(t, len(tris) == FULL / 4 && len(tris) < FULL)
+		testing.expectf(t, len(tris) == FULL / 4 && len(tris) < FULL, "got %d want %d (full=%d, sense=%v)", len(tris), FULL / 4, FULL, sense)
 		for tri in tris {
 			center := (tri[0] + tri[1] + tri[2]) / 3.0
 			for d in 0 ..< 2 {

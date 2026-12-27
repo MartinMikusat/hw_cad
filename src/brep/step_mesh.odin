@@ -339,6 +339,31 @@ tessellate_curved_analytic_face :: proc(
 		}
 	}
 
+	// Special case 1b: Drill-point / countersink cone tip bounded by a single full-circle constant-v loop
+	// with implicit apex (no explicit VERTEX_LOOP, e.g. nist_ftc_07_asme1_rd.stp).
+	if !rf.has_vertex_loop && len(uv_loops) == 1 && s.kind == .Cone &&
+	   (vmax - vmin) < 1e-2 && (umax - umin) > 1.8 * math.PI {
+		sa := math.sin(s.semi_angle)
+		ring := rf.loops[0].pts
+		n_ring := len(ring)
+		if math.abs(sa) > 1e-9 && n_ring >= 3 {
+			v_rim := (vmin + vmax) * 0.5
+			v_apex := -s.radius / sa
+			if math.abs(v_rim - v_apex) > 1e-9 && (s.radius + v_rim * sa) > 1e-9 {
+				apex, _ := step_brep.analytic_surface_eval(s, 0, v_apex)
+				for i := 0; i < n_ring; i += 1 {
+					p0 := ring[i]
+					p1 := ring[(i + 1) % n_ring]
+					um := (uv_loops[0][i][0] + uv_loops[0][(i + 1) % n_ring][0]) * 0.5
+					_, nm := step_brep.analytic_surface_eval(s, um, v_rim)
+					tn := nm if rf.same_sense else [3]f64{-nm[0], -nm[1], -nm[2]}
+					append_oriented_tri(out, p0, p1, apex, tn)
+				}
+				return true
+			}
+		}
+	}
+
 	// Special case 2b: Full closed 360-degree torus bounded by a single minor-circle loop at constant u
 	// (no major seam edge, e.g. SolidWorks PCB pad fillets / solder rings in EC_FPC_PCB.step).
 	if len(uv_loops) == 1 && s.kind == .Torus && (umax - umin) < 1e-3 && (vmax - vmin) > 1.8 * math.PI {
@@ -626,6 +651,8 @@ try_trim_bspline_face :: proc(
 		n := 0
 		prev_pt: [3]f64
 		have_prev := false
+		hint_u, hint_v: f64
+		have_hint := false
 		for i in 0 ..< count {
 			src := pts[i * len(pts) / count]
 			// Perf: subsampling can repeat a point on dense loops; skip the projection entirely.
@@ -634,13 +661,23 @@ try_trim_bspline_face :: proc(
 			}
 			prev_pt = src
 			have_prev = true
-			// Perf: a 3x3 seed grid (16 evals) is enough to seed Newton on a trimmed patch.
-			p, err := nurbs.surface_closest_point(bsurf, src, grid_u = 3, grid_v = 3)
+			// Perf: warm-start Newton from the previous loop point's (u, v); fall back to a
+			// 3x3 seed grid only when the local solve misses or exceeds dist_accept.
+			p: nurbs.Surface_Closest
+			err: nurbs.Basis_Error
+			if have_hint {
+				p, err = nurbs.surface_closest_point_hinted(bsurf, src, hint_u, hint_v, dist_accept = 1e-3, grid_u = 3, grid_v = 3)
+			} else {
+				p, err = nurbs.surface_closest_point(bsurf, src, grid_u = 3, grid_v = 3)
+			}
 			if err != .None || !p.converged {
+				have_hint = false
 				if (i + 1 - n) * 4 > count { return false }
 				continue
 			}
-			uv[n] = {clamp(p.u, u0, u1), clamp(p.v, v0, v1)}
+			hint_u, hint_v = clamp(p.u, u0, u1), clamp(p.v, v0, v1)
+			have_hint = true
+			uv[n] = {hint_u, hint_v}
 			n += 1
 		}
 		if n < 3 { return false }
@@ -657,9 +694,10 @@ try_trim_bspline_face :: proc(
 	}
 	du, dv := hi[0] - lo[0], hi[1] - lo[1]
 	if !(du > 0 && dv > 0) { return false }
-	// Preserve the full patch's sampling density over the smaller UV rectangle.
-	nu := max(1, int(math.ceil(f64(res) * (du / (u1 - u0)))))
-	nv := max(1, int(math.ceil(f64(res) * (dv / (v1 - v0)))))
+	// Preserve the full patch's sampling density over the smaller UV rectangle without
+	// letting Newton solver noise (tol=1e-8) bump an exact integer count up by one cell.
+	nu := max(1, int(math.ceil(f64(res) * (du / (u1 - u0)) - 1e-6)))
+	nv := max(1, int(math.ceil(f64(res) * (dv / (v1 - v0)) - 1e-6)))
 	sub_nu, sub_nv := clamp(nu, 2, res), clamp(nv, 2, res)
 	clipped, _, clipped_ok := conformal_trim_tessellate_nurbs(
 		bsurf, projected_loops, sub_nu, sub_nv, rf.same_sense, context.temp_allocator,

@@ -1,6 +1,8 @@
 package brep
 
 import "core:fmt"
+import "core:math"
+import "core:mem"
 import ir "hwcad:ir"
 import "hwcad:mesh"
 
@@ -38,13 +40,224 @@ eval_find_body :: proc(bodies: []Eval_Body, id: ir.Feature_Id) -> (int, bool) {
 	return -1, false
 }
 
-// Evaluates features in `doc` sequentially into triangle meshes.
+// Sane upper bounds for repetition counts / per-turn segments so a hostile parameter cannot
+// request a multi-gigabyte mesh before it is ever cast to `int`.
+EVAL_MAX_REPEAT :: 4096
+EVAL_MAX_SEGS_PER_TURN :: 4096
+EVAL_MIN_SEGS_PER_TURN :: 12
+EVAL_DEFAULT_SEGS_PER_TURN :: 32
+
+// Rejects non-finite or broken topology with an actionable typed error instead of exporting a
+// corrupt body. Open-but-legitimate results (there are none wired today, but patterns propagate the
+// flag of their source) keep `require_watertight` false; inverted closed solids are always rejected.
+eval_validate_body :: proc(
+	m: ^mesh.Tri_Mesh,
+	feature_id: ir.Feature_Id,
+	label: string,
+	require_watertight: bool,
+) -> ir.Eval_Error {
+	if m.tri_count <= 0 {
+		return ir.Eval_Error{
+			kind       = .Topology_Invalid,
+			feature_id = feature_id,
+			message    = fmt.tprintf("feature '%s' produced no triangles", label),
+		}
+	}
+	if math.is_nan(m.volume_mm3) || math.is_inf(m.volume_mm3, 0) ||
+	   math.is_nan(m.surface_area_mm2) || math.is_inf(m.surface_area_mm2, 0) {
+		return ir.Eval_Error{
+			kind       = .Param_Out_Of_Range,
+			feature_id = feature_id,
+			measured   = m.volume_mm3,
+			message    = fmt.tprintf("feature '%s' produced a non-finite volume/area; check for zero or degenerate dimensions", label),
+		}
+	}
+	if require_watertight && !m.watertight {
+		return ir.Eval_Error{
+			kind       = .Topology_Invalid,
+			feature_id = feature_id,
+			message    = fmt.tprintf("feature '%s' produced a non-watertight solid; check the driven dimensions and wall thicknesses", label),
+		}
+	}
+	if m.watertight && !(m.volume_mm3 > 0) {
+		return ir.Eval_Error{
+			kind       = .Topology_Invalid,
+			feature_id = feature_id,
+			measured   = m.volume_mm3,
+			message    = fmt.tprintf("feature '%s' produced an inverted (negative volume) solid; check for mirrored or inside-out input", label),
+		}
+	}
+	return {}
+}
+
+// Validates a repetition/segment count while it is still an f64, so `int(...)` never sees NaN, an
+// infinity, or a value outside the sane range. `default_when_absent` preserves the documented
+// "0 means default" authoring convention of the feature kinds that use it.
+eval_count_param :: proc(
+	v: f64,
+	lo, hi: int,
+	default_when_absent: int,
+	feature_id: ir.Feature_Id,
+	label: string,
+	param_name: string,
+) -> (n: int, err: ir.Eval_Error) {
+	if math.is_nan(v) || math.is_inf(v, 0) {
+		return default_when_absent, ir.Eval_Error{
+			kind       = .Param_Out_Of_Range,
+			feature_id = feature_id,
+			message    = fmt.tprintf("feature '%s' %s must be a finite integer", label, param_name),
+		}
+	}
+	if v <= 0 {
+		return default_when_absent, {}
+	}
+	if v < f64(lo) || v > f64(hi) {
+		return lo, ir.Eval_Error{
+			kind       = .Param_Out_Of_Range,
+			feature_id = feature_id,
+			measured   = v,
+			limit      = f64(hi),
+			message    = fmt.tprintf("feature '%s' %s must be between %d and %d", label, param_name, lo, hi),
+		}
+	}
+	return int(v), {}
+}
+
+// Appends a body and keeps the O(1) `Feature_Id -> bodies index` map in sync.
+eval_append_body :: proc(bodies: ^[dynamic]Eval_Body, index: ^map[ir.Feature_Id]int, body: Eval_Body) {
+	index[body.feature_id] = len(bodies^)
+	append(bodies, body)
+}
+
+// Kahn topological sort over feature dependencies: forward-referenced (but valid) deps evaluate
+// before their consumers, and a dependency cycle is reported as an explicit typed error instead of
+// silently mis-evaluating the DAG in file order.
+eval_topo_order :: proc(doc: ^ir.Document, allocator: type_of(context.allocator)) -> (order: []int, err: ir.Eval_Error) {
+	n := len(doc.features)
+	order = make([]int, n, allocator)
+	if n == 0 {
+		return order, {}
+	}
+
+	feat_index := make(map[ir.Feature_Id]int, n, allocator)
+	for &f, i in doc.features {
+		feat_index[f.id] = i
+	}
+
+	// CSR reverse adjacency (dependency -> consumers), plus indegree = resolved dep count.
+	indeg := make([]int, n, allocator)
+	total := 0
+	for &f, i in doc.features {
+		off := int(f.deps.offset)
+		end := off + int(f.deps.count)
+		if off < 0 || end > len(doc.feature_deps) { continue }
+		for di in off ..< end {
+			if _, known := feat_index[doc.feature_deps[di]]; known {
+				indeg[i] += 1
+				total += 1
+			}
+		}
+	}
+	offsets := make([]int, n + 1, allocator)
+	{
+		for &f in doc.features {
+			off := int(f.deps.offset)
+			end := off + int(f.deps.count)
+			if off < 0 || end > len(doc.feature_deps) { continue }
+			for di in off ..< end {
+				if src, known := feat_index[doc.feature_deps[di]]; known {
+					offsets[src + 1] += 1
+				}
+			}
+		}
+		for i in 0 ..< n {
+			offsets[i + 1] += offsets[i]
+		}
+	}
+	consumers := make([]int, total, allocator)
+	{
+		cursor := make([]int, n, allocator)
+		for &f, i in doc.features {
+			off := int(f.deps.offset)
+			end := off + int(f.deps.count)
+			if off < 0 || end > len(doc.feature_deps) { continue }
+			for di in off ..< end {
+				if src, known := feat_index[doc.feature_deps[di]]; known {
+					pos := offsets[src] + cursor[src]
+					cursor[src] += 1
+					consumers[pos] = i
+				}
+			}
+		}
+	}
+
+	queue := make([dynamic]int, 0, n, allocator)
+	for i in 0 ..< n {
+		if indeg[i] == 0 {
+			append(&queue, i)
+		}
+	}
+	placed := 0
+	head := 0
+	for head < len(queue) {
+		fi := queue[head]
+		head += 1
+		order[placed] = fi
+		placed += 1
+		for k in offsets[fi] ..< offsets[fi + 1] {
+			c := consumers[k]
+			indeg[c] -= 1
+			if indeg[c] == 0 {
+				append(&queue, c)
+			}
+		}
+	}
+	if placed != n {
+		for fi in 0 ..< n {
+			if indeg[fi] > 0 {
+				return order, ir.Eval_Error{
+					kind       = .Topology_Invalid,
+					feature_id = doc.features[fi].id,
+					message    = fmt.tprintf("feature '%s' participates in a dependency cycle; break the cycle between its upstream features", doc.features[fi].label),
+				}
+			}
+		}
+		return order, ir.Eval_Error{
+			kind    = .Topology_Invalid,
+			message = "feature dependency graph could not be ordered (cycle detected)",
+		}
+	}
+	return order, {}
+}
+
+// Evaluates features in `doc` in dependency order into triangle meshes.
 // Consumed boolean/pattern/mirror operands are removed from active top-level `bodies` so final
 // `total_vol` and `eval_result_merge_mesh` reflect only surviving live bodies!
 evaluate_document :: proc(
 	doc: ^ir.Document,
 	allocator := context.allocator,
 ) -> (res: Eval_Result, err: ir.Eval_Error) {
+	if doc == nil {
+		return {}, ir.Eval_Error{kind = .Param_Out_Of_Range, message = "evaluate_document requires an initialized ir.Document"}
+	}
+	// Duplicate feature ids, out-of-bounds spans, bad tolerances and dangling dependencies must fail
+	// with a typed error before the DAG walk can corrupt geometry or double-free bodies.
+	if verr := ir.document_validate_spans(doc); verr.kind != .None {
+		return {}, verr
+	}
+
+	// Every transient (scratch document, index maps, ordering buffers) dies with this arena instead
+	// of accumulating monotonic temp-allocator growth for the lifetime of the process.
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	scratch_alloc := mem.dynamic_arena_allocator(&arena)
+
+	order, order_err := eval_topo_order(doc, scratch_alloc)
+	if order_err.kind != .None {
+		return {}, order_err
+	}
+
 	bodies := make([dynamic]Eval_Body, 0, len(doc.features), allocator)
 	ok := false
 	defer {
@@ -57,14 +270,40 @@ evaluate_document :: proc(
 	}
 
 	scratch: ir.Document
-	ir.document_init(&scratch, doc.name, doc.tolerance, context.temp_allocator)
+	ir.document_init(&scratch, doc.name, doc.tolerance, scratch_alloc)
 
-	consumed := make(map[ir.Feature_Id]bool, len(doc.features), context.temp_allocator)
+	// O(1) `Feature_Id -> bodies` lookup instead of the previous O(N^2) scans.
+	body_index := make(map[ir.Feature_Id]int, len(doc.features), scratch_alloc)
+	consumed := make(map[ir.Feature_Id]bool, len(doc.features), scratch_alloc)
 
-	for &feat in doc.features {
+	// One Boolean tolerance for the whole document, clamped to the document's linear tolerance.
+	bool_eps := doc.tolerance.linear_mm
+	if !(bool_eps > 0) || math.is_inf(bool_eps, 0) || math.is_nan(bool_eps) {
+		bool_eps = 1e-7
+	}
+	bool_eps = clamp(bool_eps, 1e-9, 1e-3)
+
+	for fi in order {
+		feat := &doc.features[fi]
 		p := feat.params
 		dep_count := int(feat.deps.count)
 		dep_off := int(feat.deps.offset)
+
+		// No branch may run on NaN/inf parameters: casts and min/max comparisons would be undefined.
+		finite_params := true
+		for pv in p {
+			if math.is_nan(pv) || math.is_inf(pv, 0) {
+				finite_params = false
+				break
+			}
+		}
+		if !finite_params {
+			return {}, ir.Eval_Error{
+				kind       = .Param_Out_Of_Range,
+				feature_id = feat.id,
+				message    = fmt.tprintf("feature '%s' has a non-finite parameter; give every dimension a finite value", feat.label),
+			}
+		}
 
 		#partial switch feat.kind {
 		case .Box, .Cylinder, .Cone, .Sphere, .Torus:
@@ -72,48 +311,53 @@ evaluate_document :: proc(
 			ferr: ir.Eval_Error
 			#partial switch feat.kind {
 			case .Box:
-				s, ferr = make_box(&scratch, feat.label, p[0], p[1], p[2], {p[3], p[4], p[5]}, context.temp_allocator)
+				s, ferr = make_box(&scratch, feat.label, p[0], p[1], p[2], {p[3], p[4], p[5]}, scratch_alloc)
 			case .Cylinder:
-				s, ferr = make_cylinder(&scratch, feat.label, p[0], p[1], {p[2], p[3], p[4]}, context.temp_allocator)
+				s, ferr = make_cylinder(&scratch, feat.label, p[0], p[1], {p[2], p[3], p[4]}, scratch_alloc)
 			case .Cone:
-				s, ferr = make_cone(&scratch, feat.label, p[0], p[1], p[2], {p[3], p[4], p[5]}, context.temp_allocator)
+				s, ferr = make_cone(&scratch, feat.label, p[0], p[1], p[2], {p[3], p[4], p[5]}, scratch_alloc)
 			case .Sphere:
-				s, ferr = make_sphere(&scratch, feat.label, p[0], {p[1], p[2], p[3]}, context.temp_allocator)
+				s, ferr = make_sphere(&scratch, feat.label, p[0], {p[1], p[2], p[3]}, scratch_alloc)
 			case .Torus:
-				s, ferr = make_torus(&scratch, feat.label, p[0], p[1], {p[2], p[3], p[4]}, context.temp_allocator)
+				s, ferr = make_torus(&scratch, feat.label, p[0], p[1], {p[2], p[3], p[4]}, scratch_alloc)
 			}
 			if ferr.kind != .None { return {}, ferr }
 			m := solid_tessellate(&s, doc.tolerance.chordal_mm, allocator)
-			append(&bodies, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m})
+			if verr := eval_validate_body(&m, feat.id, feat.label, true); verr.kind != .None {
+				mesh.mesh_destroy(&m)
+				return {}, verr
+			}
+			eval_append_body(&bodies, &body_index, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m})
 
 		case .Fillet:
-			finite_p := true
-			for pv in p {
-				if pv != pv || pv > 1e15 || pv < -1e15 {
-					finite_p = false
-					break
-				}
-			}
-			if !finite_p || !(p[0] > 0 && p[1] > 0 && p[2] > 0 && p[3] > 0 && 2.0 * p[3] < min(p[0], min(p[1], p[2]))) {
+			if !(p[0] > 0 && p[1] > 0 && p[2] > 0 && p[3] > 0 && 2.0 * p[3] < min(p[0], min(p[1], p[2]))) {
 				return {}, ir.Eval_Error{kind = .Param_Out_Of_Range, feature_id = feat.id, message = "fillet radius must be finite, > 0, and < half of min box dimension"}
 			}
 			m_f := box_all_edges_fillet_mesh(p[0], p[1], p[2], p[3], {p[4], p[5], 0}, 12, allocator)
-			if !m_f.watertight || !(m_f.volume_mm3 > 0) {
+			if verr := eval_validate_body(&m_f, feat.id, feat.label, true); verr.kind != .None {
 				mesh.mesh_destroy(&m_f)
-				return {}, ir.Eval_Error{kind = .Topology_Invalid, feature_id = feat.id, message = "fillet mesh failed watertightness or volume check"}
+				return {}, verr
 			}
-			append(&bodies, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_f})
+			eval_append_body(&bodies, &body_index, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_f})
 
 		case .Chamfer:
 			m_c, c_err := make_box_all_edges_chamfer_mesh(&scratch, feat.label, p[0], p[1], p[2], p[3], {p[4], p[5], 0}, allocator)
 			if c_err.kind != .None { return {}, c_err }
-			append(&bodies, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_c})
+			if verr := eval_validate_body(&m_c, feat.id, feat.label, true); verr.kind != .None {
+				mesh.mesh_destroy(&m_c)
+				return {}, verr
+			}
+			eval_append_body(&bodies, &body_index, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_c})
 
 		case .Shell:
 			// params: sx, sy, sz, wall_mm, open_top(0/1), 0
 			m_s, _, s_err := make_box_shell_mesh(&scratch, feat.label, p[0], p[1], p[2], p[3], p[4] >= 0.5, {0, 0, 0}, allocator)
 			if s_err.kind != .None { return {}, s_err }
-			append(&bodies, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_s})
+			if verr := eval_validate_body(&m_s, feat.id, feat.label, true); verr.kind != .None {
+				mesh.mesh_destroy(&m_s)
+				return {}, verr
+			}
+			eval_append_body(&bodies, &body_index, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_s})
 
 		case .Boolean_Union, .Boolean_Subtract, .Boolean_Intersect:
 			if dep_count < 2 || dep_off + 2 > len(doc.feature_deps) {
@@ -121,46 +365,85 @@ evaluate_document :: proc(
 			}
 			id_a := doc.feature_deps[dep_off]
 			id_b := doc.feature_deps[dep_off + 1]
-			ia, oka := eval_find_body(bodies[:], id_a)
-			ib, okb := eval_find_body(bodies[:], id_b)
+			if id_a == id_b {
+				return {}, ir.Eval_Error{kind = .Topology_Invalid, feature_id = feat.id, message = fmt.tprintf("boolean feature '%s' uses the same body twice; give it two distinct operands", feat.label)}
+			}
+			if consumed[id_a] || consumed[id_b] {
+				return {}, ir.Eval_Error{kind = .Topology_Invalid, feature_id = feat.id, message = fmt.tprintf("boolean feature '%s' reuses an operand body that an earlier op already consumed", feat.label)}
+			}
+			ia, oka := body_index[id_a]
+			ib, okb := body_index[id_b]
 			if !oka || !okb {
 				return {}, ir.Eval_Error{kind = .Selector_Empty, feature_id = feat.id, message = fmt.tprintf("boolean feature '%s' references missing dep body", feat.label)}
 			}
 			op := CSG_Op.Union
 			if feat.kind == .Boolean_Subtract { op = .Subtract }
 			if feat.kind == .Boolean_Intersect { op = .Intersect }
-			m_r, b_err := csg_boolean_mesh(&bodies[ia].mesh_data, &bodies[ib].mesh_data, op, 1e-7, allocator)
+			m_r, b_err := csg_boolean_mesh(&bodies[ia].mesh_data, &bodies[ib].mesh_data, op, bool_eps, allocator)
 			if b_err.kind != .None { return {}, b_err }
+			if m_r.tri_count <= 0 {
+				mesh.mesh_destroy(&m_r)
+				return {}, ir.Eval_Error{
+					kind       = .Boolean_Non_Manifold,
+					feature_id = feat.id,
+					message    = fmt.tprintf("boolean feature '%s' produced an empty result; move or resize the operands so they overlap", feat.label),
+				}
+			}
+			if verr := eval_validate_body(&m_r, feat.id, feat.label, true); verr.kind != .None {
+				mesh.mesh_destroy(&m_r)
+				return {}, verr
+			}
+			// The operands are now dead: mark them so no later op can resurrect a consumed body.
 			consumed[id_a] = true
 			consumed[id_b] = true
-			append(&bodies, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_r})
+			eval_append_body(&bodies, &body_index, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_r})
 
 		case .Linear_Pattern:
 			// deps[0] = source body; params: dx, dy, dz, count
 			if dep_count < 1 || dep_off + 1 > len(doc.feature_deps) {
 				return {}, ir.Eval_Error{kind = .Topology_Invalid, feature_id = feat.id, message = "linear_pattern requires 1 dep"}
 			}
+			count, cnt_err := eval_count_param(p[3], 1, EVAL_MAX_REPEAT, 1, feat.id, feat.label, "linear pattern count")
+			if cnt_err.kind != .None { return {}, cnt_err }
 			src_id := doc.feature_deps[dep_off]
-			si, oks := eval_find_body(bodies[:], src_id)
+			if consumed[src_id] {
+				return {}, ir.Eval_Error{kind = .Topology_Invalid, feature_id = feat.id, message = fmt.tprintf("linear_pattern '%s' reuses a body an earlier op already consumed", feat.label)}
+			}
+			si, oks := body_index[src_id]
 			if !oks { return {}, ir.Eval_Error{kind = .Selector_Empty, feature_id = feat.id, message = "linear_pattern missing dep body"} }
-			m_p, _, p_err := linear_pattern_mesh(&scratch, feat.label, &bodies[si].mesh_data, {p[0], p[1], p[2]}, max(int(p[3]), 1), allocator)
+			src_watertight := bodies[si].mesh_data.watertight
+			m_p, _, p_err := linear_pattern_mesh(&scratch, feat.label, &bodies[si].mesh_data, {p[0], p[1], p[2]}, count, allocator)
 			if p_err.kind != .None { return {}, p_err }
+			if verr := eval_validate_body(&m_p, feat.id, feat.label, src_watertight); verr.kind != .None {
+				mesh.mesh_destroy(&m_p)
+				return {}, verr
+			}
 			consumed[src_id] = true
-			append(&bodies, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_p})
+			eval_append_body(&bodies, &body_index, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_p})
 
 		case .Circular_Pattern:
 			// deps[0] = source body; params: ox, oy, oz, count, total_angle_deg (about +Z)
 			if dep_count < 1 || dep_off + 1 > len(doc.feature_deps) {
 				return {}, ir.Eval_Error{kind = .Topology_Invalid, feature_id = feat.id, message = "circular_pattern requires 1 dep"}
 			}
+			count, cnt_err := eval_count_param(p[3], 1, EVAL_MAX_REPEAT, 1, feat.id, feat.label, "circular pattern count")
+			if cnt_err.kind != .None { return {}, cnt_err }
 			src_id := doc.feature_deps[dep_off]
-			si, oks := eval_find_body(bodies[:], src_id)
+			if consumed[src_id] {
+				return {}, ir.Eval_Error{kind = .Topology_Invalid, feature_id = feat.id, message = fmt.tprintf("circular_pattern '%s' reuses a body an earlier op already consumed", feat.label)}
+			}
+			si, oks := body_index[src_id]
 			if !oks { return {}, ir.Eval_Error{kind = .Selector_Empty, feature_id = feat.id, message = "circular_pattern missing dep body"} }
+			src_watertight := bodies[si].mesh_data.watertight
 			ang := p[4] if p[4] > 0 else 360.0
-			m_p, _, p_err := circular_pattern_mesh(&scratch, feat.label, &bodies[si].mesh_data, {p[0], p[1], p[2]}, {0, 0, 1}, max(int(p[3]), 1), ang, allocator)
+			m_p, _, p_err := circular_pattern_mesh(&scratch, feat.label, &bodies[si].mesh_data, {p[0], p[1], p[2]}, {0, 0, 1}, count, ang, allocator)
 			if p_err.kind != .None { return {}, p_err }
+			if verr := eval_validate_body(&m_p, feat.id, feat.label, src_watertight); verr.kind != .None {
+				mesh.mesh_destroy(&m_p)
+				return {}, verr
+			}
 			consumed[src_id] = true
-			append(&bodies, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_p})
+			eval_append_body(&bodies, &body_index, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_p})
 
 		case .Mirror:
 			// deps[0] = source body; params: ox, oy, oz, nx, ny, nz
@@ -168,27 +451,50 @@ evaluate_document :: proc(
 				return {}, ir.Eval_Error{kind = .Topology_Invalid, feature_id = feat.id, message = "mirror requires 1 dep"}
 			}
 			src_id := doc.feature_deps[dep_off]
-			si, oks := eval_find_body(bodies[:], src_id)
+			if consumed[src_id] {
+				return {}, ir.Eval_Error{kind = .Topology_Invalid, feature_id = feat.id, message = fmt.tprintf("mirror '%s' reuses a body an earlier op already consumed", feat.label)}
+			}
+			si, oks := body_index[src_id]
 			if !oks { return {}, ir.Eval_Error{kind = .Selector_Empty, feature_id = feat.id, message = "mirror missing dep body"} }
+			src_watertight := bodies[si].mesh_data.watertight
 			m_m, _, m_err := mirror_mesh(&scratch, feat.label, &bodies[si].mesh_data, {p[0], p[1], p[2]}, {p[3], p[4], p[5]}, true, allocator)
 			if m_err.kind != .None { return {}, m_err }
+			if verr := eval_validate_body(&m_m, feat.id, feat.label, src_watertight); verr.kind != .None {
+				mesh.mesh_destroy(&m_m)
+				return {}, verr
+			}
 			consumed[src_id] = true
-			append(&bodies, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_m})
+			eval_append_body(&bodies, &body_index, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_m})
 
 		case .Sweep:
 			switch feat.ref_path {
 			case "thread":
-				// params: major_d_mm, pitch_mm, length_mm, segs_per_turn (default 32)
-				segs := int(p[3]) if p[3] >= 12 else 32
+				// params: major_d_mm, pitch_mm, length_mm, segs_per_turn (0/absent => 32)
+				segs := EVAL_DEFAULT_SEGS_PER_TURN
+				if p[3] > 0 {
+					validated, segs_err := eval_count_param(p[3], EVAL_MIN_SEGS_PER_TURN, EVAL_MAX_SEGS_PER_TURN, EVAL_DEFAULT_SEGS_PER_TURN, feat.id, feat.label, "thread segments per turn")
+					if segs_err.kind != .None { return {}, segs_err }
+					segs = validated
+				}
 				m_t, _, t_err := make_threaded_shaft_mesh(&scratch, feat.label, p[0], p[1], p[2], segs, allocator)
 				if t_err.kind != .None { return {}, t_err }
-				append(&bodies, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_t})
+				if verr := eval_validate_body(&m_t, feat.id, feat.label, true); verr.kind != .None {
+					mesh.mesh_destroy(&m_t)
+					return {}, verr
+				}
+				eval_append_body(&bodies, &body_index, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_t})
 			case "gear":
 				// params: teeth, module_mm, width_mm, bore_r_mm, pressure_angle_deg (default 20)
+				teeth, teeth_err := eval_count_param(p[0], 3, EVAL_MAX_REPEAT, 0, feat.id, feat.label, "gear tooth count")
+				if teeth_err.kind != .None { return {}, teeth_err }
 				pa := p[4] if p[4] > 0 else 20.0
-				m_g, _, g_err := make_involute_spur_gear_mesh(&scratch, feat.label, int(p[0]), p[1], p[2], pa, p[3], allocator = allocator)
+				m_g, _, g_err := make_involute_spur_gear_mesh(&scratch, feat.label, teeth, p[1], p[2], pa, p[3], allocator = allocator)
 				if g_err.kind != .None { return {}, g_err }
-				append(&bodies, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_g})
+				if verr := eval_validate_body(&m_g, feat.id, feat.label, true); verr.kind != .None {
+					mesh.mesh_destroy(&m_g)
+					return {}, verr
+				}
+				eval_append_body(&bodies, &body_index, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_g})
 			case:
 				return {}, ir.Eval_Error{
 					kind       = .Topology_Invalid,
@@ -207,20 +513,21 @@ evaluate_document :: proc(
 	}
 
 	// Retain only unconsumed leaf/final bodies so volume and merged output never double-count CSG operands.
-	live := make([dynamic]Eval_Body, 0, len(bodies), allocator)
+	// Compaction happens in place: no second array, and the original cap keeps `eval_result_destroy` correct.
 	total_vol := 0.0
+	live_count := 0
 	for &b in bodies {
 		if consumed[b.feature_id] {
 			mesh.mesh_destroy(&b.mesh_data)
 			continue
 		}
 		total_vol += b.mesh_data.volume_mm3
-		append(&live, b)
+		bodies[live_count] = b
+		live_count += 1
 	}
-	delete(bodies)
 
 	res = Eval_Result{
-		bodies    = live[:],
+		bodies    = bodies[:live_count],
 		total_vol = total_vol,
 		allocator = allocator,
 	}
@@ -237,19 +544,31 @@ eval_result_merge_mesh :: proc(res: ^Eval_Result, allocator := context.allocator
 	if total_tris == 0 {
 		return {}
 	}
-	tris := make([dynamic][3][3]f32, 0, total_tris, context.temp_allocator)
+	// Fill the destination SoA directly: no intermediate [3][3]f32 triangle copy.
+	vcount := total_tris * 3
+	m := mesh.Tri_Mesh{
+		vx        = make([]f32, vcount, allocator),
+		vy        = make([]f32, vcount, allocator),
+		vz        = make([]f32, vcount, allocator),
+		idx       = make([]u32, vcount, allocator),
+		allocator = allocator,
+	}
+	w := 0
 	for &b in res.bodies {
-		m := &b.mesh_data
-		for t := 0; t < m.tri_count; t += 1 {
-			i0 := m.idx[t * 3 + 0]
-			i1 := m.idx[t * 3 + 1]
-			i2 := m.idx[t * 3 + 2]
-			append(&tris, [3][3]f32{
-				{m.vx[i0], m.vy[i0], m.vz[i0]},
-				{m.vx[i1], m.vy[i1], m.vz[i1]},
-				{m.vx[i2], m.vy[i2], m.vz[i2]},
-			})
+		src := &b.mesh_data
+		for t := 0; t < src.tri_count; t += 1 {
+			i0 := src.idx[t * 3 + 0]
+			i1 := src.idx[t * 3 + 1]
+			i2 := src.idx[t * 3 + 2]
+			m.vx[w + 0] = src.vx[i0]; m.vy[w + 0] = src.vy[i0]; m.vz[w + 0] = src.vz[i0]
+			m.vx[w + 1] = src.vx[i1]; m.vy[w + 1] = src.vy[i1]; m.vz[w + 1] = src.vz[i1]
+			m.vx[w + 2] = src.vx[i2]; m.vy[w + 2] = src.vy[i2]; m.vz[w + 2] = src.vz[i2]
+			m.idx[w + 0] = u32(w + 0)
+			m.idx[w + 1] = u32(w + 1)
+			m.idx[w + 2] = u32(w + 2)
+			w += 3
 		}
 	}
-	return mesh.mesh_from_triangles(tris[:], allocator, false)
+	mesh.mesh_compute_derived(&m)
+	return m
 }

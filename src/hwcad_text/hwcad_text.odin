@@ -16,6 +16,9 @@ import ir "hwcad:ir"
 //   material "pla_fdm" color=0.92,0.91,0.89,1 density=1240 process="fdm"
 //   feature "base" extrude p=4,0,0,0,0,0 sketch=0
 //   node "wall_cleat" parent=0 feature="base" mat=0
+//
+// Quoted scalars may contain spaces; the escapes `\"`, `\\`, `\n` and `\t` are decoded by the
+// parser and produced by the formatter, so `ref="my file.step"` round-trips byte-exactly.
 
 parse_feature_kind :: proc(s: string) -> (ir.Feature_Kind, bool) {
 	switch s {
@@ -44,7 +47,7 @@ parse_feature_kind :: proc(s: string) -> (ir.Feature_Kind, bool) {
 }
 
 format_feature_kind :: proc(k: ir.Feature_Kind) -> string {
-	switch k {
+	#partial switch k {
 	case .Box:               return "box"
 	case .Cylinder:          return "cylinder"
 	case .Cone:              return "cone"
@@ -69,93 +72,258 @@ format_feature_kind :: proc(k: ir.Feature_Kind) -> string {
 	return "box"
 }
 
-format :: proc(doc: ^ir.Document, allocator := context.allocator) -> string {
-	b := strings.builder_make(allocator)
-	fmt.sbprintf(&b, "doc \"%s\"\n", doc.name)
-	fmt.sbprintf(&b, "tolerance linear=%g angular=%g chordal=%g scale=%d\n",
-		doc.tolerance.linear_mm, doc.tolerance.angular_rad, doc.tolerance.chordal_mm, doc.tolerance.polygon_scale_inv)
-	for p in doc.params {
-		if p.kind == .Float {
-			fmt.sbprintf(&b, "param \"%s\" float %g", p.key, p.float_val)
-			if !math.is_nan(p.min_val) { fmt.sbprintf(&b, " min=%g", p.min_val) }
-			if !math.is_nan(p.max_val) { fmt.sbprintf(&b, " max=%g", p.max_val) }
-			if len(p.unit) > 0 { fmt.sbprintf(&b, " unit=\"%s\"", p.unit) }
-			strings.write_byte(&b, '\n')
+// Boolean operations are fully described by `deps=` and `import_ref` by `ref=`, so `p=` is only
+// mandatory for kinds that consume geometric arguments.
+feature_kind_requires_params :: proc(k: ir.Feature_Kind) -> bool {
+	#partial switch k {
+	case .Boolean_Union, .Boolean_Subtract, .Boolean_Intersect:
+		return false
+	case .Import_Ref:
+		return false
+	}
+	return true
+}
+
+is_finite_f64 :: proc(v: f64) -> bool {
+	return !math.is_nan(v) && !math.is_inf(v, 0)
+}
+
+MAX_U32 :: u64(0xFFFF_FFFF)
+
+// Emits one double-quoted scalar, escaping exactly what `tokenize_line`/`unquote` decode, so
+// parse(format(doc)) reproduces the original string (spaces, quotes, backslashes, tabs).
+write_quoted :: proc(b: ^strings.Builder, s: string) {
+	strings.write_byte(b, '"')
+	for i := 0; i < len(s); i += 1 {
+		switch s[i] {
+		case '"':  strings.write_string(b, "\\\"")
+		case '\\': strings.write_string(b, "\\\\")
+		case '\n': strings.write_string(b, "\\n")
+		case '\t': strings.write_string(b, "\\t")
+		case:      strings.write_byte(b, s[i])
 		}
 	}
-	for m in doc.materials {
-		fmt.sbprintf(&b, "material \"%s\" color=%g,%g,%g,%g density=%g process=\"%s\"\n",
-			m.key, m.color_rgba[0], m.color_rgba[1], m.color_rgba[2], m.color_rgba[3], m.density_kg_m3, m.process_hint)
-	}
+	strings.write_byte(b, '"')
+}
+
+write_f64 :: proc(b: ^strings.Builder, v: f64) {
+	fmt.sbprintf(b, "%g", v)
+}
+
+write_f32 :: proc(b: ^strings.Builder, v: f32) {
+	fmt.sbprintf(b, "%g", v)
+}
+
+write_uint :: proc(b: ^strings.Builder, v: u64) {
+	fmt.sbprintf(b, "%d", v)
+}
+
+format :: proc(doc: ^ir.Document, allocator := context.allocator) -> string {
+	b := strings.builder_make(allocator)
+
+	// One id->label index keeps dependency and node-name resolution O(N + refs) instead of
+	// rescanning doc.features (linear `document_find_feature`) for every reference.
+	label_by_id := make(map[ir.Feature_Id]string, len(doc.features), context.temp_allocator)
+	defer delete(label_by_id)
 	for f in doc.features {
-		fmt.sbprintf(&b, "feature \"%s\" %s p=%g,%g,%g,%g,%g,%g sketch=%d",
-			f.label, format_feature_kind(f.kind),
-			f.params[0], f.params[1], f.params[2], f.params[3], f.params[4], f.params[5], u32(f.sketch))
+		label_by_id[f.id] = f.label
+	}
+
+	strings.write_string(&b, "doc ")
+	write_quoted(&b, doc.name)
+	strings.write_byte(&b, '\n')
+
+	strings.write_string(&b, "tolerance linear=")
+	write_f64(&b, doc.tolerance.linear_mm)
+	strings.write_string(&b, " angular=")
+	write_f64(&b, doc.tolerance.angular_rad)
+	strings.write_string(&b, " chordal=")
+	write_f64(&b, doc.tolerance.chordal_mm)
+	strings.write_string(&b, " scale=")
+	fmt.sbprintf(&b, "%d", doc.tolerance.polygon_scale_inv)
+	strings.write_byte(&b, '\n')
+
+	for p in doc.params {
+		if p.kind != .Float {
+			continue
+		}
+		strings.write_string(&b, "param ")
+		write_quoted(&b, p.key)
+		strings.write_string(&b, " float ")
+		write_f64(&b, p.float_val)
+		if !math.is_nan(p.min_val) {
+			strings.write_string(&b, " min=")
+			write_f64(&b, p.min_val)
+		}
+		if !math.is_nan(p.max_val) {
+			strings.write_string(&b, " max=")
+			write_f64(&b, p.max_val)
+		}
+		if len(p.unit) > 0 {
+			strings.write_string(&b, " unit=")
+			write_quoted(&b, p.unit)
+		}
+		strings.write_byte(&b, '\n')
+	}
+
+	for m in doc.materials {
+		strings.write_string(&b, "material ")
+		write_quoted(&b, m.key)
+		strings.write_string(&b, " color=")
+		write_f32(&b, m.color_rgba[0])
+		strings.write_byte(&b, ',')
+		write_f32(&b, m.color_rgba[1])
+		strings.write_byte(&b, ',')
+		write_f32(&b, m.color_rgba[2])
+		strings.write_byte(&b, ',')
+		write_f32(&b, m.color_rgba[3])
+		strings.write_string(&b, " density=")
+		write_f64(&b, m.density_kg_m3)
+		strings.write_string(&b, " process=")
+		write_quoted(&b, m.process_hint)
+		strings.write_byte(&b, '\n')
+	}
+
+	for f in doc.features {
+		strings.write_string(&b, "feature ")
+		write_quoted(&b, f.label)
+		strings.write_byte(&b, ' ')
+		strings.write_string(&b, format_feature_kind(f.kind))
+		strings.write_string(&b, " p=")
+		for v, vi in f.params {
+			if vi > 0 {
+				strings.write_byte(&b, ',')
+			}
+			write_f64(&b, v)
+		}
+		strings.write_string(&b, " sketch=")
+		write_uint(&b, u64(f.sketch))
 		if len(f.ref_path) > 0 {
-			fmt.sbprintf(&b, " ref=\"%s\"", f.ref_path)
+			strings.write_string(&b, " ref=")
+			write_quoted(&b, f.ref_path)
 		}
 		if f.deps.count > 0 {
 			strings.write_string(&b, " deps=")
-			for i := u32(0); i < f.deps.count; i += 1 {
-				if i > 0 { strings.write_byte(&b, ',') }
-				dep_id := doc.feature_deps[f.deps.offset + i]
-				if idx, ok := ir.document_find_feature(doc, dep_id); ok {
-					strings.write_string(&b, doc.features[idx].label)
+			// Bounds-check the span: a malformed span must not panic while formatting, and the
+			// entry is preserved (as `#0`) instead of being silently dropped.
+			dep_lo := u64(f.deps.offset)
+			dep_hi := dep_lo + u64(f.deps.count)
+			for i := dep_lo; i < dep_hi; i += 1 {
+				if i > dep_lo {
+					strings.write_byte(&b, ',')
+				}
+				if i >= u64(len(doc.feature_deps)) {
+					strings.write_string(&b, "#0")
+					continue
+				}
+				dep_id := doc.feature_deps[int(i)]
+				if dep_label, ok := label_by_id[dep_id]; ok {
+					write_quoted(&b, dep_label)
+				} else {
+					// Unresolvable id: keep it verbatim instead of fabricating a label.
+					strings.write_byte(&b, '#')
+					write_uint(&b, u64(dep_id))
 				}
 			}
 		}
 		strings.write_byte(&b, '\n')
 	}
+
 	for n in doc.nodes {
 		feat_label := ""
 		if n.body_feature != 0 {
-			if idx, ok := ir.document_find_feature(doc, n.body_feature); ok {
-				feat_label = doc.features[idx].label
+			if label, ok := label_by_id[n.body_feature]; ok {
+				feat_label = label
 			}
 		}
-		fmt.sbprintf(&b, "node \"%s\" parent=%d feature=\"%s\" mat=%d\n", n.label, n.parent, feat_label, n.material_idx)
+		strings.write_string(&b, "node ")
+		write_quoted(&b, n.label)
+		strings.write_string(&b, " parent=")
+		write_uint(&b, u64(n.parent))
+		strings.write_string(&b, " feature=")
+		write_quoted(&b, feat_label)
+		strings.write_string(&b, " mat=")
+		write_uint(&b, u64(n.material_idx))
+		strings.write_byte(&b, '\n')
 	}
 	return strings.to_string(b)
 }
 
-tokenize_line :: proc(line: string, allocator := context.temp_allocator) -> []string {
+// Advances past one raw token body: everything up to unquoted whitespace, skipping quoted
+// regions (with escapes) so `ref="my file.step"` stays a single token.
+scan_field :: proc(line: string, start: int) -> int {
+	i := start
+	n := len(line)
+	for i < n && line[i] != ' ' && line[i] != '\t' && line[i] != '\r' {
+		if line[i] == '"' {
+			i += 1
+			for i < n && line[i] != '"' {
+				if line[i] == '\\' && i + 1 < n {
+					i += 1
+				}
+				i += 1
+			}
+			if i < n {
+				i += 1
+			}
+			continue
+		}
+		i += 1
+	}
+	return i
+}
+
+scan_quoted :: proc(line: string, start: int) -> int {
+	i := start
+	n := len(line)
+	i += 1
+	for i < n && line[i] != '"' {
+		if line[i] == '\\' && i + 1 < n {
+			i += 1
+		}
+		i += 1
+	}
+	if i < n {
+		i += 1
+	}
+	return i
+}
+
+// Splits one .hwcad line into raw field tokens. Quotes stay in the token text so quoted scalars
+// survive embedded spaces and escapes; values are decoded with `unquote` at the use site.
+tokenize_line :: proc(line: string, allocator := context.temp_allocator) -> [dynamic]string {
 	toks := make([dynamic]string, allocator)
 	i := 0
 	n := len(line)
 	for i < n {
 		for i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r') { i += 1 }
 		if i >= n || line[i] == '#' { break }
+		start := i
 		if line[i] == '"' {
-			start := i + 1
-			i += 1
-			for i < n && line[i] != '"' { i += 1 }
-			append(&toks, line[start:i])
-			if i < n { i += 1 }
+			i = scan_quoted(line, i)
 		} else {
-			start := i
-			for i < n && line[i] != ' ' && line[i] != '\t' && line[i] != '\r' { i += 1 }
-			// Keep spaced expressions in one source slice up to the next field.
-			is_param := len(toks) == 3 && toks[0] == "param"
-			is_args := len(toks) >= 3 && toks[0] == "feature" && strings.has_prefix(line[start:i], "p=")
-			if is_param || is_args {
-				for i < n {
-					next := i
-					for next < n && (line[next] == ' ' || line[next] == '\t' || line[next] == '\r') { next += 1 }
-					if next == n || line[next] == '#' { break }
-					field := line[next:]
-					if is_param {
-						if strings.has_prefix(field, "min=") || strings.has_prefix(field, "max=") ||
-						   strings.has_prefix(field, "unit=") { break }
-					} else if strings.has_prefix(field, "sketch=") || strings.has_prefix(field, "ref=") ||
-					          strings.has_prefix(field, "deps=") { break }
-					i = next
-					for i < n && line[i] != ' ' && line[i] != '\t' && line[i] != '\r' { i += 1 }
-				}
-			}
-			append(&toks, line[start:i])
+			i = scan_field(line, i)
 		}
+		// Keep spaced expressions in one source slice up to the next field.
+		is_param := len(toks) == 3 && toks[0] == "param"
+		is_args := len(toks) >= 3 && toks[0] == "feature" && strings.has_prefix(line[start:i], "p=")
+		if is_param || is_args {
+			for i < n {
+				next := i
+				for next < n && (line[next] == ' ' || line[next] == '\t' || line[next] == '\r') { next += 1 }
+				if next == n || line[next] == '#' { break }
+				field := line[next:]
+				if is_param {
+					if strings.has_prefix(field, "min=") || strings.has_prefix(field, "max=") ||
+					   strings.has_prefix(field, "unit=") { break }
+				} else if strings.has_prefix(field, "sketch=") || strings.has_prefix(field, "ref=") ||
+				          strings.has_prefix(field, "deps=") { break }
+				i = scan_field(line, next)
+			}
+		}
+		append(&toks, line[start:i])
 	}
-	return toks[:]
+	return toks
 }
 
 strip_quotes :: proc(s: string) -> string {
@@ -165,8 +333,70 @@ strip_quotes :: proc(s: string) -> string {
 	return s
 }
 
+is_quoted :: proc(s: string) -> bool {
+	return len(s) >= 2 && s[0] == '"' && s[len(s) - 1] == '"'
+}
+
+// Decodes a raw token value: strips one level of surrounding quotes and resolves the escapes
+// emitted by `write_quoted`. Returns a slice of `s` when no escape is present (no allocation).
+unquote :: proc(s: string, allocator := context.temp_allocator) -> string {
+	v := strip_quotes(s)
+	if strings.index_byte(v, '\\') < 0 {
+		return v
+	}
+	b := strings.builder_make(allocator)
+	for i := 0; i < len(v); i += 1 {
+		c := v[i]
+		if c == '\\' && i + 1 < len(v) {
+			i += 1
+			switch v[i] {
+			case 'n': strings.write_byte(&b, '\n')
+			case 't': strings.write_byte(&b, '\t')
+			case:     strings.write_byte(&b, v[i])
+			}
+			continue
+		}
+		strings.write_byte(&b, c)
+	}
+	return strings.to_string(b)
+}
+
+// Splits a comma-separated list, honouring double quotes so `deps="a b",c` keeps `a b` intact.
+split_fields :: proc(s: string, allocator := context.temp_allocator) -> [dynamic]string {
+	out := make([dynamic]string, allocator)
+	n := len(s)
+	i := 0
+	for {
+		start := i
+		in_quote := false
+		for i < n {
+			c := s[i]
+			if in_quote {
+				if c == '\\' && i + 1 < n {
+					i += 2
+					continue
+				}
+				if c == '"' {
+					in_quote = false
+				}
+			} else if c == '"' {
+				in_quote = true
+			} else if c == ',' {
+				break
+			}
+			i += 1
+		}
+		append(&out, s[start:i])
+		if i >= n { break }
+		i += 1
+	}
+	return out
+}
+
 Expr_Parser :: struct {
 	doc: ^ir.Document,
+	// Optional `$param` lookup accelerator; nil falls back to a linear document_find_param scan.
+	params: ^map[string]ir.Param_Id,
 	src: string,
 	pos: int,
 }
@@ -216,8 +446,16 @@ expr_factor :: proc(p: ^Expr_Parser, depth: int) -> (f64, string) {
 			p.pos += 1
 		}
 		if start == p.pos { return 0, "expected parameter name after '$'" }
-		id, found := ir.document_find_param(p.doc, p.src[start:p.pos])
+		key := p.src[start:p.pos]
+		id: ir.Param_Id
+		found: bool
+		if p.params != nil {
+			id, found = p.params^[key]
+		} else {
+			id, found = ir.document_find_param(p.doc, key)
+		}
 		if !found { return 0, "unknown parameter, declare it before use" }
+		if int(id) >= len(p.doc.params) { return 0, "stale parameter reference" }
 		value = p.doc.params[int(id)].float_val
 	case:
 		start := p.pos
@@ -255,6 +493,7 @@ expr_product :: proc(p: ^Expr_Parser, depth: int) -> (f64, string) {
 		if op == '*' {
 			value *= rhs
 		} else {
+			// Explicit near-zero guard: 1/1e-320 would otherwise overflow to +Inf.
 			if abs(rhs) < 1e-15 { return 0, "division by zero or near-zero denominator" }
 			value /= rhs
 		}
@@ -280,22 +519,264 @@ expr_sum :: proc(p: ^Expr_Parser, depth: int) -> (f64, string) {
 	}
 }
 
-eval_expr :: proc(doc: ^ir.Document, expr_src: string) -> (f64, string) {
-	p := Expr_Parser{doc = doc, src = expr_src}
+// Shared evaluator: `param_idx` (when non-nil) turns every `$ref` into an O(1) lookup instead of
+// a linear document_find_param scan per reference.
+eval_expr_indexed :: proc(doc: ^ir.Document, param_idx: ^map[string]ir.Param_Id, expr_src: string) -> (f64, string) {
+	p := Expr_Parser{doc = doc, params = param_idx, src = expr_src}
 	value, msg := expr_sum(&p, 0)
 	if msg != "" { return 0, msg }
 	if p.pos != len(expr_src) { return 0, "unexpected trailing input in expression" }
 	return value, ""
 }
 
+eval_expr :: proc(doc: ^ir.Document, expr_src: string) -> (f64, string) {
+	return eval_expr_indexed(doc, nil, expr_src)
+}
+
+// Parses exactly one non-empty, non-comment line into `doc`. On failure the caller owns
+// `doc` destruction; on success all strings are cloned into the document allocator.
+parse_statement :: proc(
+	doc: ^ir.Document,
+	toks: []string,
+	line_no: u32,
+	param_idx: ^map[string]ir.Param_Id,
+	feature_by_label: ^map[string]ir.Feature_Id,
+) -> ir.Eval_Error {
+	perr :: proc(line_no: u32, msg: string) -> ir.Eval_Error {
+		return ir.Eval_Error{kind = .Parse_Failed, line = line_no, message = fmt.tprintf("line %d: %s", line_no, msg)}
+	}
+
+	switch toks[0] {
+	case "doc":
+		if len(toks) < 2 { return perr(line_no, "doc requires a name") }
+		if len(toks) > 2 { return perr(line_no, fmt.tprintf("unexpected field '%s' on 'doc'", toks[2])) }
+		name := unquote(toks[1])
+		// document_init allocated the placeholder name with the document allocator.
+		delete(doc.name, doc.params.allocator)
+		doc.name = strings.clone(name, doc.params.allocator)
+	case "tolerance":
+		if len(toks) < 2 { return perr(line_no, "tolerance requires at least one field") }
+		for tok in toks[1:] {
+			if strings.has_prefix(tok, "linear=") {
+				v, ok := strconv.parse_f64(tok[len("linear="):])
+				if !ok || !is_finite_f64(v) || v <= 0 {
+					return perr(line_no, "linear tolerance must be finite and > 0")
+				}
+				doc.tolerance.linear_mm = v
+			} else if strings.has_prefix(tok, "angular=") {
+				v, ok := strconv.parse_f64(tok[len("angular="):])
+				if !ok || !is_finite_f64(v) || v <= 0 {
+					return perr(line_no, "angular tolerance must be finite and > 0")
+				}
+				doc.tolerance.angular_rad = v
+			} else if strings.has_prefix(tok, "chordal=") {
+				v, ok := strconv.parse_f64(tok[len("chordal="):])
+				if !ok || !is_finite_f64(v) || v <= 0 {
+					return perr(line_no, "chordal tolerance must be finite and > 0")
+				}
+				doc.tolerance.chordal_mm = v
+			} else if strings.has_prefix(tok, "scale=") {
+				v, ok := strconv.parse_i64(tok[len("scale="):])
+				if !ok || v <= 0 { return perr(line_no, "polygon scale must be a positive integer") }
+				doc.tolerance.polygon_scale_inv = v
+			} else {
+				return perr(line_no, fmt.tprintf("unknown tolerance field '%s'", tok))
+			}
+		}
+	case "param":
+		if len(toks) < 4 {
+			return perr(line_no, "expected: param \"key\" float <val> [min=..] [max=..] [unit=\"..\"]")
+		}
+		if toks[2] != "float" {
+			return perr(line_no, fmt.tprintf("unsupported param type '%s' (only 'float')", toks[2]))
+		}
+		val, msg := eval_expr_indexed(doc, param_idx, toks[3])
+		if msg != "" { return perr(line_no, fmt.tprintf("%s in '%s'", msg, toks[3])) }
+		min_v := math.nan_f64()
+		max_v := math.nan_f64()
+		unit := ""
+		for tok in toks[4:] {
+			if strings.has_prefix(tok, "min=") {
+				v, ok := strconv.parse_f64(tok[len("min="):])
+				if !ok || !is_finite_f64(v) { return perr(line_no, "invalid min bound") }
+				min_v = v
+			} else if strings.has_prefix(tok, "max=") {
+				v, ok := strconv.parse_f64(tok[len("max="):])
+				if !ok || !is_finite_f64(v) { return perr(line_no, "invalid max bound") }
+				max_v = v
+			} else if strings.has_prefix(tok, "unit=") {
+				unit = unquote(tok[len("unit="):])
+			} else {
+				return perr(line_no, fmt.tprintf("unknown param field '%s'", tok))
+			}
+		}
+		id, p_err := ir.document_add_param_float(doc, unquote(toks[1]), val, min_v, max_v, unit)
+		if p_err.kind != .None {
+			p_err.line = line_no
+			return p_err
+		}
+		if int(id) < len(doc.params) {
+			param_idx^[doc.params[int(id)].key] = id
+		}
+	case "material":
+		if len(toks) < 2 { return perr(line_no, "material requires a key") }
+		color := [4]f32{0.8, 0.8, 0.8, 1.0}
+		density := 1000.0
+		proc_hint := ""
+		for tok in toks[2:] {
+			if strings.has_prefix(tok, "color=") {
+				parts := split_fields(tok[len("color="):])
+				if len(parts) != 4 {
+					delete(parts)
+					return perr(line_no, "material color requires r,g,b,a")
+				}
+				for c, ci in parts {
+					fv, ok := strconv.parse_f64(c)
+					if !ok || !is_finite_f64(fv) || fv < 0 || fv > 1 {
+						delete(parts)
+						return perr(line_no, fmt.tprintf("color component '%s' must be finite and in 0..1", c))
+					}
+					color[ci] = f32(fv)
+				}
+				delete(parts)
+			} else if strings.has_prefix(tok, "density=") {
+				dv, ok := strconv.parse_f64(tok[len("density="):])
+				if !ok || !is_finite_f64(dv) || dv <= 0 {
+					return perr(line_no, "density must be finite and > 0")
+				}
+				density = dv
+			} else if strings.has_prefix(tok, "process=") {
+				proc_hint = unquote(tok[len("process="):])
+			} else {
+				return perr(line_no, fmt.tprintf("unknown material field '%s'", tok))
+			}
+		}
+		_ = ir.document_add_material(doc, unquote(toks[1]), color, density, proc_hint)
+	case "feature":
+		if len(toks) < 3 { return perr(line_no, "feature requires label and kind") }
+		label := unquote(toks[1])
+		if _, exists := feature_by_label^[label]; exists {
+			return perr(line_no, fmt.tprintf("duplicate feature label '%s'", label))
+		}
+		fk, okk := parse_feature_kind(toks[2])
+		if !okk { return perr(line_no, fmt.tprintf("unknown feature kind '%s'", toks[2])) }
+
+		params: [6]f64
+		have_params := false
+		sketch_id := ir.Sketch_Id(0)
+		ref_path := ""
+		deps := make([dynamic]ir.Feature_Id, context.temp_allocator)
+		defer delete(deps)
+		for tok in toks[3:] {
+			if strings.has_prefix(tok, "p=") {
+				if have_params { return perr(line_no, "duplicate p= argument list") }
+				have_params = true
+				args := tok[len("p="):]
+				for pi := 0; ; pi += 1 {
+					if pi >= len(params) { return perr(line_no, "expected at most six feature arguments") }
+					comma := strings.index_byte(args, ',')
+					arg := args
+					if comma >= 0 { arg = args[:comma] }
+					if len(strings.trim_space(arg)) == 0 {
+						return perr(line_no, "empty argument in p= (expected six comma-separated values)")
+					}
+					value, msg := eval_expr_indexed(doc, param_idx, arg)
+					if msg != "" { return perr(line_no, fmt.tprintf("%s in '%s'", msg, arg)) }
+					params[pi] = value
+					if comma < 0 { break }
+					args = args[comma + 1:]
+				}
+			} else if strings.has_prefix(tok, "sketch=") {
+				sv, ok := strconv.parse_u64(tok[len("sketch="):])
+				if !ok || sv > MAX_U32 { return perr(line_no, "invalid sketch index (must fit u32)") }
+				sketch_id = ir.Sketch_Id(u32(sv))
+			} else if strings.has_prefix(tok, "ref=") {
+				ref_path = unquote(tok[len("ref="):])
+			} else if strings.has_prefix(tok, "deps=") {
+				if len(deps) > 0 { return perr(line_no, "duplicate deps= list") }
+				elems := split_fields(tok[len("deps="):])
+				for elem in elems {
+					dep_id: ir.Feature_Id
+					if !is_quoted(elem) && strings.has_prefix(elem, "#") {
+						// Formatter fallback for an id that no longer resolves to a label.
+						dv, ok := strconv.parse_u64(elem[1:])
+						if !ok || dv == 0 {
+							delete(elems)
+							return perr(line_no, fmt.tprintf("invalid dependency id '%s' in deps=", elem))
+						}
+						dep_id = ir.Feature_Id(dv)
+					} else {
+						dep_label := unquote(elem)
+						if len(dep_label) == 0 {
+							delete(elems)
+							return perr(line_no, "empty dependency label in deps=")
+						}
+						found_id, found := feature_by_label^[dep_label]
+						if !found {
+							delete(elems)
+							return perr(line_no, fmt.tprintf("deps= references unknown feature '%s' (declare it first)", dep_label))
+						}
+						dep_id = found_id
+					}
+					append(&deps, dep_id)
+				}
+				delete(elems)
+			} else {
+				return perr(line_no, fmt.tprintf("unknown feature field '%s'", tok))
+			}
+		}
+		if !have_params && feature_kind_requires_params(fk) {
+			return perr(line_no, fmt.tprintf("feature '%s' (%s) requires p=<six comma-separated values>", label, toks[2]))
+		}
+		f_id := ir.document_add_feature(doc, label, fk, params, deps[:], sketch_id, ref_path)
+		if len(doc.features) > 0 {
+			feature_by_label^[doc.features[len(doc.features) - 1].label] = f_id
+		}
+	case "node":
+		if len(toks) < 2 { return perr(line_no, "node requires a label") }
+		parent: u32 = 0
+		feat_id := ir.Feature_Id(0)
+		mat_idx: u32 = 0
+		for tok in toks[2:] {
+			if strings.has_prefix(tok, "parent=") {
+				v, ok := strconv.parse_u64(tok[len("parent="):])
+				if !ok || v > MAX_U32 { return perr(line_no, "invalid node parent (must fit u32)") }
+				parent = u32(v)
+			} else if strings.has_prefix(tok, "feature=") {
+				fl := unquote(tok[len("feature="):])
+				if len(fl) == 0 {
+					feat_id = ir.Feature_Id(0)
+				} else if found_id, found := feature_by_label^[fl]; found {
+					feat_id = found_id
+				} else {
+					// Left unresolved on purpose: document_validate_spans reports it with context.
+					feat_id = ir.derive_feature_id(0, fl)
+				}
+			} else if strings.has_prefix(tok, "mat=") {
+				v, ok := strconv.parse_u64(tok[len("mat="):])
+				if !ok || v > MAX_U32 { return perr(line_no, "invalid node material index (must fit u32)") }
+				mat_idx = u32(v)
+			} else {
+				return perr(line_no, fmt.tprintf("unknown node field '%s'", tok))
+			}
+		}
+		_ = ir.document_add_node(doc, unquote(toks[1]), parent, feat_id, ir.IDENTITY_MAT4, mat_idx)
+	case:
+		return perr(line_no, fmt.tprintf("unknown directive '%s'", toks[0]))
+	}
+	return {}
+}
+
 parse :: proc(src: string, out: ^ir.Document, allocator := context.allocator) -> ir.Eval_Error {
 	doc: ir.Document
 	ir.document_init(&doc, "untitled", ir.DEFAULT_TOLERANCE, allocator)
 
-	fail :: proc(doc: ^ir.Document, line_no: u32, msg: string) -> ir.Eval_Error {
-		ir.document_destroy(doc)
-		return ir.Eval_Error{kind = .Parse_Failed, line = line_no, message = fmt.tprintf("line %d: %s", line_no, msg)}
-	}
+	// Scratch indexes for the whole parse: O(1) `$param` and dependency resolution, and
+	// duplicate-label detection. Both live in the temp arena and are freed on every exit path.
+	param_idx := make(map[string]ir.Param_Id, 16, context.temp_allocator)
+	defer delete(param_idx)
+	feature_by_label := make(map[string]ir.Feature_Id, 16, context.temp_allocator)
+	defer delete(feature_by_label)
 
 	line_no: u32 = 0
 	rest := src
@@ -312,130 +793,24 @@ parse :: proc(src: string, out: ^ir.Document, allocator := context.allocator) ->
 		}
 		toks := tokenize_line(line, context.temp_allocator)
 		if len(toks) == 0 {
+			delete(toks)
 			continue
 		}
-		switch toks[0] {
-		case "doc":
-			if len(toks) < 2 { return fail(&doc, line_no, "doc requires a name") }
-			delete(doc.name, allocator)
-			doc.name = strings.clone(toks[1], allocator)
-		case "tolerance":
-			for tok in toks[1:] {
-				if strings.has_prefix(tok, "linear=") {
-					v, ok := strconv.parse_f64(tok[7:]); if !ok { return fail(&doc, line_no, "invalid linear tolerance") }
-					doc.tolerance.linear_mm = v
-				} else if strings.has_prefix(tok, "angular=") {
-					v, ok := strconv.parse_f64(tok[8:]); if !ok { return fail(&doc, line_no, "invalid angular tolerance") }
-					doc.tolerance.angular_rad = v
-				} else if strings.has_prefix(tok, "chordal=") {
-					v, ok := strconv.parse_f64(tok[8:]); if !ok { return fail(&doc, line_no, "invalid chordal tolerance") }
-					doc.tolerance.chordal_mm = v
-				} else if strings.has_prefix(tok, "scale=") {
-					v, ok := strconv.parse_i64(tok[6:]); if !ok { return fail(&doc, line_no, "invalid polygon scale") }
-					doc.tolerance.polygon_scale_inv = v
-				}
-			}
-		case "param":
-			if len(toks) < 4 || toks[2] != "float" {
-				return fail(&doc, line_no, "expected: param \"key\" float <val> [min=..] [max=..] [unit=\"..\"]")
-			}
-			val, msg := eval_expr(&doc, toks[3])
-			if msg != "" { return fail(&doc, line_no, fmt.tprintf("%s in '%s'", msg, toks[3])) }
-			ok: bool
-			min_v := math.nan_f64()
-			max_v := math.nan_f64()
-			unit := ""
-			for tok in toks[4:] {
-				if strings.has_prefix(tok, "min=") {
-					min_v, ok = strconv.parse_f64(tok[4:]); if !ok { return fail(&doc, line_no, "invalid min bound") }
-				} else if strings.has_prefix(tok, "max=") {
-					max_v, ok = strconv.parse_f64(tok[4:]); if !ok { return fail(&doc, line_no, "invalid max bound") }
-				} else if strings.has_prefix(tok, "unit=") {
-					unit = strip_quotes(tok[5:])
-				}
-			}
-			if _, p_err := ir.document_add_param_float(&doc, toks[1], val, min_v, max_v, unit); p_err.kind != .None {
-				ir.document_destroy(&doc)
-				p_err.line = line_no
-				return p_err
-			}
-		case "material":
-			if len(toks) < 2 { return fail(&doc, line_no, "material requires a key") }
-			color := [4]f32{0.8, 0.8, 0.8, 1.0}
-			density := 1000.0
-			proc_hint := ""
-			for tok in toks[2:] {
-				if strings.has_prefix(tok, "color=") {
-					parts := strings.split(tok[6:], ",", context.temp_allocator)
-					if len(parts) != 4 { return fail(&doc, line_no, "material color requires r,g,b,a") }
-					for c, ci in parts {
-						fv, ok := strconv.parse_f32(c); if !ok { return fail(&doc, line_no, "invalid color component") }
-						color[ci] = fv
-					}
-				} else if strings.has_prefix(tok, "density=") {
-					dv, ok := strconv.parse_f64(tok[8:]); if !ok { return fail(&doc, line_no, "invalid density") }
-					density = dv
-				} else if strings.has_prefix(tok, "process=") {
-					proc_hint = strip_quotes(tok[8:])
-				}
-			}
-			_ = ir.document_add_material(&doc, toks[1], color, density, proc_hint)
-		case "feature":
-			if len(toks) < 3 { return fail(&doc, line_no, "feature requires label and kind") }
-			fk, okk := parse_feature_kind(toks[2])
-			if !okk { return fail(&doc, line_no, fmt.tprintf("unknown feature kind '%s'", toks[2])) }
-			params: [6]f64
-			sketch_id := ir.Sketch_Id(0)
-			ref_path := ""
-			deps := make([dynamic]ir.Feature_Id, context.temp_allocator)
-			for tok in toks[3:] {
-				if strings.has_prefix(tok, "p=") {
-					args := tok[2:]
-					for pi := 0; ; pi += 1 {
-						if pi >= len(params) { return fail(&doc, line_no, "expected at most six feature arguments") }
-						comma := strings.index_byte(args, ',')
-						arg := args
-						if comma >= 0 { arg = args[:comma] }
-						value, msg := eval_expr(&doc, arg)
-						if msg != "" { return fail(&doc, line_no, fmt.tprintf("%s in '%s'", msg, arg)) }
-						params[pi] = value
-						if comma < 0 { break }
-						args = args[comma + 1:]
-					}
-				} else if strings.has_prefix(tok, "sketch=") {
-					sv, ok := strconv.parse_u64(tok[7:]); if !ok { return fail(&doc, line_no, "invalid sketch index") }
-					sketch_id = ir.Sketch_Id(sv)
-				} else if strings.has_prefix(tok, "ref=") {
-					ref_path = strip_quotes(tok[4:])
-				} else if strings.has_prefix(tok, "deps=") {
-					for dname in strings.split(tok[5:], ",", context.temp_allocator) {
-						append(&deps, ir.derive_feature_id(0, dname))
-					}
-				}
-			}
-			_ = ir.document_add_feature(&doc, toks[1], fk, params, deps[:], sketch_id, ref_path)
-		case "node":
-			if len(toks) < 2 { return fail(&doc, line_no, "node requires a label") }
-			parent: u32 = 0
-			feat_id := ir.Feature_Id(0)
-			mat_idx: u32 = 0
-			for tok in toks[2:] {
-				if strings.has_prefix(tok, "parent=") {
-					v, ok := strconv.parse_u64(tok[7:]); if !ok { return fail(&doc, line_no, "invalid node parent") }
-					parent = u32(v)
-				} else if strings.has_prefix(tok, "feature=") {
-					fl := strip_quotes(tok[8:])
-					if len(fl) > 0 { feat_id = ir.derive_feature_id(0, fl) }
-				} else if strings.has_prefix(tok, "mat=") {
-					v, ok := strconv.parse_u64(tok[4:]); if !ok { return fail(&doc, line_no, "invalid node mat") }
-					mat_idx = u32(v)
-				}
-			}
-			_ = ir.document_add_node(&doc, toks[1], parent, feat_id, ir.IDENTITY_MAT4, mat_idx)
-		case:
-			return fail(&doc, line_no, fmt.tprintf("unknown directive '%s'", toks[0]))
+		line_err := parse_statement(&doc, toks[:], line_no, &param_idx, &feature_by_label)
+		delete(toks)
+		if line_err.kind != .None {
+			ir.document_destroy(&doc)
+			return line_err
 		}
 	}
+
+	// Final gate: span bounds, tolerance ranges, and cross references must all hold before the
+	// document is handed back to the caller.
+	if validate_err := ir.document_validate_spans(&doc); validate_err.kind != .None {
+		ir.document_destroy(&doc)
+		return validate_err
+	}
+
 	out^ = doc
 	return {}
 }

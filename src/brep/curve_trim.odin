@@ -22,14 +22,31 @@ conformal_trim_grid :: struct {
 	step:       [2]f64,
 	same_sense: bool,
 	output:     [dynamic][3][3]f32,
+	// Cached regular grid vertex samples indexed by j * (nu + 1) + i.
+	nu, nv:     int,
+	grid_pos:   [][3]f32,
+	grid_nrm:   [][3]f64,
+	grid_has_n: []bool,
+}
+
+conformal_trim_loop_bbox :: struct {
+	lo, hi: poly.Point64,
 }
 
 // The box axes and the segment normal are the three separating axes.
 // If no edge touches the closed cell, all four corners share one location.
-conformal_trim_cell :: proc(quad: [4]poly.Point64, region: poly.Paths64) -> poly.Location {
+conformal_trim_cell :: proc(
+	quad: [4]poly.Point64,
+	region: poly.Paths64,
+	bboxes: []conformal_trim_loop_bbox,
+) -> poly.Location {
 	lo, hi := quad[0], quad[2]
 	inside := false
-	for path in region {
+	for path, pi in region {
+		bb := bboxes[pi]
+		if bb.hi.x < lo.x || bb.lo.x > hi.x || bb.hi.y < lo.y || bb.lo.y > hi.y {
+			continue
+		}
 		for a, i in path {
 			b := path[(i + 1) % len(path)]
 			if max(a.x, b.x) < lo.x || min(a.x, b.x) > hi.x ||
@@ -50,6 +67,32 @@ conformal_trim_cell :: proc(quad: [4]poly.Point64, region: poly.Paths64) -> poly
 		}
 	}
 	return .Inside if inside else .Outside
+}
+
+conformal_trim_emit_grid_tri :: proc(grid: ^conformal_trim_grid, i0, i1, i2: int) -> bool {
+	tri := [3][3]f32{grid.grid_pos[i0], grid.grid_pos[i1], grid.grid_pos[i2]}
+	rounded: [3][3]f64
+	for p, k in tri {
+		rounded[k] = {f64(p[0]), f64(p[1]), f64(p[2])}
+	}
+	n := step_brep.vec3_cross(rounded[1] - rounded[0], rounded[2] - rounded[0])
+	if n[0] == 0 && n[1] == 0 && n[2] == 0 {
+		return true
+	}
+	ref_n: [3]f64
+	has_ref := false
+	if grid.grid_has_n[i0] || grid.grid_has_n[i1] || grid.grid_has_n[i2] {
+		if grid.grid_has_n[i0] { ref_n += grid.grid_nrm[i0] }
+		if grid.grid_has_n[i1] { ref_n += grid.grid_nrm[i1] }
+		if grid.grid_has_n[i2] { ref_n += grid.grid_nrm[i2] }
+		has_ref = ref_n[0] != 0 || ref_n[1] != 0 || ref_n[2] != 0
+	}
+	reversed := has_ref && step_brep.vec3_dot(n, ref_n) < 0
+	if reversed == grid.same_sense {
+		tri[1], tri[2] = tri[2], tri[1]
+	}
+	append(&grid.output, tri)
+	return true
 }
 
 conformal_trim_emit :: proc(grid: ^conformal_trim_grid, points: [3]poly.Point64) -> bool {
@@ -144,24 +187,84 @@ conformal_trim_tessellate_nurbs :: proc(
 	if !normalized || len(region) == 0 {
 		return nil, {}, false
 	}
+	// Precompute region loop bboxes to skip disjoint loops per cell.
+	bboxes := make([]conformal_trim_loop_bbox, len(region), temp)
+	defer delete(bboxes, temp)
+	for path, pi in region {
+		if len(path) == 0 { continue }
+		b := conformal_trim_loop_bbox{lo = path[0], hi = path[0]}
+		for p in path[1:] {
+			b.lo.x = min(b.lo.x, p.x)
+			b.lo.y = min(b.lo.y, p.y)
+			b.hi.x = max(b.hi.x, p.x)
+			b.hi.y = max(b.hi.y, p.y)
+		}
+		bboxes[pi] = b
+	}
+
+	cols := nu + 1
+	rows := nv + 1
+	grid_count := cols * rows
+	grid_valid := make([]bool, grid_count, temp)
+	defer delete(grid_valid, temp)
 	grid := conformal_trim_grid{
 		surf = surf, origin = lo, step = step, same_sense = same_sense,
-		output = make([dynamic][3][3]f32, 0, temp),
+		output     = make([dynamic][3][3]f32, 0, min(nu * nv * 2, 16384), temp),
+		nu         = nu,
+		nv         = nv,
+		grid_pos   = make([][3]f32, grid_count, temp),
+		grid_nrm   = make([][3]f64, grid_count, temp),
+		grid_has_n = make([]bool, grid_count, temp),
 	}
 	defer delete(grid.output)
+	defer delete(grid.grid_pos, temp)
+	defer delete(grid.grid_nrm, temp)
+	defer delete(grid.grid_has_n, temp)
+
+	ensure_grid_vertex :: proc(g: ^conformal_trim_grid, valid: []bool, i, j: int, gx, gy: i64) -> bool {
+		idx := j * (g.nu + 1) + i
+		if valid[idx] { return true }
+		uv := g.origin + [2]f64{f64(gx), f64(gy)} * g.step
+		sample, err := nurbs.surface_eval_sample(g.surf, uv[0], uv[1])
+		if err != .None { return false }
+		pt := f32_pt(sample.pos)
+		for x in pt {
+			if math.is_nan(x) || math.is_inf(x, 0) { return false }
+		}
+		g.grid_pos[idx] = pt
+		g.grid_nrm[idx] = sample.normal
+		g.grid_has_n[idx] = sample.has_norm
+		valid[idx] = true
+		return true
+	}
+
+	// Precompute grid coordinate ticks once (avoids repeating integer division per cell).
+	xs := make([]i64, cols, temp)
+	defer delete(xs, temp)
+	ys := make([]i64, rows, temp)
+	defer delete(ys, temp)
+	for i in 0 ..= nu { xs[i] = i64(i * CONFORMAL_TRIM_SPAN / nu) }
+	for j in 0 ..= nv { ys[j] = i64(j * CONFORMAL_TRIM_SPAN / nv) }
+
 	for j in 0..<nv {
-		y0 := i64(j * CONFORMAL_TRIM_SPAN / nv)
-		y1 := i64((j + 1) * CONFORMAL_TRIM_SPAN / nv)
+		y0, y1 := ys[j], ys[j + 1]
 		for i in 0..<nu {
-			x0 := i64(i * CONFORMAL_TRIM_SPAN / nu)
-			x1 := i64((i + 1) * CONFORMAL_TRIM_SPAN / nu)
+			x0, x1 := xs[i], xs[i + 1]
 			quad := [4]poly.Point64{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}
-			switch conformal_trim_cell(quad, region) {
+			switch conformal_trim_cell(quad, region, bboxes) {
 			case .Outside:
 				stats.skipped_cells += 1
 			case .Inside:
-				if !conformal_trim_emit(&grid, {quad[0], quad[1], quad[2]}) ||
-				   !conformal_trim_emit(&grid, {quad[0], quad[2], quad[3]}) {
+				i00 := j * cols + i
+				i10 := i00 + 1
+				i01 := i00 + cols
+				i11 := i01 + 1
+				if !ensure_grid_vertex(&grid, grid_valid, i, j, x0, y0) ||
+				   !ensure_grid_vertex(&grid, grid_valid, i + 1, j, x1, y0) ||
+				   !ensure_grid_vertex(&grid, grid_valid, i + 1, j + 1, x1, y1) ||
+				   !ensure_grid_vertex(&grid, grid_valid, i, j + 1, x0, y1) ||
+				   !conformal_trim_emit_grid_tri(&grid, i00, i10, i11) ||
+				   !conformal_trim_emit_grid_tri(&grid, i00, i11, i01) {
 					return nil, {}, false
 				}
 				stats.full_cells += 1

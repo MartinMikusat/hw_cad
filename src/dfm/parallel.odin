@@ -109,6 +109,19 @@ process_worker :: proc(t: ^thread.Thread) {
 	}
 }
 
+Undercut_Ctx :: struct {
+	m:        ^mesh.Tri_Mesh,
+	b:        ^mesh.BVH,
+	max_rays: int,
+	ext:      [3]f32,
+	count:    int,
+}
+
+undercut_worker :: proc(t: ^thread.Thread) {
+	ctx := (^Undercut_Ctx)(t.data)
+	ctx.count = count_z_undercuts(ctx.m, ctx.b, ctx.max_rays, ctx.ext)
+}
+
 check_all :: proc(
 	m: ^mesh.Tri_Mesh,
 	b: ^mesh.BVH,
@@ -120,18 +133,38 @@ check_all :: proc(
 		return {}
 	}
 
-	// Dominant costs: sample inward wall thickness and ±Z undercuts once across all 4 processes.
-	ts := sample_wall_thickness_stats(m, b, cfg.max_thickness_rays, allocator)
-	defer if len(ts.samples) > 0 { delete(ts.samples, allocator) }
+	ar := All_Reports{}
+	workers := resolve_workers(num_threads, m.tri_count)
 	ext := [3]f32{
 		m.bounds_max[0] - m.bounds_min[0],
 		m.bounds_max[1] - m.bounds_min[1],
 		m.bounds_max[2] - m.bounds_min[2],
 	}
-	undercut_count := count_z_undercuts(m, b, cfg.max_thickness_rays, ext)
 
-	ar := All_Reports{}
-	workers := resolve_workers(num_threads, m.tri_count)
+	// Dominant costs: overlap read-only ±Z undercut ray-casts with wall-thickness sampling
+	// when running multi-threaded; count_z_undercuts performs zero allocations.
+	undercut_count := 0
+	uc_ctx := Undercut_Ctx{m = m, b = b, max_rays = cfg.max_thickness_rays, ext = ext}
+	uc_thread: ^thread.Thread
+	if workers >= 2 {
+		uc_thread = thread.create(undercut_worker)
+		if uc_thread != nil {
+			uc_thread.data = &uc_ctx
+			thread.start(uc_thread)
+		}
+	}
+
+	ts := sample_wall_thickness_stats(m, b, cfg.max_thickness_rays, allocator)
+	defer if len(ts.samples) > 0 { delete(ts.samples, allocator) }
+
+	if uc_thread != nil {
+		thread.join(uc_thread)
+		thread.destroy(uc_thread)
+		undercut_count = uc_ctx.count
+	} else {
+		undercut_count = count_z_undercuts(m, b, cfg.max_thickness_rays, ext)
+	}
+
 	if workers <= 1 {
 		for i := 0; i < MAX_PROCESS_WORKERS; i += 1 {
 			r := check_with_thickness(m, b, PROCESS_ORDER[i], ts, cfg, allocator, undercut_count)

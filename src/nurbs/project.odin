@@ -368,6 +368,77 @@ project_seed :: proc(res: ^Curve_Pair_Closest, u, v: f64, p, q: [3]f64, first: b
 	return true
 }
 
+surface_closest_point_hinted :: proc(
+	s: ^Surface,
+	target: [3]f64,
+	u_hint, v_hint: f64,
+	dist_accept := 1e-4,
+	grid_u := 12,
+	grid_v := 12,
+	max_iters := 24,
+	tol := 1e-8,
+) -> (res: Surface_Closest, err: Basis_Error) {
+	if s == nil {
+		return {}, .Invalid_Degree
+	}
+	if grid_u < 1 || grid_v < 1 || max_iters < 0 ||
+	   (len(s.weights) != 0 && len(s.weights) != len(s.ctrl)) {
+		return {}, .Invalid_Knots
+	}
+	if !project_vec_finite(target) || !project_is_finite(tol) || !(tol > 0) ||
+	   !project_is_finite(dist_accept) || !(dist_accept >= 0) {
+		return {}, .Invalid_Knots
+	}
+	if !project_ctrl_valid(s.ctrl) || !project_weights_valid(s.weights) {
+		return {}, .Invalid_Knots
+	}
+	job := Projection_Problem{s = s, target = target}
+	job.lo[0], job.hi[0], err = project_domain(s.knots_u, s.deg_u, s.nu)
+	if err != .None {
+		return {}, err
+	}
+	job.lo[1], job.hi[1], err = project_domain(s.knots_v, s.deg_v, s.nv)
+	if err != .None {
+		return {}, err
+	}
+	if project_is_finite(u_hint) && project_is_finite(v_hint) {
+		uh := clamp(u_hint, job.lo[0], job.hi[0])
+		vh := clamp(v_hint, job.lo[1], job.hi[1])
+		sample, eval_err := surface_eval_sample(s, uh, vh)
+		if eval_err == .None {
+			best: Curve_Pair_Closest
+			if project_seed(&best, uh, vh, sample.pos, target, true) {
+				if refine_err := project_refine(&job, &best, max_iters, tol); refine_err == .None && best.converged && best.dist <= dist_accept {
+					return {best.u1, best.u2, best.p1, best.dist, best.converged}, .None
+				}
+			}
+		}
+	}
+	best: Curve_Pair_Closest
+	seeded := false
+	for i in 0..=grid_u {
+		u := project_grid(job.lo[0], job.hi[0], i, grid_u)
+		for j in 0..=grid_v {
+			v := project_grid(job.lo[1], job.hi[1], j, grid_v)
+			sample, eval_err := surface_eval_sample(s, u, v)
+			if eval_err != .None {
+				return {}, eval_err
+			}
+			if project_seed(&best, u, v, sample.pos, target, !seeded) {
+				seeded = true
+			}
+		}
+	}
+	if !seeded {
+		return {}, .Invalid_Knots
+	}
+	err = project_refine(&job, &best, max_iters, tol)
+	if err != .None {
+		return {}, err
+	}
+	return {best.u1, best.u2, best.p1, best.dist, best.converged}, .None
+}
+
 surface_closest_point :: proc(
 	s: ^Surface,
 	target: [3]f64,

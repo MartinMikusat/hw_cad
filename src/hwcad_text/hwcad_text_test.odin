@@ -75,7 +75,7 @@ param "r" float 1.5
 param "half_w" float $w/2 min=10 max=30 unit="mm"
 feature "body" box p=$half_w,($h+2)*2,-$r
 feature "ops" box p=2+3*4,(2+3)*4,10-3-2,24/6/2,-$w*0.5,-(-3)
-feature "numbers" box p=1e-3*1000, +.25, 2E+2, --3, 1 + 2 * 3, 6/-2 sketch=4
+feature "numbers" box p=1e-3*1000, +.25, 2E+2, --3, 1 + 2 * 3, 6/-2 sketch=0
 `
 	doc: ir.Document
 	err := parse(src, &doc)
@@ -86,7 +86,12 @@ feature "numbers" box p=1e-3*1000, +.25, 2E+2, --3, 1 + 2 * 3, 6/-2 sketch=4
 	testing.expect_value(t, doc.features[0].params, [6]f64{20, 28, -1.5, 0, 0, 0})
 	testing.expect_value(t, doc.features[1].params, [6]f64{14, 20, 5, 2, -20, 3})
 	testing.expect_value(t, doc.features[2].params, [6]f64{1, 0.25, 200, 3, 7, -3})
-	testing.expect_value(t, doc.features[2].sketch, ir.Sketch_Id(4))
+	testing.expect_value(t, doc.features[2].sketch, ir.Sketch_Id(0))
+
+	dangling_doc: ir.Document
+	dangling_err := parse(`feature "dangling" box p=1,2,3 sketch=4`, &dangling_doc)
+	if dangling_err.kind == .None { ir.document_destroy(&dangling_doc) }
+	testing.expect_value(t, dangling_err.kind, ir.Error_Kind.Topology_Invalid)
 
 	numeric := format(&doc)
 	defer delete(numeric)

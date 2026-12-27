@@ -6,13 +6,15 @@ import "core:mem"
 import "core:os"
 
 // Role: Pure-Odin AutoCAD ASCII DXF 2D importer, the inverse of `export_dxf_ascii` in
-// discretize.odin. Reads `LINE`, `CIRCLE`, `ARC` and `LWPOLYLINE` (including bulge arcs and the
-// closed flag) out of the ENTITIES section, honors the HEADER `$INSUNITS` variable to scale every
-// coordinate to millimeters, and returns mm-space [2]f64 loops (closed or open) that feed
-// triangulate_loops_mm, hw_polygon booleans, and brep extrusion directly.
+// discretize.odin. Reads `LINE`, `CIRCLE`, `ARC`, `LWPOLYLINE` and legacy `POLYLINE`/`VERTEX`/
+// `SEQEND` (including bulge arcs and the closed flag) out of the ENTITIES section, honors the
+// HEADER `$INSUNITS` variable to scale every coordinate to millimeters, and returns mm-space
+// [2]f64 loops (closed or open) that feed triangulate_loops_mm, hw_polygon booleans, and brep
+// extrusion directly.
 // Wiring: dxf_load_file -> dxf_parse_bytes -> DXF_Import_Result. The result owns every loop and
 // is released with dxf_import_destroy; every allocation goes through the caller's allocator and
-// there is no global state.
+// there is no global state. Untrusted input is bounded: file size, entity/vertex/segment counts
+// and segments-per-turn are all capped, and non-finite numbers are rejected at parse time.
 
 // Endpoint weld tolerance for chaining loose `LINE` entities into polylines, in millimeters.
 DXF_WELD_MM :: 1e-4
@@ -22,10 +24,36 @@ DXF_WELD_SQ_MM2 :: DXF_WELD_MM * DXF_WELD_MM
 DXF_CIRCLE_MIN_SEGMENTS :: 16
 // Minimum angular resolution for arc/bulge sweeps, in segments per full turn.
 DXF_ARC_MIN_SEGMENTS :: 4
+// Hard cap on segments per full turn (matches discretize.odin): a hostile or typo'd `arc_segs`
+// can never explode a circle or an arc into millions of vertices.
+DXF_MAX_ARC_SEGMENTS :: 2048
+// A sweep this close to a full turn is emitted as a closed loop, not as an open arc.
+DXF_FULL_TURN_EPS_DEG :: 1e-9
 // Below this bulge magnitude the "arc" is a straight chord (tan(theta/4) ~ 0).
 DXF_BULGE_EPS :: 1e-12
 // DXF angles are degrees; geometry is radians.
 DXF_DEG_TO_RAD :: math.PI / 180.0
+// Largest ASCII DXF accepted by dxf_load_file, in bytes (256 MiB). Stat'ed before the read so a
+// hostile or accidental huge path cannot exhaust memory.
+DXF_MAX_FILE_BYTES :: 256 * 1024 * 1024
+// Import budgets, so a corrupt or hostile drawing cannot drive an OOM DoS: total emitted
+// vertices, loose LINE segments awaiting chaining, entities, and vertices per POLYLINE.
+DXF_MAX_TOTAL_VERTICES :: 4_000_000
+DXF_MAX_LINE_SEGMENTS :: 1_000_000
+DXF_MAX_ENTITIES :: 500_000
+DXF_MAX_POLYLINE_VERTS :: 65_536
+// Endpoint-hash cell edge for segment chaining, in mm: one weld tolerance, so every endpoint
+// within DXF_WELD_MM of a probe lies in the probe cell or one of its 8 neighbours.
+DXF_CHAIN_CELL_MM :: DXF_WELD_MM
+// Clamp for the chaining grid's i64 cell key, so an absurd coordinate cannot overflow it.
+DXF_GRID_CELL_LIMIT :: 4.0e18
+// Longest decimal integer accepted by dxf_parse_int; DXF group codes and flags are far shorter,
+// so a longer run of digits is corruption (and would overflow `int`).
+DXF_MAX_INT_DIGITS :: 18
+// Largest decimal exponent dxf_parse_f64 will scale by; beyond this an f64 is already Inf.
+DXF_MAX_EXPONENT :: 308
+// Significant decimal digits dxf_parse_f64 accumulates before it drops precision (f64 has 17).
+DXF_MAX_SIG_DIGITS :: 17
 
 // Summary of what a DXF import saw and produced.
 DXF_Import_Stats :: struct {
@@ -35,6 +63,7 @@ DXF_Import_Stats :: struct {
 	circles:      int,
 	arcs:         int,
 	lwpolylines:  int,
+	polylines:    int,
 	loops_closed: int,
 	loops_open:   int,
 }
@@ -67,19 +96,58 @@ dxf_import_destroy :: proc(res: ^DXF_Import_Result) {
 }
 
 // AutoCAD `$INSUNITS` (DXF HEADER, group code 70) -> millimeters per drawing unit.
-// 0 (unitless), 3 (miles) and unknown codes keep raw units (factor 1.0) rather than guessing.
+// Covers every documented code 0..24 (0 = unitless, 1 = inches ... 24 = US survey mile).
+// Unitless and unknown codes keep raw units (factor 1.0) rather than guessing.
 dxf_insunits_to_mm :: proc(code: int) -> f64 {
 	switch code {
-	case 1:
+	case 1: // inches
 		return 25.4
-	case 2:
+	case 2: // feet
 		return 304.8
-	case 4:
+	case 3: // miles
+		return 1_609_344.0
+	case 4: // millimeters
 		return 1.0
-	case 5:
+	case 5: // centimeters
 		return 10.0
-	case 6:
+	case 6: // meters
 		return 1000.0
+	case 7: // kilometers
+		return 1_000_000.0
+	case 8: // microinches
+		return 0.0000254
+	case 9: // mils
+		return 0.0254
+	case 10: // yards
+		return 914.4
+	case 11: // angstroms
+		return 1e-7
+	case 12: // nanometers
+		return 1e-6
+	case 13: // microns
+		return 0.001
+	case 14: // decimeters
+		return 100.0
+	case 15: // decameters
+		return 1e4
+	case 16: // hectometers
+		return 1e5
+	case 17: // gigameters
+		return 1e12
+	case 18: // astronomical units
+		return 1.495978707e14
+	case 19: // light years
+		return 9.4607304725808e18
+	case 20: // parsecs
+		return 3.0856775814913673e19
+	case 21: // US survey feet
+		return 304.80060960121924
+	case 22: // US survey inch
+		return 25.400050800101603
+	case 23: // US survey yard
+		return 914.40182880365772
+	case 24: // US survey mile
+		return 1_609_347.2186944374
 	}
 	return 1.0
 }
@@ -165,7 +233,9 @@ dxf_line_eq :: proc(line: []byte, want: string) -> bool {
 	return true
 }
 
-// Decimal integer group code / flag. Rejects empty input, stray signs and trailing junk.
+// Decimal integer group code / flag. Rejects empty input, stray signs, trailing junk and
+// anything that would overflow `int` (DXF group codes and flags are tiny; a 19-digit field is
+// corruption, not data).
 @(private = "file")
 dxf_parse_int :: proc(text: []byte) -> (value: int, ok: bool) {
 	n := len(text)
@@ -185,7 +255,12 @@ dxf_parse_int :: proc(text: []byte) -> (value: int, ok: bool) {
 		if c < '0' || c > '9' {
 			return 0, false
 		}
-		acc = acc * 10 + int(c - '0')
+		digit := int(c - '0')
+		// Overflow check before the multiply/add: 18 decimal digits always fit an int.
+		if digits >= DXF_MAX_INT_DIGITS || acc > (max(int) - digit) / 10 {
+			return 0, false
+		}
+		acc = acc * 10 + digit
 		digits += 1
 		i += 1
 	}
@@ -199,8 +274,28 @@ dxf_parse_int :: proc(text: []byte) -> (value: int, ok: bool) {
 	return result, true
 }
 
+// 10^n by exponentiation by squaring: O(log n) multiplies instead of a linear 400-step loop.
+// `n` must be non-negative and clamped to DXF_MAX_EXPONENT so no intermediate square overflows.
+@(private = "file")
+dxf_pow10 :: proc(n: int) -> f64 {
+	result := 1.0
+	base := 10.0
+	power := n
+	for power > 0 {
+		if (power & 1) == 1 {
+			result *= base
+		}
+		power >>= 1
+		if power > 0 {
+			base *= base
+		}
+	}
+	return result
+}
+
 // Decimal floating point group value, parsed in place so no temporary string is allocated.
-// Accepts `[+-]digits[.digits][(e|E)[+-]digits]`; anything else is a parse failure.
+// Accepts `[+-]digits[.digits][(e|E)[+-]digits]`; anything else is a parse failure, and a value
+// that overflows to Inf (or is NaN) is rejected rather than poisoning downstream geometry.
 @(private = "file")
 dxf_parse_f64 :: proc(text: []byte) -> (value: f64, ok: bool) {
 	n := len(text)
@@ -214,10 +309,20 @@ dxf_parse_f64 :: proc(text: []byte) -> (value: f64, ok: bool) {
 		i += 1
 	}
 	mantissa := 0.0
-	digits := 0
+	sig := 0
+	has_digit := false
 	for i < n && text[i] >= '0' && text[i] <= '9' {
-		mantissa = mantissa * 10.0 + f64(text[i] - '0')
-		digits += 1
+		d := f64(text[i] - '0')
+		if d == 0 && sig == 0 {
+			// Leading zero: consumes neither precision nor magnitude.
+		} else if sig < DXF_MAX_SIG_DIGITS {
+			mantissa = mantissa * 10.0 + d
+			sig += 1
+		} else {
+			// Past f64 precision: keep the magnitude, drop the (unrepresentable) digit.
+			mantissa *= 10.0
+		}
+		has_digit = true
 		i += 1
 	}
 	fraction := 0.0
@@ -225,13 +330,19 @@ dxf_parse_f64 :: proc(text: []byte) -> (value: f64, ok: bool) {
 	if i < n && text[i] == '.' {
 		i += 1
 		for i < n && text[i] >= '0' && text[i] <= '9' {
-			fraction = fraction * 10.0 + f64(text[i] - '0')
-			fraction_div *= 10.0
-			digits += 1
+			d := f64(text[i] - '0')
+			if sig < DXF_MAX_SIG_DIGITS {
+				fraction = fraction * 10.0 + d
+				fraction_div *= 10.0
+				if d != 0 || sig > 0 {
+					sig += 1
+				}
+			}
+			has_digit = true
 			i += 1
 		}
 	}
-	if digits == 0 {
+	if !has_digit {
 		return 0, false
 	}
 	exponent := 0
@@ -244,7 +355,10 @@ dxf_parse_f64 :: proc(text: []byte) -> (value: f64, ok: bool) {
 		}
 		exponent_digits := 0
 		for i < n && text[i] >= '0' && text[i] <= '9' {
-			exponent = exponent * 10 + int(text[i] - '0')
+			// Only the low four digits matter: anything larger clamps to DXF_MAX_EXPONENT.
+			if exponent_digits < 4 {
+				exponent = exponent * 10 + int(text[i] - '0')
+			}
 			exponent_digits += 1
 			i += 1
 		}
@@ -258,23 +372,20 @@ dxf_parse_f64 :: proc(text: []byte) -> (value: f64, ok: bool) {
 	if i != n {
 		return 0, false
 	}
-	scale := 1.0
-	magnitude := exponent
-	if magnitude < 0 {
-		magnitude = -magnitude
-	}
-	magnitude = min(magnitude, 400)
-	for _ in 0 ..< magnitude {
-		scale *= 10.0
-	}
 	value = mantissa + fraction / fraction_div
 	if exponent < 0 {
+		scale := dxf_pow10(min(-exponent, DXF_MAX_EXPONENT))
 		value /= scale
 	} else if exponent > 0 {
+		scale := dxf_pow10(min(exponent, DXF_MAX_EXPONENT))
 		value *= scale
 	}
 	if negative {
 		value = -value
+	}
+	// Overflowed exponents and absurd digit runs must not reach the geometry as Inf/NaN.
+	if !dxf_finite(value) {
+		return 0, false
 	}
 	return value, true
 }
@@ -285,20 +396,48 @@ dxf_parse_f64 :: proc(text: []byte) -> (value: f64, ok: bool) {
 
 @(private = "file")
 DXF_Build :: struct {
-	loops:     [dynamic][][2]f64,
-	closed:    [dynamic]bool,
-	scratch:   [dynamic][2]f64,
-	allocator: mem.Allocator,
+	loops:           [dynamic][][2]f64,
+	closed:          [dynamic]bool,
+	scratch:         [dynamic][2]f64,
+	allocator:       mem.Allocator,
+	total_points:    int,
+	budget_exceeded: bool,
+}
+
+// The allocator every buffer in this build was created with; a zero-valued build still frees
+// correctly because the fallback matches `make`'s default.
+@(private = "file")
+dxf_build_allocator :: proc(b: ^DXF_Build) -> mem.Allocator {
+	alloc := b.allocator
+	if alloc.procedure == nil {
+		alloc = context.allocator
+	}
+	return alloc
 }
 
 @(private = "file")
 dxf_build_destroy :: proc(b: ^DXF_Build) {
+	alloc := dxf_build_allocator(b)
 	for loop in b.loops {
-		delete(loop, b.allocator)
+		delete(loop, alloc)
 	}
+	// Dynamic arrays carry their own allocator, so they are freed without one.
 	delete(b.loops)
 	delete(b.closed)
 	delete(b.scratch)
+}
+
+// Counts `count` more vertices against the import budget, flagging the build when it is blown.
+@(private = "file")
+dxf_build_budget_ok :: proc(b: ^DXF_Build, count: int) -> bool {
+	if count <= 0 {
+		return false
+	}
+	if b.total_points + count <= DXF_MAX_TOTAL_VERTICES {
+		return true
+	}
+	b.budget_exceeded = true
+	return false
 }
 
 // Copies the scratch polyline into an exactly sized, caller-owned slice.
@@ -311,9 +450,30 @@ dxf_build_push :: proc(b: ^DXF_Build, points: [][2]f64, closed: bool) -> bool {
 	if closed && len(points) < 3 {
 		return false
 	}
-	final := make([][2]f64, len(points), b.allocator)
+	if !dxf_build_budget_ok(b, len(points)) {
+		return false
+	}
+	// One allocator expression for both the `make` here and the `delete` in dxf_build_destroy.
+	alloc := dxf_build_allocator(b)
+	final := make([][2]f64, len(points), alloc)
 	copy(final, points)
+	b.total_points += len(points)
 	append(&b.loops, final)
+	append(&b.closed, closed)
+	return true
+}
+
+// Takes ownership of an exactly sized `points` slice instead of copying it, removing one full
+// coordinate copy from the direct circle/arc/polyline emit paths. The slice is released on drop.
+@(private = "file")
+dxf_build_adopt :: proc(b: ^DXF_Build, points: [][2]f64, closed: bool) -> bool {
+	if len(points) < 2 || (closed && len(points) < 3) || !dxf_build_budget_ok(b, len(points)) {
+		alloc := dxf_build_allocator(b)
+		delete(points, alloc)
+		return false
+	}
+	b.total_points += len(points)
+	append(&b.loops, points)
 	append(&b.closed, closed)
 	return true
 }
@@ -326,9 +486,10 @@ dxf_build_release :: proc(b: ^DXF_Build) -> (loops: [][][2]f64, is_closed: []boo
 	if n == 0 {
 		return nil, nil
 	}
-	loops = make([][][2]f64, n, b.allocator)
+	alloc := dxf_build_allocator(b)
+	loops = make([][][2]f64, n, alloc)
 	copy(loops, b.loops[:])
-	is_closed = make([]bool, n, b.allocator)
+	is_closed = make([]bool, n, alloc)
 	copy(is_closed, b.closed[:])
 	delete(b.loops)
 	delete(b.closed)
@@ -363,9 +524,11 @@ dxf_reverse :: proc(points: ^[dynamic][2]f64) {
 
 // Proportional segment count for a sweep of `sweep_rad` radians: a full turn gets `arc_segs`
 // segments, a quarter turn a quarter of them, with a floor of 2 so an arc is never one chord.
+// `arc_segs` is clamped to [DXF_ARC_MIN_SEGMENTS, DXF_MAX_ARC_SEGMENTS] so no single sweep can
+// produce an unbounded vertex count.
 @(private = "file")
 dxf_arc_steps :: proc(sweep_rad: f64, arc_segs: int) -> int {
-	base := max(arc_segs, DXF_ARC_MIN_SEGMENTS)
+	base := clamp(arc_segs, DXF_ARC_MIN_SEGMENTS, DXF_MAX_ARC_SEGMENTS)
 	if !dxf_finite(sweep_rad) {
 		return base
 	}
@@ -440,6 +603,9 @@ DXF_Ent :: enum {
 	Circle,
 	Arc,
 	LWPolyline,
+	// Legacy `POLYLINE` + `VERTEX`... + `SEQEND` polyline: shares the vertex/bulge path with
+	// LWPOLYLINE but spans several records.
+	Polyline,
 }
 
 @(private = "file")
@@ -460,6 +626,8 @@ DXF_Counts :: struct {
 	circles:     int,
 	arcs:        int,
 	lwpolylines: int,
+	polylines:   int,
+	entities:    int,
 }
 
 @(private = "file")
@@ -467,6 +635,9 @@ DXF_Ent_State :: struct {
 	kind:      DXF_Ent,
 	closed:    bool,
 	bad:       bool,
+	// True while group values belong to a `VERTEX` record of the open POLYLINE, whose code 70 is
+	// a vertex flag set (bit 1 = curve-fit vertex), not the polyline's closed/mesh flags.
+	in_vertex: bool,
 	center:    [2]f64,
 	radius:    f64,
 	start_deg: f64,
@@ -488,6 +659,33 @@ dxf_field :: proc(st: ^DXF_Ent_State, text: []byte) -> f64 {
 		st.bad = true
 	}
 	return value
+}
+
+// Appends a polyline vertex from group code 10, flagging the entity as unparsable once the
+// per-polyline vertex cap is reached (one record with a million vertices is corruption).
+@(private = "file")
+dxf_state_push_vert :: proc(st: ^DXF_Ent_State, text: []byte) {
+	if len(st.verts) >= DXF_MAX_POLYLINE_VERTS {
+		st.bad = true
+		return
+	}
+	append(&st.verts, DXF_Vert{p = {dxf_field(st, text), 0}})
+}
+
+// Fills the pending vertex's Y coordinate (group code 20); ignored when none is pending.
+@(private = "file")
+dxf_state_set_vert_y :: proc(st: ^DXF_Ent_State, text: []byte) {
+	if len(st.verts) > 0 {
+		st.verts[len(st.verts) - 1].p[1] = dxf_field(st, text)
+	}
+}
+
+// Fills the pending vertex's bulge (group code 42): the arc leaving that vertex.
+@(private = "file")
+dxf_state_set_vert_bulge :: proc(st: ^DXF_Ent_State, text: []byte) {
+	if len(st.verts) > 0 {
+		st.verts[len(st.verts) - 1].bulge = dxf_field(st, text)
+	}
 }
 
 // Reads the `(2, name)` pair that follows `0 SECTION`.
@@ -518,16 +716,31 @@ dxf_emit_circle :: proc(st: ^DXF_Ent_State, b: ^DXF_Build) -> bool {
 	if !dxf_pt_ok(st.center) || !(st.radius > 0) || !dxf_finite(st.radius) {
 		return false
 	}
-	steps := max(st.arc_segs, DXF_CIRCLE_MIN_SEGMENTS)
-	resize(&b.scratch, 0)
+	steps := min(max(st.arc_segs, DXF_CIRCLE_MIN_SEGMENTS), DXF_MAX_ARC_SEGMENTS)
+	// Built straight into its final, exactly sized slice: no scratch pass, no second copy.
+	alloc := dxf_build_allocator(b)
+	ring := make([][2]f64, steps, alloc)
 	for i in 0 ..< steps {
 		angle := 2.0 * math.PI * f64(i) / f64(steps)
-		append(
-			&b.scratch,
-			[2]f64{st.center[0] + st.radius * math.cos(angle), st.center[1] + st.radius * math.sin(angle)},
-		)
+		ring[i] = {st.center[0] + st.radius * math.cos(angle), st.center[1] + st.radius * math.sin(angle)}
 	}
-	return dxf_build_push(b, b.scratch[:], true)
+	return dxf_build_adopt(b, ring, true)
+}
+
+// Normalizes a raw DXF end-start difference, in degrees, into [0, 360).
+@(private = "file")
+dxf_norm_sweep_deg :: proc(raw: f64) -> f64 {
+	if !dxf_finite(raw) {
+		return 0
+	}
+	sweep := raw - math.floor(raw / 360.0) * 360.0
+	if sweep < 0 {
+		sweep += 360.0
+	}
+	if sweep >= 360.0 {
+		sweep -= 360.0
+	}
+	return sweep
 }
 
 @(private = "file")
@@ -536,30 +749,38 @@ dxf_emit_arc :: proc(st: ^DXF_Ent_State, b: ^DXF_Build) -> bool {
 		return false
 	}
 	// DXF arcs are always counterclockwise: an end at or below the start wraps by a full turn.
-	sweep_deg := st.end_deg - st.start_deg
-	if !dxf_finite(sweep_deg) {
+	// A wrap of a whole turn (start == end, or 360 degrees of sweep) is a closed circle, not an
+	// open arc that a later triangulation would leave unclosed.
+	sweep_deg := dxf_norm_sweep_deg(st.end_deg - st.start_deg)
+	start := st.start_deg * DXF_DEG_TO_RAD
+	if !dxf_finite(start) {
 		return false
 	}
-	if sweep_deg <= 0 {
-		sweep_deg += 360.0
+	alloc := dxf_build_allocator(b)
+	full := sweep_deg <= DXF_FULL_TURN_EPS_DEG || 360.0 - sweep_deg <= DXF_FULL_TURN_EPS_DEG
+	if full {
+		steps := dxf_arc_steps(2.0 * math.PI, st.arc_segs)
+		ring := make([][2]f64, steps, alloc)
+		for i in 0 ..< steps {
+			angle := start + 2.0 * math.PI * f64(i) / f64(steps)
+			ring[i] = {st.center[0] + st.radius * math.cos(angle), st.center[1] + st.radius * math.sin(angle)}
+		}
+		return dxf_build_adopt(b, ring, true)
 	}
-	start := st.start_deg * DXF_DEG_TO_RAD
 	sweep := sweep_deg * DXF_DEG_TO_RAD
 	steps := dxf_arc_steps(sweep, st.arc_segs)
-	resize(&b.scratch, 0)
+	pts := make([][2]f64, steps + 1, alloc)
 	for i in 0 ..= steps {
 		angle := start + sweep * f64(i) / f64(steps)
-		append(
-			&b.scratch,
-			[2]f64{st.center[0] + st.radius * math.cos(angle), st.center[1] + st.radius * math.sin(angle)},
-		)
+		pts[i] = {st.center[0] + st.radius * math.cos(angle), st.center[1] + st.radius * math.sin(angle)}
 	}
-	return dxf_build_push(b, b.scratch[:], false)
+	return dxf_build_adopt(b, pts, false)
 }
 
 @(private = "file")
 dxf_emit_lwpolyline :: proc(st: ^DXF_Ent_State, b: ^DXF_Build) -> bool {
-	if len(st.verts) < 2 {
+	count := len(st.verts)
+	if count < 2 {
 		return false
 	}
 	for vert in st.verts {
@@ -567,7 +788,26 @@ dxf_emit_lwpolyline :: proc(st: ^DXF_Ent_State, b: ^DXF_Build) -> bool {
 			return false
 		}
 	}
-	count := len(st.verts)
+	curved := false
+	for vert in st.verts {
+		if math.abs(vert.bulge) > DXF_BULGE_EPS {
+			curved = true
+			break
+		}
+	}
+	if !curved {
+		// Straight polyline: copy the vertices once, straight into the final slice.
+		// A closed loop must not repeat its first vertex.
+		if st.closed && count > 2 && dxf_near(st.verts[count - 1].p, st.verts[0].p) {
+			count -= 1
+		}
+		alloc := dxf_build_allocator(b)
+		pts := make([][2]f64, count, alloc)
+		for i in 0 ..< count {
+			pts[i] = st.verts[i].p
+		}
+		return dxf_build_adopt(b, pts, st.closed)
+	}
 	segments := count - 1
 	if st.closed {
 		segments = count
@@ -601,8 +841,12 @@ dxf_emit_entity :: proc(st: ^DXF_Ent_State, b: ^DXF_Build, segs: ^[dynamic]DXF_S
 			break
 		case .Line:
 			if st.has_a && st.has_b && dxf_pt_ok(st.a) && dxf_pt_ok(st.b) && dxf_dist2(st.a, st.b) > 0 {
-				append(segs, DXF_Seg{a = st.a, b = st.b})
-				emitted = .Line
+				if len(segs) >= DXF_MAX_LINE_SEGMENTS {
+					b.budget_exceeded = true
+				} else {
+					append(segs, DXF_Seg{a = st.a, b = st.b})
+					emitted = .Line
+				}
 			}
 		case .Circle:
 			if dxf_emit_circle(st, b) {
@@ -616,11 +860,17 @@ dxf_emit_entity :: proc(st: ^DXF_Ent_State, b: ^DXF_Build, segs: ^[dynamic]DXF_S
 			if dxf_emit_lwpolyline(st, b) {
 				emitted = .LWPolyline
 			}
+		case .Polyline:
+			// VERTEX/VERTEX/SEQEND is accumulated into the same vertex list as LWPOLYLINE.
+			if dxf_emit_lwpolyline(st, b) {
+				emitted = .Polyline
+			}
 		}
 	}
 	st.kind = .None
 	st.closed = false
 	st.bad = false
+	st.in_vertex = false
 	st.center = {}
 	st.radius = 0
 	st.start_deg = 0
@@ -640,26 +890,168 @@ dxf_tally :: proc(counts: ^DXF_Counts, kind: DXF_Ent) {
 		break
 	case .Line:
 		counts.lines += 1
+		counts.entities += 1
 	case .Circle:
 		counts.circles += 1
+		counts.entities += 1
 	case .Arc:
 		counts.arcs += 1
+		counts.entities += 1
 	case .LWPolyline:
 		counts.lwpolylines += 1
+		counts.entities += 1
+	case .Polyline:
+		counts.polylines += 1
+		counts.entities += 1
 	}
+}
+
+// Uniform-grid endpoint hash: quantizes segment endpoints into square cells of one weld
+// tolerance and keeps `head`/`next` chain lists per slot. Every endpoint within DXF_WELD_MM of a
+// probe therefore sits in the probe cell or one of its 8 neighbours, which turns the old O(N^2)
+// scan into an expected O(N) walk that still picks the nearest match, not the first one.
+@(private = "file")
+DXF_Weld_Grid :: struct {
+	cell: f64,
+	mask: int,
+	head: []int, // per slot: first endpoint index, -1 when the slot is empty
+	next: []int, // per endpoint: next endpoint index in the same slot, -1 at the end
+}
+
+// Cell coordinate of `x`, clamped to DXF_GRID_CELL_LIMIT so a wild coordinate cannot overflow
+// the i64 key.
+@(private = "file")
+dxf_grid_cell :: proc(x: f64, cell: f64) -> i64 {
+	q := math.floor(x / cell)
+	if q > DXF_GRID_CELL_LIMIT {
+		return 4_000_000_000_000_000_000
+	}
+	if q < -DXF_GRID_CELL_LIMIT {
+		return -4_000_000_000_000_000_000
+	}
+	return i64(q)
+}
+
+@(private = "file")
+dxf_grid_hash :: proc(qx, qy: i64) -> int {
+	h := u64(qx) * 0x9E37_79B9_7F4A_7C15 + u64(qy) * 0xC2B2_AE3D_27D4_EB4F
+	h ~= h >> 29
+	h *= 0xBF58_476D_1CE4_E5B9
+	h ~= h >> 32
+	return int(h)
+}
+
+// Indexes both endpoints of every segment once. The grid is never mutated afterwards: consumed
+// segments are skipped through `used`, so chaining allocates nothing per step.
+@(private = "file")
+dxf_grid_build :: proc(segs: []DXF_Seg, allocator: mem.Allocator) -> DXF_Weld_Grid {
+	grid := DXF_Weld_Grid{cell = DXF_CHAIN_CELL_MM}
+	n := len(segs)
+	if n == 0 {
+		return grid
+	}
+	capacity := 16
+	for capacity < 4 * n {
+		capacity *= 2
+	}
+	grid.mask = capacity - 1
+	grid.head = make([]int, capacity, allocator)
+	grid.next = make([]int, 2 * n, allocator)
+	for i in 0 ..< capacity {
+		grid.head[i] = -1
+	}
+	for i in 0 ..< 2 * n {
+		grid.next[i] = -1
+	}
+	for seg, s in segs {
+		for k in 0 ..< 2 {
+			p := seg.a
+			if k == 1 {
+				p = seg.b
+			}
+			if !dxf_pt_ok(p) {
+				continue
+			}
+			slot := dxf_grid_hash(
+				dxf_grid_cell(p[0], grid.cell),
+				dxf_grid_cell(p[1], grid.cell),
+			) & grid.mask
+			e := 2 * s + k
+			grid.next[e] = grid.head[slot]
+			grid.head[slot] = e
+		}
+	}
+	return grid
+}
+
+@(private = "file")
+dxf_grid_destroy :: proc(grid: ^DXF_Weld_Grid, allocator: mem.Allocator) {
+	delete(grid.head, allocator)
+	delete(grid.next, allocator)
+	grid^ = {}
+}
+
+// Nearest still-unused segment endpoint within the weld tolerance of `p`, together with that
+// segment and its far end. Nearest-match (not first-match) keeps chaining stable where several
+// segments meet one vertex.
+@(private = "file")
+dxf_grid_find :: proc(
+	grid: ^DXF_Weld_Grid,
+	segs: []DXF_Seg,
+	used: []bool,
+	p: [2]f64,
+) -> (segment: int, far: [2]f64, found: bool) {
+	if len(grid.head) == 0 || !dxf_pt_ok(p) {
+		return
+	}
+	qx := dxf_grid_cell(p[0], grid.cell)
+	qy := dxf_grid_cell(p[1], grid.cell)
+	best := 0.0
+	for oy in -1 ..= 1 {
+		for ox in -1 ..= 1 {
+			slot := dxf_grid_hash(qx + i64(ox), qy + i64(oy)) & grid.mask
+			for e := grid.head[slot]; e >= 0; e = grid.next[e] {
+				s := e / 2
+				if used[s] {
+					continue
+				}
+				near_end := segs[s].a
+				far_end := segs[s].b
+				if (e & 1) == 1 {
+					near_end = segs[s].b
+					far_end = segs[s].a
+				}
+				d2 := dxf_dist2(p, near_end)
+				if !(d2 <= DXF_WELD_SQ_MM2) {
+					continue
+				}
+				if !found || d2 < best {
+					found = true
+					best = d2
+					segment = s
+					far = far_end
+				}
+			}
+		}
+	}
+	return
 }
 
 // Chains loose `LINE` segments end to end (welding within DXF_WELD_MM) into polylines.
 // The chain grows from its tail, and flips to grow from its head when the tail stalls, so a
-// reversed or unordered segment list still closes into a single loop.
+// reversed or unordered segment list still closes into a single loop. Endpoint lookups go
+// through the quantized grid above, so N segments chain in expected O(N).
 @(private = "file")
 dxf_chain_segments :: proc(b: ^DXF_Build, segs: []DXF_Seg) {
 	n := len(segs)
 	if n == 0 {
 		return
 	}
-	used := make([]bool, n, b.allocator)
-	defer delete(used, b.allocator)
+	alloc := dxf_build_allocator(b)
+	used := make([]bool, n, alloc)
+	defer delete(used, alloc)
+	grid := dxf_grid_build(segs, alloc)
+	defer dxf_grid_destroy(&grid, alloc)
 
 	for i in 0 ..< n {
 		if used[i] {
@@ -671,50 +1063,19 @@ dxf_chain_segments :: proc(b: ^DXF_Build, segs: []DXF_Seg) {
 		dxf_append_unique(&b.scratch, segs[i].b, DXF_WELD_SQ_MM2)
 		for {
 			tail := b.scratch[len(b.scratch) - 1]
-			extended := false
-			for j in 0 ..< n {
-				if used[j] {
-					continue
-				}
-				next := [2]f64{}
-				if dxf_near(tail, segs[j].a) {
-					next = segs[j].b
-				} else if dxf_near(tail, segs[j].b) {
-					next = segs[j].a
-				} else {
-					continue
-				}
-				used[j] = true
-				dxf_append_unique(&b.scratch, next, DXF_WELD_SQ_MM2)
-				extended = true
-				break
-			}
-			if extended {
+			if next_seg, far, tail_found := dxf_grid_find(&grid, segs, used, tail); tail_found {
+				used[next_seg] = true
+				dxf_append_unique(&b.scratch, far, DXF_WELD_SQ_MM2)
 				continue
 			}
 			head := b.scratch[0]
-			prev := [2]f64{}
-			found := false
-			for j in 0 ..< n {
-				if used[j] {
-					continue
-				}
-				if dxf_near(head, segs[j].b) {
-					prev = segs[j].a
-				} else if dxf_near(head, segs[j].a) {
-					prev = segs[j].b
-				} else {
-					continue
-				}
-				used[j] = true
-				found = true
-				break
+			if prev_seg, far, head_found := dxf_grid_find(&grid, segs, used, head); head_found {
+				used[prev_seg] = true
+				dxf_reverse(&b.scratch)
+				dxf_append_unique(&b.scratch, far, DXF_WELD_SQ_MM2)
+				continue
 			}
-			if !found {
-				break
-			}
-			dxf_reverse(&b.scratch)
-			dxf_append_unique(&b.scratch, prev, DXF_WELD_SQ_MM2)
+			break
 		}
 
 		closed := false
@@ -782,7 +1143,7 @@ dxf_parse_bytes :: proc(
 
 	state := DXF_Ent_State{
 		verts    = make([dynamic]DXF_Vert, 0, 16, allocator),
-		arc_segs = max(arc_segs, DXF_ARC_MIN_SEGMENTS),
+		arc_segs = clamp(arc_segs, DXF_ARC_MIN_SEGMENTS, DXF_MAX_ARC_SEGMENTS),
 	}
 	defer delete(state.verts)
 
@@ -791,6 +1152,7 @@ dxf_parse_bytes :: proc(
 	header_var: []byte
 	insunits := 0
 	counts := DXF_Counts{}
+	over_budget := false
 
 	for {
 		code_line, code_ok := dxf_lex_next(&lexer)
@@ -810,8 +1172,18 @@ dxf_parse_bytes :: proc(
 		}
 
 		if code == 0 {
-			// Every entity ends at the next group code 0, so emit before opening a new record.
+			// A `VERTEX` record extends the currently open POLYLINE: it must not emit and reset,
+			// its 10/20/42 groups are just another vertex of the same polyline.
+			if state.kind == .Polyline && dxf_line_eq(value, "VERTEX") {
+				state.in_vertex = true
+				continue
+			}
+			// Every other entity ends at the next group code 0, so emit before opening a record.
 			dxf_tally(&counts, dxf_emit_entity(&state, &build, &segs))
+			if build.budget_exceeded || counts.entities > DXF_MAX_ENTITIES {
+				over_budget = true
+				break
+			}
 			if dxf_line_eq(value, "SECTION") {
 				section = dxf_read_section_name(&lexer)
 			} else if dxf_line_eq(value, "ENDSEC") {
@@ -827,6 +1199,9 @@ dxf_parse_bytes :: proc(
 					state.kind = .Arc
 				} else if dxf_line_eq(value, "LWPOLYLINE") {
 					state.kind = .LWPolyline
+				} else if dxf_line_eq(value, "POLYLINE") {
+					// Legacy polyline: header record now, VERTEX records next, SEQEND closes it.
+					state.kind = .Polyline
 				}
 			}
 			continue
@@ -875,28 +1250,55 @@ dxf_parse_bytes :: proc(
 			}
 		case .LWPolyline:
 			if code == 10 {
-				append(&state.verts, DXF_Vert{p = {dxf_field(&state, value), 0}})
+				dxf_state_push_vert(&state, value)
 			} else if code == 20 {
-				if len(state.verts) > 0 {
-					state.verts[len(state.verts) - 1].p[1] = dxf_field(&state, value)
-				}
+				dxf_state_set_vert_y(&state, value)
 			} else if code == 42 {
-				// Bulge belongs to the vertex it follows, i.e. the segment leaving that vertex.
-				if len(state.verts) > 0 {
-					state.verts[len(state.verts) - 1].bulge = dxf_field(&state, value)
-				}
+				dxf_state_set_vert_bulge(&state, value)
 			} else if code == 70 {
 				if flags, flags_ok := dxf_parse_int(value); flags_ok {
 					state.closed = (flags & 1) != 0
 				}
+			}
+		case .Polyline:
+			if !state.in_vertex {
+				// POLYLINE header record. Code 70 is the polyline flag set: bit 1 = closed, and
+				// bits 16/64 = polygon mesh / polyface mesh, which are 3D surfaces, not a 2D
+				// profile. The header's 10/20/30 groups are a dummy elevation point, never a
+				// vertex, so they are deliberately ignored here.
+				if code == 70 {
+					if flags, flags_ok := dxf_parse_int(value); flags_ok {
+						state.closed = (flags & 1) != 0
+						if (flags & (16 | 64)) != 0 {
+							state.bad = true
+						}
+					}
+				}
+			} else if code == 10 {
+				// VERTEX record: code 70 here is a vertex flag set (bit 1 is "curve-fit vertex"),
+				// which must never be mistaken for the polyline's closed flag.
+				dxf_state_push_vert(&state, value)
+			} else if code == 20 {
+				dxf_state_set_vert_y(&state, value)
+			} else if code == 42 {
+				dxf_state_set_vert_bulge(&state, value)
 			}
 		}
 	}
 	// Flush a trailing entity when the file ends without a 0/EOF record.
 	dxf_tally(&counts, dxf_emit_entity(&state, &build, &segs))
 
+	if build.budget_exceeded || over_budget {
+		return {}, fmt.tprintf(
+			"dxf_parse_bytes: drawing exceeds the 2D import budget (at most %d vertices, %d loose LINE segments and %d entities); split the DXF into smaller files",
+			DXF_MAX_TOTAL_VERTICES,
+			DXF_MAX_LINE_SEGMENTS,
+			DXF_MAX_ENTITIES,
+		), false
+	}
+
 	if len(build.loops) == 0 && len(segs) == 0 {
-		return {}, "dxf_parse_bytes: no LINE/CIRCLE/ARC/LWPOLYLINE geometry found in ENTITIES; the file may be binary (DXB), 3D-only, or truncated", false
+		return {}, "dxf_parse_bytes: no LINE/CIRCLE/ARC/LWPOLYLINE/POLYLINE geometry found in ENTITIES; the file may be binary (DXB), 3D-only, or truncated", false
 	}
 
 	scale := dxf_insunits_to_mm(insunits)
@@ -929,6 +1331,7 @@ dxf_parse_bytes :: proc(
 		circles      = counts.circles,
 		arcs         = counts.arcs,
 		lwpolylines  = counts.lwpolylines,
+		polylines    = counts.polylines,
 		loops_closed = closed_count,
 		loops_open   = len(res.is_closed) - closed_count,
 	}
@@ -938,11 +1341,33 @@ dxf_parse_bytes :: proc(
 
 // Reads and parses an ASCII DXF file. The file bytes live in the temporary allocator; the parsed
 // loops live in `allocator` and are released with dxf_import_destroy.
+// The path is stat-guarded before the read: a non-regular file (FIFO, /dev/zero) or a file above
+// DXF_MAX_FILE_BYTES is rejected instead of slurped.
 dxf_load_file :: proc(
 	path: string,
 	arc_segs := 32,
 	allocator := context.allocator,
 ) -> (res: DXF_Import_Result, err_msg: string, ok: bool) {
+	fi, stat_err := os.stat(path, context.temp_allocator)
+	if stat_err != nil {
+		return {}, fmt.tprintf("dxf_load_file: cannot stat %q: %v", path, stat_err), false
+	}
+	defer os.file_info_delete(fi, context.temp_allocator)
+	if fi.type != .Regular {
+		return {}, fmt.tprintf(
+			"dxf_load_file: %q is not a regular file (%v); pass a path to an ASCII DXF file",
+			path,
+			fi.type,
+		), false
+	}
+	if fi.size > i64(DXF_MAX_FILE_BYTES) {
+		return {}, fmt.tprintf(
+			"dxf_load_file: %q is %d bytes, above the %d byte (256 MiB) ASCII DXF cap; split the drawing or convert it to a smaller file",
+			path,
+			fi.size,
+			DXF_MAX_FILE_BYTES,
+		), false
+	}
 	data, read_err := os.read_entire_file_from_path(path, context.temp_allocator)
 	if read_err != nil {
 		return {}, fmt.tprintf("dxf_load_file: cannot read %q: %v", path, read_err), false
