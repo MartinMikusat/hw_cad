@@ -34,7 +34,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad pmi <file.step>")
 	fmt.println("  hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--glb out.glb] [--3mf out.3mf] [--step out.step] [--svg out.svg] [--hwcb out.hwcb]")
 	fmt.println("  hw_cad export-step <in.stl> <out.step> [--name PART]")
-	fmt.println("  hw_cad export-brep <box sx sy sz | cylinder r h | sphere r | cone r h | frustum rb rt h | torus R r | rounded-plate w d h r | box-hole sx sy sz hx hy hr> <out.step> [--name PART]")
+	fmt.println("  hw_cad export-brep <box sx sy sz | cylinder r h | sphere r | cone r h | frustum rb rt h | torus R r | rounded-plate w d h r | chamfered-plate w d h c | box-hole sx sy sz hx hy hr> <out.step> [--name PART]")
 	fmt.println("  hw_cad reverse-brep <in.stl|in.obj|in.3mf> <out.step> [--name PART]")
 	fmt.println("  hw_cad export-glb <in.stl|in.obj> <out.glb> [--flat]")
 	fmt.println("  hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]")
@@ -2943,8 +2943,24 @@ cmd_export_brep :: proc(args: []string) -> int {
 			defer brep.tbrep_destroy(&rp_solid)
 			step_txt, ok = brep.export_tbrep_solid_step(&rp_solid)
 		}
+	case "chamfered-plate":
+		if len(clean) != 5 {
+			fmt.eprintln("usage: hw_cad export-brep chamfered-plate <w> <d> <h> <chamfer> <out.step> [--name PART]")
+			return 2
+		}
+		cw, ok1 := parse_arg(clean[0])
+		cd, ok2 := parse_arg(clean[1])
+		ch, ok3 := parse_arg(clean[2])
+		cc, ok4 := parse_arg(clean[3])
+		out_path = clean[4]
+		if !ok1 || !ok2 || !ok3 || !ok4 { fmt.eprintln("error: chamfered-plate dimensions must be finite numbers"); return 2 }
+		cp_solid, cp_ok := brep.tbrep_make_chamfered_plate(part_name, {0, 0, 0}, cw, cd, ch, cc)
+		if cp_ok {
+			defer brep.tbrep_destroy(&cp_solid)
+			step_txt, ok = brep.export_tbrep_solid_step(&cp_solid)
+		}
 	case:
-		fmt.eprintln("error: unknown export-brep shape (expected box|cylinder|sphere|cone|frustum|torus|rounded-plate|box-hole):", shape)
+		fmt.eprintln("error: unknown export-brep shape (expected box|cylinder|sphere|cone|frustum|torus|rounded-plate|chamfered-plate|box-hole):", shape)
 		return 2
 	}
 	if !ok {
