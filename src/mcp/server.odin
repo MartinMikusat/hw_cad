@@ -119,6 +119,16 @@ URDF_INLINE_MAX_BYTES :: 4096
 // hostile `max_iters` would otherwise buy an unbounded amount of work on one request.
 IK_MAX_ITERS :: 4096
 
+// Sketch-tool entity budget. The LM solver builds a dense normal matrix and evaluates every
+// constraint per iteration, so both counts are capped before any request-sized allocation happens.
+SKETCH_MAX_POINTS      :: 512
+SKETCH_MAX_LINES       :: 512
+SKETCH_MAX_CIRCLES     :: 128
+SKETCH_MAX_CONSTRAINTS :: 1024
+
+// Mesh-heal weld tolerance default, matching brep.heal_mesh_gaps so the tool and kernel agree.
+HEAL_DEFAULT_TOL_MM :: 0.05
+
 Tool_Def :: struct {
 	name:        string `json:"name"`,
 	description: string `json:"description"`,
@@ -507,6 +517,88 @@ load_mesh_any :: proc(
 	return {}, fmt.tprintf("unsupported mesh extension for '%s' (expected .stl, .obj, or .3mf)", path), false
 }
 
+// Numeric field of a nested argument object; a missing key falls back to `default_val` while a
+// non-numeric or non-finite value reports `ok = false` so the caller can name the offending field.
+mcp_obj_num :: proc(o: json.Object, key: string, default_val := 0.0) -> (val: f64, ok: bool) {
+	v, has := o[key]
+	if !has { return default_val, true }
+	n, n_ok := mcp_num_value(v)
+	if !n_ok || !f64_is_finite(n) { return 0, false }
+	return n, true
+}
+
+// Integer field of a nested argument object, narrowed only after the finite check in mcp_obj_num
+// (and a magnitude guard) so a huge or NaN request can never saturate the int cast.
+mcp_obj_int :: proc(o: json.Object, key: string, default_val := 0) -> (val: int, ok: bool) {
+	n, n_ok := mcp_obj_num(o, key, f64(default_val))
+	if !n_ok { return 0, false }
+	if n < -2.0e9 || n > 2.0e9 { return 0, false }
+	return int(n), true
+}
+
+// True when a nested argument object actually carries `key`, so required fields are never silently
+// defaulted to zero.
+mcp_obj_has :: proc(o: json.Object, key: string) -> bool {
+	_, has := o[key]
+	return has
+}
+
+// String field of a nested argument object ("" when absent or not a JSON string).
+mcp_obj_str :: proc(o: json.Object, key: string) -> string {
+	v, has := o[key]
+	if !has { return "" }
+	#partial switch x in v {
+	case json.String:
+		return x
+	}
+	return ""
+}
+
+// Client constraint-kind name mapped onto the solver enum; `ok` is false for unknown names, so a
+// typo is refused instead of silently dropped.
+mcp_sketch_constraint_kind :: proc(kind: string) -> (kind_out: sketch2d.Constraint_Kind, ok: bool) {
+	switch kind {
+	case "fixed_point":     return .Fixed_Point, true
+	case "coincident":      return .Coincident, true
+	case "horizontal":      return .Horizontal, true
+	case "vertical":        return .Vertical, true
+	case "distance_pp":     return .Distance_PP, true
+	case "parallel":        return .Parallel, true
+	case "perpendicular":   return .Perpendicular, true
+	case "equal_length":    return .Equal_Length, true
+	case "angle":           return .Angle, true
+	case "radius":          return .Radius, true
+	case "point_on_line":   return .Point_On_Line, true
+	case "point_on_circle": return .Point_On_Circle, true
+	case "tangent_lc":      return .Tangent_LC, true
+	case "tangent_cc":      return .Tangent_CC, true
+	case "midpoint":        return .Midpoint, true
+	}
+	return .Fixed_Point, false
+}
+
+// Solver verdict as the snake_case status string clients switch on.
+mcp_sketch_status_name :: proc(status: sketch2d.Solver_Status) -> string {
+	#partial switch status {
+	case .Solved:           return "solved"
+	case .Underconstrained: return "underconstrained"
+	case .Overconstrained:  return "overconstrained"
+	case .Inconsistent:     return "inconsistent"
+	}
+	return "invalid_input"
+}
+
+// Solver verdict as the sheet chip. An invalid input never reaches the sheet, but drawing it as
+// inconsistent keeps the mapping total instead of inventing a fifth chip.
+mcp_sketch_svg_status :: proc(status: sketch2d.Solver_Status) -> render.Sketch_SVG_Status {
+	#partial switch status {
+	case .Solved:           return .Solved
+	case .Underconstrained: return .Underconstrained
+	case .Overconstrained:  return .Overconstrained
+	}
+	return .Inconsistent
+}
+
 // SDF payload for cad_gyroid: a gyroid shell intersected with the centering box so the lattice is
 // clipped to a bounded cube. Passing the payload by pointer keeps the sampler allocation-free.
 Gyroid_SDF_Params :: struct {
@@ -821,7 +913,24 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"sections":{"type":"array","description":"2..16 sections, each an array of 2..32 [x, y, z] points in mm, ordered and consistently oriented"},`,
 		`"deg_u":{"type":"integer","description":"Degree along each section, clamped to 1..3 and at most points - 1 (default min(points - 1, 3))"},`,
 		`"deg_v":{"type":"integer","description":"Degree across the skinned sections, clamped to 1..min(sections - 1, 3) (default min(sections - 1, 3))"}},`,
-		`"required":["sections"]}}`,
+		`"required":["sections"]}},`,
+		`{"name":"cad_solve_sketch",`,
+		`"description":"Solve a 2D parametric constraint sketch with the native analytical-Jacobian Levenberg-Marquardt solver (15 constraint kinds), report status, DOF, iterations and residual, and optionally write a Swiss-Grid constraint-sketch SVG sheet.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"points":{"type":"array","description":"Sketch points: objects with numeric x and y, optional fixed (boolean) and label (string)"},`,
+		`"constraints":{"type":"array","description":"Constraint objects: kind plus optional p0, p1, line0, line1, circle0, circle1, value, value2. Kinds: fixed_point, coincident, horizontal, vertical, distance_pp, parallel, perpendicular, equal_length, angle, radius, point_on_line, point_on_circle, tangent_lc, tangent_cc, midpoint"},`,
+		`"lines":{"type":"array","description":"Optional line objects: {p0, p1} point indices"},`,
+		`"circles":{"type":"array","description":"Optional circle objects: {center (point index), radius, fixed_r (boolean)}"},`,
+		`"title":{"type":"string","description":"Optional SVG sheet title (default Constraint Sketch)"},`,
+		`"out_svg":{"type":"string","description":"Optional output SVG path (must end in .svg)"}},`,
+		`"required":["points","constraints"]}},`,
+		`{"name":"cad_heal_mesh",`,
+		`"description":"Diagnose hairline cracks in an STL, OBJ, or 3MF mesh (open and non-manifold edge census plus opposite-directed gap pairing) and sew them back to watertight with the deterministic Union-Find boundary welder, optionally exporting the healed mesh as binary STL.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},`,
+		`"tol_mm":{"type":"number","description":"Weld search tolerance in mm (default 0.05, must be finite and >= 0)"},`,
+		`"out_stl":{"type":"string","description":"Optional healed output STL path (must end in .stl)"}},`,
+		`"required":["path"]}}`,
 		`]}`,
 	}
 	return strings.concatenate(parts[:], allocator)
@@ -3224,6 +3333,293 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		mcp_write_f64_array(&sb, surf.knots_v)
 		strings.write_string(&sb, `,"center_pt":`)
 		mcp_write_f64_array(&sb, mid.pos[:])
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_solve_sketch":
+		pts_v, has_pts := args["points"]
+		if !has_pts { return wrap("missing required parameter 'points'", true, allocator) }
+		cons_v, has_cons := args["constraints"]
+		if !has_cons { return wrap("missing required parameter 'constraints'", true, allocator) }
+		pts_arr, pts_arr_ok := pts_v.(json.Array)
+		if !pts_arr_ok {
+			return wrap("'points' must be an array of {x, y} objects", true, allocator)
+		}
+		cons_arr, cons_arr_ok := cons_v.(json.Array)
+		if !cons_arr_ok {
+			return wrap("'constraints' must be an array of {kind, ...} objects", true, allocator)
+		}
+		if len(pts_arr) == 0 || len(pts_arr) > SKETCH_MAX_POINTS {
+			return wrap(fmt.tprintf(
+				"'points' must carry 1..%d points, got %d", SKETCH_MAX_POINTS, len(pts_arr)), true, allocator)
+		}
+		if len(cons_arr) > SKETCH_MAX_CONSTRAINTS {
+			return wrap(fmt.tprintf(
+				"'constraints' must carry at most %d entries, got %d",
+				SKETCH_MAX_CONSTRAINTS, len(cons_arr)), true, allocator)
+		}
+		out_svg := get_str_arg(args, "out_svg")
+		if len(out_svg) > 0 && !strings.has_suffix(strings.to_lower(out_svg, context.temp_allocator), ".svg") {
+			return wrap(fmt.tprintf("out_svg must end in .svg, got '%s'", out_svg), true, allocator)
+		}
+
+		sys: sketch2d.Solver_System
+		sketch2d.solver_init(&sys, context.temp_allocator)
+		defer sketch2d.solver_destroy(&sys)
+
+		// Labels live beside the solver points: the solver is label-agnostic, the sheet is not.
+		labels := make([]string, len(pts_arr), context.temp_allocator)
+		defer delete(labels, context.temp_allocator)
+		for pv, i in pts_arr {
+			po, po_ok := pv.(json.Object)
+			if !po_ok {
+				return wrap(fmt.tprintf("points[%d] must be an object with numeric x and y", i), true, allocator)
+			}
+			px, px_ok := mcp_obj_num(po, "x")
+			if !px_ok || !mcp_obj_has(po, "x") {
+				return wrap(fmt.tprintf("points[%d].x must be a finite number", i), true, allocator)
+			}
+			py, py_ok := mcp_obj_num(po, "y")
+			if !py_ok || !mcp_obj_has(po, "y") {
+				return wrap(fmt.tprintf("points[%d].y must be a finite number", i), true, allocator)
+			}
+			labels[i] = mcp_obj_str(po, "label")
+			_ = sketch2d.solver_add_point(&sys, px, py, get_bool_arg(po, "fixed", false))
+		}
+
+		// Lines and circles are optional: a point-only sketch solves as a free-floating locus.
+		if lines_v, has_lines := args["lines"]; has_lines {
+			lines_arr, lines_arr_ok := lines_v.(json.Array)
+			if !lines_arr_ok {
+				return wrap("'lines' must be an array of {p0, p1} point indices", true, allocator)
+			}
+			if len(lines_arr) > SKETCH_MAX_LINES {
+				return wrap(fmt.tprintf(
+					"'lines' must carry at most %d entries, got %d", SKETCH_MAX_LINES, len(lines_arr)),
+					true, allocator)
+			}
+			for lv, i in lines_arr {
+				lo, lo_ok := lv.(json.Object)
+				if !lo_ok {
+					return wrap(fmt.tprintf("lines[%d] must be an object with p0 and p1 point indices", i),
+						true, allocator)
+				}
+				lp0, lp0_ok := mcp_obj_int(lo, "p0")
+				if !lp0_ok {
+					return wrap(fmt.tprintf("lines[%d].p0 must be an integer point index", i), true, allocator)
+				}
+				lp1, lp1_ok := mcp_obj_int(lo, "p1")
+				if !lp1_ok {
+					return wrap(fmt.tprintf("lines[%d].p1 must be an integer point index", i), true, allocator)
+				}
+				_ = sketch2d.solver_add_line(&sys, lp0, lp1)
+			}
+		}
+		if circles_v, has_circles := args["circles"]; has_circles {
+			circles_arr, circles_arr_ok := circles_v.(json.Array)
+			if !circles_arr_ok {
+				return wrap("'circles' must be an array of {center, radius} objects", true, allocator)
+			}
+			if len(circles_arr) > SKETCH_MAX_CIRCLES {
+				return wrap(fmt.tprintf(
+					"'circles' must carry at most %d entries, got %d", SKETCH_MAX_CIRCLES, len(circles_arr)),
+					true, allocator)
+			}
+			for cv, i in circles_arr {
+				co, co_ok := cv.(json.Object)
+				if !co_ok {
+					return wrap(fmt.tprintf(
+						"circles[%d] must be an object with a center point index and a radius", i),
+						true, allocator)
+				}
+				center, center_ok := mcp_obj_int(co, "center")
+				if !center_ok || !mcp_obj_has(co, "center") {
+					return wrap(fmt.tprintf("circles[%d].center must be an integer point index", i),
+						true, allocator)
+				}
+				radius, radius_ok := mcp_obj_num(co, "radius")
+				if !radius_ok || !mcp_obj_has(co, "radius") {
+					return wrap(fmt.tprintf("circles[%d].radius must be a finite number", i), true, allocator)
+				}
+				_ = sketch2d.solver_add_circle(&sys, center, radius, get_bool_arg(co, "fixed_r", false))
+			}
+		}
+
+		for cv, i in cons_arr {
+			co, co_ok := cv.(json.Object)
+			if !co_ok {
+				return wrap(fmt.tprintf("constraints[%d] must be an object with a 'kind' string", i),
+					true, allocator)
+			}
+			kind_name := mcp_obj_str(co, "kind")
+			if len(kind_name) == 0 {
+				return wrap(fmt.tprintf("constraints[%d] is missing the 'kind' string", i), true, allocator)
+			}
+			kind, kind_ok := mcp_sketch_constraint_kind(kind_name)
+			if !kind_ok {
+				return wrap(fmt.tprintf(
+					"constraints[%d] has unknown kind '%s' (expected fixed_point|coincident|horizontal|vertical|distance_pp|parallel|perpendicular|equal_length|angle|radius|point_on_line|point_on_circle|tangent_lc|tangent_cc|midpoint)",
+					i, kind_name), true, allocator)
+			}
+			p0, p0_ok := mcp_obj_int(co, "p0")
+			if !p0_ok { return wrap(fmt.tprintf("constraints[%d].p0 must be an integer", i), true, allocator) }
+			p1, p1_ok := mcp_obj_int(co, "p1")
+			if !p1_ok { return wrap(fmt.tprintf("constraints[%d].p1 must be an integer", i), true, allocator) }
+			line0, line0_ok := mcp_obj_int(co, "line0")
+			if !line0_ok {
+				return wrap(fmt.tprintf("constraints[%d].line0 must be an integer", i), true, allocator)
+			}
+			line1, line1_ok := mcp_obj_int(co, "line1")
+			if !line1_ok {
+				return wrap(fmt.tprintf("constraints[%d].line1 must be an integer", i), true, allocator)
+			}
+			circle0, circle0_ok := mcp_obj_int(co, "circle0")
+			if !circle0_ok {
+				return wrap(fmt.tprintf("constraints[%d].circle0 must be an integer", i), true, allocator)
+			}
+			circle1, circle1_ok := mcp_obj_int(co, "circle1")
+			if !circle1_ok {
+				return wrap(fmt.tprintf("constraints[%d].circle1 must be an integer", i), true, allocator)
+			}
+			value, value_ok := mcp_obj_num(co, "value")
+			if !value_ok {
+				return wrap(fmt.tprintf("constraints[%d].value must be a finite number", i), true, allocator)
+			}
+			value2, value2_ok := mcp_obj_num(co, "value2")
+			if !value2_ok {
+				return wrap(fmt.tprintf("constraints[%d].value2 must be a finite number", i), true, allocator)
+			}
+			_ = sketch2d.solver_add_constraint(&sys, sketch2d.Solver_Constraint{
+				kind    = kind,
+				p0      = p0,
+				p1      = p1,
+				line0   = line0,
+				line1   = line1,
+				circle0 = circle0,
+				circle1 = circle1,
+				value   = value,
+				value2  = value2,
+			})
+		}
+
+		res := sketch2d.solver_solve(&sys, sketch2d.DEFAULT_SOLVER_OPTIONS, context.temp_allocator)
+		if res.status == .Invalid_Input {
+			return wrap(fmt.tprintf("sketch is invalid: %s", res.err_msg), true, allocator)
+		}
+
+		// The sheet is rendered from the *solved* configuration, so the drawing is the answer.
+		if len(out_svg) > 0 {
+			svg_points := make([]render.Sketch_SVG_Point, len(sys.points), context.temp_allocator)
+			defer delete(svg_points, context.temp_allocator)
+			for p, i in sys.points {
+				svg_points[i] = render.Sketch_SVG_Point{
+					x     = p.x,
+					y     = p.y,
+					fixed = p.fixed,
+					label = labels[i],
+				}
+			}
+			svg_lines := make([]render.Sketch_SVG_Line, len(sys.lines), context.temp_allocator)
+			defer delete(svg_lines, context.temp_allocator)
+			for l, i in sys.lines {
+				svg_lines[i] = render.Sketch_SVG_Line{
+					p0 = l.p0,
+					p1 = l.p1,
+				}
+			}
+			svg_circles := make([]render.Sketch_SVG_Circle, len(sys.circles), context.temp_allocator)
+			defer delete(svg_circles, context.temp_allocator)
+			for c, i in sys.circles {
+				svg_circles[i] = render.Sketch_SVG_Circle{
+					center = c.center,
+					radius = c.radius,
+				}
+			}
+			sheet := render.Sketch_SVG_Data{
+				title         = get_str_arg(args, "title", render.SKETCH_SVG_DEFAULT_TITLE),
+				status        = mcp_sketch_svg_status(res.status),
+				dof           = res.dof,
+				residual_norm = res.residual_norm,
+				iters         = res.iters,
+				points        = svg_points,
+				lines         = svg_lines,
+				circles       = svg_circles,
+			}
+			if !render.write_sketch_svg(out_svg, sheet) {
+				return wrap(fmt.tprintf("sketch SVG export failed: '%s'", out_svg), true, allocator)
+			}
+		}
+
+		sb := strings.builder_make(allocator)
+		strings.write_byte(&sb, '{')
+		strings.write_string(&sb, `"status":`)
+		strings.write_string(&sb, json_quote(mcp_sketch_status_name(res.status), allocator))
+		fmt.sbprintf(&sb, `,"converged":%v,"dof":%d,"iters":%d,"residual_norm":`,
+			res.converged, res.dof, res.iters)
+		strings.write_string(&sb, json_f64_6(res.residual_norm, allocator))
+		strings.write_string(&sb, `,"points":[`)
+		for p, i in sys.points {
+			if i > 0 { strings.write_byte(&sb, ',') }
+			strings.write_byte(&sb, '[')
+			strings.write_string(&sb, json_f64_6(p.x, allocator))
+			strings.write_byte(&sb, ',')
+			strings.write_string(&sb, json_f64_6(p.y, allocator))
+			strings.write_byte(&sb, ']')
+		}
+		strings.write_string(&sb, `],"radii":[`)
+		for c, i in sys.circles {
+			if i > 0 { strings.write_byte(&sb, ',') }
+			strings.write_string(&sb, json_f64_6(c.radius, allocator))
+		}
+		strings.write_string(&sb, `],"out_svg":`)
+		strings.write_string(&sb, json_quote(out_svg, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_heal_mesh":
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		out_stl := get_str_arg(args, "out_stl")
+		if len(out_stl) > 0 {
+			if !strings.has_suffix(strings.to_lower(out_stl, context.temp_allocator), ".stl") {
+				return wrap(fmt.tprintf("out_stl must end in .stl, got '%s'", out_stl), true, allocator)
+			}
+			// Writing over the source would replace the cracked mesh with its healed form before the
+			// caller can diff the two, so an in-place heal is refused.
+			if tool_same_path(path, out_stl) {
+				return wrap(tool_overwrite_msg("path", path, "out_stl", allocator), true, allocator)
+			}
+		}
+		tol_mm := get_f64_arg(args, "tol_mm", HEAL_DEFAULT_TOL_MM)
+		if !f64_is_finite(tol_mm) || tol_mm < 0 {
+			return wrap(fmt.tprintf("invalid tol_mm %g (must be finite and >= 0)", tol_mm), true, allocator)
+		}
+		m, load_msg, ok := load_mesh_any(path, context.temp_allocator, false)
+		if !ok { return wrap(load_msg, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		// The heal rebuilds through mesh_from_triangles, so the result owns its own buffers.
+		heal, heal_msg, heal_ok := brep.heal_mesh_gaps(&m, tol_mm, context.allocator)
+		if !heal_ok { return wrap(heal_msg, true, allocator) }
+		defer mesh.mesh_destroy(&heal.mesh_data)
+		if len(out_stl) > 0 {
+			bin := mesh.stl_encode_binary(&heal.mesh_data, "hw_cad heal", context.temp_allocator)
+			defer delete(bin, context.temp_allocator)
+			if werr := os.write_entire_file_from_bytes(out_stl, bin); werr != nil {
+				return wrap(fmt.tprintf("write failed for '%s': %v", out_stl, werr), true, allocator)
+			}
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_byte(&sb, '{')
+		fmt.sbprintf(&sb, `"before_open":%d,"after_open":%d,`,
+			heal.before.open_edges, heal.after.open_edges)
+		fmt.sbprintf(&sb, `"before_watertight":%v,"after_watertight":%v,`,
+			heal.before.watertight, heal.after.watertight)
+		fmt.sbprintf(&sb, `"vertices_merged":%d,"dropped_slivers":%d,`,
+			heal.vertices_merged, heal.dropped_slivers)
+		strings.write_string(&sb, `"max_gap_mm":`)
+		strings.write_string(&sb, json_f64_6(heal.after.max_gap_mm, allocator))
+		fmt.sbprintf(&sb, `,"healed":%v,"out_stl":`, heal.healed)
+		strings.write_string(&sb, json_quote(out_stl, allocator))
 		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
 	}

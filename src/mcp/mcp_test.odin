@@ -133,7 +133,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [48]string{
+	names := [50]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -182,6 +182,8 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_dfm_scorecard_svg",
 		"cad_gt2_pulley",
 		"cad_nurbs_skin",
+		"cad_solve_sketch",
+		"cad_heal_mesh",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -1871,4 +1873,132 @@ test_mcp_nurbs_skin_tool :: proc(t: ^testing.T) {
 	short := handle_request(`{"jsonrpc":"2.0","id":254,"method":"tools/call","params":{"name":"cad_nurbs_skin","arguments":{"sections":[[[0,0,0],[10,0,0],[10,10,0],[0,10,0]]]}}}`)
 	testing.expect(t, strings.contains(short, `"id":254`), "a single section must preserve the id")
 	testing.expect(t, strings.contains(short, `"isError":true`), "a skin needs at least 2 sections")
+}
+
+// cad_solve_sketch must drive a 3-4-5 right triangle from a rough start to an exact solution: the
+// anchored origin, the horizontal base, the vertical leg and their two lengths pin all four free
+// coordinates, so the verdict is `solved` with dof 0 and the SVG sheet must carry the SOLVED chip.
+@(test)
+test_mcp_solve_sketch_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	out_svg := "mcp_solve_sketch_tmp.svg"
+	defer os.remove(out_svg)
+
+	reply := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":255,"method":"tools/call","params":{"name":"cad_solve_sketch","arguments":{`,
+		`"points":[{"x":0,"y":0,"fixed":true,"label":"O"},{"x":2.8,"y":0.3},{"x":3.3,"y":3.7}],`,
+		`"lines":[{"p0":0,"p1":1},{"p0":1,"p1":2}],`,
+		`"constraints":[{"kind":"horizontal","line0":0},{"kind":"distance_pp","p0":0,"p1":1,"value":3},`,
+		`{"kind":"vertical","line0":1},{"kind":"distance_pp","p0":1,"p1":2,"value":4}],`,
+		`"title":"3-4-5 Triangle","out_svg":"`,
+		out_svg,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(reply, `"id":255`), "cad_solve_sketch must preserve the id")
+	testing.expect(t, strings.contains(reply, `"isError":false`), reply)
+
+	payload := tool_text_json(t, reply)
+	testing.expect_value(t, tool_str(payload, "status"), "solved")
+	testing.expect(t, tool_bool(payload, "converged"), "the 3-4-5 triangle must converge")
+	testing.expect_value(t, int(tool_num(payload, "dof")), 0)
+	testing.expectf(t, tool_num(payload, "residual_norm") < 1e-6,
+		"residual norm %.3e must stay below 1e-6", tool_num(payload, "residual_norm"))
+	testing.expect_value(t, tool_str(payload, "out_svg"), out_svg)
+
+	solved_pts, pts_ok := payload["points"].(json.Array)
+	testing.expect(t, pts_ok, "cad_solve_sketch must report the solved points")
+	if pts_ok && len(solved_pts) == 3 {
+		base_pt, base_ok := solved_pts[1].(json.Array)
+		leg_pt, leg_ok := solved_pts[2].(json.Array)
+		testing.expect(t, base_ok && leg_ok && len(base_pt) == 2 && len(leg_pt) == 2,
+			"every solved point must be a [x, y] pair")
+		if base_ok && leg_ok && len(base_pt) == 2 && len(leg_pt) == 2 {
+			bx, by := value_num(base_pt[0]), value_num(base_pt[1])
+			lx, ly := value_num(leg_pt[0]), value_num(leg_pt[1])
+			testing.expectf(t, math.abs(bx - 3.0) < 1e-4 && math.abs(by) < 1e-4,
+				"the 3 mm horizontal base must land on (3, 0), got (%.6f, %.6f)", bx, by)
+			testing.expectf(t, math.abs(lx - 3.0) < 1e-4 && math.abs(ly - 4.0) < 1e-4,
+				"the 4 mm vertical leg must end at (3, 4), got (%.6f, %.6f)", lx, ly)
+			testing.expectf(t, math.abs(math.hypot(lx, ly) - 5.0) < 1e-4,
+				"the resulting hypotenuse must be 5 mm (got %.6f)", math.hypot(lx, ly))
+		}
+	} else {
+		testing.expect(t, false, "the solved sketch must report all 3 points")
+	}
+
+	// A line-only sketch has no radii, but the field must still be an array so clients can index it.
+	radii, radii_ok := payload["radii"].(json.Array)
+	testing.expect(t, radii_ok, "cad_solve_sketch must report the circle radii array")
+	if radii_ok {
+		testing.expect_value(t, len(radii), 0)
+	}
+
+	testing.expect(t, os.exists(out_svg), "cad_solve_sketch must write out_svg")
+	svg_bytes, svg_err := os.read_entire_file_from_path(out_svg, context.temp_allocator)
+	if svg_err != nil {
+		testing.expectf(t, false, "the sketch SVG must be readable: %v", svg_err)
+		return
+	}
+	svg_text := string(svg_bytes)
+	testing.expect(t, strings.contains(svg_text, "<svg"), "the sketch sheet must be an SVG document")
+	testing.expect(t, strings.contains(svg_text, "SOLVED"), "the sketch sheet must carry the SOLVED verdict")
+
+	// An unknown constraint kind must be refused, never silently dropped from the system.
+	bad := handle_request(`{"jsonrpc":"2.0","id":256,"method":"tools/call","params":{"name":"cad_solve_sketch","arguments":{"points":[{"x":0,"y":0}],"constraints":[{"kind":"teleport"}]}}}`)
+	testing.expect(t, strings.contains(bad, `"id":256`), "an unknown constraint kind must preserve the id")
+	testing.expect(t, strings.contains(bad, `"isError":true`), "an unknown constraint kind must be refused")
+	testing.expect(t, strings.contains(bad, "unknown kind"), "the refusal must name the offending kind")
+}
+
+// cad_heal_mesh must leave a clean watertight box untouched: no open edges, no remaining gap, and a
+// healed STL written on request. A negative weld tolerance must be refused before any welding.
+@(test)
+test_mcp_heal_mesh_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	box_stl := "mcp_heal_mesh_tmp_box.stl"
+	out_stl := "mcp_heal_mesh_tmp_healed.stl"
+	defer os.remove(box_stl)
+	defer os.remove(out_stl)
+
+	// The source mesh comes from cad_primitive so no binary fixture needs to be checked in.
+	prim := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":257,"method":"tools/call","params":{"name":"cad_primitive","arguments":{"kind":"box","out":"`,
+		box_stl,
+		`","a":10,"b":8,"c":6}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(prim, `"isError":false`), prim)
+	if !os.exists(box_stl) {
+		testing.expect(t, false, "cad_primitive must write the heal test STL")
+		return
+	}
+
+	reply := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":258,"method":"tools/call","params":{"name":"cad_heal_mesh","arguments":{"path":"`,
+		box_stl,
+		`","tol_mm":0.05,"out_stl":"`,
+		out_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(reply, `"id":258`), "cad_heal_mesh must preserve the id")
+	testing.expect(t, strings.contains(reply, `"isError":false`), reply)
+
+	payload := tool_text_json(t, reply)
+	testing.expect_value(t, int(tool_num(payload, "before_open")), 0)
+	testing.expect_value(t, int(tool_num(payload, "after_open")), 0)
+	testing.expect(t, tool_bool(payload, "before_watertight"), "a clean box must start watertight")
+	testing.expect(t, tool_bool(payload, "after_watertight"), "a clean box must stay watertight")
+	testing.expect_value(t, tool_num(payload, "max_gap_mm"), 0)
+	testing.expect_value(t, tool_str(payload, "out_stl"), out_stl)
+	testing.expect(t, os.exists(out_stl), "cad_heal_mesh must write out_stl")
+
+	// A negative tolerance has no meaning for a weld search and must be refused up front.
+	neg := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":259,"method":"tools/call","params":{"name":"cad_heal_mesh","arguments":{"path":"`,
+		box_stl,
+		`","tol_mm":-0.5}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(neg, `"id":259`), "a negative tol_mm must preserve the id")
+	testing.expect(t, strings.contains(neg, `"isError":true`), "a negative tol_mm must be refused")
 }
