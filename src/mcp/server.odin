@@ -1338,9 +1338,18 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if !okb { return wrap(mb_msg, true, allocator) }
 		ba := mesh.bvh_build(&ma, context.temp_allocator)
 		bb := mesh.bvh_build(&mb, context.temp_allocator)
-		off := [3]f32{f32(get_f64_arg(args, "dx")), f32(get_f64_arg(args, "dy")), f32(get_f64_arg(args, "dz"))}
+		dx := get_f64_arg(args, "dx")
+		dy := get_f64_arg(args, "dy")
+		dz := get_f64_arg(args, "dz")
+		if !f64_is_finite(dx) || !f64_is_finite(dy) || !f64_is_finite(dz) {
+			return wrap(fmt.tprintf("invalid offset (%g, %g, %g): dx, dy, and dz must be finite", dx, dy, dz), true, allocator)
+		}
+		off := [3]f32{f32(dx), f32(dy), f32(dz)}
+		if !f64_is_finite(f64(off[0])) || !f64_is_finite(f64(off[1])) || !f64_is_finite(f64(off[2])) {
+			return wrap(fmt.tprintf("invalid offset (%g, %g, %g): exceeds f32 range", dx, dy, dz), true, allocator)
+		}
 		res := mesh.bvh_interference(&ba, &ma, &bb, &mb, off, 64, 0.0, context.temp_allocator)
-		return wrap(fmt.tprintf("interference=%v colliding_pairs=%d (capped at 64)", res.intersects, len(res.pairs)), false, allocator)
+		return wrap(fmt.tprintf("interference=%v colliding_pairs=%d truncated=%v (capped at 64)", res.intersects, len(res.pairs), res.truncated), false, allocator)
 
 	case "cad_snapshot":
 		in_p := get_str_arg(args, "path")
@@ -1697,7 +1706,7 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		bore_req := get_f64_arg(args, "bore_radius_mm", 0.0)
 		out_p := get_str_arg(args, "out")
 		if len(out_p) == 0 { return wrap("missing required parameter 'out'", true, allocator) }
-		if !f64_is_finite(teeth_req) || !(teeth_req >= f64(GEAR_MIN_TEETH) && teeth_req <= f64(GEAR_MAX_TEETH)) {
+		if !f64_is_finite(teeth_req) || teeth_req != math.floor(teeth_req) || !(teeth_req >= f64(GEAR_MIN_TEETH) && teeth_req <= f64(GEAR_MAX_TEETH)) {
 			return wrap(fmt.tprintf(
 				"invalid teeth %g (must be a finite integer in [%d, %d])", teeth_req, GEAR_MIN_TEETH, GEAR_MAX_TEETH), true, allocator)
 		}
@@ -1778,6 +1787,9 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			}
 		}
 		if !has_z { z_mm = f64(m.bounds_min[2] + m.bounds_max[2]) * 0.5 }
+		if !f64_is_finite(z_mm) {
+			return wrap(fmt.tprintf("invalid z_mm %g (must be finite)", z_mm), true, allocator)
+		}
 		sr, sok := brep.slice_mesh_z(&m, z_mm, allocator = context.temp_allocator)
 		if !sok {
 			return wrap(fmt.tprintf("slice plane z=%.4f mm did not intersect mesh '%s'", z_mm, path), true, allocator)
@@ -1920,8 +1932,8 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		sb := strings.builder_make(allocator)
 		strings.write_string(&sb, `{"path":`)
 		strings.write_string(&sb, json_quote(path, allocator))
-		fmt.sbprintf(&sb, `,"nx":%d,"ny":%d,"nz":%d,"pitch_mm":%s,"max_dim":%d,"include_supports":%v,"solid_count":%d,"solid_vol_mm3":%s,"support_count":%d,"support_vol_mm3":%s`,
-			vg.nx, vg.ny, vg.nz, json_f64_3(res_pitch, allocator), max_dim, include_supports,
+		fmt.sbprintf(&sb, `,"nx":%d,"ny":%d,"nz":%d,"pitch_mm":%s,"pitch_clamped":%v,"odd_columns":%d,"max_dim":%d,"include_supports":%v,"solid_count":%d,"solid_vol_mm3":%s,"support_count":%d,"support_vol_mm3":%s`,
+			vg.nx, vg.ny, vg.nz, json_f64_3(res_pitch, allocator), vg.pitch_clamped, vg.odd_columns, max_dim, include_supports,
 			vg.solid_count, json_f64_3(solid_vol, allocator), vg.support_count, json_f64_3(support_vol, allocator))
 		if len(out_p) > 0 {
 			strings.write_string(&sb, `,"out_path":`)

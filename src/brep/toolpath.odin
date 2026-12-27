@@ -255,10 +255,12 @@ toolpath_sort_f64 :: proc(values: []f64) {
 // axis. Precomputing this once per layer removes the modulo, loop indexing, and horizontal-edge test
 // from the per-scanline inner loop.
 Toolpath_Sweep_Edge :: struct {
-	ac: f64,
-	bc: f64,
-	ap: f64,
-	bp: f64,
+	ac:   f64,
+	bc:   f64,
+	ap:   f64,
+	bp:   f64,
+	cmin: f64,
+	cmax: f64,
 }
 
 // Even-odd scanline fill: intersect the sweep line with every loop edge, sort the crossings, and
@@ -271,6 +273,7 @@ toolpath_layer_infill :: proc(
 	spacing_mm: f64,
 	segments: ^[dynamic]Toolpath_Segment,
 	crossings: ^[dynamic]f64,
+	edges_buf: ^[dynamic]Toolpath_Sweep_Edge = nil,
 ) -> (total_mm: f64, ok: bool) {
 	if crossings == nil || !(spacing_mm > 0) || !toolpath_finite(spacing_mm) {
 		return 0, false
@@ -294,15 +297,21 @@ toolpath_layer_infill :: proc(
 		}
 	}
 	reserve(crossings, edges)
-	// Project every non-horizontal loop edge once; the per-scanline sweep only walks this flat list.
-	// The scratch list lives on the same allocator as the caller-owned crossings buffer and is freed
-	// before return.
-	scratch_alloc := crossings.allocator
-	if scratch_alloc.procedure == nil {
-		scratch_alloc = context.allocator // Caller passed a zero-initialized stack array.
+	// Reuse caller-supplied edge scratch across layers when available to avoid per-layer heap churn.
+	local_edges: [dynamic]Toolpath_Sweep_Edge
+	edge_scratch := edges_buf
+	if edge_scratch == nil {
+		scratch_alloc := crossings.allocator
+		if scratch_alloc.procedure == nil {
+			scratch_alloc = context.allocator // Caller passed a zero-initialized stack array.
+		}
+		local_edges = make([dynamic]Toolpath_Sweep_Edge, 0, edges, scratch_alloc)
+		edge_scratch = &local_edges
+	} else {
+		clear(edge_scratch)
+		reserve(edge_scratch, edges)
 	}
-	edge_scratch := make([dynamic]Toolpath_Sweep_Edge, 0, edges, scratch_alloc)
-	defer delete(edge_scratch)
+	defer delete(local_edges)
 	for loop in loops {
 		n := len(loop)
 		if n < 2 {
@@ -315,7 +324,10 @@ toolpath_layer_infill :: proc(
 			if ac == bc {
 				continue // Horizontal edge: never crosses a scanline.
 			}
-			append(&edge_scratch, Toolpath_Sweep_Edge{ac = ac, bc = bc, ap = a[1 - axis], bp = b[1 - axis]})
+			append(edge_scratch, Toolpath_Sweep_Edge{
+				ac = ac, bc = bc, ap = a[1 - axis], bp = b[1 - axis],
+				cmin = min(ac, bc), cmax = max(ac, bc),
+			})
 		}
 	}
 	// Stroke count: one scanline per `spacing_mm` of span, widened only when the cap is hit so a
@@ -331,12 +343,15 @@ toolpath_layer_infill :: proc(
 	// step (the final pass is never dropped).
 	step := span / f64(count)
 	if segments != nil {
-		reserve(segments, count)
+		reserve(segments, min(count * max(1, min(edges / 2, 64)), count + 4096))
 	}
 	for k in 0 ..< count {
 		c := lo[axis] + (f64(k) + 0.5) * step
 		clear(crossings)
-		for &e in edge_scratch {
+		for &e in edge_scratch^ {
+			if c < e.cmin || c > e.cmax {
+				continue
+			}
 			// Half-open test: a vertex lying exactly on the scanline is counted once.
 			if (e.ac > c) == (e.bc > c) {
 				continue
@@ -448,6 +463,8 @@ toolpath_run :: proc(
 	// consecutive infill strokes, so the endpoints have to exist even when nothing is written.
 	segments := make([dynamic]Toolpath_Segment, 0, TOOLPATH_INFILL_SEGMENT_CAPACITY, allocator)
 	defer delete(segments)
+	edge_scratch := make([dynamic]Toolpath_Sweep_Edge, 0, 64, allocator)
+	defer delete(edge_scratch)
 
 	e_total: f64
 	last: [3]f64
@@ -480,6 +497,9 @@ toolpath_run :: proc(
 			// extra travel is exactly zero and no inflated distance is added.
 			for pass := 0; pass < c.perimeters; pass += 1 {
 				start := loop[0]
+				if !toolpath_finite(start[0]) || !toolpath_finite(start[1]) {
+					continue
+				}
 				seam := [3]f64{start[0], start[1], bed_z}
 				needs_move := true
 				if have_last {
@@ -509,7 +529,7 @@ toolpath_run :: proc(
 		}
 		if c.infill_ratio > 0 {
 			clear(&segments)
-			infill, infill_ok := toolpath_layer_infill(layer.loops, layer_index, spacing, &segments, &crossings)
+			infill, infill_ok := toolpath_layer_infill(layer.loops, layer_index, spacing, &segments, &crossings, &edge_scratch)
 			if !infill_ok {
 				return {}, false
 			}

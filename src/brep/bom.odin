@@ -87,7 +87,7 @@ build_step_bom :: proc(f: ^p21.File, allocator := context.allocator) -> BOM_Repo
 	// Every transient (occurrence list, hierarchy index, memo tables, merge keys) dies with this
 	// arena instead of accumulating monotonic temp-allocator growth on a huge assembly.
 	arena: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&arena)
+	mem.dynamic_arena_init(&arena, allocator)
 	defer mem.dynamic_arena_destroy(&arena)
 	scratch := mem.dynamic_arena_allocator(&arena)
 
@@ -111,7 +111,12 @@ build_step_bom :: proc(f: ^p21.File, allocator := context.allocator) -> BOM_Repo
 		hierarchy.parents[occ.related_pd] = direct
 	}
 
-	names := make(map[u32]string, len(occurrences), scratch)
+	BOM_Cached_Part :: struct {
+		display: string,
+		key:     string,
+		is_name: bool,
+	}
+	part_cache := make(map[u32]BOM_Cached_Part, len(occurrences), scratch)
 	index_of := make(map[string]int, len(occurrences), scratch)
 	entries := make([dynamic]BOM_Entry, 0, len(occurrences), scratch)
 
@@ -119,31 +124,35 @@ build_step_bom :: proc(f: ^p21.File, allocator := context.allocator) -> BOM_Repo
 		// A real exporter writes the instance label into the NAUO name field and the real part name
 		// on the referenced PRODUCT, so resolve the product chain first and only fall back to the
 		// occurrence label (then to a stable synthetic id) when the chain is broken or blank.
-		// Memoized per related PRODUCT_DEFINITION: the chain is parsed once per unique part. Part-21
-		// string escapes are decoded here, so a self-exported name like `\X2\00D8\X0\''` renders as
-		// `Ø'` instead of raw escape text in every renderer.
-		product_name, cached := names[occ.related_pd]
+		// Memoized per related PRODUCT_DEFINITION: chain parsing and merge-key normalization run
+		// once per unique part instead of once per occurrence.
+		cached_part, cached := part_cache[occ.related_pd]
 		if !cached {
 			raw := bom_product_name(f, occ.related_pd, scratch)
-			product_name = strings.trim_space(bom_unescape(raw, scratch))
-			names[occ.related_pd] = product_name
+			product_name := strings.trim_space(bom_unescape(raw, scratch))
+			mkey := bom_merge_key(product_name, scratch) if len(product_name) > 0 else ""
+			if len(mkey) > 0 {
+				cached_part = BOM_Cached_Part{display = product_name, key = mkey, is_name = true}
+			} else {
+				// Broken product chain or control-char-only name: fall back to instance label /
+				// synthetic id for display while keying by stable PRODUCT_DEFINITION identity.
+				cached_part = BOM_Cached_Part{
+					display = "",
+					key     = bom_identity_key(occ.related_pd, scratch),
+					is_name = false,
+				}
+			}
+			part_cache[occ.related_pd] = cached_part
 		}
-
-		display := product_name
-		key := ""
-		if len(product_name) > 0 {
-			key = bom_merge_key(product_name, scratch)
-		} else {
-			// Broken product chain: the occurrence label is display text only (`Bolt-1`, `Bolt-2`
-			// are per-instance labels), so the merge key stays the stable related
-			// PRODUCT_DEFINITION identity and the instances of one part aggregate into one line.
+		display := cached_part.display
+		key := cached_part.key
+		if !cached_part.is_name {
 			label := strings.trim_space(bom_unescape(occ.name, scratch))
 			if len(label) > 0 {
 				display = label
 			} else {
 				display = bom_synthetic_label(occ.related_pd, scratch)
 			}
-			key = bom_identity_key(occ.related_pd, scratch)
 		}
 
 		// Multi-level assemblies multiply parent quantities down: one bolt under a sub-assembly that
@@ -153,6 +162,17 @@ build_step_bom :: proc(f: ^p21.File, allocator := context.allocator) -> BOM_Repo
 			entries[index].qty = bom_saturate_add(entries[index].qty, qty)
 			if occ.related_pd < entries[index].ref_id {
 				entries[index].ref_id = occ.related_pd
+			}
+			// Keep the byte-wise smallest display spelling across case-folded merges so output
+			// never depends on entity iteration order.
+			if cached_part.is_name {
+				cand := bom_sanitize_clone(display, allocator)
+				if cand < entries[index].part_name {
+					delete(entries[index].part_name, allocator)
+					entries[index].part_name = cand
+				} else {
+					delete(cand, allocator)
+				}
 			}
 			continue
 		}
@@ -226,7 +246,7 @@ bom_format_csv :: proc(r: ^BOM_Report, allocator := context.allocator) -> string
 	}
 	capacity := 64
 	for entry in r.entries {
-		capacity += len(entry.part_name) + 8
+		capacity += len(entry.part_name) * 2 + 12
 	}
 	sb := strings.builder_make_len_cap(0, capacity, allocator)
 	strings.write_string(&sb, "part_name,qty,ref_id\n")
@@ -249,7 +269,7 @@ bom_format_markdown :: proc(r: ^BOM_Report, allocator := context.allocator) -> s
 	}
 	capacity := 96
 	for entry in r.entries {
-		capacity += len(entry.part_name) + 8
+		capacity += len(entry.part_name) * 2 + 12
 	}
 	sb := strings.builder_make_len_cap(0, capacity, allocator)
 	strings.write_string(&sb, "| Part | Qty | Ref |\n")
@@ -278,7 +298,10 @@ bom_entry_less :: proc(a, b: BOM_Entry) -> bool {
 	if a.qty != b.qty {
 		return a.qty > b.qty
 	}
-	return a.part_name < b.part_name
+	if a.part_name != b.part_name {
+		return a.part_name < b.part_name
+	}
+	return a.ref_id < b.ref_id
 }
 
 // Zero-copy window into a parsed argument buffer. A span that runs past the buffer (corrupt or
@@ -564,14 +587,23 @@ bom_unescape_x2 :: proc(sb: ^strings.Builder, s: string) -> int {
 			continue
 		}
 		if high >= 0 {
+			if count + 2 > len(runes) {
+				return 0
+			}
 			runes[count] = utf8.RUNE_ERROR
 			count += 1
 			high = -1
+		}
+		if count >= len(runes) {
+			return 0
 		}
 		runes[count] = rune(unit)
 		count += 1
 	}
 	if high >= 0 {
+		if count >= len(runes) {
+			return 0
+		}
 		runes[count] = utf8.RUNE_ERROR
 		count += 1
 	}

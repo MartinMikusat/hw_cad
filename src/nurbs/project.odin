@@ -213,7 +213,7 @@ curve_closest_point :: proc(
 		// to the target, which returned an unrefined parameter with
 		// `converged = true`.
 		if project_active(res.u, lo, hi, g) ||
-		   (speed2 > 0 && math.abs(g) <= tol * math.sqrt(speed2)) {
+		   (speed2 == 0 || math.abs(g) <= tol * math.sqrt(speed2)) {
 			res.converged = true
 			break
 		}
@@ -444,17 +444,13 @@ surface_closest_point_hinted :: proc(
 		uh := clamp(u_hint, job.lo[0], job.hi[0])
 		vh := clamp(v_hint, job.lo[1], job.hi[1])
 		sample, eval_err := surface_eval_sample_unchecked(s, uh, vh)
-		if eval_err != .None {
-			return {}, eval_err
-		}
-		if project_seed(&warm, uh, vh, sample.pos, target, true) {
-			if refine_err := project_refine(&job, &warm, max_iters, tol); refine_err != .None {
-				return {}, refine_err
+		if eval_err == .None && project_seed(&warm, uh, vh, sample.pos, target, true) {
+			if refine_err := project_refine(&job, &warm, max_iters, tol); refine_err == .None {
+				if warm.converged && warm.dist <= dist_accept {
+					return {warm.u1, warm.u2, warm.p1, warm.dist, warm.converged}, .None
+				}
+				have_warm = true
 			}
-			if warm.converged && warm.dist <= dist_accept {
-				return {warm.u1, warm.u2, warm.p1, warm.dist, warm.converged}, .None
-			}
-			have_warm = true
 		}
 	}
 	best: Curve_Pair_Closest
@@ -473,7 +469,7 @@ surface_closest_point_hinted :: proc(
 		}
 	}
 	if !seeded {
-		if !have_warm {
+		if !have_warm || !warm.converged {
 			return {}, .Invalid_Knots
 		}
 		return {warm.u1, warm.u2, warm.p1, warm.dist, warm.converged}, .None
@@ -482,10 +478,9 @@ surface_closest_point_hinted :: proc(
 	if err != .None {
 		return {}, err
 	}
-	// The hint stays a competing candidate: a warm start that converged just
-	// outside `dist_accept` beats a worse coarse-grid seed, so it is never thrown
-	// away only to pay a second full Newton solve.
-	if have_warm && warm.dist < best.dist {
+	// The hint stays a competing candidate only when it converged: a stalled warm
+	// start must never replace a converged global-grid solution.
+	if have_warm && warm.converged && warm.dist < best.dist {
 		return {warm.u1, warm.u2, warm.p1, warm.dist, warm.converged}, .None
 	}
 	return {best.u1, best.u2, best.p1, best.dist, best.converged}, .None
@@ -572,7 +567,7 @@ curve_curve_closest_points :: proc(
 	// Every entry of the `samples + 1` slice is written before it is read, so the
 	// 24 KB zero-fill of the scratch buffer is skipped.
 	qs_buf: [PROJECT_SEED_CAP][3]f64 = ---
-	if samples + 1 > len(qs_buf) {
+	if samples >= len(qs_buf) {
 		return {}, .Invalid_Knots
 	}
 	qs := qs_buf[:samples + 1]
