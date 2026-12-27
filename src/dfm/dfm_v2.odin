@@ -229,14 +229,10 @@ dfm_optimal_pull_axis :: proc(m: ^mesh.Tri_Mesh, b: ^mesh.BVH, max_rays := 512) 
 	if !dfm_non_finite(f64(diag)) && diag > 0 {
 		max_dist = f32(f64(diag) + f64(eps) * 2.0)
 	}
-	have_bvh := b != nil && len(b.nodes) > 0
+	have_bvh := b != nil && b.nodes_used > 0 && len(b.nodes) > 0
 
-	step, sample_n := thickness_ray_plan(tri_n, max_rays)
-	for s := 0; s < sample_n; s += 1 {
-		t := s * step
-		if t < 0 || t >= tri_n {
-			continue
-		}
+	step, _ := thickness_ray_plan(tri_n, max_rays)
+	for t := 0; t < tri_n; t += step {
 		area := f64(m.tri_area[t])
 		if dfm_non_finite(area) || area <= f64(MIN_TRI_AREA_MM2) || !dfm_tri_finite(m, t) {
 			continue
@@ -248,20 +244,20 @@ dfm_optimal_pull_axis :: proc(m: ^mesh.Tri_Mesh, b: ^mesh.BVH, max_rays := 512) 
 		if dfm_non_finite(cx) || dfm_non_finite(cy) || dfm_non_finite(cz) {
 			continue
 		}
+		orig := [3]f32{
+			f32(cx + f64(eps) * n[0]),
+			f32(cy + f64(eps) * n[1]),
+			f32(cz + f64(eps) * n[2]),
+		}
+		if !dfm_vec3_finite(orig) {
+			continue
+		}
 		for a in 0 ..< 6 {
 			d := V2_CARDINAL_AXES[a]
 			if n[0] * d[0] + n[1] * d[1] + n[2] * d[2] <= 0.05 {
 				continue
 			}
 			if !have_bvh {
-				continue
-			}
-			orig := [3]f32{
-				f32(cx + f64(eps) * d[0]),
-				f32(cy + f64(eps) * d[1]),
-				f32(cz + f64(eps) * d[2]),
-			}
-			if !dfm_vec3_finite(orig) {
 				continue
 			}
 			dir := [3]f32{f32(d[0]), f32(d[1]), f32(d[2])}
@@ -271,20 +267,18 @@ dfm_optimal_pull_axis :: proc(m: ^mesh.Tri_Mesh, b: ^mesh.BVH, max_rays := 512) 
 		}
 	}
 
+	proj_scale := 0.5 if m.watertight else 1.0
 	projected: [6]f64
 	for t := 0; t < tri_n; t += 1 {
 		area := f64(m.tri_area[t])
-		if dfm_non_finite(area) || area <= 0 || !dfm_tri_finite(m, t) {
+		if dfm_non_finite(area) || area <= f64(MIN_TRI_AREA_MM2) || !dfm_tri_finite(m, t) {
 			continue
 		}
 		n := [3]f64{f64(m.nx[t]), f64(m.ny[t]), f64(m.nz[t])}
 		for a in 0 ..< 6 {
 			d := V2_CARDINAL_AXES[a]
 			dot := n[0] * d[0] + n[1] * d[1] + n[2] * d[2]
-			if dfm_non_finite(dot) {
-				continue
-			}
-			projected[a] += 0.5 * area * math.abs(dot)
+			projected[a] += proj_scale * area * math.abs(dot)
 		}
 	}
 
@@ -299,10 +293,11 @@ dfm_optimal_pull_axis :: proc(m: ^mesh.Tri_Mesh, b: ^mesh.BVH, max_rays := 512) 
 
 	best := 0
 	for a in 1 ..< 6 {
+		tol := 1e-9 * max(1.0, res.undercut_area_mm2[best])
 		diff := res.undercut_area_mm2[a] - res.undercut_area_mm2[best]
-		if diff < -1e-9 {
+		if diff < -tol {
 			best = a
-		} else if math.abs(diff) <= 1e-9 && projected[a] > projected[best] {
+		} else if math.abs(diff) <= tol && projected[a] > projected[best] {
 			// Equal undercut is common on symmetric parts; the larger projected area is the
 			// conservative clamp-force reading and keeps the choice deterministic.
 			best = a
@@ -315,8 +310,18 @@ dfm_optimal_pull_axis :: proc(m: ^mesh.Tri_Mesh, b: ^mesh.BVH, max_rays := 512) 
 	return res
 }
 
+// Combined 6-axis ray scan: returns both Pull_Axis_Result and CNC access metrics in one pass.
 @(private = "file")
-v2_access_stats :: proc(m: ^mesh.Tri_Mesh, b: ^mesh.BVH, max_rays: int) -> (unreachable: f64, sampled: f64, setups: int) {
+v2_pull_and_access :: proc(
+	m: ^mesh.Tri_Mesh,
+	b: ^mesh.BVH,
+	max_rays: int,
+	want_access: bool,
+) -> (pull: Pull_Axis_Result, unreachable: f64, sampled: f64, setups: int) {
+	pull = Pull_Axis_Result{
+		best_axis       = [3]f64{1, 0, 0},
+		best_axis_index = 0,
+	}
 	if m == nil {
 		return
 	}
@@ -331,15 +336,11 @@ v2_access_stats :: proc(m: ^mesh.Tri_Mesh, b: ^mesh.BVH, max_rays: int) -> (unre
 	if !dfm_non_finite(f64(diag)) && diag > 0 {
 		max_dist = f32(f64(diag) + f64(eps) * 2.0)
 	}
-	have_bvh := b != nil && len(b.nodes) > 0
+	have_bvh := b != nil && b.nodes_used > 0 && len(b.nodes) > 0
 	visible: [6]bool
 
-	step, sample_n := thickness_ray_plan(tri_n, max_rays)
-	for s := 0; s < sample_n; s += 1 {
-		t := s * step
-		if t < 0 || t >= tri_n {
-			continue
-		}
+	step, _ := thickness_ray_plan(tri_n, max_rays)
+	for t := 0; t < tri_n; t += step {
 		area := f64(m.tri_area[t])
 		if dfm_non_finite(area) || area <= f64(MIN_TRI_AREA_MM2) || !dfm_tri_finite(m, t) {
 			continue
@@ -349,6 +350,16 @@ v2_access_stats :: proc(m: ^mesh.Tri_Mesh, b: ^mesh.BVH, max_rays: int) -> (unre
 		cy := f64(m.cy[t])
 		cz := f64(m.cz[t])
 		if dfm_non_finite(cx) || dfm_non_finite(cy) || dfm_non_finite(cz) {
+			continue
+		}
+		// Offset along the outward surface normal (not the cardinal ray direction) so grazing
+		// rays do not step sideways into neighboring triangles and trigger false self-occlusion.
+		orig := [3]f32{
+			f32(cx + f64(eps) * n[0]),
+			f32(cy + f64(eps) * n[1]),
+			f32(cz + f64(eps) * n[2]),
+		}
+		if !dfm_vec3_finite(orig) {
 			continue
 		}
 		sampled += area
@@ -363,16 +374,10 @@ v2_access_stats :: proc(m: ^mesh.Tri_Mesh, b: ^mesh.BVH, max_rays: int) -> (unre
 				visible[a] = true
 				continue
 			}
-			orig := [3]f32{
-				f32(cx + f64(eps) * d[0]),
-				f32(cy + f64(eps) * d[1]),
-				f32(cz + f64(eps) * d[2]),
-			}
-			if !dfm_vec3_finite(orig) {
-				continue
-			}
 			dir := [3]f32{f32(d[0]), f32(d[1]), f32(d[2])}
-			if !mesh.bvh_ray_occluded(b, m, orig, dir, max_dist, u32(t)) {
+			if mesh.bvh_ray_occluded(b, m, orig, dir, max_dist, u32(t)) {
+				pull.undercut_area_mm2[a] += area
+			} else {
 				reachable = true
 				visible[a] = true
 			}
@@ -381,9 +386,52 @@ v2_access_stats :: proc(m: ^mesh.Tri_Mesh, b: ^mesh.BVH, max_rays: int) -> (unre
 			unreachable += area
 		}
 	}
+
+	proj_scale := 0.5 if m.watertight else 1.0
+	projected: [6]f64
+	for t := 0; t < tri_n; t += 1 {
+		area := f64(m.tri_area[t])
+		if dfm_non_finite(area) || area <= f64(MIN_TRI_AREA_MM2) || !dfm_tri_finite(m, t) {
+			continue
+		}
+		n := [3]f64{f64(m.nx[t]), f64(m.ny[t]), f64(m.nz[t])}
+		for a in 0 ..< 6 {
+			d := V2_CARDINAL_AXES[a]
+			dot := n[0] * d[0] + n[1] * d[1] + n[2] * d[2]
+			projected[a] += proj_scale * area * math.abs(dot)
+		}
+	}
 	for a in 0 ..< 6 {
-		if visible[a] {
-			setups += 1
+		if dfm_non_finite(pull.undercut_area_mm2[a]) || pull.undercut_area_mm2[a] < 0 {
+			pull.undercut_area_mm2[a] = 0
+		}
+		if dfm_non_finite(projected[a]) || projected[a] < 0 {
+			projected[a] = 0
+		}
+	}
+	best := 0
+	for a in 1 ..< 6 {
+		tol := 1e-9 * max(1.0, pull.undercut_area_mm2[best])
+		diff := pull.undercut_area_mm2[a] - pull.undercut_area_mm2[best]
+		if diff < -tol {
+			best = a
+		} else if math.abs(diff) <= tol && projected[a] > projected[best] {
+			best = a
+		}
+	}
+	pull.best_axis_index = best
+	pull.best_axis = V2_CARDINAL_AXES[best]
+	pull.best_undercut_area_mm2 = pull.undercut_area_mm2[best]
+	pull.best_projected_area_mm2 = projected[best]
+
+	if want_access {
+		for a in 0 ..< 6 {
+			if visible[a] {
+				setups += 1
+			}
+		}
+		if setups == 0 && sampled > 0 {
+			setups = 1
 		}
 	}
 	return
@@ -398,10 +446,14 @@ check_v2 :: proc(
 	cfg := DEFAULT_V2_CONFIG,
 	allocator := context.allocator,
 ) -> V2_Report {
+	alloc := allocator
+	if alloc.procedure == nil {
+		alloc = context.allocator
+	}
 	report := V2_Report{
 		process   = process,
 		ok        = true,
-		allocator = allocator,
+		allocator = alloc,
 	}
 	if m == nil {
 		return report
@@ -452,14 +504,12 @@ check_v2 :: proc(
 		}
 	}
 
-	tech_spec, tech_ok := dfm_lookup_print_tech(v2_tech_name(c.tech))
 	tech_name := v2_tech_name(c.tech)
-	build_vol := tech_spec.build_vol_mm
-	overhang_deg := tech_spec.overhang_deg
-	if !tech_ok {
-		build_vol = [3]f64{200, 200, 200}
-		overhang_deg = 45.0
-	}
+	tech_spec, tech_ok := dfm_lookup_print_tech(tech_name)
+	build_vol := tech_spec.build_vol_mm if tech_ok else [3]f64{200, 200, 200}
+	overhang_deg := tech_spec.overhang_deg if tech_ok else 45.0
+	tech_min_wall := tech_spec.min_wall_mm if tech_ok else 0.8
+	tech_needs_supports := tech_spec.needs_supports if tech_ok else (c.tech != .SLS && c.tech != .MJF)
 	for i in 0 ..< 3 {
 		if dfm_non_finite(build_vol[i]) || build_vol[i] <= 0 {
 			build_vol[i] = 200
@@ -475,7 +525,8 @@ check_v2 :: proc(
 	t_p75 := max(v2_sane_f64(f64(thick.p75_mm), 0), 0)
 	t_p95 := max(v2_sane_f64(f64(thick.p95_mm), 0), 0)
 	t_max := max(v2_sane_f64(f64(thick.max_mm), 0), 0)
-	have_thickness := len(thick.samples) > 0 || t_min > 0 || t_p25 > 0 || t_med > 0 || t_p75 > 0 || t_p95 > 0 || t_max > 0
+	have_wall_stats := len(thick.samples) > 0 || t_min > 0 || t_p25 > 0 || t_med > 0 || t_p75 > 0 || t_p95 > 0 || t_max > 0
+	have_med_thickness := have_wall_stats
 
 	sharp_edges := v1.sharp_concave_edges
 	if sharp_edges < 0 {
@@ -495,134 +546,134 @@ check_v2 :: proc(
 	bed_area := max(v2_sane_f64(v1.bed_contact_area_mm2, 0), 0)
 	overhang_ratio := max(v2_sane_f64(v1.overhang_area_ratio, 0), 0)
 
-	if !have_thickness {
+	// Nominal sheet thickness populates median thickness only; never let it leave t_min/t_max == 0
+	// as a phantom "0.00 mm wall" error on wall-stats rules.
+	if !have_med_thickness {
 		nominal := v2_sane_f64(v1.sheet_nominal_thickness_mm, 0)
 		if nominal > 0 {
 			t_med = nominal
-			have_thickness = true
+			have_med_thickness = true
 		}
 	}
 
-	transition := t_p95 / max(t_p25, 1e-6)
-	if dfm_non_finite(transition) || transition < 0 {
-		transition = 0
+	transition := 0.0
+	if have_wall_stats && t_p95 > 0 {
+		transition = t_p95 / max(t_p25, max(1e-6, t_p95 * 1e-6))
+		if dfm_non_finite(transition) || transition < 0 {
+			transition = 0
+		}
 	}
 	report.wall_transition_ratio = transition
-
-	pull := dfm_optimal_pull_axis(m, b, c.max_access_rays)
-	report.pull = pull
-	if dfm_non_finite(report.pull.best_undercut_area_mm2) || report.pull.best_undercut_area_mm2 < 0 {
-		report.pull.best_undercut_area_mm2 = 0
-	}
-	if dfm_non_finite(report.pull.best_projected_area_mm2) || report.pull.best_projected_area_mm2 < 0 {
-		report.pull.best_projected_area_mm2 = 0
-	}
-
-	clamp_tons, clamp_kn, clamp_ok := dfm_clamp_force_tons(report.pull.best_projected_area_mm2, clamp_factor, c.cavities, 0.15)
-	if !clamp_ok {
-		clamp_tons = 0
-		clamp_kn = 0
-	}
-	report.est_clamp_tons = clamp_tons
-	report.est_clamp_kn = clamp_kn
 
 	unreachable: f64
 	sampled: f64
 	setups: int
-	if process == .CNC {
-		unreachable, sampled, setups = v2_access_stats(m, b, c.max_access_rays)
-		if dfm_non_finite(unreachable) || unreachable < 0 {
-			unreachable = 0
+	if process == .CNC || process == .Molding {
+		pull: Pull_Axis_Result
+		pull, unreachable, sampled, setups = v2_pull_and_access(m, b, c.max_access_rays, process == .CNC)
+		report.pull = pull
+		clamp_tons, clamp_kn, clamp_ok := dfm_clamp_force_tons(report.pull.best_projected_area_mm2, clamp_factor, c.cavities, 0.15)
+		if !clamp_ok {
+			clamp_tons = 0
+			clamp_kn = 0
 		}
-		if dfm_non_finite(sampled) || sampled < 0 {
-			sampled = 0
+		report.est_clamp_tons = clamp_tons
+		report.est_clamp_kn = clamp_kn
+		if process == .CNC {
+			if dfm_non_finite(unreachable) || unreachable < 0 {
+				unreachable = 0
+			}
+			if dfm_non_finite(sampled) || sampled < 0 {
+				sampled = 0
+			}
+			report.cnc_unreachable_area_mm2 = unreachable
+			report.cnc_setups_needed = setups
 		}
-		report.cnc_unreachable_area_mm2 = unreachable
-		report.cnc_setups_needed = setups
 	}
 
-	findings := make([dynamic]Finding, 0, 16, allocator)
+	findings := make([dynamic]Finding, 0, 16, alloc)
 
 	switch process {
 	case .CNC:
 		for i in 0 ..< 3 {
 			if report.bbox_mm[i] > c.cnc_max_part_mm[i] {
-				v2_add_finding(&findings, allocator, .Error, "cnc.part_size",
+				v2_add_finding(&findings, alloc, .Error, "cnc.part_size",
 					report.bbox_mm[i], c.cnc_max_part_mm[i],
 					"part extent %.1f mm along axis %d exceeds the %.1f mm CNC envelope; split the part or choose a larger machine",
 					report.bbox_mm[i], i, c.cnc_max_part_mm[i])
 			}
 		}
-		if have_thickness {
+		if have_wall_stats {
 			if t_min < c.cnc_error_wall_mm {
-				v2_add_finding(&findings, allocator, .Error, "cnc.wall_thickness",
+				v2_add_finding(&findings, alloc, .Error, "cnc.wall_thickness",
 					t_min, c.cnc_error_wall_mm,
 					"minimum wall %.2f mm is below the %.2f mm CNC error threshold; thicken the wall or change process",
 					t_min, c.cnc_error_wall_mm)
 			} else if t_min < c.cnc_min_wall_mm {
-				v2_add_finding(&findings, allocator, .Warning, "cnc.wall_thickness",
+				v2_add_finding(&findings, alloc, .Warning, "cnc.wall_thickness",
 					t_min, c.cnc_min_wall_mm,
 					"minimum wall %.2f mm is below the %.2f mm CNC recommended minimum; thicken the wall or expect deflection",
 					t_min, c.cnc_min_wall_mm)
 			}
 		}
 		if sharp_edges > 0 {
-			v2_add_finding(&findings, allocator, .Warning, "cnc.internal_corner_sharp",
+			v2_add_finding(&findings, alloc, .Warning, "cnc.internal_corner_sharp",
 				f64(sharp_edges), 0.0,
 				"%d sharp concave interior edge(s); add internal corner fillets or use a smaller-radius cutter",
 				sharp_edges)
 		}
-		if aspect > 4.0 {
-			v2_add_finding(&findings, allocator, .Warning, "cnc.tall_feature",
+		min_ext := min(report.bbox_mm[0], min(report.bbox_mm[1], report.bbox_mm[2]))
+		if min_ext >= 1e-2 && aspect > 4.0 {
+			v2_add_finding(&findings, alloc, .Warning, "cnc.tall_feature",
 				aspect, 4.0,
 				"part aspect ratio %.2f exceeds 4.0; shorten the tall feature or use a taller-reach tool",
 				aspect)
 		}
 		if sampled > 0 && unreachable > 0.02 * sampled {
-			v2_add_finding(&findings, allocator, .Error, "cnc.undercut",
+			v2_add_finding(&findings, alloc, .Error, "cnc.undercut",
 				unreachable, 0.02 * sampled,
 				"%.1f mm^2 (%.1f%% of sampled area) is unreachable from all 6 axis directions; add access openings or redesign the feature",
 				unreachable, 100.0 * unreachable / sampled)
 		}
 
 	case .Molding:
-		if have_thickness {
+		if have_wall_stats {
 			thin_limit := 0.5 * resin_min
 			if t_min < thin_limit {
-				v2_add_finding(&findings, allocator, .Error, "molding.wall_too_thin",
+				v2_add_finding(&findings, alloc, .Error, "molding.wall_too_thin",
 					t_min, thin_limit,
 					"minimum wall %.2f mm is below half the %.2f mm resin minimum (%.2f mm); thicken the wall",
 					t_min, resin_min, thin_limit)
 			}
 			thick_limit := 2.0 * resin_max
 			if t_max > thick_limit {
-				v2_add_finding(&findings, allocator, .Warning, "molding.wall_too_thick",
+				v2_add_finding(&findings, alloc, .Warning, "molding.wall_too_thick",
 					t_max, thick_limit,
 					"maximum wall %.2f mm exceeds twice the %.2f mm resin maximum (%.2f mm); core out thick sections to avoid sink marks",
 					t_max, resin_max, thick_limit)
 			}
 		}
 		if report.wall_transition_ratio > 2.0 {
-			v2_add_finding(&findings, allocator, .Warning, "molding.wall_transition",
+			v2_add_finding(&findings, alloc, .Warning, "molding.wall_transition",
 				report.wall_transition_ratio, 2.0,
 				"wall thickness p95/p25 ratio %.2f exceeds 2.0; smooth thickness transitions to avoid warpage and sink",
 				report.wall_transition_ratio)
 		}
 		if report.est_clamp_tons > 1000.0 {
-			v2_add_finding(&findings, allocator, .Warning, "molding.clamp_large_press",
+			v2_add_finding(&findings, alloc, .Warning, "molding.clamp_large_press",
 				report.est_clamp_tons, 1000.0,
 				"estimated clamp force %.1f tons exceeds 1000 tons; reduce projected area, cavities, or use a larger press",
 				report.est_clamp_tons)
 		}
 		beyond_tons, _, beyond_ok := dfm_clamp_force_tons(report.pull.best_projected_area_mm2, 1.0, c.cavities, 0.0)
 		if beyond_ok && beyond_tons > 10000.0 {
-			v2_add_finding(&findings, allocator, .Error, "molding.clamp_beyond_press",
+			v2_add_finding(&findings, alloc, .Error, "molding.clamp_beyond_press",
 				beyond_tons, 10000.0,
 				"unfactored 1.0 ton/in^2 clamp requirement %.1f tons exceeds the 10000 ton press ceiling; reduce part size or cavities",
 				beyond_tons)
 		}
 		if report.pull.best_undercut_area_mm2 > 0 {
-			v2_add_finding(&findings, allocator, .Warning, "molding.undercut",
+			v2_add_finding(&findings, alloc, .Warning, "molding.undercut",
 				report.pull.best_undercut_area_mm2, 0.0,
 				"best pull axis still has %.1f mm^2 of undercut area; add side actions or redesign to eliminate undercuts",
 				report.pull.best_undercut_area_mm2)
@@ -631,69 +682,69 @@ check_v2 :: proc(
 	case .Printing:
 		for i in 0 ..< 3 {
 			if report.bbox_mm[i] > build_vol[i] {
-				v2_add_finding(&findings, allocator, .Error, "printing.build_volume",
+				v2_add_finding(&findings, alloc, .Error, "printing.build_volume",
 					report.bbox_mm[i], build_vol[i],
 					"part extent %.1f mm along axis %d exceeds the %.1f mm %s build volume; scale, split, or orient the part",
 					report.bbox_mm[i], i, build_vol[i], tech_name)
 			}
 		}
-		if c.tech != .SLS && c.tech != .MJF {
+		if tech_needs_supports {
 			if overhang_ratio > 0 {
-				v2_add_finding(&findings, allocator, .Warning, "printing.overhang_angle",
+				v2_add_finding(&findings, alloc, .Warning, "printing.overhang_angle",
 					overhang_ratio, 0.0,
 					"overhang area is %.1f%% of the surface (%.1f deg limit for %s); add supports or reorient the part",
 					100.0 * overhang_ratio, overhang_deg, tech_name)
 			}
 		}
-		if c.tech == .FDM && have_thickness {
-			wall_limit := max(0.8, 2.0 * c.nozzle_mm)
+		if have_wall_stats {
+			wall_limit := max(tech_min_wall, 2.0 * c.nozzle_mm) if c.tech == .FDM else tech_min_wall
 			if t_min < wall_limit {
-				v2_add_finding(&findings, allocator, .Error, "printing.wall",
+				v2_add_finding(&findings, alloc, .Error, "printing.wall",
 					t_min, wall_limit,
-					"minimum wall %.2f mm is below the %.2f mm FDM minimum (2 * %.2f mm nozzle); thicken the wall",
-					t_min, wall_limit, c.nozzle_mm)
+					"minimum wall %.2f mm is below the %.2f mm %s minimum; thicken the wall",
+					t_min, wall_limit, tech_name)
 			}
 		}
 		if c.tech == .FDM && report.warp_diag_xy_mm > c.warp_length_mm {
-			v2_add_finding(&findings, allocator, .Warning, "printing.warp_length",
+			v2_add_finding(&findings, alloc, .Warning, "printing.warp_length",
 				report.warp_diag_xy_mm, c.warp_length_mm,
 				"XY diagonal %.1f mm exceeds the %.1f mm FDM warp threshold; add ribs, split the part, or use a higher-temperature material",
 				report.warp_diag_xy_mm, c.warp_length_mm)
 		}
 		if bed_area < 25.0 {
-			v2_add_finding(&findings, allocator, .Warning, "printing.bed_contact_area",
+			v2_add_finding(&findings, alloc, .Warning, "printing.bed_contact_area",
 				bed_area, 25.0,
 				"first-layer bed contact area %.2f mm^2 is below 25.0 mm^2; add a brim/raft or orient a larger flat face onto the bed",
 				bed_area)
 		}
-		if have_thickness && t_p95 > 20.0 {
-			v2_add_finding(&findings, allocator, .Warning, "printing.section_thickness",
+		if have_wall_stats && t_p95 > 20.0 {
+			v2_add_finding(&findings, alloc, .Warning, "printing.section_thickness",
 				t_p95, 20.0,
 				"p95 section thickness %.2f mm exceeds 20.0 mm; print cored or reduce solid volume",
 				t_p95)
 		}
 
 	case .Sheet:
-		if have_thickness && t_med > c.sheet_plate_mm {
-			v2_add_finding(&findings, allocator, .Error, "sheet.not_sheet",
+		if have_med_thickness && t_med > c.sheet_plate_mm {
+			v2_add_finding(&findings, alloc, .Error, "sheet.not_sheet",
 				t_med, c.sheet_plate_mm,
 				"median thickness %.2f mm exceeds the %.2f mm sheet plate limit; use a plate or machining process",
 				t_med, c.sheet_plate_mm)
 		}
 		if planar_ratio < 0.5 {
-			v2_add_finding(&findings, allocator, .Warning, "sheet.not_sheet",
+			v2_add_finding(&findings, alloc, .Warning, "sheet.not_sheet",
 				planar_ratio, 0.5,
 				"only %.1f%% of surface area is axis-aligned planar (below 50%%); part does not look like formed sheet",
 				100.0 * planar_ratio)
 		}
-		if have_thickness {
+		if have_med_thickness {
 			if t_med > c.sheet_max_laser_mm {
-				v2_add_finding(&findings, allocator, .Error, "sheet.thickness_max",
+				v2_add_finding(&findings, alloc, .Error, "sheet.thickness_max",
 					t_med, c.sheet_max_laser_mm,
 					"sheet thickness %.2f mm exceeds the %.2f mm laser-cutting maximum; reduce thickness or pick another process",
 					t_med, c.sheet_max_laser_mm)
 			} else if t_med > c.sheet_max_bend_mm {
-				v2_add_finding(&findings, allocator, .Warning, "sheet.thickness_max",
+				v2_add_finding(&findings, alloc, .Warning, "sheet.thickness_max",
 					t_med, c.sheet_max_bend_mm,
 					"sheet thickness %.2f mm exceeds the %.2f mm bendable maximum; reduce thickness, add relief cuts, or machine instead",
 					t_med, c.sheet_max_bend_mm)
@@ -710,12 +761,12 @@ check_v2 :: proc(
 			}
 		}
 		if dims[0] > flat0 {
-			v2_add_finding(&findings, allocator, .Error, "sheet.flat_size",
+			v2_add_finding(&findings, alloc, .Error, "sheet.flat_size",
 				dims[0], flat0,
 				"sheet flat length %.1f mm exceeds the %.1f mm maximum; split the part or choose a larger sheet",
 				dims[0], flat0)
 		} else if dims[1] > flat1 {
-			v2_add_finding(&findings, allocator, .Error, "sheet.flat_size",
+			v2_add_finding(&findings, alloc, .Error, "sheet.flat_size",
 				dims[1], flat1,
 				"sheet flat width %.1f mm exceeds the %.1f mm maximum; split the part or choose a larger sheet",
 				dims[1], flat1)
@@ -730,7 +781,7 @@ check_v2 :: proc(
 				spread = 0
 			}
 			if spread > 0.20 {
-				v2_add_finding(&findings, allocator, .Warning, "sheet.thickness_unknown",
+				v2_add_finding(&findings, alloc, .Warning, "sheet.thickness_unknown",
 					spread, 0.20,
 					"sheet thickness IQR/median ratio %.2f exceeds 0.20; thickness may be non-uniform or measurement unreliable",
 					spread)

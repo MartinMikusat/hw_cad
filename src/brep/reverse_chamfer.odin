@@ -26,6 +26,8 @@ import "hwcad:mesh"
 // A 45-degree bevel needs at least its two endpoints (0, c_est) and (c_est, 0) as distinct XY
 // positions; extruded vertical edges repeat them at z = 0 and z = h.
 RVC_MIN_BEVEL_VERTS :: 2
+RVC_INV_SQRT2 :: f64(0.7071067811865476)
+RVC_TOL_REL :: f64(1.0e-4)
 
 // Result of a successful (or refused) corner-chamfer detection. `detected == false` always
 // means every other field is zero, so a caller can branch on `detected` alone.
@@ -65,7 +67,6 @@ rvc_chamfer_corner_stats :: proc(
 		return stats
 	}
 	box := ce + tol
-	inv_sqrt2 := 1.0 / math.sqrt(2.0)
 	// Track up to RVC_MIN_BEVEL_VERTS distinct quantized XY positions on the bevel so
 	// extruded vertical edges (repeated at z=0 and z=h) never fake an endpoint pair.
 	seen_xy: [RVC_MIN_BEVEL_VERTS][2]f64
@@ -82,28 +83,27 @@ rvc_chamfer_corner_stats :: proc(
 			continue
 		}
 		diag := dx + dy
-		res := math.abs(diag - ce) * inv_sqrt2
+		res := math.abs(diag - ce) * RVC_INV_SQRT2
 		if dx <= box && dy <= box {
-			// Protruding material outside the bevel line falsifies the setback.
-			if diag < ce - tol {
-				stats.outside += 1
-			}
-			if res <= tol {
+			if diag <= ce + tol {
 				stats.max_res = max(stats.max_res, res)
-				if seen_n < RVC_MIN_BEVEL_VERTS {
-					dup := false
-					for k in 0 ..< seen_n {
-						ex := dx - seen_xy[k][0]
-						ey := dy - seen_xy[k][1]
-						if ex * ex + ey * ey <= xy_eps2 {
-							dup = true
-							break
-						}
+				if res > tol {
+					stats.outside += 1
+				}
+			}
+			if res <= tol && seen_n < RVC_MIN_BEVEL_VERTS {
+				dup := false
+				for k in 0 ..< seen_n {
+					ex := dx - seen_xy[k][0]
+					ey := dy - seen_xy[k][1]
+					if ex * ex + ey * ey <= xy_eps2 {
+						dup = true
+						break
 					}
-					if !dup {
-						seen_xy[seen_n] = {dx, dy}
-						seen_n += 1
-					}
+				}
+				if !dup {
+					seen_xy[seen_n] = {dx, dy}
+					seen_n += 1
 				}
 			}
 			if dy <= tol && math.abs(dx - ce) <= tol {
@@ -112,12 +112,6 @@ rvc_chamfer_corner_stats :: proc(
 			if dx <= tol && math.abs(dy - ce) <= tol {
 				stats.has_y_end = true
 			}
-		}
-		// A straight 45-degree bevel carries no material between its two endpoints off the
-		// line: a rounded fillet's arc vertices sag off dx + dy = ce (and its tangent points
-		// at (0, r) / (r, 0) miss the bevel endpoints above).
-		if dx <= ce && dy <= ce && diag <= ce + 0.3 * ce && res > tol {
-			stats.outside += 1
 		}
 	}
 	stats.distinct_xy = seen_n
@@ -162,16 +156,11 @@ detect_vertical_corner_chamfer :: proc(m: ^mesh.Tri_Mesh, tol := RVX_DEFAULT_TOL
 		return result
 	}
 
-	// A plan-view corner fillet is a quarter arc, not a 45-degree bevel: let the radius
-	// detector claim it first so rounded plates never read as chamfers.
-	if detect_vertical_corner_radius(m, tol).detected {
-		return result
-	}
-
 	short := min(w, d)
 	if !(short > 0) || !rvx_finite(short) {
 		return result
 	}
+	tol_eff := max(tol, RVC_TOL_REL * short)
 	lim := short * RVX_CORNER_REGION_FRAC
 	if !(lim > 0) || !rvx_finite(lim) {
 		return result
@@ -181,72 +170,77 @@ detect_vertical_corner_chamfer :: proc(m: ^mesh.Tri_Mesh, tol := RVX_DEFAULT_TOL
 	corner_y := [4]f64{lo_y, lo_y, hi_y, hi_y}
 	corner_sx := [4]f64{1, -1, -1, 1}
 	corner_sy := [4]f64{1, 1, -1, -1}
+	mid_x := 0.5 * (lo_x + hi_x)
+	mid_y := 0.5 * (lo_y + hi_y)
 
-	// Minimum inward diagonal sum per corner: along a 45-degree bevel dx + dy is constant
-	// and equals the corner chamfer setback.
+	// Minimum inward diagonal sum per corner quadrant: along a 45-degree bevel dx + dy is
+	// constant and equals the corner chamfer setback. Quadrants partition the plate, so each
+	// vertex maps directly to its sole candidate corner.
 	c_est := [4]f64{0, 0, 0, 0}
 	c_seen := [4]bool{false, false, false, false}
 	for i in 0 ..< nv {
 		x := f64(m.vx[i])
 		y := f64(m.vy[i])
-		if !rvx_finite(x) || !rvx_finite(y) {
+		c := 0
+		if x >= mid_x {
+			c = 2 if y >= mid_y else 1
+		} else if y >= mid_y {
+			c = 3
+		}
+		dx := (x - corner_x[c]) * corner_sx[c]
+		if !(dx >= 0) || !(dx <= lim) {
 			continue
 		}
-		for c in 0 ..< 4 {
-			dx := (x - corner_x[c]) * corner_sx[c]
-			dy := (y - corner_y[c]) * corner_sy[c]
-			if !(dx >= 0) || !(dy >= 0) {
-				continue
-			}
-			if !(dx <= lim) || !(dy <= lim) {
-				continue
-			}
-			diag := dx + dy
-			if !c_seen[c] || diag < c_est[c] {
-				c_est[c] = diag
-			}
-			c_seen[c] = true
+		dy := (y - corner_y[c]) * corner_sy[c]
+		if !(dy >= 0) || !(dy <= lim) {
+			continue
 		}
+		diag := dx + dy
+		if !c_seen[c] || diag < c_est[c] {
+			c_est[c] = diag
+		}
+		c_seen[c] = true
 	}
 
 	max_c := short * RVX_MAX_RADIUS_FRAC
-	matched := 0
 	sum := 0.0
 	max_res := 0.0
 	for c in 0 ..< 4 {
 		if !c_seen[c] {
-			continue
+			return result
 		}
 		ce := c_est[c]
-		if !rvx_finite(ce) || !(ce > max(tol, 1e-4)) || !(ce < max_c) {
-			continue
+		if !rvx_finite(ce) || !(ce > max(tol_eff, 1e-4)) || !(ce < max_c) {
+			return result
 		}
-		stats := rvc_chamfer_corner_stats(m, nv, corner_x[c], corner_y[c], corner_sx[c], corner_sy[c], ce, tol)
+		stats := rvc_chamfer_corner_stats(m, nv, corner_x[c], corner_y[c], corner_sx[c], corner_sy[c], ce, tol_eff)
 		if !stats.has_x_end || !stats.has_y_end || stats.distinct_xy < RVC_MIN_BEVEL_VERTS || stats.outside > 0 {
-			continue
+			return result
 		}
-		matched += 1
 		sum += ce
 		max_res = max(max_res, stats.max_res)
 	}
-	if matched < 4 {
-		return result
-	}
 
 	mean_c := sum / 4.0
-	if !(mean_c > tol) || !rvx_finite(mean_c) {
+	if !(mean_c > tol_eff) || !rvx_finite(mean_c) {
 		return result
 	}
-	agree := max(tol, RVX_CORNER_AGREE_REL * mean_c)
+	agree := max(tol_eff, RVX_CORNER_AGREE_REL * mean_c)
 	for c in 0 ..< 4 {
-		if math.abs(c_est[c] - mean_c) > agree {
+		if !c_seen[c] || math.abs(c_est[c] - mean_c) > agree {
 			return result
 		}
+	}
+
+	// A plan-view corner fillet is a quarter arc, not a 45-degree bevel: defer to the radius
+	// detector only after the cheap chamfer checks pass so sharp plates skip the extra sweep.
+	if detect_vertical_corner_radius(m, tol).detected {
+		return result
 	}
 
 	result.detected = true
 	result.chamfer_mm = mean_c
 	result.max_residual_mm = max_res
-	result.corners_matched = matched
+	result.corners_matched = 4
 	return result
 }

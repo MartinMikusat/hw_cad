@@ -48,23 +48,38 @@ tbmech_circle_uv_ccw :: proc(center_uv: [2]f64, radius: f64, segs: int, alloc: m
 	if len(pts) != segs {
 		return nil
 	}
+	step := 2.0 * math.PI / f64(segs)
 	for i in 0 ..< segs {
-		ang := 2.0 * math.PI * f64(i) / f64(segs)
+		ang := step * f64(i)
 		pts[i] = {center_uv[0] + radius * math.cos(ang), center_uv[1] + radius * math.sin(ang)}
 	}
 	return pts
 }
 
 // tbrep_tube_volume returns the closed-form material volume of a hollow cylinder /
-// bushing of outer radius `outer_r`, inner radius `inner_r` and height `h`.
+// bushing (0 for invalid/non-finite radii or heights).
 tbrep_tube_volume :: proc(outer_r, inner_r, h: f64) -> f64 {
-	return math.PI * (outer_r * outer_r - inner_r * inner_r) * h
+	if !tbmech_finite(outer_r) || !tbmech_finite(inner_r) || !tbmech_finite(h) {
+		return 0
+	}
+	if !(inner_r > 0 && inner_r < outer_r && h > 0) {
+		return 0
+	}
+	v := math.PI * (outer_r * outer_r - inner_r * inner_r) * h
+	return v if tbmech_finite(v) && v > 0 else 0
 }
 
-// tbrep_tube_area returns the closed-form total surface area of a hollow cylinder: the
-// two annular end caps plus the outer and inner lateral walls.
+// tbrep_tube_area returns the closed-form total surface area of a hollow cylinder
+// (0 for invalid/non-finite radii or heights).
 tbrep_tube_area :: proc(outer_r, inner_r, h: f64) -> f64 {
-	return 2.0 * math.PI * (outer_r * outer_r - inner_r * inner_r) + 2.0 * math.PI * (outer_r + inner_r) * h
+	if !tbmech_finite(outer_r) || !tbmech_finite(inner_r) || !tbmech_finite(h) {
+		return 0
+	}
+	if !(inner_r > 0 && inner_r < outer_r && h > 0) {
+		return 0
+	}
+	a := 2.0 * math.PI * (outer_r * outer_r - inner_r * inner_r) + 2.0 * math.PI * (outer_r + inner_r) * h
+	return a if tbmech_finite(a) && a > 0 else 0
 }
 
 // tbrep_make_tube builds a closed 4-face hollow-cylinder / bushing solid along +Z starting
@@ -90,6 +105,10 @@ tbrep_make_tube :: proc(
 	if !(inner_r < outer_r) {
 		return {}, false
 	}
+	if !tbmech_finite(origin[2] + h) || !tbmech_finite(origin[0] + outer_r) || !tbmech_finite(origin[0] - outer_r) ||
+	   !tbmech_finite(origin[1] + outer_r) || !tbmech_finite(origin[1] - outer_r) {
+		return {}, false
+	}
 	n := clamp(segs, 8, 256)
 
 	alloc := allocator
@@ -110,14 +129,16 @@ tbrep_make_tube :: proc(
 		return {}, false
 	}
 	defer delete(inner_uv, alloc)
+	step := 2.0 * math.PI / f64(n)
 	for i in 0 ..< n {
-		ang := 2.0 * math.PI * f64(i) / f64(n)
+		ang := step * f64(i)
 		outer_uv[i] = {outer_r * math.cos(ang), outer_r * math.sin(ang)}
 		inner_uv[i] = {inner_r * math.cos(-ang), inner_r * math.sin(-ang)}
 	}
 	hole_uvs := [1][][2]f64{inner_uv[:]}
 
 	ox, oy, oz := origin[0], origin[1], origin[2]
+	id_base := ir.hash64_string(name)
 	tbrep_init(&s, name, alloc)
 	alloc = s.allocator
 	reserve(&s.faces, 4)
@@ -130,7 +151,7 @@ tbrep_make_tube :: proc(
 		outer_uv[:],
 		hole_uvs[:],
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:tube:+z", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x74755F7A7001)),
 	)
 	bot_ok := tbrep_add_plane_face(
 		&s,
@@ -140,7 +161,7 @@ tbrep_make_tube :: proc(
 		outer_uv[:],
 		hole_uvs[:],
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:tube:-z", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x74755F7A6E02)),
 	)
 	outer_ok := tbrep_add_cylinder_face(
 		&s,
@@ -151,7 +172,7 @@ tbrep_make_tube :: proc(
 		h,
 		2.0 * math.PI,
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:tube:outer", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x74755F6F7503)),
 	)
 	inner_ok := tbrep_add_cylinder_face(
 		&s,
@@ -162,7 +183,7 @@ tbrep_make_tube :: proc(
 		h,
 		2.0 * math.PI,
 		false,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:tube:inner", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x74755F696E04)),
 	)
 	if !(top_ok && bot_ok && outer_ok && inner_ok) {
 		tbrep_destroy(&s)
@@ -172,15 +193,22 @@ tbrep_make_tube :: proc(
 }
 
 // tbrep_counterbore_plate_volume returns the closed-form material volume of a
-// `w x d x h` rectangular plate carrying `cbores`: each counterbore removes a through
-// hole of radius `hole_r` over `h - cb_depth` plus a wider counterbore of radius `cb_r`
-// over `cb_depth`.
+// `w x d x h` rectangular plate carrying `cbores` (0 for invalid/non-finite inputs).
 tbrep_counterbore_plate_volume :: proc(w, d, h: f64, cbores: []TBRep_Counterbore) -> f64 {
+	if !tbmech_finite(w) || !tbmech_finite(d) || !tbmech_finite(h) || !(w > 0 && d > 0 && h > 0) {
+		return 0
+	}
 	vol := w * d * h
 	for cb in cbores {
+		if !tbmech_finite(cb.hole_r) || !tbmech_finite(cb.cb_r) || !tbmech_finite(cb.cb_depth) {
+			return 0
+		}
+		if !(cb.hole_r > 0 && cb.hole_r < cb.cb_r && cb.cb_depth > 0 && cb.cb_depth < h) {
+			return 0
+		}
 		vol -= math.PI * cb.hole_r * cb.hole_r * (h - cb.cb_depth) + math.PI * cb.cb_r * cb.cb_r * cb.cb_depth
 	}
-	return vol
+	return vol if tbmech_finite(vol) && vol > 0 else 0
 }
 
 // tbrep_make_counterbore_plate builds a closed analytic shell for a `size` rectangular
@@ -208,8 +236,8 @@ tbrep_make_counterbore_plate :: proc(
 	if !tbmech_finite3(size) || !(size[0] > 0 && size[1] > 0 && size[2] > 0) {
 		return {}, fmt.tprintf("tbrep_make_counterbore_plate: size %v must be finite and strictly positive on every axis", size), false
 	}
-	if !tbmech_finite(origin[0] + size[0]) || !tbmech_finite(origin[1] + size[1]) {
-		return {}, fmt.tprintf("tbrep_make_counterbore_plate: origin %v + size %v overflows f64 in XY", origin, size), false
+	if !tbmech_finite(origin[0] + size[0]) || !tbmech_finite(origin[1] + size[1]) || !tbmech_finite(origin[2] + size[2]) {
+		return {}, fmt.tprintf("tbrep_make_counterbore_plate: origin %v + size %v overflows f64", origin, size), false
 	}
 
 	alloc := allocator
@@ -335,6 +363,7 @@ tbrep_make_counterbore_plate :: proc(
 	r_yz := [4][2]f64{{0, 0}, {sy, 0}, {sy, sz}, {0, sz}}
 	r_zy := [4][2]f64{{0, 0}, {sz, 0}, {sz, sy}, {0, sy}}
 
+	id_base := ir.hash64_string(name)
 	tbrep_init(&s, name, alloc)
 	alloc = s.allocator
 	reserve(&s.faces, 6 + 3 * nh)
@@ -347,7 +376,7 @@ tbrep_make_counterbore_plate :: proc(
 		r_xy[:],
 		top_holes[:],
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:cbp:+z", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x6362705F7A7001)),
 	)
 	ok_zn := tbrep_add_plane_face(
 		&s,
@@ -357,7 +386,7 @@ tbrep_make_counterbore_plate :: proc(
 		r_yx[:],
 		bot_holes[:],
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:cbp:-z", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x6362705F7A6E02)),
 	)
 	ok_yn := tbrep_add_plane_face(
 		&s,
@@ -367,7 +396,7 @@ tbrep_make_counterbore_plate :: proc(
 		r_xz[:],
 		nil,
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:cbp:-y", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x6362705F796E03)),
 	)
 	ok_yp := tbrep_add_plane_face(
 		&s,
@@ -377,7 +406,7 @@ tbrep_make_counterbore_plate :: proc(
 		r_zx[:],
 		nil,
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:cbp:+y", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x6362705F797004)),
 	)
 	ok_xp := tbrep_add_plane_face(
 		&s,
@@ -387,7 +416,7 @@ tbrep_make_counterbore_plate :: proc(
 		r_yz[:],
 		nil,
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:cbp:+x", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x6362705F787005)),
 	)
 	ok_xn := tbrep_add_plane_face(
 		&s,
@@ -397,7 +426,7 @@ tbrep_make_counterbore_plate :: proc(
 		r_zy[:],
 		nil,
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:cbp:-x", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x6362705F786E06)),
 	)
 	if !(ok_zp && ok_zn && ok_yn && ok_yp && ok_xp && ok_xn) {
 		tbrep_destroy(&s)
@@ -413,6 +442,14 @@ tbrep_make_counterbore_plate :: proc(
 	for cb, hi in cbores {
 		cx, cy := cb.center[0], cb.center[1]
 		z_shelf := oz + sz - cb.cb_depth
+		if !(z_shelf > oz) || !(z_shelf < oz + sz) || !(sz - cb.cb_depth > 0) {
+			tbrep_destroy(&s)
+			return {}, fmt.tprintf(
+				"tbrep_make_counterbore_plate: counterbore[%d] cb_depth=%v collapses shelf z after rounding",
+				hi,
+				cb.cb_depth,
+			), false
+		}
 		if !tbrep_add_cylinder_face(
 			&s,
 			{cx, cy, z_shelf},
@@ -422,7 +459,7 @@ tbrep_make_counterbore_plate :: proc(
 			cb.cb_depth,
 			2.0 * math.PI,
 			false,
-			ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:cbp:cb-upper:%d", name, hi))),
+			ir.Entity_Id(ir.hash64_mix(id_base ~ 0x6362705F757007 ~ u64(hi))),
 		) {
 			tbrep_destroy(&s)
 			return {}, fmt.tprintf(
@@ -442,7 +479,7 @@ tbrep_make_counterbore_plate :: proc(
 			shelf_outer[hi][:],
 			shelf_inner[hi:hi + 1],
 			true,
-			ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:cbp:cb-shelf:%d", name, hi))),
+			ir.Entity_Id(ir.hash64_mix(id_base ~ 0x6362705F736808 ~ u64(hi))),
 		) {
 			tbrep_destroy(&s)
 			return {}, fmt.tprintf(
@@ -464,7 +501,7 @@ tbrep_make_counterbore_plate :: proc(
 			sz - cb.cb_depth,
 			2.0 * math.PI,
 			false,
-			ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:cbp:cb-lower:%d", name, hi))),
+			ir.Entity_Id(ir.hash64_mix(id_base ~ 0x6362705F6C6F09 ~ u64(hi))),
 		) {
 			tbrep_destroy(&s)
 			return {}, fmt.tprintf(

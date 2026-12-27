@@ -37,29 +37,43 @@ tbfl_circle_uv_ccw :: proc(center_uv: [2]f64, radius: f64, segs: int, alloc: mem
 	if len(pts) != segs {
 		return nil
 	}
+	step := 2.0 * math.PI / f64(segs)
 	for i in 0 ..< segs {
-		ang := 2.0 * math.PI * f64(i) / f64(segs)
+		ang := step * f64(i)
 		pts[i] = {center_uv[0] + radius * math.cos(ang), center_uv[1] + radius * math.sin(ang)}
 	}
 	return pts
 }
 
 // tbrep_flange_bushing_volume returns the closed-form material volume of a stepped
-// coaxial flanged bushing: the flange disk of radius `flange_r` and height `flange_h`,
-// plus the raised boss of radius `boss_r` and height `boss_h`, minus the full through
-// bore of radius `bore_r` spanning both heights.
+// coaxial flanged bushing (0 for invalid/non-finite radii or heights).
 tbrep_flange_bushing_volume :: proc(flange_r, boss_r, bore_r, flange_h, boss_h: f64) -> f64 {
-	return math.PI * (flange_r * flange_r * flange_h + boss_r * boss_r * boss_h - bore_r * bore_r * (flange_h + boss_h))
+	if !tbfl_finite(flange_r) || !tbfl_finite(boss_r) || !tbfl_finite(bore_r) ||
+	   !tbfl_finite(flange_h) || !tbfl_finite(boss_h) {
+		return 0
+	}
+	if !(bore_r > 0 && bore_r < boss_r && boss_r < flange_r && flange_h > 0 && boss_h > 0) {
+		return 0
+	}
+	v := math.PI * (flange_r * flange_r * flange_h + boss_r * boss_r * boss_h - bore_r * bore_r * (flange_h + boss_h))
+	return v if tbfl_finite(v) && v > 0 else 0
 }
 
 // tbrep_flange_bushing_area returns the closed-form total surface area of the stepped
-// flanged bushing: the three annular horizontal faces (bottom, flange shoulder, boss
-// top), the flange and boss outer lateral walls, and the full through-bore wall.
+// flanged bushing (0 for invalid/non-finite radii or heights).
 tbrep_flange_bushing_area :: proc(flange_r, boss_r, bore_r, flange_h, boss_h: f64) -> f64 {
-	return 2.0 * math.PI * (flange_r * flange_r - bore_r * bore_r) +
+	if !tbfl_finite(flange_r) || !tbfl_finite(boss_r) || !tbfl_finite(bore_r) ||
+	   !tbfl_finite(flange_h) || !tbfl_finite(boss_h) {
+		return 0
+	}
+	if !(bore_r > 0 && bore_r < boss_r && boss_r < flange_r && flange_h > 0 && boss_h > 0) {
+		return 0
+	}
+	a := 2.0 * math.PI * (flange_r * flange_r - bore_r * bore_r) +
 		2.0 * math.PI * flange_r * flange_h +
 		2.0 * math.PI * boss_r * boss_h +
 		2.0 * math.PI * bore_r * (flange_h + boss_h)
+	return a if tbfl_finite(a) && a > 0 else 0
 }
 
 // tbrep_make_flange_bushing builds a closed 6-face stepped coaxial flanged bushing
@@ -91,7 +105,7 @@ tbrep_make_flange_bushing :: proc(
 	ox, oy, oz := origin[0], origin[1], origin[2]
 	z_shoulder := oz + flange_h
 	z_top := z_shoulder + boss_h
-	if !tbfl_finite(z_shoulder) || !tbfl_finite(z_top) {
+	if !tbfl_finite(z_shoulder) || !tbfl_finite(z_top) || !tbfl_finite(flange_h + boss_h) {
 		return {}, false
 	}
 	n := clamp(segs, 8, 256)
@@ -120,9 +134,9 @@ tbrep_make_flange_bushing :: proc(
 	bore_holes := [1][][2]f64{bore_uv[:]}
 	boss_holes := [1][][2]f64{boss_uv[:]}
 
+	id_base := ir.hash64_string(name)
 	tbrep_init(&s, name, alloc)
 	alloc = s.allocator
-	reserve(&s.faces, 6)
 
 	ok_bot := tbrep_add_plane_face(
 		&s,
@@ -132,7 +146,7 @@ tbrep_make_flange_bushing :: proc(
 		flange_uv[:],
 		bore_holes[:],
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:flange:-z", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x666C5F7A6E01)),
 	)
 	ok_flange_cyl := tbrep_add_cylinder_face(
 		&s,
@@ -143,7 +157,7 @@ tbrep_make_flange_bushing :: proc(
 		flange_h,
 		2.0 * math.PI,
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:flange:outer", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x666C5F6F7502)),
 	)
 	ok_shoulder := tbrep_add_plane_face(
 		&s,
@@ -153,7 +167,7 @@ tbrep_make_flange_bushing :: proc(
 		flange_uv[:],
 		boss_holes[:],
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:flange:shoulder", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x666C5F736803)),
 	)
 	ok_boss_cyl := tbrep_add_cylinder_face(
 		&s,
@@ -164,7 +178,7 @@ tbrep_make_flange_bushing :: proc(
 		boss_h,
 		2.0 * math.PI,
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:flange:boss", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x666C5F626F04)),
 	)
 	ok_top := tbrep_add_plane_face(
 		&s,
@@ -174,7 +188,7 @@ tbrep_make_flange_bushing :: proc(
 		boss_uv[:],
 		bore_holes[:],
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:flange:+z", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x666C5F7A7005)),
 	)
 	ok_bore := tbrep_add_cylinder_face(
 		&s,
@@ -185,7 +199,7 @@ tbrep_make_flange_bushing :: proc(
 		flange_h + boss_h,
 		2.0 * math.PI,
 		false,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:flange:bore", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x666C5F627206)),
 	)
 	if !(ok_bot && ok_flange_cyl && ok_shoulder && ok_boss_cyl && ok_top && ok_bore) {
 		tbrep_destroy(&s)
@@ -260,7 +274,7 @@ tbrep_make_boss_plate :: proc(
 	bx, by := boss_center[0], boss_center[1]
 	z_plate_top := oz + sz
 	z_boss_top := z_plate_top + boss_h
-	if !tbfl_finite(z_plate_top) || !tbfl_finite(z_boss_top) {
+	if !tbfl_finite(z_plate_top) || !tbfl_finite(z_boss_top) || !tbfl_finite(sz + boss_h) {
 		return {}, fmt.tprintf(
 			"tbrep_make_boss_plate: origin z %v + size z %v + boss_h %v overflows f64",
 			oz,
@@ -347,6 +361,7 @@ tbrep_make_boss_plate :: proc(
 	r_yz := [4][2]f64{{0, 0}, {sy, 0}, {sy, sz}, {0, sz}}
 	r_zy := [4][2]f64{{0, 0}, {sz, 0}, {sz, sy}, {0, sy}}
 
+	id_base := ir.hash64_string(name)
 	tbrep_init(&s, name, alloc)
 	alloc = s.allocator
 	reserve(&s.faces, 9)
@@ -359,7 +374,7 @@ tbrep_make_boss_plate :: proc(
 		r_xy[:],
 		top_holes[:],
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:bp:+z", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x62705F7A7001)),
 	)
 	ok_zn := tbrep_add_plane_face(
 		&s,
@@ -369,7 +384,7 @@ tbrep_make_boss_plate :: proc(
 		r_yx[:],
 		bot_holes[:],
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:bp:-z", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x62705F7A6E02)),
 	)
 	ok_yn := tbrep_add_plane_face(
 		&s,
@@ -379,7 +394,7 @@ tbrep_make_boss_plate :: proc(
 		r_xz[:],
 		nil,
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:bp:-y", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x62705F796E03)),
 	)
 	ok_yp := tbrep_add_plane_face(
 		&s,
@@ -389,7 +404,7 @@ tbrep_make_boss_plate :: proc(
 		r_zx[:],
 		nil,
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:bp:+y", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x62705F797004)),
 	)
 	ok_xp := tbrep_add_plane_face(
 		&s,
@@ -399,7 +414,7 @@ tbrep_make_boss_plate :: proc(
 		r_yz[:],
 		nil,
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:bp:+x", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x62705F787005)),
 	)
 	ok_xn := tbrep_add_plane_face(
 		&s,
@@ -409,7 +424,7 @@ tbrep_make_boss_plate :: proc(
 		r_zy[:],
 		nil,
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:bp:-x", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x62705F786E06)),
 	)
 	if !(ok_zp && ok_zn && ok_yn && ok_yp && ok_xp && ok_xn) {
 		tbrep_destroy(&s)
@@ -429,7 +444,7 @@ tbrep_make_boss_plate :: proc(
 		boss_outer[:],
 		boss_holes[:],
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:bp:boss-top", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x62705F627407)),
 	)
 	if !ok_boss_top {
 		tbrep_destroy(&s)
@@ -451,7 +466,7 @@ tbrep_make_boss_plate :: proc(
 		boss_h,
 		2.0 * math.PI,
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:bp:boss-cyl", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x62705F626308)),
 	)
 	if !ok_boss_cyl {
 		tbrep_destroy(&s)
@@ -473,7 +488,7 @@ tbrep_make_boss_plate :: proc(
 		sz + boss_h,
 		2.0 * math.PI,
 		false,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:bp:bore", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x62705F627209)),
 	)
 	if !ok_bore {
 		tbrep_destroy(&s)

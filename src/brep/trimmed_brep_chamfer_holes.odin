@@ -146,8 +146,14 @@ tbrep_make_chamfered_plate_with_holes :: proc(
 	if !(w > 0 && d > 0 && h > 0) {
 		return {}, fmt.tprintf("tbrep_make_chamfered_plate_with_holes: w=%v, d=%v and h=%v must all be strictly positive", w, d, h), false
 	}
+	if !tbchh_finite(origin[0] + w) || !tbchh_finite(origin[1] + d) || !tbchh_finite(origin[2] + h) {
+		return {}, fmt.tprintf("tbrep_make_chamfered_plate_with_holes: origin %v + extents (%v, %v, %v) overflows f64", origin, w, d, h), false
+	}
 	if !tbchh_finite(chamfer) || chamfer < 0 {
 		return {}, fmt.tprintf("tbrep_make_chamfered_plate_with_holes: chamfer=%v must be finite and >= 0", chamfer), false
+	}
+	if chamfer > 0 && !(chamfer * math.sqrt(2.0) > 1e-12) {
+		return {}, fmt.tprintf("tbrep_make_chamfered_plate_with_holes: chamfer=%v produces a degenerate bevel segment (<= 1e-12)", chamfer), false
 	}
 	short := min(w, d)
 	if !(2.0 * chamfer < short) {
@@ -221,12 +227,6 @@ tbrep_make_chamfered_plate_with_holes :: proc(
 	segs := clamp(hole_segs, 8, 128)
 	ox, oy, oz := origin[0], origin[1], origin[2]
 
-	// Top cap (+Z): (u, v) = (x - ox, y - oy); profile is already CCW there.
-	top_uv := make([][2]f64, n, alloc)
-	if top_uv == nil {
-		return {}, fmt.tprintf("tbrep_make_chamfered_plate_with_holes: could not allocate the %d-point top cap loop", n), false
-	}
-	defer delete(top_uv, alloc)
 	// Bottom cap (-Z): x_dir=(0,1,0), z_dir=(0,0,-1) -> (u, v) = (y - oy, x - ox), which
 	// mirrors chirality, so the reversed profile is CCW in this UV space. The top cap
 	// passes `profile[:]` directly because tbrep_add_plane_face copies its input loops.
@@ -236,8 +236,6 @@ tbrep_make_chamfered_plate_with_holes :: proc(
 	}
 	defer delete(bot_uv, alloc)
 	for i in 0 ..< n {
-		p := profile[i]
-		top_uv[i] = {p[0], p[1]}
 		q := profile[n - 1 - i]
 		bot_uv[i] = {q[1], q[0]}
 	}
@@ -268,19 +266,21 @@ tbrep_make_chamfered_plate_with_holes :: proc(
 		}
 	}
 
+	id_base := ir.hash64_string(name)
 	tbrep_init(&s, name, alloc)
 	alloc = s.allocator
-	reserve(&s.faces, 2 + n + nh)
+	face_capacity := 2 + n + nh
+	reserve(&s.faces, face_capacity)
 
 	top_ok := tbrep_add_plane_face(
 		&s,
 		{ox, oy, oz + h},
 		{1, 0, 0},
 		{0, 0, 1},
-		top_uv[:],
+		profile[:],
 		top_holes[:],
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:chh:+z", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x6368685F7A7001)),
 	)
 	bot_ok := tbrep_add_plane_face(
 		&s,
@@ -290,7 +290,7 @@ tbrep_make_chamfered_plate_with_holes :: proc(
 		bot_uv[:],
 		bot_holes[:],
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:chh:-z", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x6368685F7A6E02)),
 	)
 	if !(top_ok && bot_ok) {
 		tbrep_destroy(&s)
@@ -336,7 +336,7 @@ tbrep_make_chamfered_plate_with_holes :: proc(
 			wall_uv[:],
 			nil,
 			true,
-			ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:chh:wall:%d", name, i))),
+			ir.Entity_Id(ir.hash64_mix(id_base ~ 0x6368685F776103 ~ u64(i))),
 		) {
 			tbrep_destroy(&s)
 			return {}, fmt.tprintf(
@@ -363,7 +363,7 @@ tbrep_make_chamfered_plate_with_holes :: proc(
 			h,
 			2.0 * math.PI,
 			false,
-			ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:chh:bore:%d", name, hi))),
+			ir.Entity_Id(ir.hash64_mix(id_base ~ 0x6368685F626F04 ~ u64(hi))),
 		) {
 			tbrep_destroy(&s)
 			return {}, fmt.tprintf(
@@ -409,12 +409,12 @@ tbrep_chamfered_plate_with_holes_volume :: proc(w, d, h, chamfer: f64, holes: []
 	}
 	vol := tbrep_chamfered_plate_volume(w, d, h, chamfer)
 	for hl in holes {
-		if !tbchh_finite(hl.center[0]) || !tbchh_finite(hl.center[1]) || !tbchh_finite(hl.radius) {
-			continue
+		if !tbchh_finite(hl.center[0]) || !tbchh_finite(hl.center[1]) || !tbchh_finite(hl.radius) || !(hl.radius > 0) {
+			return 0
 		}
 		vol -= math.PI * hl.radius * hl.radius * h
 	}
-	if !tbchh_finite(vol) {
+	if !tbchh_finite(vol) || !(vol > 0) {
 		return 0
 	}
 	return vol

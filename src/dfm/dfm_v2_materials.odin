@@ -125,11 +125,24 @@ dfmv2m_ascii_eq_ignore_case :: proc(a, b: string) -> bool {
 }
 
 dfmv2m_resin_canonical_name :: proc(name: string) -> string {
-	if dfmv2m_ascii_eq_ignore_case(name, "pa6") || dfmv2m_ascii_eq_ignore_case(name, "pa66") {
+	if dfmv2m_ascii_eq_ignore_case(name, "pa6") || dfmv2m_ascii_eq_ignore_case(name, "pa66") || dfmv2m_ascii_eq_ignore_case(name, "pa12") ||
+	   dfmv2m_ascii_eq_ignore_case(name, "nylon6") || dfmv2m_ascii_eq_ignore_case(name, "nylon66") {
 		return "nylon"
+	}
+	if dfmv2m_ascii_eq_ignore_case(name, "nylon-gf") || dfmv2m_ascii_eq_ignore_case(name, "pa6-gf") || dfmv2m_ascii_eq_ignore_case(name, "pa66-gf") {
+		return "nylon_gf"
 	}
 	if dfmv2m_ascii_eq_ignore_case(name, "polycarbonate") {
 		return "pc"
+	}
+	if dfmv2m_ascii_eq_ignore_case(name, "polypropylene") {
+		return "pp"
+	}
+	if dfmv2m_ascii_eq_ignore_case(name, "polyethylene") {
+		return "pe"
+	}
+	if dfmv2m_ascii_eq_ignore_case(name, "polystyrene") {
+		return "ps"
 	}
 	if dfmv2m_ascii_eq_ignore_case(name, "acetal") || dfmv2m_ascii_eq_ignore_case(name, "delrin") {
 		return "pom"
@@ -170,16 +183,22 @@ dfm_lookup_print_tech :: proc(name: string) -> (spec: Print_Tech_Spec, ok: bool)
 	return spec, false
 }
 
+DFM_CLAMP_MAX_SAFETY :: 1.0
+DFM_CLAMP_MAX_CAVITIES :: 4096
+
 dfm_clamp_force_tons :: proc(projected_area_mm2, clamp_factor_tons_in2: f64, cavities := 1, safety := 0.15) -> (tons: f64, kn: f64, ok: bool) {
 	if !dfmv2m_finite(projected_area_mm2) || !dfmv2m_finite(clamp_factor_tons_in2) || !dfmv2m_finite(safety) {
 		return 0, 0, false
 	}
-	if projected_area_mm2 < 0 || clamp_factor_tons_in2 < 0 || safety < 0 || cavities <= 0 {
+	if projected_area_mm2 < 0 || clamp_factor_tons_in2 <= 0 || safety < 0 || safety > DFM_CLAMP_MAX_SAFETY || cavities <= 0 || cavities > DFM_CLAMP_MAX_CAVITIES {
 		return 0, 0, false
 	}
 	projected_area_in2 := projected_area_mm2 / DFM_MM2_PER_IN2
 	tons = projected_area_in2 * clamp_factor_tons_in2 * f64(cavities) * (1.0 + safety)
 	kn = tons * DFM_KN_PER_US_TON
+	if !dfmv2m_finite(tons) || !dfmv2m_finite(kn) {
+		return 0, 0, false
+	}
 	return tons, kn, true
 }
 

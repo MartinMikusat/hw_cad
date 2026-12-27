@@ -20,16 +20,33 @@ tbpk_finite3 :: proc(p: [3]f64) -> bool {
 }
 
 // tbrep_pocket_plate_volume returns the closed-form material volume of a `w x d x h`
-// rectangular plate with one `pw x pd x pdepth` blind pocket removed from its top face.
+// rectangular plate with one `pw x pd x pdepth` blind pocket removed from its top face
+// (0 for invalid/non-finite/non-positive dimensions or pocket exceeding plate bounds).
 tbrep_pocket_plate_volume :: proc(w, d, h, pw, pd, pdepth: f64) -> f64 {
-	return w * d * h - pw * pd * pdepth
+	if !tbrep_finite(w) || !tbrep_finite(d) || !tbrep_finite(h) ||
+	   !tbrep_finite(pw) || !tbrep_finite(pd) || !tbrep_finite(pdepth) {
+		return 0
+	}
+	if !(w > 0 && d > 0 && h > 0 && pw > 0 && pw < w && pd > 0 && pd < d && pdepth > 0 && pdepth < h) {
+		return 0
+	}
+	v := w * d * h - pw * pd * pdepth
+	return v if tbrep_finite(v) && v > 0 else 0
 }
 
 // tbrep_pocket_plate_area returns the closed-form total surface area of a `w x d x h`
 // rectangular plate with one `pw x pd x pdepth` blind pocket in its top face: the outer
 // box area plus the four pocket walls (the lost top patch and gained floor cancel).
 tbrep_pocket_plate_area :: proc(w, d, h, pw, pd, pdepth: f64) -> f64 {
-	return 2.0 * (w * d + w * h + d * h) + 2.0 * (pw + pd) * pdepth
+	if !tbrep_finite(w) || !tbrep_finite(d) || !tbrep_finite(h) ||
+	   !tbrep_finite(pw) || !tbrep_finite(pd) || !tbrep_finite(pdepth) {
+		return 0
+	}
+	if !(w > 0 && d > 0 && h > 0 && pw > 0 && pw < w && pd > 0 && pd < d && pdepth > 0 && pdepth < h) {
+		return 0
+	}
+	a := 2.0 * (w * d + w * h + d * h) + 2.0 * (pw + pd) * pdepth
+	return a if tbrep_finite(a) && a > 0 else 0
 }
 
 // tbrep_make_pocket_plate builds a closed analytic shell for a rectangular plate with a
@@ -77,11 +94,14 @@ tbrep_make_pocket_plate :: proc(
 			pocket_size_xy,
 		), false
 	}
-	if !tbrep_finite(pocket_depth) || !(pocket_depth > 0) || !(pocket_depth < h) {
+	d_eps := max(TBREP_BOOL_EPS, 1.0e-9 * h)
+	if !tbrep_finite(pocket_depth) || !(pocket_depth > d_eps) || !(pocket_depth < h - d_eps) {
 		return {}, fmt.tprintf(
-			"tbrep_make_pocket_plate: pocket_depth %v must be finite and satisfy 0 < pocket_depth < plate height %v",
+			"tbrep_make_pocket_plate: pocket_depth %v must be finite and satisfy %v < pocket_depth < plate height %v - %v",
 			pocket_depth,
+			d_eps,
 			h,
+			d_eps,
 		), false
 	}
 	pw, pd := pocket_size_xy[0], pocket_size_xy[1]
@@ -94,8 +114,10 @@ tbrep_make_pocket_plate :: proc(
 			pocket_size_xy,
 		), false
 	}
-	margin := TBREP_BOOL_EPS
-	if px < ox + margin || px + pw > ox + w - margin || py < oy + margin || py + pd > oy + d - margin {
+	lx := px - ox
+	ly := py - oy
+	margin := max(TBREP_BOOL_EPS, 1.0e-9 * max(w, d))
+	if !(pw > margin) || !(pd > margin) || !(lx > margin) || !(lx + pw < w - margin) || !(ly > margin) || !(ly + pd < d - margin) {
 		return {}, fmt.tprintf(
 			"tbrep_make_pocket_plate: pocket [%v, %v] x [%v, %v] does not fit strictly inside plate [%v, %v] x [%v, %v] with margin %v; shrink the pocket or move it inward",
 			px,
@@ -110,13 +132,18 @@ tbrep_make_pocket_plate :: proc(
 		), false
 	}
 
-	lx := px - ox
-	ly := py - oy
 	x0, y0 := px, py
 	x1, y1 := px + pw, py + pd
 	z_top := oz + h
 	z_floor := z_top - pocket_depth
+	if !(x1 > x0) || !(y1 > y0) || !(z_floor < z_top) || !(z_floor > oz) {
+		return {}, fmt.tprintf(
+			"tbrep_make_pocket_plate: pocket extents collapsed after floating-point rounding for %q",
+			name,
+		), false
+	}
 
+	id_base := ir.hash64_string(name)
 	tbrep_init(&s, name, allocator)
 	reserve(&s.faces, 11)
 
@@ -145,7 +172,7 @@ tbrep_make_pocket_plate :: proc(
 		r_xy[:],
 		top_holes[:],
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:pk:+z", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x706B5F7A7001)),
 	)
 	ok_bot := tbrep_add_plane_face(
 		&s,
@@ -155,7 +182,7 @@ tbrep_make_pocket_plate :: proc(
 		r_yx[:],
 		nil,
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:pk:-z", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x706B5F7A6E02)),
 	)
 	ok_yn := tbrep_add_plane_face(
 		&s,
@@ -165,7 +192,7 @@ tbrep_make_pocket_plate :: proc(
 		r_xz[:],
 		nil,
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:pk:-y", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x706B5F796E03)),
 	)
 	ok_yp := tbrep_add_plane_face(
 		&s,
@@ -175,7 +202,7 @@ tbrep_make_pocket_plate :: proc(
 		r_zx[:],
 		nil,
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:pk:+y", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x706B5F797004)),
 	)
 	ok_xp := tbrep_add_plane_face(
 		&s,
@@ -185,7 +212,7 @@ tbrep_make_pocket_plate :: proc(
 		r_yz[:],
 		nil,
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:pk:+x", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x706B5F787005)),
 	)
 	ok_xn := tbrep_add_plane_face(
 		&s,
@@ -195,7 +222,7 @@ tbrep_make_pocket_plate :: proc(
 		r_zy[:],
 		nil,
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:pk:-x", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x706B5F786E06)),
 	)
 	if !(ok_top && ok_bot && ok_yn && ok_yp && ok_xp && ok_xn) {
 		tbrep_destroy(&s)
@@ -216,7 +243,7 @@ tbrep_make_pocket_plate :: proc(
 		pocket_floor_uv[:],
 		nil,
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:pk:floor", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x706B5F666C07)),
 	)
 	// South pocket wall at y = y0, normal (0, +1, 0): x_dir=(-1,0,0), y_dir=+Z.
 	ok_south := tbrep_add_plane_face(
@@ -227,7 +254,7 @@ tbrep_make_pocket_plate :: proc(
 		wall_x[:],
 		nil,
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:pk:south", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x706B5F736F08)),
 	)
 	// North pocket wall at y = y1, normal (0, -1, 0): x_dir=(1,0,0), y_dir=+Z.
 	ok_north := tbrep_add_plane_face(
@@ -238,7 +265,7 @@ tbrep_make_pocket_plate :: proc(
 		wall_x[:],
 		nil,
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:pk:north", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x706B5F6E6F09)),
 	)
 	// West pocket wall at x = x0, normal (+1, 0, 0): x_dir=(0,1,0), y_dir=+Z.
 	ok_west := tbrep_add_plane_face(
@@ -249,7 +276,7 @@ tbrep_make_pocket_plate :: proc(
 		wall_y[:],
 		nil,
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:pk:west", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x706B5F77650A)),
 	)
 	// East pocket wall at x = x1, normal (-1, 0, 0): x_dir=(0,-1,0), y_dir=+Z.
 	ok_east := tbrep_add_plane_face(
@@ -260,7 +287,7 @@ tbrep_make_pocket_plate :: proc(
 		wall_y[:],
 		nil,
 		true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:pk:east", name))),
+		ir.Entity_Id(ir.hash64_mix(id_base ~ 0x706B5F65610B)),
 	)
 	if !(ok_floor && ok_south && ok_north && ok_west && ok_east) {
 		tbrep_destroy(&s)
