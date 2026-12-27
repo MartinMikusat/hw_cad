@@ -89,5 +89,7 @@
 - [x] Wire UV-trimmed B-spline face tessellation into `src/brep/step_mesh.odin` (loop projection + `nurbs.trimmed_surface_tessellate` with safe full-grid fallback; verified `hd17-base-preloader` 571/571 faces & `Honda B16A1` 45 instances / 1,533/1,533 unique faces / 467k tris).
 - [x] Expand stdio MCP server (`src/mcp/`) to 24 JSON-validated native tools (added `cad_simplify`, `cad_print_est`, `cad_he_validate`).
 - [x] Wire `sweep ref="gear"` and `sweep ref="thread"` into `src/brep/eval_doc.odin` (verified end-to-end with derived `$param` arithmetic `.hwcad` assembly rendered in brass on Metal).
+- [x] Add analytic cylinder-plane fillet/chamfer collar & seamless filleted boss solid builders (`src/brep/fillet_rail.odin`, exact Pappus volume parity `R³(5/6−π/4)`).
+- [x] Add pure-Odin AutoCAD ASCII DXF 2D importer (`src/sketch2d/dxf_import.odin` — `LINE` chaining, `CIRCLE`, `ARC`, `LWPOLYLINE` bulges, `$INSUNITS`) + `hw_cad dxf-extrude` CLI.
 - [ ] Continue `references/usd-brep` port: general trimmed NURBS surface-surface intersection & B-rep boolean parity against `acid-1` to `acid-10` / `arris` blend operand pairs.
 - [ ] Close remaining 244/261,838 (0.09%) STEP tessellation skips (starting with `hd17-output-preloader.step` 30 cylinder faces) and add true curved-face boundary loop clipping for zero-gap rendering.

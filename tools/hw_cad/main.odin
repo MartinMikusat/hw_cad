@@ -40,6 +40,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad voxelize <in.stl|in.obj> [--pitch MM] [--max-dim N] [--supports] [--out out.stl]")
 	fmt.println("  hw_cad simplify <in.stl|in.obj|in.3mf> <out.stl> [--target N] [--cell MM]")
 	fmt.println("  hw_cad print-est <in.stl|in.obj|in.3mf> [--layer-height MM] [--infill R] [--perimeters N] [--gcode out.gcode]")
+	fmt.println("  hw_cad dxf-extrude <in.dxf> <height_mm> <out.stl>")
 	fmt.println("  hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>")
 	fmt.println("  hw_cad repair <in.stl|in.obj> [out.stl]")
 	fmt.println("  hw_cad mass <in.stl|in.obj> [--material pla|petg|abs|pa12|al6061|steel|brass|ti]")
@@ -922,6 +923,38 @@ cmd_print_est :: proc(args: []string) -> int {
 	return 0
 }
 
+cmd_dxf_extrude :: proc(args: []string) -> int {
+	if len(args) < 3 { fmt.eprintln("usage: hw_cad dxf-extrude <in.dxf> <height_mm> <out.stl>"); return 2 }
+	h_mm, hok := strconv.parse_f64(args[1])
+	if !hok || !(h_mm > 0) { fmt.eprintln("error: height_mm must be > 0"); return 2 }
+	res, msg, ok := sketch2d.dxf_load_file(args[0], 32, context.allocator)
+	if !ok { fmt.eprintln("error:", msg); return 1 }
+	defer sketch2d.dxf_import_destroy(&res)
+
+	closed := make([dynamic][][2]f64, context.temp_allocator)
+	for loop, i in res.loops {
+		if res.is_closed[i] && len(loop) >= 3 {
+			append(&closed, loop)
+		}
+	}
+	if len(closed) == 0 {
+		fmt.eprintln("error: DXF contains no closed 2D loops to extrude")
+		return 1
+	}
+	doc: ir.Document
+	ir.document_init(&doc, "dxf_extrude")
+	defer ir.document_destroy(&doc)
+	m, _, eerr := brep.extrude_profile_mesh(&doc, "dxf_part", closed[:], h_mm, 10000)
+	if eerr.kind != .None { fmt.eprintln("error:", eerr.message); return 1 }
+	defer mesh.mesh_destroy(&m)
+	bin := mesh.stl_encode_binary(&m)
+	defer delete(bin)
+	if werr := os.write_entire_file_from_bytes(args[2], bin); werr != nil { fmt.eprintln("error:", werr); return 1 }
+	fmt.printf("dxf-extrude: %s (scale=%g, loops=%d) -> %s (h=%.2f mm, tris=%d, wt=%v, vol=%.2f mm^3)\n",
+		args[0], res.stats.scale_to_mm, len(closed), args[2], h_mm, m.tri_count, m.watertight, m.volume_mm3)
+	return 0
+}
+
 cmd_export_3mf :: proc(args: []string) -> int {
 	if len(args) < 2 { fmt.eprintln("usage: hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]"); return 2 }
 	part_name := "hw_cad_part"
@@ -1096,6 +1129,8 @@ main :: proc() {
 		code = cmd_simplify(os.args[2:])
 	case "print-est":
 		code = cmd_print_est(os.args[2:])
+	case "dxf-extrude":
+		code = cmd_dxf_extrude(os.args[2:])
 	case "csg":
 		code = cmd_csg(os.args[2:])
 	case "repair":
