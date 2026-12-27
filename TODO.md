@@ -81,5 +81,7 @@
 - [x] Expand stdio MCP server (`src/mcp/`) to 21 JSON-validated native tools (added `cad_voxelize`, `cad_thread`, `cad_eval`).
 - [x] Upgrade `tools/viewer/` with screen-space right-drag pan, CAD view presets (`--view`, `F`/`B`/`T`/`L`/`I`), and 7 studio material presets (`--material`, `M`).
 - [x] Add recursive-descent arithmetic expression evaluator (`+ - * / () unary-`, `$param` refs, derived params, depth/div-zero/NaN guards) to `src/hwcad_text/hwcad_text.odin`.
+- [x] Fix chained BSP CSG non-manifold edges (`csg_fan_root` non-collinear fan root / interior apex, aligned weld grid, collapsed-strip culling in `src/brep/csg.odin`) and add CAD-acid analytics/CSG/assembly/topology test suite (`src/brep/acid_test.odin`).
+- [x] Add deterministic area-weighted 3D vertex-clustering LOD mesh simplifier (`src/mesh/simplify.odin`) + `hw_cad simplify` CLI.
 - [ ] Continue `references/usd-brep` port: general trimmed NURBS surface-surface intersection & B-rep boolean parity against `acid-1` to `acid-10` / `arris` blend operand pairs.
 - [ ] Close remaining 244/261,838 (0.09%) STEP tessellation skips (starting with `hd17-output-preloader.step` 30 cylinder faces) and add true curved-face boundary loop clipping for zero-gap rendering.

@@ -88,7 +88,7 @@ csg_extent :: proc(m: ^mesh.Tri_Mesh) -> f64 {
 	return extent
 }
 
-// One tolerance for classify, split, dedup and T-junction snapping. Below the f32 grid at
+// One working tolerance for classification, splitting and T-junction snapping. Below the f32 grid at
 // this scale a millimetre tolerance is meaningless, so the grid wins for far-from-origin
 // and large-part inputs.
 csg_effective_eps :: proc(a, b: ^mesh.Tri_Mesh, eps: f64) -> f64 {
@@ -371,6 +371,32 @@ csg_grid_gather :: proc(
 	return true
 }
 
+// A fan diagonal along a subdivided edge would leave a flat triangle that
+// the next Boolean cannot use as a BSP plane. Check the snapped positions.
+csg_fan_root :: proc(ring: []int, pts: [][3]f64, normal: [3]f64, eps: f64) -> int {
+	if len(ring) == 3 {
+		return 0
+	}
+	for id, k in ring {
+		a := pts[id]
+		u := pts[ring[(k + 1) % len(ring)]] - a
+		valid := true
+		for i in 2 ..< len(ring) {
+			v := pts[ring[(k + i) % len(ring)]] - a
+			area := csg_dot(csg_cross(u, v), normal)
+			if area <= 0 || area * area <= eps * eps * max(csg_dot(u, u), csg_dot(v, v)) {
+				valid = false
+				break
+			}
+			u = v
+		}
+		if valid {
+			return k
+		}
+	}
+	return -1
+}
+
 csg_triangulate :: proc(polys: []CSG_Poly, eps: f64, allocator: mem.Allocator) -> [][3][3]f32 {
 	total := 0
 	for p in polys {
@@ -379,9 +405,10 @@ csg_triangulate :: proc(polys: []CSG_Poly, eps: f64, allocator: mem.Allocator) -
 	if total == 0 {
 		return nil
 	}
-	// One quantization grid for the whole result: f32 rounding first, then a single
-	// representative per cell, so neighbours always agree on the welded vertex.
-	inv := 1.0 / eps
+	// Weld at least as coarsely as mesh_check_watertight. Keep the representative's
+	// actual f32 coordinates so the grid changes connectivity only.
+	MESH_QUANT_INV :: 1000.0
+	inv := min(MESH_QUANT_INV, 1.0 / eps)
 	space := make([dynamic][3]f64, 0, total, allocator)
 	cells := make(map[CSG_Cell]int, total, allocator)
 	indices := make([]int, total, allocator)
@@ -402,7 +429,12 @@ csg_triangulate :: proc(polys: []CSG_Poly, eps: f64, allocator: mem.Allocator) -
 				cells[key] = len(space)
 				append(&space, w)
 			}
-			filled += 1
+			if filled == offsets[pi] || indices[filled] != indices[filled - 1] {
+				filled += 1
+			}
+		}
+		if filled > offsets[pi] + 1 && indices[filled - 1] == indices[offsets[pi]] {
+			filled -= 1
 		}
 	}
 	offsets[len(polys)] = filled
@@ -426,7 +458,10 @@ csg_triangulate :: proc(polys: []CSG_Poly, eps: f64, allocator: mem.Allocator) -
 	grid := make(map[CSG_Cell][dynamic]int, len(pts), allocator)
 	for p, i in pts {
 		key := csg_cell(p, inv_cell)
-		list := grid[key]
+		list, ok := grid[key]
+		if !ok {
+			list = make([dynamic]int, allocator)
+		}
 		append(&list, i)
 		grid[key] = list
 	}
@@ -440,6 +475,8 @@ csg_triangulate :: proc(polys: []CSG_Poly, eps: f64, allocator: mem.Allocator) -
 		clear(&ring_t)
 		start := offsets[pi]
 		count := offsets[pi + 1] - start
+		// A strip welded down to a line must not acquire a ring of its own
+		// when we insert the same T-junctions in both directions.
 		if count < 3 {
 			continue
 		}
@@ -447,9 +484,6 @@ csg_triangulate :: proc(polys: []CSG_Poly, eps: f64, allocator: mem.Allocator) -
 		for i in 0 ..< count {
 			ia := indices[start + i]
 			ib := indices[start + (i + 1) % count]
-			if ia == ib {
-				continue
-			}
 			a, b := pts[ia], pts[ib]
 			d := b - a
 			length_sq := csg_dot(d, d)
@@ -495,28 +529,35 @@ csg_triangulate :: proc(polys: []CSG_Poly, eps: f64, allocator: mem.Allocator) -
 		if len(ring) < 3 {
 			continue
 		}
-		// Vertex fan: n-2 triangles from ring[0], no extra centroid vertex. Sliver triangles
-		// stay in the mesh because their edges are what keep the quantized mesh closed.
-		r0 := pts[ring[0]]
-		for i in 1 ..< len(ring) - 1 {
-			r1, r2 := pts[ring[i]], pts[ring[i + 1]]
+		size := len(ring)
+		root := csg_fan_root(ring[:], pts, p.normal, eps)
+		r0: [3]f64
+		first, end := 1, size - 1
+		if root >= 0 {
+			r0 = pts[ring[root]]
+		} else {
+			// A convex face with subdivisions on every side needs an interior apex.
+			for id in ring {
+				r0 += pts[id]
+			}
+			r0 = csg_snap(r0 / f64(size))
+			root, first, end = 0, 0, size
+		}
+		for i in first ..< end {
+			r1, r2 := pts[ring[(root + i) % size]], pts[ring[(root + i + 1) % size]]
 			tri := [3][3]f32{
 				{f32(r0[0]), f32(r0[1]), f32(r0[2])},
 				{f32(r1[0]), f32(r1[1]), f32(r1[2])},
 				{f32(r2[0]), f32(r2[1]), f32(r2[2])},
 			}
-			// Judge orientation on the f32 output positions, not the f64 work positions.
-			q0 := [3]f64{f64(tri[0][0]), f64(tri[0][1]), f64(tri[0][2])}
-			q1 := [3]f64{f64(tri[1][0]), f64(tri[1][1]), f64(tri[1][2])}
-			q2 := [3]f64{f64(tri[2][0]), f64(tri[2][1]), f64(tri[2][2])}
-			n := csg_cross(q1 - q0, q2 - q0)
+			n := csg_cross(r1 - r0, r2 - r0)
 			area4 := csg_dot(n, n)
 			if !csg_finite(area4) {
 				continue
 			}
 			max_edge_sq := max(
-				csg_dot(q1 - q0, q1 - q0),
-				max(csg_dot(q2 - q1, q2 - q1), csg_dot(q0 - q2, q0 - q2)),
+				csg_dot(r1 - r0, r1 - r0),
+				max(csg_dot(r2 - r1, r2 - r1), csg_dot(r0 - r2, r0 - r2)),
 			)
 			// Relative area gate against the working tolerance instead of a hardcoded
 			// 4e-18: only a triangle clearly above the quantization noise floor has a

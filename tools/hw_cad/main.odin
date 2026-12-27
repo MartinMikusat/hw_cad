@@ -38,6 +38,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad gear <teeth> <module_mm> <width_mm> <bore_r_mm> <out.stl>")
 	fmt.println("  hw_cad thread <major_d_mm> <pitch_mm> <length_mm> <out.stl> [--segs N]")
 	fmt.println("  hw_cad voxelize <in.stl|in.obj> [--pitch MM] [--max-dim N] [--supports] [--out out.stl]")
+	fmt.println("  hw_cad simplify <in.stl|in.obj|in.3mf> <out.stl> [--target N] [--cell MM]")
 	fmt.println("  hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>")
 	fmt.println("  hw_cad repair <in.stl|in.obj> [out.stl]")
 	fmt.println("  hw_cad mass <in.stl|in.obj> [--material pla|petg|abs|pa12|al6061|steel|brass|ti]")
@@ -836,6 +837,47 @@ cmd_voxelize :: proc(args: []string) -> int {
 	return 0
 }
 
+cmd_simplify :: proc(args: []string) -> int {
+	if len(args) < 2 { fmt.eprintln("usage: hw_cad simplify <in.stl|in.obj|in.3mf> <out.stl> [--target N] [--cell MM]"); return 2 }
+	target := 0
+	cell: f32 = 0
+	for i := 2; i + 1 < len(args); i += 1 {
+		switch args[i] {
+		case "--target": v, _ := strconv.parse_int(args[i + 1]); target = v; i += 1
+		case "--cell":   v, _ := strconv.parse_f32(args[i + 1]); cell = v; i += 1
+		}
+	}
+	lower := strings.to_lower(args[0], context.temp_allocator)
+	m: mesh.Tri_Mesh
+	msg: string
+	ok: bool
+	switch {
+	case strings.has_suffix(lower, ".obj"): m, msg, ok = mesh.obj_load_file(args[0], context.allocator, false)
+	case strings.has_suffix(lower, ".3mf"): m, msg, ok = mesh.threemf_load_file(args[0], context.allocator, false)
+	case:                                   m, msg, ok = mesh.stl_load_file(args[0], context.allocator, false)
+	}
+	if !ok { fmt.eprintln("error:", msg); return 1 }
+	defer mesh.mesh_destroy(&m)
+
+	sr: mesh.Simplify_Result
+	sok := false
+	if cell > 0 {
+		sr, sok = mesh.mesh_simplify_cluster(&m, cell)
+	} else if target > 0 {
+		sr, sok = mesh.mesh_simplify_target(&m, target)
+	} else {
+		sr, sok = mesh.mesh_simplify_target(&m, max(m.tri_count / 4, 100))
+	}
+	if !sok { fmt.eprintln("error: simplify failed (check cell size / target count)"); return 1 }
+	defer mesh.mesh_destroy(&sr.mesh)
+	bin := mesh.stl_encode_binary(&sr.mesh)
+	defer delete(bin)
+	if werr := os.write_entire_file_from_bytes(args[1], bin); werr != nil { fmt.eprintln("error:", werr); return 1 }
+	fmt.printf("simplify: %s -> %s (%d -> %d tris, %.1f%%, cell=%.3f mm)\n",
+		args[0], args[1], sr.src_tris, sr.dst_tris, sr.reduction_ratio * 100.0, sr.cell_mm)
+	return 0
+}
+
 cmd_export_3mf :: proc(args: []string) -> int {
 	if len(args) < 2 { fmt.eprintln("usage: hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]"); return 2 }
 	part_name := "hw_cad_part"
@@ -1006,6 +1048,8 @@ main :: proc() {
 		code = cmd_thread(os.args[2:])
 	case "voxelize":
 		code = cmd_voxelize(os.args[2:])
+	case "simplify":
+		code = cmd_simplify(os.args[2:])
 	case "csg":
 		code = cmd_csg(os.args[2:])
 	case "repair":
