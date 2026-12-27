@@ -225,6 +225,47 @@ section_svg_loop_has_region :: proc(loop: [][2]f64) -> bool {
 	return abs(area2) > SECTION_SVG_LOOP_AREA_TOL || max_abs_cross > SECTION_SVG_LOOP_AREA_TOL
 }
 
+// Writes a finite f64 formatted to 2 decimal places (`%.2f`) using integer centi-unit
+// arithmetic, avoiding fmt.sbprintf overhead in the per-vertex SVG path hot loop.
+// Falls back to fmt.sbprintf for huge magnitudes (>= 1e14) or non-finite values.
+section_svg_write_fixed2 :: proc(sb: ^strings.Builder, v: f64) {
+	if !section_svg_finite(v) || abs(v) >= 1e14 {
+		fmt.sbprintf(sb, "%.2f", v)
+		return
+	}
+	scaled := math.round(v * 100.0)
+	if scaled == 0 {
+		strings.write_string(sb, "0.00")
+		return
+	}
+	neg := scaled < 0
+	if neg {
+		strings.write_byte(sb, '-')
+		scaled = -scaled
+	}
+	centis := u64(scaled)
+	whole := centis / 100
+	frac := centis % 100
+	buf: [24]u8
+	n := 0
+	if whole == 0 {
+		buf[0] = '0'
+		n = 1
+	} else {
+		for whole > 0 {
+			buf[n] = u8('0' + whole % 10)
+			whole /= 10
+			n += 1
+		}
+	}
+	for i := n - 1; i >= 0; i -= 1 {
+		strings.write_byte(sb, buf[i])
+	}
+	strings.write_byte(sb, '.')
+	strings.write_byte(sb, u8('0' + frac / 10))
+	strings.write_byte(sb, u8('0' + frac % 10))
+}
+
 // Every closed loop becomes one subpath; with `fill-rule="evenodd"` the inner
 // loops stay hollow, so holes are never hatched regardless of winding.
 section_svg_loop_path :: proc(db: ^strings.Builder, loops: [][][2]f64, place: Section_SVG_View) {
@@ -238,12 +279,18 @@ section_svg_loop_path :: proc(db: ^strings.Builder, loops: [][][2]f64, place: Se
 			continue
 		}
 		first := section_svg_project(place, loop[0])
-		fmt.sbprintf(db, "M%.2f %.2f", first[0], first[1])
+		strings.write_byte(db, 'M')
+		section_svg_write_fixed2(db, first[0])
+		strings.write_byte(db, ' ')
+		section_svg_write_fixed2(db, first[1])
 		for k in 1..<len(loop) {
 			p := section_svg_project(place, loop[k])
-			fmt.sbprintf(db, "L%.2f %.2f", p[0], p[1])
+			strings.write_byte(db, 'L')
+			section_svg_write_fixed2(db, p[0])
+			strings.write_byte(db, ' ')
+			section_svg_write_fixed2(db, p[1])
 		}
-		strings.write_string(db, "Z")
+		strings.write_byte(db, 'Z')
 	}
 }
 

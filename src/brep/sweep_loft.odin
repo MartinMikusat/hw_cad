@@ -61,7 +61,7 @@ section_profile :: proc(points: [][2]f64, scale: i64) -> poly.Path64 {
 			return nil
 		}
 	}
-	area := sketch2d.paths_area_mm2(poly.Paths64{ring}, scale)
+	area := section_ring_area2(ring)
 	if area == 0 {
 		return nil
 	}
@@ -120,10 +120,9 @@ section_cap :: proc(ring: poly.Path64, scale: i64, dst: []u32, base: u32, revers
 			continue
 		}
 		found := false
-		// Index the scan explicitly: splitting a triangle grows `tris`, which
-		// invalidates a value-range over it. Keep the pre-split scan bound.
-		scan := len(tris)
-		for j := 0; j < scan; j += 1 {
+		// Splitting edge (a,b) keeps (b,c) on tris[j] and moves (c,a) onto the
+		// newly appended triangle, so scan the current length (break exits on match).
+		for j := 0; j < len(tris); j += 1 {
 			tri := tris[j]
 			for k in 0 ..< 3 {
 				if tri[k] != a || tri[(k+1)%3] != b {
@@ -343,6 +342,9 @@ loft_profiles_mesh :: proc(
 	tol := ir.DEFAULT_TOLERANCE, allocator := context.allocator,
 ) -> (m: mesh.Tri_Mesh, fid: ir.Feature_Id, err: ir.Eval_Error) {
 	scale := tol.polygon_scale_inv
+	if doc == nil {
+		return {}, 0, {kind = .Param_Out_Of_Range, message = "loft requires an initialized ir.Document"}
+	}
 	if len(profiles_xy) < 2 || len(z_levels) != len(profiles_xy) || scale <= 0 {
 		return {}, 0, {kind = .Param_Out_Of_Range, message = "loft needs two or more profiles, matching heights and a positive grid scale"}
 	}
@@ -448,6 +450,9 @@ sweep_profile_along_path_mesh :: proc(
 	closed_path := false, tol := ir.DEFAULT_TOLERANCE, allocator := context.allocator,
 ) -> (m: mesh.Tri_Mesh, fid: ir.Feature_Id, err: ir.Eval_Error) {
 	scale, count := tol.polygon_scale_inv, len(path_3d)
+	if doc == nil {
+		return {}, 0, {kind = .Param_Out_Of_Range, message = "sweep requires an initialized ir.Document"}
+	}
 	if count < (3 if closed_path else 2) || scale <= 0 {
 		return {}, 0, {kind = .Param_Out_Of_Range, message = "sweep needs a positive grid scale and two stations, or three for a closed path"}
 	}

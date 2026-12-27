@@ -68,10 +68,12 @@ Step_AP242_Edge_Key :: struct {
 	hi: u32,
 }
 
-// Edge incidence: total uses and the signed winding sum (0 when the two uses oppose each other).
+// Edge incidence: total uses, signed winding sum (0 when the two uses oppose each other),
+// and first-seen face index (used to union faces into connected shell components).
 Step_AP242_Edge_Stat :: struct {
-	count: i32,
-	net:   i32,
+	count:      i32,
+	net:        i32,
+	first_face: u32,
 }
 
 // Writes an unsigned decimal integer (no leading zeros, at most 10 digits for u32) from a stack
@@ -456,11 +458,15 @@ step_ap242_plane_id :: proc(
 	return plane
 }
 
-// Records one directed half-edge of a surviving triangle: count += 1, net += (direction sign).
+// Records one directed half-edge of a surviving triangle: count += 1, net += (direction sign),
+// and unions face_idx with the first face that touched this edge so closed components stay
+// FACETED_BREP even when an unrelated component is open.
 step_ap242_record_edge :: proc(
 	edges: ^map[Step_AP242_Edge_Key]Step_AP242_Edge_Stat,
+	parent: ^[]u32,
 	from: u32,
 	to: u32,
+	face_idx: u32,
 ) {
 	if from == to {
 		return
@@ -474,24 +480,40 @@ step_ap242_record_edge :: proc(
 		key = Step_AP242_Edge_Key{lo = to, hi = from}
 		sign = -1
 	}
-	st := edges^[key]
-	st.count += 1
-	st.net += sign
-	edges^[key] = st
+	if st, ok := edges^[key]; ok {
+		st.count += 1
+		st.net += sign
+		edges^[key] = st
+		step_ap242_uf_union(parent^, st.first_face, face_idx)
+	} else {
+		edges^[key] = Step_AP242_Edge_Stat{count = 1, net = sign, first_face = face_idx}
+	}
 }
 
-// A shell is closed and consistently wound when every edge is used exactly twice with opposing
-// directions (count == 2, signed net == 0). FACETED_BREP requires exactly that.
-step_ap242_edges_closed :: proc(edges: ^map[Step_AP242_Edge_Key]Step_AP242_Edge_Stat) -> bool {
-	if len(edges^) == 0 {
-		return false
+step_ap242_uf_find :: proc(parent: []u32, x: u32) -> u32 {
+	r := x
+	for parent[r] != r {
+		r = parent[r]
 	}
-	for _, st in edges^ {
-		if st.count != 2 || st.net != 0 {
-			return false
+	c := x
+	for parent[c] != r {
+		n := parent[c]
+		parent[c] = r
+		c = n
+	}
+	return r
+}
+
+step_ap242_uf_union :: proc(parent: []u32, a, b: u32) {
+	ra := step_ap242_uf_find(parent, a)
+	rb := step_ap242_uf_find(parent, b)
+	if ra != rb {
+		if ra < rb {
+			parent[rb] = ra
+		} else {
+			parent[ra] = rb
 		}
 	}
-	return true
 }
 
 // Emits DATA-section entities #1 .. #STEP_AP242_PREAMBLE_ENTITIES (product definition, units and
@@ -611,6 +633,11 @@ export_step_ap242_faceted :: proc(
 	defer delete(edges)
 	face_ids := make([dynamic]u32, 0, tri_count, allocator)
 	defer delete(face_ids)
+	face_parent := make([]u32, tri_count, allocator)
+	defer delete(face_parent, allocator)
+	for i in 0 ..< tri_count {
+		face_parent[i] = u32(i)
+	}
 
 	name := part_name
 	if len(name) == 0 {
@@ -712,58 +739,153 @@ export_step_ap242_faceted :: proc(
 		strings.write_string(&sb, "),")
 		step_ap242_write_ref(&sb, plane)
 		strings.write_string(&sb, ",.T.);\n")
+		face_idx := u32(len(face_ids))
 		append(&face_ids, face)
 
-		step_ap242_record_edge(&edges, v0, v1)
-		step_ap242_record_edge(&edges, v1, v2)
-		step_ap242_record_edge(&edges, v2, v0)
+		step_ap242_record_edge(&edges, &face_parent, v0, v1, face_idx)
+		step_ap242_record_edge(&edges, &face_parent, v1, v2, face_idx)
+		step_ap242_record_edge(&edges, &face_parent, v2, v0, face_idx)
 	}
 
 	// ---- Topology + representation ---------------------------------------------------------
-	// `topo` is the item placed in the shape representation: a FACETED_BREP when the shell is
-	// closed and consistently wound, a SHELL_BASED_SURFACE_MODEL otherwise, and nothing at all
-	// for a mesh that produced no facets (a geometry-free but schema-valid document).
-	topo := u32(0)
+	// Emit one CLOSED_SHELL + FACETED_BREP per closed, consistently wound connected component, and
+	// collect any open/non-manifold components into OPEN_SHELL + SHELL_BASED_SURFACE_MODEL so a
+	// single bad triangle or stray sheet never degrades healthy solid bodies.
+	topo_items := make([dynamic]u32, 0, 4, allocator)
+	defer delete(topo_items)
 	if len(face_ids) > 0 {
-		closed := step_ap242_edges_closed(&edges)
-
-		shell := next_id
-		next_id += 1
-		step_ap242_entity_id_prefix(&sb, shell)
-		strings.write_string(&sb, closed ? "CLOSED_SHELL('',(" : "OPEN_SHELL('',(")
-		for id, i in face_ids {
-			if i > 0 {
-				strings.write_byte(&sb, ',')
+		n_faces := len(face_ids)
+		comp_open := make([]bool, n_faces, allocator)
+		defer delete(comp_open, allocator)
+		for _, st in edges {
+			if st.count != 2 || st.net != 0 {
+				comp_open[step_ap242_uf_find(face_parent, st.first_face)] = true
 			}
-			step_ap242_write_ref(&sb, id)
 		}
-		strings.write_string(&sb, "));\n")
 
-		if closed {
-			brep := next_id
+		comp_id := make([]i32, n_faces, allocator)
+		defer delete(comp_id, allocator)
+		for i in 0 ..< n_faces {
+			comp_id[i] = -1
+		}
+		comp_count := 0
+		for i in 0 ..< n_faces {
+			r := int(step_ap242_uf_find(face_parent, u32(i)))
+			if comp_id[r] < 0 {
+				comp_id[r] = i32(comp_count)
+				comp_count += 1
+			}
+		}
+
+		if comp_count == 1 {
+			closed := !comp_open[step_ap242_uf_find(face_parent, 0)]
+			shell := next_id
 			next_id += 1
-			step_ap242_entity_id_prefix(&sb, brep)
-			strings.write_string(&sb, "FACETED_BREP('',")
-			step_ap242_write_ref(&sb, shell)
-			strings.write_string(&sb, ");\n")
-			topo = brep
-		} else {
-			sbm := next_id
-			next_id += 1
-			step_ap242_entity_id_prefix(&sb, sbm)
-			strings.write_string(&sb, "SHELL_BASED_SURFACE_MODEL('',(")
-			step_ap242_write_ref(&sb, shell)
+			step_ap242_entity_id_prefix(&sb, shell)
+			strings.write_string(&sb, closed ? "CLOSED_SHELL('',(" : "OPEN_SHELL('',(")
+			for id, i in face_ids {
+				if i > 0 {
+					strings.write_byte(&sb, ',')
+				}
+				step_ap242_write_ref(&sb, id)
+			}
 			strings.write_string(&sb, "));\n")
-			topo = sbm
+			if closed {
+				brep := next_id
+				next_id += 1
+				step_ap242_entity_id_prefix(&sb, brep)
+				strings.write_string(&sb, "FACETED_BREP('',")
+				step_ap242_write_ref(&sb, shell)
+				strings.write_string(&sb, ");\n")
+				append(&topo_items, brep)
+			} else {
+				sbm := next_id
+				next_id += 1
+				step_ap242_entity_id_prefix(&sb, sbm)
+				strings.write_string(&sb, "SHELL_BASED_SURFACE_MODEL('',(")
+				step_ap242_write_ref(&sb, shell)
+				strings.write_string(&sb, "));\n")
+				append(&topo_items, sbm)
+			}
+		} else {
+			comp_faces := make([][dynamic]u32, comp_count, allocator)
+			defer {
+				for &cf in comp_faces {
+					delete(cf)
+				}
+				delete(comp_faces, allocator)
+			}
+			comp_is_open := make([]bool, comp_count, allocator)
+			defer delete(comp_is_open, allocator)
+			for i in 0 ..< n_faces {
+				r := int(step_ap242_uf_find(face_parent, u32(i)))
+				ci := int(comp_id[r])
+				if comp_faces[ci] == nil {
+					comp_faces[ci] = make([dynamic]u32, 0, 16, allocator)
+				}
+				append(&comp_faces[ci], face_ids[i])
+				if comp_open[r] {
+					comp_is_open[ci] = true
+				}
+			}
+			open_faces := make([dynamic]u32, 0, 16, allocator)
+			defer delete(open_faces)
+			for ci in 0 ..< comp_count {
+				if comp_is_open[ci] {
+					for id in comp_faces[ci] {
+						append(&open_faces, id)
+					}
+					continue
+				}
+				shell := next_id
+				next_id += 1
+				step_ap242_entity_id_prefix(&sb, shell)
+				strings.write_string(&sb, "CLOSED_SHELL('',(")
+				for id, j in comp_faces[ci] {
+					if j > 0 {
+						strings.write_byte(&sb, ',')
+					}
+					step_ap242_write_ref(&sb, id)
+				}
+				strings.write_string(&sb, "));\n")
+				brep := next_id
+				next_id += 1
+				step_ap242_entity_id_prefix(&sb, brep)
+				strings.write_string(&sb, "FACETED_BREP('',")
+				step_ap242_write_ref(&sb, shell)
+				strings.write_string(&sb, ");\n")
+				append(&topo_items, brep)
+			}
+			if len(open_faces) > 0 {
+				shell := next_id
+				next_id += 1
+				step_ap242_entity_id_prefix(&sb, shell)
+				strings.write_string(&sb, "OPEN_SHELL('',(")
+				for id, j in open_faces {
+					if j > 0 {
+						strings.write_byte(&sb, ',')
+					}
+					step_ap242_write_ref(&sb, id)
+				}
+				strings.write_string(&sb, "));\n")
+				sbm := next_id
+				next_id += 1
+				step_ap242_entity_id_prefix(&sb, sbm)
+				strings.write_string(&sb, "SHELL_BASED_SURFACE_MODEL('',(")
+				step_ap242_write_ref(&sb, shell)
+				strings.write_string(&sb, "));\n")
+				append(&topo_items, sbm)
+			}
 		}
 	} else {
 		// No facets: keep a single geometric item so the representation is not an empty set.
-		topo = next_id
+		pt := next_id
 		next_id += 1
-		step_ap242_entity_id_prefix(&sb, topo)
+		step_ap242_entity_id_prefix(&sb, pt)
 		strings.write_string(&sb, "CARTESIAN_POINT('',")
 		step_ap242_write_vec3(&sb, [3]f64{0, 0, 0})
 		strings.write_string(&sb, ");\n")
+		append(&topo_items, pt)
 	}
 
 	rep := next_id
@@ -772,7 +894,12 @@ export_step_ap242_faceted :: proc(
 	strings.write_string(&sb, "SHAPE_REPRESENTATION(")
 	step_ap242_write_escaped(&sb, name)
 	strings.write_string(&sb, ",(")
-	step_ap242_write_ref(&sb, topo)
+	for item, i in topo_items {
+		if i > 0 {
+			strings.write_byte(&sb, ',')
+		}
+		step_ap242_write_ref(&sb, item)
+	}
 	strings.write_string(&sb, "),#")
 	step_ap242_write_u32(&sb, STEP_AP242_GEOMETRIC_CONTEXT_ID)
 	strings.write_string(&sb, ");\n")
