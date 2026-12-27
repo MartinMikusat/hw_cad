@@ -5385,7 +5385,8 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		werr, wok := brep.write_analytic_step_file(out_step, step_txt)
 		if !wok { return wrap(werr, true, allocator) }
 		sb := strings.builder_make(allocator)
-		fmt.sbprintf(&sb, `{"faces":%d,"holes":%d,"corner_r_mm":%.4f,"bytes":%d,"out_step":`,
+		strings.write_byte(&sb, '{')
+		fmt.sbprintf(&sb, `"faces":%d,"holes":%d,"corner_r_mm":%.4f,"bytes":%d,"out_step":`,
 			len(solid.faces), len(holes), corner.radius_mm if corner.detected else 0.0, len(step_txt))
 		strings.write_string(&sb, json_quote(out_step, allocator))
 		strings.write_byte(&sb, '}')
