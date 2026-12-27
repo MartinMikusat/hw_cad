@@ -82,6 +82,7 @@ main :: proc() {
 		delete(steps)
 	}
 
+	list_skips := len(os.args) >= 2 && os.args[1] == "--list-skips"
 	t0 := time.now()
 	files_ok := 0
 	files_empty := 0
@@ -115,6 +116,9 @@ main :: proc() {
 		tot.faces_torus   += st.faces_torus
 		tot.faces_bspline += st.faces_bspline
 		tot.faces_skipped += st.faces_skipped
+		if list_skips && st.faces_skipped > 0 {
+			fmt.printf("SKIP %3d/%3d %s\n", st.faces_skipped, st.faces_total, path)
+		}
 		if st.faces_skipped > worst_skip {
 			worst_skip = st.faces_skipped
 			worst_path = path

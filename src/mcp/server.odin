@@ -443,7 +443,9 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`{"name":"cad_orient","description":"Compute the PCA oriented bounding box of an STL, OBJ, or 3MF mesh and score its six canonical FDM build orientations, reporting bed contact area, overhang area, support height, score, and the best up axis.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},"overhang_deg":{"type":"number","description":"Overhang threshold in degrees off vertical, clamped to 5..85 (default 45)"}},"required":["path"]}},` +
 		`{"name":"cad_deviation","description":"Measure the sampled symmetric Hausdorff deviation between two meshes through dual-BVH nearest-point queries and report max, per-direction max, RMS, and mean distance in mm.","inputSchema":{"type":"object","properties":{"path_a":{"type":"string","description":"First .stl, .obj, or .3mf path"},"path_b":{"type":"string","description":"Second .stl, .obj, or .3mf path"},"samples":{"type":"integer","description":"Samples per direction, clamped to 16..16384 (default 2048)"}},"required":["path_a","path_b"]}},` +
 		`{"name":"cad_sheet_bend","description":"Compute the analytic sheet-metal bend allowance, outside setback, and bend deduction of one bend from thickness, inner radius, bend angle, and K-factor.","inputSchema":{"type":"object","properties":{"thickness_mm":{"type":"number","description":"Sheet thickness in mm (> 0)"},"inner_radius_mm":{"type":"number","description":"Inner bend radius in mm (> 0)"},"bend_angle_deg":{"type":"number","description":"Bend angle in degrees, strictly between 0 and 180"},"k_factor":{"type":"number","description":"Neutral-axis K-factor in (0, 1] (default 0.40)"}},"required":["thickness_mm","inner_radius_mm","bend_angle_deg"]}},` +
-		`{"name":"cad_sheet_bracket","description":"Generate a watertight 90 degree sheet-metal L-bracket solid as binary STL, optionally write its flat-pattern CUT/BEND DXF, and report triangle count, volume, and flat-pattern size.","inputSchema":{"type":"object","properties":{"width_mm":{"type":"number","description":"Bracket width in mm (> 0)"},"leg_a_mm":{"type":"number","description":"First leg length in mm (> outside radius)"},"leg_b_mm":{"type":"number","description":"Second leg length in mm (> outside radius)"},"thickness_mm":{"type":"number","description":"Sheet thickness in mm (> 0)"},"inner_radius_mm":{"type":"number","description":"Inner bend radius in mm (> 0)"},"k_factor":{"type":"number","description":"Neutral-axis K-factor in (0, 1] (default 0.40)"},"out_stl":{"type":"string","description":"Output binary STL path"},"out_dxf":{"type":"string","description":"Optional flat-pattern DXF output path"}},"required":["width_mm","leg_a_mm","leg_b_mm","thickness_mm","inner_radius_mm","out_stl"]}}` +
+		`{"name":"cad_sheet_bracket","description":"Generate a watertight 90 degree sheet-metal L-bracket solid as binary STL, optionally write its flat-pattern CUT/BEND DXF, and report triangle count, volume, and flat-pattern size.","inputSchema":{"type":"object","properties":{"width_mm":{"type":"number","description":"Bracket width in mm (> 0)"},"leg_a_mm":{"type":"number","description":"First leg length in mm (> outside radius)"},"leg_b_mm":{"type":"number","description":"Second leg length in mm (> outside radius)"},"thickness_mm":{"type":"number","description":"Sheet thickness in mm (> 0)"},"inner_radius_mm":{"type":"number","description":"Inner bend radius in mm (> 0)"},"k_factor":{"type":"number","description":"Neutral-axis K-factor in (0, 1] (default 0.40)"},"out_stl":{"type":"string","description":"Output binary STL path"},"out_dxf":{"type":"string","description":"Optional flat-pattern DXF output path"}},"required":["width_mm","leg_a_mm","leg_b_mm","thickness_mm","inner_radius_mm","out_stl"]}},` +
+		`{"name":"cad_section_svg","description":"Slice an STL, OBJ, or 3MF mesh with a Z plane and write a Swiss-Grid 2D cross-section SVG sheet with ANSI 31 hatching, metric grid ticks, overall dimensions, and a title block, returning the loop count and section area.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},"out_svg":{"type":"string","description":"Output SVG path"},"z_mm":{"type":"number","description":"Slice plane height in mm (default: mid-Z of the mesh bounds)"},"title":{"type":"string","description":"Sheet title (default Cross-Section)"},"dark_theme":{"type":"boolean","description":"Swiss Grid dark theme (default true)"}},"required":["path","out_svg"]}},` +
+		`{"name":"cad_nurbs_primitive","description":"Build the exact rational NURBS surface of a sphere, cylinder, cone, or torus on a unit parameter domain and return its degrees, control net size, knot vectors, and rationality.","inputSchema":{"type":"object","properties":{"kind":{"type":"string","description":"sphere | cylinder | cone | torus"},"radius_mm":{"type":"number","description":"Sphere, cylinder, or torus mean radius in mm (> 0)"},"height_mm":{"type":"number","description":"Cylinder or cone height in mm (default 10)"},"minor_r_mm":{"type":"number","description":"Torus tube radius in mm (default radius_mm * 0.25)"},"half_angle_deg":{"type":"number","description":"Cone half angle in degrees (default 25, strictly between 0 and 90)"}},"required":["kind","radius_mm"]}}` +
 	`]}`
 }
 
@@ -1871,6 +1873,122 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			strings.write_string(&sb, json_quote(out_dxf, allocator))
 		}
 		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+	case "cad_section_svg":
+		path := get_str_arg(args, "path")
+		out_svg := get_str_arg(args, "out_svg")
+		if len(path) == 0 || len(out_svg) == 0 {
+			return wrap("missing required parameter (path, out_svg)", true, allocator)
+		}
+		if guard := tool_file_check(path); len(guard) > 0 { return wrap(guard, true, allocator) }
+		if !strings.has_suffix(strings.to_lower(out_svg, context.temp_allocator), ".svg") {
+			return wrap(fmt.tprintf("out_svg must end in .svg, got '%s'", out_svg), true, allocator)
+		}
+		m, load_msg, ok := load_mesh_any(path, context.temp_allocator, false)
+		if !ok { return wrap(load_msg, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		// The plane defaults to the mesh mid-height; an explicit z_mm is validated in f64 space first.
+		z_mm := f64(m.bounds_min[2] + m.bounds_max[2]) * 0.5
+		if _, exists := args["z_mm"]; exists {
+			z_req := get_f64_arg(args, "z_mm", z_mm)
+			if !f64_is_finite(z_req) {
+				return wrap(fmt.tprintf("invalid z_mm %g (must be finite)", z_req), true, allocator)
+			}
+			z_mm = z_req
+		}
+		sr, sok := brep.slice_mesh_z(&m, z_mm, allocator = context.temp_allocator)
+		if !sok {
+			return wrap(fmt.tprintf("slice plane z=%.4f mm did not intersect mesh '%s'", z_mm, path), true, allocator)
+		}
+		defer brep.slice_result_destroy(&sr)
+		opts := render.DEFAULT_SECTION_SVG_OPTIONS
+		opts.title = get_str_arg(args, "title", opts.title)
+		opts.z_mm = z_mm
+		opts.dark_theme = get_bool_arg(args, "dark_theme", opts.dark_theme)
+		if !render.write_section_svg_file(out_svg, sr.loops, opts) {
+			return wrap(fmt.tprintf("section SVG export failed: '%s' -> '%s'", path, out_svg), true, allocator)
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"z_mm":`)
+		strings.write_string(&sb, json_f64_3(z_mm, allocator))
+		fmt.sbprintf(&sb, `,"loops":%d,"area_mm2":`, len(sr.loops))
+		strings.write_string(&sb, json_f64_3(sr.area_mm2, allocator))
+		strings.write_string(&sb, `,"out_svg":`)
+		strings.write_string(&sb, json_quote(out_svg, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_nurbs_primitive":
+		kind := get_str_arg(args, "kind")
+		if len(kind) == 0 { return wrap("missing required parameter 'kind'", true, allocator) }
+		known := kind == "sphere" || kind == "cylinder" || kind == "cone" || kind == "torus"
+		if !known {
+			return wrap(fmt.tprintf("unknown kind '%s' (expected sphere|cylinder|cone|torus)", kind), true, allocator)
+		}
+		// The radius is the one shared dimension: validate it in f64 space, then clamp the window.
+		radius := get_f64_arg(args, "radius_mm", 0.0)
+		if !f64_is_finite(radius) || !(radius > 0) {
+			return wrap(fmt.tprintf("invalid radius_mm %g (must be finite and > 0 mm)", radius), true, allocator)
+		}
+		radius = clamp(radius, f64(PRIMITIVE_MIN_MM), f64(PRIMITIVE_MAX_MM))
+		center := [3]f64{0, 0, 0}
+		axis := [3]f64{0, 0, 1}
+		x_axis := [3]f64{1, 0, 0}
+		srf: nurbs.Surface
+		nerr: nurbs.Error
+		switch kind {
+		case "sphere":
+			srf, nerr = nurbs.surface_sphere_rational(center, radius, context.temp_allocator)
+		case "cylinder":
+			height := get_f64_arg(args, "height_mm", 10.0)
+			if !f64_is_finite(height) || !(height > 0) {
+				return wrap(fmt.tprintf("invalid height_mm %g (must be finite and > 0 mm)", height), true, allocator)
+			}
+			height = clamp(height, f64(PRIMITIVE_MIN_MM), f64(PRIMITIVE_MAX_MM))
+			srf, nerr = nurbs.surface_cylinder_rational(center, axis, x_axis, radius, height, context.temp_allocator)
+		case "cone":
+			height := get_f64_arg(args, "height_mm", 10.0)
+			if !f64_is_finite(height) || !(height > 0) {
+				return wrap(fmt.tprintf("invalid height_mm %g (must be finite and > 0 mm)", height), true, allocator)
+			}
+			half_deg := get_f64_arg(args, "half_angle_deg", 25.0)
+			// The kernel only accepts a half angle strictly inside (0, 90) degrees.
+			if !f64_is_finite(half_deg) || !(half_deg > 0 && half_deg < 90) {
+				return wrap(fmt.tprintf("invalid half_angle_deg %g (must be finite and strictly between 0 and 90)", half_deg), true, allocator)
+			}
+			height = clamp(height, f64(PRIMITIVE_MIN_MM), f64(PRIMITIVE_MAX_MM))
+			srf, nerr = nurbs.surface_cone_rational(center, axis, x_axis, half_deg * math.PI / 180.0, height, context.temp_allocator)
+		case "torus":
+			minor_r := get_f64_arg(args, "minor_r_mm", radius * 0.25)
+			if !f64_is_finite(minor_r) || !(minor_r > 0) {
+				return wrap(fmt.tprintf("invalid minor_r_mm %g (must be finite and > 0 mm)", minor_r), true, allocator)
+			}
+			minor_r = clamp(minor_r, f64(PRIMITIVE_MIN_MM), f64(PRIMITIVE_MAX_MM))
+			srf, nerr = nurbs.surface_torus_rational(center, axis, x_axis, radius, minor_r, context.temp_allocator)
+		}
+		if nerr != .None {
+			return wrap(fmt.tprintf("NURBS %s surface construction failed: %v", kind, nerr), true, allocator)
+		}
+		defer nurbs.surface_destroy(&srf)
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"kind":`)
+		strings.write_string(&sb, json_quote(kind, allocator))
+		fmt.sbprintf(&sb, `,"deg_u":%d,"deg_v":%d,"nu":%d,"nv":%d,"knots_u":[`, srf.deg_u, srf.deg_v, srf.nu, srf.nv)
+		for k, i in srf.knots_u {
+			if i > 0 { strings.write_byte(&sb, ',') }
+			strings.write_string(&sb, json_f64_3(k, allocator))
+		}
+		strings.write_string(&sb, `],"knots_v":[`)
+		for k, i in srf.knots_v {
+			if i > 0 { strings.write_byte(&sb, ',') }
+			strings.write_string(&sb, json_f64_3(k, allocator))
+		}
+		fmt.sbprintf(&sb, `],"rational":%v,"center_pt":[`, len(srf.weights) > 0)
+		for c, i in center {
+			if i > 0 { strings.write_byte(&sb, ',') }
+			strings.write_string(&sb, json_f64_3(c, allocator))
+		}
+		strings.write_string(&sb, "]}")
 		return wrap(strings.to_string(sb), false, allocator)
 	}
 
