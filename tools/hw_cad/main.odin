@@ -42,6 +42,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad print-est <in.stl|in.obj|in.3mf> [--layer-height MM] [--infill R] [--perimeters N] [--gcode out.gcode]")
 	fmt.println("  hw_cad dxf-extrude <in.dxf> <height_mm> <out.stl>")
 	fmt.println("  hw_cad bom <file.step> [--csv | --md]")
+	fmt.println("  hw_cad deviation <a.stl|obj|3mf> <b.stl|obj|3mf> [--samples N]")
 	fmt.println("  hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>")
 	fmt.println("  hw_cad repair <in.stl|in.obj> [out.stl]")
 	fmt.println("  hw_cad mass <in.stl|in.obj> [--material pla|petg|abs|pa12|al6061|steel|brass|ti]")
@@ -984,6 +985,37 @@ cmd_bom :: proc(args: []string) -> int {
 	return 0
 }
 
+cmd_deviation :: proc(args: []string) -> int {
+	if len(args) < 2 { fmt.eprintln("usage: hw_cad deviation <a.stl|obj|3mf> <b.stl|obj|3mf> [--samples N]"); return 2 }
+	samples := 2048
+	for i := 2; i + 1 < len(args); i += 1 {
+		if args[i] == "--samples" { v, _ := strconv.parse_int(args[i + 1]); samples = max(v, 16); i += 1 }
+	}
+	load_any :: proc(p: string) -> (mesh.Tri_Mesh, string, bool) {
+		lw := strings.to_lower(p, context.temp_allocator)
+		switch {
+		case strings.has_suffix(lw, ".obj"): return mesh.obj_load_file(p, context.allocator, false)
+		case strings.has_suffix(lw, ".3mf"): return mesh.threemf_load_file(p, context.allocator, false)
+		case:                                return mesh.stl_load_file(p, context.allocator, false)
+		}
+	}
+	ma, msga, oka := load_any(args[0])
+	if !oka { fmt.eprintln("error:", msga); return 1 }
+	defer mesh.mesh_destroy(&ma)
+	mb, msgb, okb := load_any(args[1])
+	if !okb { fmt.eprintln("error:", msgb); return 1 }
+	defer mesh.mesh_destroy(&mb)
+	ba := mesh.bvh_build(&ma)
+	defer mesh.bvh_destroy(&ba)
+	bb := mesh.bvh_build(&mb)
+	defer mesh.bvh_destroy(&bb)
+	rep, ok := mesh.mesh_hausdorff_deviation(&ma, &ba, &mb, &bb, samples)
+	if !ok { fmt.eprintln("error: deviation computation failed"); return 1 }
+	fmt.printf("deviation: %s vs %s | max=%.4f mm (a->b=%.4f, b->a=%.4f) rms=%.4f mm mean=%.4f mm samples=%d\n",
+		args[0], args[1], rep.max_dist_mm, rep.a_to_b_max, rep.b_to_a_max, rep.rms_dist_mm, rep.mean_dist_mm, rep.samples)
+	return 0
+}
+
 cmd_export_3mf :: proc(args: []string) -> int {
 	if len(args) < 2 { fmt.eprintln("usage: hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]"); return 2 }
 	part_name := "hw_cad_part"
@@ -1162,6 +1194,8 @@ main :: proc() {
 		code = cmd_dxf_extrude(os.args[2:])
 	case "bom":
 		code = cmd_bom(os.args[2:])
+	case "deviation":
+		code = cmd_deviation(os.args[2:])
 	case "csg":
 		code = cmd_csg(os.args[2:])
 	case "repair":

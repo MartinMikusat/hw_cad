@@ -98,5 +98,8 @@
 - [x] Upgrade `step_mesh.odin` to try conformal UV-polygon B-spline clipping first with safe fallbacks (`hd17-wave-generator` **404 ms → 131 ms**, `hd17-base-preloader` **1,021 ms → 520 ms**, 571/571 faces, 0 skip).
 - [x] Add multi-part anodized color tinting (`--color-parts`, `P`) to Metal viewer (`tools/viewer/`).
 - [x] Add pure-Odin STEP assembly BOM reporter (`src/brep/bom.odin` — `PRODUCT_DEFINITION` walk, RFC-4180 CSV & Markdown) + `hw_cad bom` CLI.
+- [x] Add BVH-accelerated exact 3D Signed Distance Field (SDF) & symmetric sampled Hausdorff mesh-deviation evaluator (`src/mesh/sdf.odin`) + `hw_cad deviation` CLI.
+- [x] Expand stdio MCP server (`src/mcp/`) to 29 JSON-validated native tools (added `cad_bom`, `cad_dfm_gpu`).
+- [x] Re-swept 609 real STEP files after Wave X conformal B-spline clipping + Wave 10 torus fixes: **606/609 OK (0 err)**, **261,753/261,838 faces (99.97%, 85 skipped — down from 295, -71%!)**, **15.97M tris** (worst file: just 8 skips in `nist_ftc_07`).
 - [ ] Continue `references/usd-brep` port: general trimmed NURBS surface-surface intersection & B-rep boolean parity against `acid-1` to `acid-10` / `arris` blend operand pairs.
 - [ ] Close remaining 244/261,838 (0.09%) STEP tessellation skips (starting with `hd17-output-preloader.step` 30 cylinder faces) and add true curved-face boundary loop clipping for zero-gap rendering.

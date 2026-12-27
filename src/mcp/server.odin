@@ -395,7 +395,9 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`{"name":"cad_he_validate","description":"Import a mesh into the half-edge B-rep topology kernel and validate it: vertex, edge, face, and half-edge counts, Euler characteristic, genus hint, boundary and non-manifold edges, twin mismatches, and broken loops.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL, OBJ, or 3MF path"}},"required":["path"]}},` +
 		`{"name":"cad_dxf_extrude","description":"Load closed 2D loops from an AutoCAD ASCII DXF file, extrude them into one watertight solid through hw_polygon booleans, and write the result as binary STL.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input DXF (.dxf) path"},"height_mm":{"type":"number","description":"Extrusion height in mm (> 0)"},"out_path":{"type":"string","description":"Output binary STL path"}},"required":["path","height_mm","out_path"]}},` +
 		`{"name":"cad_fillet_boss","description":"Generate a watertight revolved boss whose base carries a concave cylinder-plane fillet rail as binary STL, reporting the mesh and the exact analytic fillet volume.","inputSchema":{"type":"object","properties":{"r_cyl":{"type":"number","description":"Cylinder radius in mm (> 0)"},"h_cyl":{"type":"number","description":"Boss height in mm (> 0 and greater than r_blend)"},"r_blend":{"type":"number","description":"Base fillet radius in mm (> 0 and < h_cyl)"},"out_path":{"type":"string","description":"Output binary STL path"}},"required":["r_cyl","h_cyl","r_blend","out_path"]}},` +
-		`{"name":"cad_convert_mesh","description":"Load a mesh from STL, OBJ, or 3MF and re-export it as STL, OBJ, GLB, 3MF, or ISO 10303-21 STEP AP242 faceted B-rep.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},"out_path":{"type":"string","description":"Output .stl, .obj, .glb, .3mf, .step, or .stp path"},"name":{"type":"string","description":"Optional part name for formats that carry one (default hw_cad_part)"}},"required":["path","out_path"]}}` +
+		`{"name":"cad_convert_mesh","description":"Load a mesh from STL, OBJ, or 3MF and re-export it as STL, OBJ, GLB, 3MF, or ISO 10303-21 STEP AP242 faceted B-rep.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},"out_path":{"type":"string","description":"Output .stl, .obj, .glb, .3mf, .step, or .stp path"},"name":{"type":"string","description":"Optional part name for formats that carry one (default hw_cad_part)"}},"required":["path","out_path"]}},` +
+		`{"name":"cad_bom","description":"Parse a STEP assembly and aggregate its NEXT_ASSEMBLY_USAGE_OCCURRENCE links into a deterministic part-to-quantity Bill of Materials, returned as a Markdown or RFC-4180 CSV table.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP (.step/.stp) file"},"format":{"type":"string","description":"md | csv (default md)"}},"required":["path"]}},` +
+		`{"name":"cad_dfm_gpu","description":"Classify mesh triangle normals on the Metal GPU and report overhang, zero-draft, and bed-contact triangle counts plus their areas and the GPU kernel time.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"}},"required":["path"]}}` +
 	`]}`
 }
 
@@ -1413,6 +1415,67 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		strings.write_string(&sb, `,"format":`)
 		strings.write_string(&sb, json_quote(format, allocator))
 		fmt.sbprintf(&sb, `,"tris":%d,"watertight":%v}`, m.tri_count, m.watertight)
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_bom":
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		lower := strings.to_lower(path, context.temp_allocator)
+		if !strings.has_suffix(lower, ".step") && !strings.has_suffix(lower, ".stp") {
+			return wrap("cad_bom expects a .step or .stp file", true, allocator)
+		}
+		format := get_str_arg(args, "format", "md")
+		if format != "md" && format != "csv" {
+			return wrap(fmt.tprintf("unknown format '%s' (expected md|csv)", format), true, allocator)
+		}
+		data, rmsg := tool_file_read(path, context.temp_allocator)
+		if len(rmsg) > 0 { return wrap(rmsg, true, allocator) }
+		f: p21.File
+		perr := p21.parse(data, &f, context.temp_allocator)
+		if perr.message != "" {
+			return wrap(fmt.tprintf("STEP parse error line %d: %s", perr.line, perr.message), true, allocator)
+		}
+		defer p21.file_destroy(&f)
+		// The report clones every part name, so it must be released through bom_destroy.
+		report := brep.build_step_bom(&f, context.temp_allocator)
+		defer brep.bom_destroy(&report)
+		table := brep.bom_format_markdown(&report, context.temp_allocator)
+		if format == "csv" {
+			table = brep.bom_format_csv(&report, context.temp_allocator)
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"path":`)
+		strings.write_string(&sb, json_quote(path, allocator))
+		fmt.sbprintf(&sb, `,"total_instances":%d,"unique_parts":%d,"format":`,
+			report.total_instances, report.unique_parts)
+		strings.write_string(&sb, json_quote(format, allocator))
+		strings.write_string(&sb, `,"table":`)
+		strings.write_string(&sb, json_quote(table, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_dfm_gpu":
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		m, load_msg, ok := load_mesh_any(path, context.temp_allocator, false)
+		if !ok { return wrap(load_msg, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		stats, gpu_ok := dfm.gpu_dfm_classify(&m)
+		if !gpu_ok {
+			return wrap("GPU DFM classification is unavailable (Metal device or pipeline init failed, or the mesh has no usable triangles)", true, allocator)
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"path":`)
+		strings.write_string(&sb, json_quote(path, allocator))
+		fmt.sbprintf(&sb, `,"tris":%d,"overhang_tris":%d,"overhang_area_mm2":`,
+			m.tri_count, stats.overhang_tris)
+		strings.write_string(&sb, json_f64_3(stats.overhang_area_mm2, allocator))
+		fmt.sbprintf(&sb, `,"zero_draft_tris":%d,"bed_contact_tris":%d,"bed_area_mm2":`,
+			stats.zero_draft_tris, stats.bed_contact_tris)
+		strings.write_string(&sb, json_f64_3(stats.bed_area_mm2, allocator))
+		strings.write_string(&sb, `,"gpu_ms":`)
+		strings.write_string(&sb, json_f64_3(stats.gpu_ms, allocator))
+		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
 	}
 

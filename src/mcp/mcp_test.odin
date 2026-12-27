@@ -122,7 +122,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [27]string{
+	names := [29]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -150,6 +150,8 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_dxf_extrude",
 		"cad_fillet_boss",
 		"cad_convert_mesh",
+		"cad_bom",
+		"cad_dfm_gpu",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -713,4 +715,139 @@ EOF
 	}, context.temp_allocator))
 	testing.expect(t, strings.contains(miss, `"id":123`), "a missing DXF must preserve the id")
 	testing.expect(t, strings.contains(miss, `"isError":true`), "a missing DXF must produce a tool error")
+}
+
+// Tiny synthetic assembly: 3x bolt and 1x bracket under one fixture parent, so the BOM is
+// total_instances=4 over unique_parts=2. No geometry is needed, only the NAUO links.
+@(private = "file")
+MCP_BOM_STEP :: `ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION((''),'2;1');
+FILE_NAME('mcp_synthetic_bom.stp','',(''),(''),'','','');
+FILE_SCHEMA(('AP214_AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+#1=PRODUCT('bolt','bolt','',#90);
+#2=PRODUCT('bracket','bracket','',#90);
+#3=PRODUCT('fixture','fixture','',#90);
+#10=PRODUCT_DEFINITION_FORMATION('','',#1);
+#11=PRODUCT_DEFINITION_FORMATION('','',#2);
+#12=PRODUCT_DEFINITION_FORMATION('','',#3);
+#20=PRODUCT_DEFINITION('design','',#10,#90);
+#21=PRODUCT_DEFINITION('design','',#11,#90);
+#22=PRODUCT_DEFINITION('design','',#12,#90);
+#30=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#22,#20,$);
+#31=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#22,#20,$);
+#32=NEXT_ASSEMBLY_USAGE_OCCURRENCE('3','','',#22,#20,$);
+#33=NEXT_ASSEMBLY_USAGE_OCCURRENCE('4','','',#22,#21,$);
+#90=GEOMETRIC_REPRESENTATION_CONTEXT(3);
+ENDSEC;
+END-ISO-10303-21;
+`
+
+// cad_bom must aggregate a STEP assembly into Markdown and CSV tables, and reject bad input.
+@(test)
+test_mcp_bom_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	step_path := "mcp_bom_tmp_assembly.stp"
+	defer os.remove(step_path)
+	if werr := os.write_entire_file_from_string(step_path, MCP_BOM_STEP); werr != nil {
+		testing.expectf(t, false, "writing the STEP BOM fixture failed: %v", werr)
+		return
+	}
+
+	md_reply := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":131,"method":"tools/call","params":{"name":"cad_bom","arguments":{"path":"`,
+		step_path,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(md_reply, `"id":131`), "cad_bom must preserve the id")
+	testing.expect(t, strings.contains(md_reply, `"isError":false`), md_reply)
+
+	md_payload := tool_text_json(t, md_reply)
+	testing.expect_value(t, tool_num(md_payload, "total_instances"), 4.0)
+	testing.expect_value(t, tool_num(md_payload, "unique_parts"), 2.0)
+	testing.expect_value(t, tool_str(md_payload, "format"), "md")
+	md_table := tool_str(md_payload, "table")
+	testing.expect(t, strings.contains(md_table, "bolt"), "the Markdown BOM must list the bolt part")
+	testing.expect(t, strings.contains(md_table, "bracket"), "the Markdown BOM must list the bracket part")
+	testing.expect(t, strings.contains(md_table, "|"), "the Markdown BOM must be a pipe table")
+
+	csv_reply := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":132,"method":"tools/call","params":{"name":"cad_bom","arguments":{"path":"`,
+		step_path,
+		`","format":"csv"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(csv_reply, `"id":132`), "cad_bom must preserve the id")
+	testing.expect(t, strings.contains(csv_reply, `"isError":false`), csv_reply)
+
+	csv_payload := tool_text_json(t, csv_reply)
+	testing.expect_value(t, tool_str(csv_payload, "format"), "csv")
+	csv_table := tool_str(csv_payload, "table")
+	testing.expect(t, strings.contains(csv_table, ","), "the CSV BOM must be comma separated")
+	testing.expect(t, strings.contains(csv_table, "\n"), "the CSV BOM must carry one line per part")
+
+	bad_format := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":133,"method":"tools/call","params":{"name":"cad_bom","arguments":{"path":"`,
+		step_path,
+		`","format":"xml"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(bad_format, `"id":133`), "a bad format must preserve the id")
+	testing.expect(t, strings.contains(bad_format, `"isError":true`), "an unknown BOM format must be rejected")
+
+	miss := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":134,"method":"tools/call","params":{"name":"cad_bom","arguments":{"path":"`,
+		MISSING_STEP,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(miss, `"id":134`), "a missing STEP must preserve the id")
+	testing.expect(t, strings.contains(miss, `"isError":true`), "a missing STEP must produce a tool error")
+}
+
+// cad_dfm_gpu must classify a generated box on the GPU and report counts, areas, and kernel time.
+@(test)
+test_mcp_dfm_gpu_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	box_stl := "mcp_dfm_gpu_tmp_box.stl"
+	defer os.remove(box_stl)
+
+	// The box comes from cad_primitive so no binary fixture has to be checked in.
+	prim := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":141,"method":"tools/call","params":{"name":"cad_primitive","arguments":{"kind":"box","out":"`,
+		box_stl,
+		`","a":20,"b":20,"c":20}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(prim, `"isError":false`), prim)
+	if !os.exists(box_stl) {
+		testing.expect(t, false, "cad_primitive must write the DFM GPU test STL")
+		return
+	}
+
+	reply := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":142,"method":"tools/call","params":{"name":"cad_dfm_gpu","arguments":{"path":"`,
+		box_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(reply, `"id":142`), "cad_dfm_gpu must preserve the id")
+	if strings.contains(reply, `"isError":false`) {
+		payload := tool_text_json(t, reply)
+		testing.expect(t, tool_num(payload, "tris") > 0, "cad_dfm_gpu must report a triangle count")
+		testing.expect(t, tool_num(payload, "bed_area_mm2") > 0,
+			"a box resting on the bed must report a bed contact area")
+		testing.expect(t, tool_num(payload, "gpu_ms") >= 0, "cad_dfm_gpu must report the kernel time")
+		testing.expect(t, tool_num(payload, "overhang_area_mm2") >= 0, "the GPU overhang area must be finite")
+	} else {
+		// Hosts without a usable Metal device must still fail as a clean tool error.
+		testing.expect(t, strings.contains(reply, `"isError":true`), reply)
+	}
+
+	miss := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":143,"method":"tools/call","params":{"name":"cad_dfm_gpu","arguments":{"path":"`,
+		MISSING_STL,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(miss, `"id":143`), "a missing mesh must preserve the id")
+	testing.expect(t, strings.contains(miss, `"isError":true`), "a missing mesh must produce a tool error")
 }
