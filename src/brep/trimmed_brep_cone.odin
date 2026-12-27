@@ -123,9 +123,10 @@ tbrep_add_cone_face :: proc(
 	if !tbco_finite(tan_a) || !tbco_finite(cos_a) || !(cos_a > 1e-12) {
 		return false
 	}
-	// Allow tiny ULP round-off so pointed cones (where r + h*tan(atan2(-r, h)) can hit -1e-15) pass.
+	// Scale-covariant tolerance for pointed cones where r + h*tan(atan2(-r, h)) can hit -ULP.
 	top_radius := base_radius + height * tan_a
-	if !tbco_finite(top_radius) || !(top_radius >= -1e-9 * max(1.0, base_radius)) {
+	apex_tol := 1e-12 * max(1.0, math.abs(base_radius) + math.abs(height*tan_a))
+	if !tbco_finite(top_radius) || !(top_radius >= -apex_tol) {
 		return false
 	}
 	if !tbco_finite(u_span) || !(u_span > 0) || u_span > 2.0 * math.PI + 1e-9 {
@@ -136,11 +137,25 @@ tbrep_add_cone_face :: proc(
 		return false
 	}
 	v_span := height / cos_a
+	// Clamp narrowing cone at its apex so r(v) never crosses zero into the opposite nappe.
+	if top_radius <= 0 && base_radius > 0 && semi_angle_rad < 0 {
+		v_apex := -base_radius / math.sin(semi_angle_rad)
+		if tbco_finite(v_apex) && v_apex > 0 {
+			v_span = min(v_span, v_apex)
+		}
+	}
 	if !tbco_finite(v_span) || !(v_span > 0) {
 		return false
 	}
 
 	alloc := s.allocator
+	if alloc.procedure == nil {
+		alloc = context.allocator
+	}
+	face_id := id
+	if face_id == 0 {
+		face_id = ir.Entity_Id(ir.hash64_mix(u64(len(s.faces)) ~ ir.hash64_string(s.name)))
+	}
 	// `rect` and `loops` are handed to the face (freed by tbrep_destroy).
 	rect := make([][2]f64, 4, alloc)
 	rect[0] = {0, 0}
@@ -151,11 +166,7 @@ tbrep_add_cone_face :: proc(
 	loops[0] = TBRep_Loop{
 		uv_pts    = rect,
 		is_outer  = true,
-		entity_id = ir.Entity_Id(ir.hash64_mix(u64(id) ~ 0x401)),
-	}
-	face_id := id
-	if face_id == 0 {
-		face_id = ir.Entity_Id(ir.hash64_mix(u64(len(s.faces)) ~ ir.hash64_string(s.name)))
+		entity_id = ir.Entity_Id(ir.hash64_mix(u64(face_id) ~ 0x601)),
 	}
 	append(&s.faces, TBRep_Face{
 		id          = face_id,
@@ -266,5 +277,9 @@ tbrep_make_cone :: proc(
 // Exact frustum volume: pi*h/3 * (r_b^2 + r_b*r_t + r_t^2). Reduces to the
 // cylinder (r_b == r_t) and the cone (r_t == 0 or r_b == 0) as special cases.
 tbrep_frustum_volume :: proc(r_bottom, r_top, height: f64) -> f64 {
+	if !tbco_finite(r_bottom) || !tbco_finite(r_top) || !tbco_finite(height) ||
+	   r_bottom < 0 || r_top < 0 || !(height > 0) || !(r_bottom + r_top > 0) {
+		return 0
+	}
 	return math.PI * height / 3.0 * (r_bottom * r_bottom + r_bottom * r_top + r_top * r_top)
 }

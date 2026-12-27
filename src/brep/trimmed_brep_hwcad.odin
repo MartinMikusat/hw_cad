@@ -2,6 +2,7 @@ package brep
 
 import "core:fmt"
 import "core:math"
+import "core:mem"
 import "core:strings"
 
 // Role: Serialize a prismatic Z-aligned TBRep_Solid (box, plate with through-holes,
@@ -32,22 +33,33 @@ tbrep_to_hwcad_text :: proc(
 		}
 	}
 
-	// Collect full-turn inward Z-aligned cylindrical bores.
+	// Keep scratch allocations inside a scoped arena instead of leaking into caller temp_allocator.
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	scratch := mem.dynamic_arena_allocator(&arena)
+
+	// Collect full-turn inward Z-aligned cylindrical bores and reject unsupported
+	// face types instead of silently flattening them into a sharp AABB box.
 	Hole_Entry :: struct {
 		cx, cy, r: f64,
 		ri:        int,
 	}
-	holes := make([dynamic]Hole_Entry, 0, 8, context.temp_allocator)
-	radii := make([dynamic]f64, 0, 8, context.temp_allocator)
+	holes := make([dynamic]Hole_Entry, 0, 8, scratch)
+	radii := make([dynamic]f64, 0, 8, scratch)
+	radii_keys := make([dynamic]i64, 0, 8, scratch)
 	for &f in s.faces {
-		if f.surf_kind != .Analytic || f.analytic.kind != .Cylinder {
+		if f.surf_kind != .Analytic {
+			return "", false
+		}
+		if f.analytic.kind == .Plane {
 			continue
 		}
-		if f.same_sense {
-			continue
+		if f.analytic.kind != .Cylinder || f.same_sense {
+			return "", false
 		}
 		ax := f.analytic.frame.z_dir
-		if math.abs(ax[2]) < 0.999 {
+		if math.abs(ax[0]) > 1e-6 || math.abs(ax[1]) > 1e-6 || math.abs(ax[2]) < 1.0 - 1e-6 {
 			continue
 		}
 		u_span := f.u_max - f.u_min
@@ -55,13 +67,29 @@ tbrep_to_hwcad_text :: proc(
 			continue
 		}
 		r := f.analytic.radius
+		cx := f.analytic.frame.origin[0]
+		cy := f.analytic.frame.origin[1]
 		if !(tbrep_finite(r) && r > 0 && r <= PRIMITIVE_MAX_DIM_MM) {
 			return "", false
 		}
+		if !prim_coord_ok(cx) || !prim_coord_ok(cy) {
+			return "", false
+		}
+		// Deduplicate coaxial bores at the same (cx, cy, r).
+		dup := false
+		for existing in holes {
+			if math.abs(existing.cx - cx) <= 1e-6 && math.abs(existing.cy - cy) <= 1e-6 && math.abs(existing.r - r) <= RV_RADIUS_QUANT_MM {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
 		key := i64(math.round(r / RV_RADIUS_QUANT_MM))
 		ri := -1
-		for rv, idx in radii {
-			if i64(math.round(rv / RV_RADIUS_QUANT_MM)) == key {
+		for rk, idx in radii_keys {
+			if rk == key {
 				ri = idx
 				break
 			}
@@ -69,17 +97,29 @@ tbrep_to_hwcad_text :: proc(
 		if ri < 0 {
 			ri = len(radii)
 			append(&radii, r)
+			append(&radii_keys, key)
 		}
 		append(&holes, Hole_Entry{
-			cx = f.analytic.frame.origin[0],
-			cy = f.analytic.frame.origin[1],
+			cx = cx,
+			cy = cy,
 			r  = r,
 			ri = ri,
 		})
 	}
 
+	margin := max(RV_CUT_MARGIN_ABS_MM, RV_CUT_MARGIN_REL * ext[2])
+	cut_h := ext[2] + 2.0 * margin
+	cut_z0 := lo[2] - margin
+	if len(holes) > 0 && (!(tbrep_finite(cut_h) && cut_h > 0 && cut_h <= PRIMITIVE_MAX_DIM_MM) || !prim_coord_ok(cut_z0) || !prim_coord_ok(cut_z0 + cut_h)) {
+		return "", false
+	}
+
+	alloc := allocator
+	if alloc.procedure == nil {
+		alloc = context.allocator
+	}
 	doc_name := s.name if len(s.name) > 0 else "tbrep_part"
-	sb := strings.builder_make(allocator)
+	sb := strings.builder_make_len_cap(0, max(512, 256 + len(holes)*192), alloc)
 	strings.write_string(&sb, "# exported from TBRep_Solid\n")
 	strings.write_string(&sb, "doc ")
 	rv_write_quoted(&sb, doc_name)
@@ -103,9 +143,6 @@ tbrep_to_hwcad_text :: proc(
 	}
 	fmt.sbprintf(&sb, "%g,%g,%g sketch=0\n", lo[0], lo[1], lo[2])
 
-	margin := max(RV_CUT_MARGIN_ABS_MM, RV_CUT_MARGIN_REL * ext[2])
-	cut_h := ext[2] + 2.0 * margin
-	cut_z0 := lo[2] - margin
 	for h, i in holes {
 		fmt.sbprintf(&sb, "feature \"hole_%d\" cylinder p=", i + 1)
 		if emit_params {

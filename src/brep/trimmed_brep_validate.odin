@@ -57,42 +57,52 @@ tbrep_validate_solid :: proc(s: ^TBRep_Solid) -> TBRep_Validation_Report {
 
 	bad_nurbs := 0
 
-	for face in s.faces {
+	for &face in s.faces {
+		// Validate UV parameter domain for both analytic and NURBS faces.
+		if !tbrep_finite(face.u_min) || !tbrep_finite(face.u_max) || !tbrep_finite(face.v_min) || !tbrep_finite(face.v_max) {
+			report.non_finite_values += 1
+		} else if !(face.u_max > face.u_min) || !(face.v_max > face.v_min) {
+			report.non_unit_frames += 1
+		}
+
 		switch face.surf_kind {
 		case .Analytic:
 			frame := face.analytic.frame
+			x_ok := tbrep_validate_vec3_finite(frame.x_dir)
+			y_ok := tbrep_validate_vec3_finite(frame.y_dir)
+			z_ok := tbrep_validate_vec3_finite(frame.z_dir)
 
 			if !tbrep_validate_vec3_finite(frame.origin) {
 				report.non_finite_values += 1
 			}
-			if !tbrep_validate_vec3_finite(frame.x_dir) {
+			if !x_ok {
 				report.non_finite_values += 1
 			}
-			if !tbrep_validate_vec3_finite(frame.y_dir) {
+			if !y_ok {
 				report.non_finite_values += 1
 			}
-			if !tbrep_validate_vec3_finite(frame.z_dir) {
+			if !z_ok {
 				report.non_finite_values += 1
 			}
 
-			if tbrep_validate_vec3_finite(frame.x_dir) && tbrep_validate_vec3_finite(frame.y_dir) && tbrep_validate_vec3_finite(frame.z_dir) {
+			if x_ok && y_ok && z_ok {
 				x_len := tbrep_validate_vec3_len(frame.x_dir)
 				y_len := tbrep_validate_vec3_len(frame.y_dir)
 				z_len := tbrep_validate_vec3_len(frame.z_dir)
 				xy_dot := tbrep_validate_vec3_dot(frame.x_dir, frame.y_dir)
 				yz_dot := tbrep_validate_vec3_dot(frame.y_dir, frame.z_dir)
 				zx_dot := tbrep_validate_vec3_dot(frame.z_dir, frame.x_dir)
+				zx_cross := [3]f64{
+					frame.z_dir[1]*frame.x_dir[2] - frame.z_dir[2]*frame.x_dir[1],
+					frame.z_dir[2]*frame.x_dir[0] - frame.z_dir[0]*frame.x_dir[2],
+					frame.z_dir[0]*frame.x_dir[1] - frame.z_dir[1]*frame.x_dir[0],
+				}
+				left_handed := tbrep_validate_vec3_dot(zx_cross, frame.y_dir) <= 0
 				non_unit := (math.abs(x_len - 1) > 1e-4) || (math.abs(y_len - 1) > 1e-4) || (math.abs(z_len - 1) > 1e-4)
 				non_ortho := (math.abs(xy_dot) > 1e-3) || (math.abs(yz_dot) > 1e-3) || (math.abs(zx_dot) > 1e-3)
-				if non_unit || non_ortho {
+				if non_unit || non_ortho || left_handed {
 					report.non_unit_frames += 1
 				}
-			}
-
-			if !tbrep_finite(face.u_min) || !tbrep_finite(face.u_max) || !tbrep_finite(face.v_min) || !tbrep_finite(face.v_max) {
-				report.non_finite_values += 1
-			} else if !(face.u_max > face.u_min) || !(face.v_max > face.v_min) {
-				report.non_unit_frames += 1
 			}
 
 			switch face.analytic.kind {
@@ -124,7 +134,10 @@ tbrep_validate_solid :: proc(s: ^TBRep_Solid) -> TBRep_Validation_Report {
 			}
 		}
 
-		for lp in face.loops {
+		if len(face.loops) == 0 {
+			report.degenerate_loops += 1
+		}
+		for &lp in face.loops {
 			report.loop_count += 1
 			if !lp.is_outer {
 				report.hole_count += 1
@@ -154,7 +167,7 @@ tbrep_validate_solid :: proc(s: ^TBRep_Solid) -> TBRep_Validation_Report {
 	case bad_nurbs > 0:
 		report.message = "solid references a NURBS surface index outside nurbs_surfaces bounds"
 	case:
-		report.message = "solid passed analytic B-Rep validation"
+		report.message = "solid passed analytic/NURBS B-Rep validation"
 	}
 
 	return report

@@ -485,20 +485,23 @@ tbrep_tessellate :: proc(
 				tbrep_orient_append(&out_tris, p0, p1, p2, tn)
 			}
 			delete(tris_2d, allocator)
-		case .Cylinder:
+		case .Cylinder, .Cone:
 			nu := res
 			nv := max(2, res / 4)
 			for iv in 0 ..< nv {
 				v0 := f.v_min + (f.v_max - f.v_min) * f64(iv) / f64(nv)
 				v1 := f.v_min + (f.v_max - f.v_min) * f64(iv + 1) / f64(nv)
+				vm := 0.5 * (v0 + v1)
 				for iu in 0 ..< nu {
 					u0 := f.u_min + (f.u_max - f.u_min) * f64(iu) / f64(nu)
 					u1 := f.u_min + (f.u_max - f.u_min) * f64(iu + 1) / f64(nu)
-					p00, n00 := step_brep.analytic_surface_eval(&f.analytic, u0, v0)
+					um := 0.5 * (u0 + u1)
+					p00, _ := step_brep.analytic_surface_eval(&f.analytic, u0, v0)
 					p10, _ := step_brep.analytic_surface_eval(&f.analytic, u1, v0)
 					p11, _ := step_brep.analytic_surface_eval(&f.analytic, u1, v1)
 					p01, _ := step_brep.analytic_surface_eval(&f.analytic, u0, v1)
-					tn := [3]f64{n00[0] * sign, n00[1] * sign, n00[2] * sign}
+					_, nm := step_brep.analytic_surface_eval(&f.analytic, um, vm)
+					tn := [3]f64{nm[0] * sign, nm[1] * sign, nm[2] * sign}
 					tbrep_orient_append(&out_tris, p00, p10, p11, tn)
 					tbrep_orient_append(&out_tris, p00, p11, p01, tn)
 				}

@@ -70,7 +70,7 @@ export_analytic_frustum_step :: proc(
 		base = top
 		top = base_center
 		r_lo = r_top
-		r_hi = 0
+		r_hi = r_bottom
 		axis_up = [3]f64{0, 0, -1}
 	}
 	if !tbcx_step_finite3(base) || !tbcx_step_finite3(top) || !(r_lo > TBCX_STEP_EPS) {
@@ -163,8 +163,9 @@ export_analytic_frustum_step :: proc(
 		edge_seam := tbcx_step_edge_curve(&sb, &next_id, v_bottom, apex, line_seam, true)
 
 		// The seam is walked up to the apex and straight back so the loop stays vertex-closed at the
-		// degenerate tip, exactly like the pole-to-pole meridian of a sphere face.
+		// degenerate tip, matching the in-tree step_mesh cone reader convention.
 		oe_bottom_fwd := tbcx_step_oriented_edge(&sb, &next_id, edge_bottom, true)
+		oe_bottom_rev := tbcx_step_oriented_edge(&sb, &next_id, edge_bottom, false)
 		oe_seam_up := tbcx_step_oriented_edge(&sb, &next_id, edge_seam, true)
 		oe_seam_down := tbcx_step_oriented_edge(&sb, &next_id, edge_seam, false)
 		lateral_edges := [3]u32{oe_bottom_fwd, oe_seam_up, oe_seam_down}
@@ -175,7 +176,6 @@ export_analytic_frustum_step :: proc(
 		face_count += 1
 
 		neg_axis := [3]f64{-axis_up[0], -axis_up[1], -axis_up[2]}
-		oe_bottom_rev := tbcx_step_oriented_edge(&sb, &next_id, edge_bottom, false)
 		bottom_edges := [1]u32{oe_bottom_rev}
 		bottom_loop := tbcx_step_edge_loop(&sb, &next_id, bottom_edges[:])
 		bottom_surface := tbcx_step_plane_surface(&sb, &next_id, base, neg_axis, TBCX_STEP_REF)
