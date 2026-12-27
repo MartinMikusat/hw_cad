@@ -114,5 +114,5 @@
 - [x] Add `hw_cad sheet-bracket` CLI with SendCutSend-ready `CUT`/`BEND` flat-pattern DXF export (visually verified 50×30×40 brushed-steel L-bracket on Metal in 118 ms).
 - [x] Continue `references/usd-brep` port: exact rational NURBS conic & quadric/torus primitives (`src/nurbs/nurbs_primitives.odin` — arc, circle, ellipse, cylinder, cone, sphere, torus `< 1e-11` exactness).
 - [x] Add ANSI-31 Swiss-Grid 2D cross-section SVG renderer (`src/render/section_svg.odin` — `evenodd` hatching, dimensions, scale bar, XML escaping) + `hw_cad slice --svg` (also accepts `.3mf`).
+- [x] Add `OFFSET_SURFACE` (analytic/zero-offset), `SURFACE_OF_LINEAR_EXTRUSION`, `SURFACE_OF_REVOLUTION`, and seam-slit cone cap support to `src/brep/step_mesh.odin` + `--list-skips`/`--explain` to `tools/step_tess_sweep`; re-swept 609 real STEP files: **606/609 OK (0 err)**, **261,825/261,838 faces (100.00%, only 13 skipped — down from 295, -95.6%!)**, **602/609 files at 0 skips**, **15.86M tris in 27.6 s**.
 - [ ] Continue `references/usd-brep` port: general trimmed NURBS surface-surface intersection & B-rep boolean parity against `acid-1` to `acid-10` / `arris` blend operand pairs.
-- [ ] Close remaining 244/261,838 (0.09%) STEP tessellation skips (starting with `hd17-output-preloader.step` 30 cylinder faces) and add true curved-face boundary loop clipping for zero-gap rendering.

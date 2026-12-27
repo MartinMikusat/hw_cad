@@ -97,3 +97,28 @@ test_step_cone_apex_and_sphere_meridian_slit :: proc(t: ^testing.T) {
 	expected_area := 4.0 * math.PI * sphere.radius * sphere.radius
 	testing.expectf(t, math.abs(area / expected_area - 1.0) < 0.03, "sphere area %.4f vs %.4f", area, expected_area)
 }
+
+@(test)
+test_step_seam_slit_cone_cap :: proc(t: ^testing.T) {
+	// Cone cap bounded by a single loop visiting the apex via a seam curve (like iso4762 #982).
+	cone := step_brep.Analytic_Surface{
+		kind       = .Cone,
+		frame      = {origin = {0, 0, 0}, x_dir = {1, 0, 0}, y_dir = {0, 1, 0}, z_dir = {0, 0, 1}},
+		radius     = 1e-16,
+		semi_angle = math.PI / 3.0,
+	}
+	v_apex := -cone.radius / math.sin(cone.semi_angle)
+	apex, _ := step_brep.analytic_surface_eval(&cone, 0, v_apex)
+	pts: [8][3]f64
+	pts[0] = apex
+	for i in 0 ..< 7 {
+		u := 2.0 * math.PI * f64(i) / 6.0
+		pts[i + 1], _ = step_brep.analytic_surface_eval(&cone, u, 1.0)
+	}
+	loops := [1]step_brep.Face_Loop_3D{{is_outer = false, pts = pts[:]}}
+	rf := step_brep.Resolved_Face_Loops{loops = loops[:], same_sense = false}
+	tris := make([dynamic][3][3]f32)
+	defer delete(tris)
+	testing.expect(t, tessellate_curved_analytic_face(&cone, &rf, 8, &tris))
+	testing.expect_value(t, len(tris), 6)
+}

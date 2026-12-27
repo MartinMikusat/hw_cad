@@ -6,6 +6,7 @@ import "core:slice"
 import "core:time"
 import "hwcad:brep"
 import "hwcad:mesh"
+import "hwcad:step_brep"
 import p21 "hwcad:step_p21"
 
 // Role: Full-corpus STEP face-loop tessellation sweep across all 609 corpus files.
@@ -62,6 +63,49 @@ main :: proc() {
 		if ok_m { mesh.mesh_destroy(&m) }
 		fmt.printf("File: %s | total=%d skip=%d plane=%d cyl=%d cone=%d sph=%d tor=%d bsp=%d\n",
 			path, st.faces_total, st.faces_skipped, st.faces_plane, st.faces_cyl, st.faces_cone, st.faces_sphere, st.faces_torus, st.faces_bspline)
+		if len(os.args) >= 4 && os.args[3] == "--explain" {
+			lmm, arad := step_brep.detect_unit_scales(&f)
+			tmp_tris := make([dynamic][3][3]f32, context.allocator)
+			defer delete(tmp_tris)
+			for &ent in f.entities {
+				if ent.type_name != "ADVANCED_FACE" { continue }
+				free_all(context.temp_allocator)
+				rf, ok_rf := step_brep.extract_face_loops_3d(&f, &ent, lmm, 8, context.temp_allocator)
+				if !ok_rf {
+					fmt.printf("  SKIP #%d: extract_face_loops_3d failed\n", ent.id)
+					continue
+				}
+				se, ok_se := p21.file_find_entity(&f, rf.surface_id)
+				if !ok_se {
+					fmt.printf("  SKIP #%d: surface #%d not found\n", ent.id, rf.surface_id)
+					continue
+				}
+				if asum, ok_a := step_brep.extract_analytic_surface(&f, se, lmm, arad); ok_a {
+					clear(&tmp_tris)
+					drew := false
+					if asum.kind == .Plane {
+						drew = brep.tessellate_planar_face(&asum, &rf, &tmp_tris)
+					} else {
+						drew = brep.tessellate_curved_analytic_face(&asum, &rf, 8, &tmp_tris)
+					}
+					if !drew {
+						fmt.printf("  SKIP #%d: %v surf=#%d loops=%d vloop=%v r=%.3g sa=%.3g same=%v",
+							ent.id, asum.kind, rf.surface_id, len(rf.loops), rf.has_vertex_loop, asum.radius, asum.semi_angle, rf.same_sense)
+						for lp, li in rf.loops {
+							fmt.printf(" L%d(n=%d,outer=%v)", li, len(lp.pts), lp.is_outer)
+						}
+						fmt.println()
+					}
+				} else if bsurf, _, ok_b := step_brep.extract_bspline_surface(&f, se, lmm, context.temp_allocator); ok_b {
+					clear(&tmp_tris)
+					if brep.tessellate_bspline_face(&bsurf, &rf, 8, &tmp_tris) { continue }
+					fmt.printf("  SKIP #%d: bspline tess failed surf=#%d loops=%d\n", ent.id, rf.surface_id, len(rf.loops))
+				} else {
+					fmt.printf("  SKIP #%d: non-analytic surf=#%d (%s) loops=%d vloop=%v\n",
+						ent.id, rf.surface_id, se.type_name, len(rf.loops), rf.has_vertex_loop)
+				}
+			}
+		}
 		return
 	}
 

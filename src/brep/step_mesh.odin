@@ -364,6 +364,47 @@ tessellate_curved_analytic_face :: proc(
 		}
 	}
 
+	// Special case 1c: Seam-slit cone cap bounded by one loop that visits the apex
+	// (e.g. hex-socket drill point in iso4762_socket_head_cap_screw_m3x12.step #982).
+	if !rf.has_vertex_loop && len(uv_loops) == 1 && s.kind == .Cone {
+		sa := math.sin(s.semi_angle)
+		ring := rf.loops[0].pts
+		n_ring := len(ring)
+		if math.abs(sa) > 1e-9 && n_ring >= 3 {
+			v_apex := -s.radius / sa
+			apex, _ := step_brep.analytic_surface_eval(s, 0, v_apex)
+			apex_eps := max(1e-6, (vmax - vmin) * 1e-3)
+			hits_apex := false
+			emitted_fan := 0
+			for i := 0; i < n_ring; i += 1 {
+				if math.abs(uv_loops[0][i][1] - v_apex) <= apex_eps {
+					hits_apex = true
+					break
+				}
+			}
+			if hits_apex {
+				for i := 0; i < n_ring; i += 1 {
+					j := (i + 1) % n_ring
+					if math.abs(uv_loops[0][i][1] - v_apex) <= apex_eps ||
+					   math.abs(uv_loops[0][j][1] - v_apex) <= apex_eps {
+						continue
+					}
+					p0, p1 := ring[i], ring[j]
+					um := (uv_loops[0][i][0] + uv_loops[0][j][0]) * 0.5
+					vm := (uv_loops[0][i][1] + uv_loops[0][j][1]) * 0.5
+					_, nm := step_brep.analytic_surface_eval(s, um, vm)
+					tn := nm if rf.same_sense else [3]f64{-nm[0], -nm[1], -nm[2]}
+					if append_oriented_tri(out, p0, p1, apex, tn) {
+						emitted_fan += 1
+					}
+				}
+				if emitted_fan > 0 {
+					return true
+				}
+			}
+		}
+	}
+
 	// Special case 2b: Full closed 360-degree torus bounded by a single minor-circle loop at constant u
 	// (no major seam edge, e.g. SolidWorks PCB pad fillets / solder rings in EC_FPC_PCB.step).
 	if len(uv_loops) == 1 && s.kind == .Torus && (umax - umin) < 1e-3 && (vmax - vmin) > 1.8 * math.PI {
@@ -781,6 +822,128 @@ tessellate_bspline_face :: proc(
 	return true
 }
 
+@(private = "file")
+resolve_axis1_placement :: proc(
+	f: ^p21.File,
+	id: u32,
+	length_scale_mm: f64,
+) -> (origin, axis: [3]f64, ok: bool) {
+	ent, found := p21.file_find_entity(f, id)
+	if !found || ent.type_name != "AXIS1_PLACEMENT" { return {}, {}, false }
+	pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+	if pa.top.count < 3 { return {}, {}, false }
+	vals := step_brep.step_values(&pa, pa.top)
+	if vals[1].kind != .Ref { return {}, {}, false }
+	pt, _, ok_p := step_brep.resolve_cartesian_point_any(f, vals[1].ref_id, length_scale_mm)
+	if !ok_p { return {}, {}, false }
+	dir := [3]f64{0, 0, 1}
+	if vals[2].kind == .Ref {
+		d, ok_d := step_brep.resolve_direction(f, vals[2].ref_id)
+		if !ok_d { return {}, {}, false }
+		dir = d
+	}
+	return pt, dir, true
+}
+
+@(private = "file")
+tessellate_special_step_surface :: proc(
+	f: ^p21.File,
+	surf_ent: ^p21.Entity,
+	rf: ^step_brep.Resolved_Face_Loops,
+	length_scale_mm, angle_scale_rad: f64,
+	grid_res: int,
+	out: ^[dynamic][3][3]f32,
+	depth := 0,
+) -> (is_bspline: bool, kind: step_brep.Analytic_Surface_Kind, drew: bool) {
+	if depth > 4 { return false, .Plane, false }
+	switch surf_ent.type_name {
+	case "OFFSET_SURFACE":
+		pa := p21.parse_args(surf_ent.args_raw, context.temp_allocator)
+		if pa.top.count < 3 { return false, .Plane, false }
+		vals := step_brep.step_values(&pa, pa.top)
+		if vals[1].kind != .Ref { return false, .Plane, false }
+		dist := 0.0
+		if vals[2].kind == .Real { dist = vals[2].real_val * length_scale_mm }
+		else if vals[2].kind == .Int { dist = f64(vals[2].int_val) * length_scale_mm }
+		base_ent, ok_b := p21.file_find_entity(f, vals[1].ref_id)
+		if !ok_b { return false, .Plane, false }
+		if asum, ok_a := step_brep.extract_analytic_surface(f, base_ent, length_scale_mm, angle_scale_rad); ok_a {
+			if dist != 0 {
+				switch asum.kind {
+				case .Plane:
+					asum.frame.origin += asum.frame.z_dir * dist
+				case .Cylinder, .Sphere:
+					asum.radius += dist
+					if asum.radius <= 0 { return false, .Plane, false }
+				case .Cone:
+					ca := math.cos(asum.semi_angle)
+					if math.abs(ca) < 1e-9 { return false, .Plane, false }
+					asum.radius += dist / ca
+				case .Torus:
+					asum.radius_minor += dist
+					if asum.radius_minor <= 0 { return false, .Plane, false }
+				}
+			}
+			ok_d := tessellate_planar_face(&asum, rf, out) if asum.kind == .Plane else tessellate_curved_analytic_face(&asum, rf, grid_res, out)
+			return false, asum.kind, ok_d
+		}
+		if dist == 0 {
+			if bsurf, _, ok_bs := step_brep.extract_bspline_surface(f, base_ent, length_scale_mm, context.temp_allocator); ok_bs {
+				return true, .Plane, tessellate_bspline_face(&bsurf, rf, grid_res, out)
+			}
+			return tessellate_special_step_surface(f, base_ent, rf, length_scale_mm, angle_scale_rad, grid_res, out, depth + 1)
+		}
+	case "SURFACE_OF_LINEAR_EXTRUSION":
+		pa := p21.parse_args(surf_ent.args_raw, context.temp_allocator)
+		if pa.top.count < 3 { return false, .Plane, false }
+		vals := step_brep.step_values(&pa, pa.top)
+		if vals[1].kind != .Ref || vals[2].kind != .Ref { return false, .Plane, false }
+		crv_ent, ok_c := p21.file_find_entity(f, vals[1].ref_id)
+		vec_ent, ok_v := p21.file_find_entity(f, vals[2].ref_id)
+		if !ok_c || !ok_v || vec_ent.type_name != "VECTOR" { return false, .Plane, false }
+		vpa := p21.parse_args(vec_ent.args_raw, context.temp_allocator)
+		if vpa.top.count < 2 { return false, .Plane, false }
+		vvals := step_brep.step_values(&vpa, vpa.top)
+		if vvals[1].kind != .Ref { return false, .Plane, false }
+		dir, ok_d := step_brep.resolve_direction(f, vvals[1].ref_id)
+		if !ok_d { return false, .Plane, false }
+		crv, _, ok_crv := step_brep.extract_bspline_curve(f, crv_ent, length_scale_mm, context.temp_allocator)
+		if !ok_crv || len(crv.ctrl) == 0 { return false, .Plane, false }
+		// Measure loop extent along extrusion axis relative to curve start.
+		base := crv.ctrl[0]
+		d_min, d_max := math.F64_MAX, -math.F64_MAX
+		for lp in rf.loops {
+			for p in lp.pts {
+				proj := step_brep.vec3_dot(p - base, dir)
+				if proj < d_min { d_min = proj }
+				if proj > d_max { d_max = proj }
+			}
+		}
+		if !(d_max > d_min + 1e-6) { return false, .Plane, false }
+		for &cp in crv.ctrl {
+			cp += dir * d_min
+		}
+		bsurf, serr := nurbs.surface_extrude(&crv, dir, d_max - d_min, context.temp_allocator)
+		if serr != .None { return false, .Plane, false }
+		return true, .Plane, tessellate_bspline_face(&bsurf, rf, grid_res, out)
+	case "SURFACE_OF_REVOLUTION":
+		pa := p21.parse_args(surf_ent.args_raw, context.temp_allocator)
+		if pa.top.count < 3 { return false, .Plane, false }
+		vals := step_brep.step_values(&pa, pa.top)
+		if vals[1].kind != .Ref || vals[2].kind != .Ref { return false, .Plane, false }
+		crv_ent, ok_c := p21.file_find_entity(f, vals[1].ref_id)
+		if !ok_c { return false, .Plane, false }
+		axis_orig, axis_dir, ok_ax := resolve_axis1_placement(f, vals[2].ref_id, length_scale_mm)
+		if !ok_ax { return false, .Plane, false }
+		crv, _, ok_crv := step_brep.extract_bspline_curve(f, crv_ent, length_scale_mm, context.temp_allocator)
+		if !ok_crv || len(crv.ctrl) == 0 { return false, .Plane, false }
+		bsurf, serr := nurbs.surface_revolve(&crv, axis_orig, axis_dir, 2.0 * math.PI, context.temp_allocator)
+		if serr != .None { return false, .Plane, false }
+		return true, .Plane, tessellate_bspline_face(&bsurf, rf, grid_res, out)
+	}
+	return false, .Plane, false
+}
+
 // Tessellates all ADVANCED_FACEs (analytic + B-spline) in a parsed STEP file into a single Tri_Mesh.
 tessellate_step_file :: proc(
 	f: ^p21.File,
@@ -839,6 +1002,22 @@ tessellate_step_file :: proc(
 				stats.faces_bspline += 1
 				continue
 			}
+		}
+
+		// Try OFFSET_SURFACE, SURFACE_OF_LINEAR_EXTRUSION, or SURFACE_OF_REVOLUTION.
+		if is_bspline, kind_hit, drew := tessellate_special_step_surface(f, surf_ent, &rf, length_scale_mm, angle_scale_rad, grid_res, &tris); drew {
+			if is_bspline {
+				stats.faces_bspline += 1
+			} else {
+				switch kind_hit {
+				case .Plane:    stats.faces_plane += 1
+				case .Cylinder: stats.faces_cyl += 1
+				case .Cone:     stats.faces_cone += 1
+				case .Sphere:   stats.faces_sphere += 1
+				case .Torus:    stats.faces_torus += 1
+				}
+			}
+			continue
 		}
 		stats.faces_skipped += 1
 	}
