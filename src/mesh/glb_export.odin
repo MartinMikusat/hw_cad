@@ -1,0 +1,302 @@
+package mesh
+
+import "core:fmt"
+import "core:math"
+import "core:os"
+import "core:strings"
+
+// Role: Pure-Odin glTF 2.0 Binary (.glb) exporter for Tri_Mesh.
+// Wiring: Consumed by CLI/MCP export paths; normals reuse compute_vertex_normals so GLB and
+//         OBJ exports agree on crease behavior. Every buffer is arena/allocator explicit.
+
+// Container constants (little-endian on disk, per the glTF 2.0 Binary spec).
+GLB_MAGIC :: u32(0x46546C67) // "glTF"
+GLB_VERSION :: u32(2)
+GLB_CHUNK_JSON :: u32(0x4E4F534A) // "JSON"
+GLB_CHUNK_BIN :: u32(0x004E4942) // "BIN\0"
+GLB_ALIGN :: int(4)
+GLB_HEADER_BYTES :: int(12)
+GLB_CHUNK_HEADER_BYTES :: int(8)
+
+// glTF component/target/mode enumerants used by the single primitive we emit.
+GLB_COMPONENT_F32 :: 5126
+GLB_COMPONENT_U32 :: 5125
+GLB_TARGET_ARRAY_BUFFER :: 34962
+GLB_TARGET_ELEMENT_ARRAY_BUFFER :: 34963
+GLB_MODE_TRIANGLES :: 4
+GLB_PAD_JSON :: byte(0x20) // space
+
+// Write a u32 as four little-endian bytes (explicit, endian-agnostic).
+@(private = "file")
+glb_put_u32 :: proc(dst: []byte, off: int, v: u32) {
+	dst[off + 0] = byte(v & 0xFF)
+	dst[off + 1] = byte((v >> 8) & 0xFF)
+	dst[off + 2] = byte((v >> 16) & 0xFF)
+	dst[off + 3] = byte((v >> 24) & 0xFF)
+}
+
+// Write an f32 as its IEEE-754 bit pattern, little-endian.
+@(private = "file")
+glb_put_f32 :: proc(dst: []byte, off: int, v: f32) {
+	glb_put_u32(dst, off, transmute(u32)v)
+}
+
+// Geometric (right-hand, outward for CCW winding) face normal of one triangle.
+// Degenerate triangles fall back to +Z so the emitted stream never contains NaN.
+@(private = "file")
+glb_face_normal :: proc(a, b, c: [3]f32) -> [3]f32 {
+	e1x, e1y, e1z := f64(b[0]) - f64(a[0]), f64(b[1]) - f64(a[1]), f64(b[2]) - f64(a[2])
+	e2x, e2y, e2z := f64(c[0]) - f64(a[0]), f64(c[1]) - f64(a[1]), f64(c[2]) - f64(a[2])
+	nx := e1y * e2z - e1z * e2y
+	ny := e1z * e2x - e1x * e2z
+	nz := e1x * e2y - e1y * e2x
+	l := math.sqrt(nx * nx + ny * ny + nz * nz)
+	if l <= 1e-18 {
+		return {0, 0, 1}
+	}
+	inv := 1.0 / l
+	return {f32(nx * inv), f32(ny * inv), f32(nz * inv)}
+}
+
+// Emit s as a JSON string body (escaped, no surrounding quotes appended here).
+@(private = "file")
+glb_json_escape :: proc(sb: ^strings.Builder, s: string) {
+	for i := 0; i < len(s); i += 1 {
+		ch := s[i]
+		switch ch {
+		case '"':
+			fmt.sbprintf(sb, "\\\"")
+		case '\\':
+			fmt.sbprintf(sb, "\\\\")
+		case '\n':
+			fmt.sbprintf(sb, "\\n")
+		case '\r':
+			fmt.sbprintf(sb, "\\r")
+		case '\t':
+			fmt.sbprintf(sb, "\\t")
+		case:
+			if ch < 0x20 {
+				fmt.sbprintf(sb, "\\u%04x", u32(ch))
+			} else {
+				strings.write_byte(sb, ch)
+			}
+		}
+	}
+}
+
+// Number of padding bytes needed to reach the next 4-byte boundary.
+@(private = "file")
+glb_pad_for :: proc(n: int) -> int {
+	rem := n % GLB_ALIGN
+	if rem == 0 {
+		return 0
+	}
+	return GLB_ALIGN - rem
+}
+
+// Encode m as a glTF 2.0 Binary (.glb) byte buffer.
+// Returns nil (never panics) for nil, empty, or internally inconsistent meshes.
+// POSITION/NORMAL are per-corner (tri_count * 3 vertices) so unwelded STL input and indexed
+// input both export correctly; INDICES are then simply 0 .. corners-1.
+glb_encode :: proc(
+	m: ^Tri_Mesh,
+	name := "hw_cad_mesh",
+	base_color := [4]f32{0.72, 0.71, 0.68, 1.0},
+	smooth := true,
+	crease_deg: f32 = 45.0,
+	allocator := context.allocator,
+) -> []byte {
+	if m == nil {
+		return nil
+	}
+	corners := m.tri_count * 3
+	if corners <= 0 || len(m.vx) == 0 || len(m.idx) < corners {
+		return nil
+	}
+	// Reject out-of-range indices up front: the binary writer must never bounds-panic.
+	for c := 0; c < corners; c += 1 {
+		if int(m.idx[c]) >= len(m.vx) {
+			return nil
+		}
+	}
+
+	pos_len := corners * 3 * 4
+	nrm_len := pos_len
+	idx_len := corners * 4
+	bin_len := pos_len + nrm_len + idx_len
+
+	bin := make([]byte, bin_len, allocator)
+	defer delete(bin, allocator)
+
+	// BufferView 0: POSITION, plus exact accessor min/max while we are streaming.
+	bmin := [3]f32{m.vx[int(m.idx[0])], m.vy[int(m.idx[0])], m.vz[int(m.idx[0])]}
+	bmax := bmin
+	for c := 0; c < corners; c += 1 {
+		vi := int(m.idx[c])
+		x := m.vx[vi]
+		y := m.vy[vi]
+		z := m.vz[vi]
+		off := c * 12
+		glb_put_f32(bin, off + 0, x)
+		glb_put_f32(bin, off + 4, y)
+		glb_put_f32(bin, off + 8, z)
+		bmin[0] = min(bmin[0], x)
+		bmin[1] = min(bmin[1], y)
+		bmin[2] = min(bmin[2], z)
+		bmax[0] = max(bmax[0], x)
+		bmax[1] = max(bmax[1], y)
+		bmax[2] = max(bmax[2], z)
+	}
+
+	// BufferView 1: NORMAL. Crease-aware smooth normals when available, else flat face normals.
+	wrote_normals := false
+	if smooth {
+		vnx, vny, vnz := compute_vertex_normals(m, crease_deg, allocator)
+		defer delete(vnx, allocator)
+		defer delete(vny, allocator)
+		defer delete(vnz, allocator)
+		if len(vnx) >= corners && len(vny) >= corners && len(vnz) >= corners {
+			for c := 0; c < corners; c += 1 {
+				off := pos_len + c * 12
+				glb_put_f32(bin, off + 0, vnx[c])
+				glb_put_f32(bin, off + 4, vny[c])
+				glb_put_f32(bin, off + 8, vnz[c])
+			}
+			wrote_normals = true
+		}
+	}
+	if !wrote_normals {
+		for t := 0; t < m.tri_count; t += 1 {
+			a := [3]f32{m.vx[int(m.idx[t * 3 + 0])], m.vy[int(m.idx[t * 3 + 0])], m.vz[int(m.idx[t * 3 + 0])]}
+			b := [3]f32{m.vx[int(m.idx[t * 3 + 1])], m.vy[int(m.idx[t * 3 + 1])], m.vz[int(m.idx[t * 3 + 1])]}
+			c := [3]f32{m.vx[int(m.idx[t * 3 + 2])], m.vy[int(m.idx[t * 3 + 2])], m.vz[int(m.idx[t * 3 + 2])]}
+			n := glb_face_normal(a, b, c)
+			for k := 0; k < 3; k += 1 {
+				off := pos_len + (t * 3 + k) * 12
+				glb_put_f32(bin, off + 0, n[0])
+				glb_put_f32(bin, off + 4, n[1])
+				glb_put_f32(bin, off + 8, n[2])
+			}
+		}
+	}
+
+	// BufferView 2: INDICES (u32, trivial because vertices are already per-corner).
+	for c := 0; c < corners; c += 1 {
+		glb_put_u32(bin, pos_len + nrm_len + c * 4, u32(c))
+	}
+
+	// Minimal glTF 2.0 JSON document (single mesh/scene/node/material/primitive).
+	sb := strings.builder_make_len_cap(0, 1024, allocator)
+	defer strings.builder_destroy(&sb)
+
+	strings.write_string(&sb, `{"asset":{"version":"2.0","generator":"hw_cad glTF 2.0 binary exporter"}`)
+	strings.write_string(&sb, `,"scene":0`)
+	strings.write_string(&sb, `,"scenes":[{"nodes":[0]}]`)
+	strings.write_string(&sb, `,"nodes":[{"mesh":0,"name":"`)
+	glb_json_escape(&sb, name)
+	strings.write_string(&sb, `"}]`)
+	fmt.sbprintf(
+		&sb,
+		`,"materials":[{{"name":"hw_cad_material","doubleSided":true,` +
+		`"pbrMetallicRoughness":{{"baseColorFactor":[%.9g,%.9g,%.9g,%.9g],` +
+		`"metallicFactor":0.1,"roughnessFactor":0.55}}}}]`,
+		base_color[0],
+		base_color[1],
+		base_color[2],
+		base_color[3],
+	)
+	strings.write_string(&sb, `,"meshes":[{"name":"`)
+	glb_json_escape(&sb, name)
+	fmt.sbprintf(
+		&sb,
+		`","primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1}},"indices":2,` +
+		`"material":0,"mode":%d}}]}}]`,
+		GLB_MODE_TRIANGLES,
+	)
+	fmt.sbprintf(&sb, `,"buffers":[{{"byteLength":%d}}]`, bin_len)
+	fmt.sbprintf(
+		&sb,
+		`,"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":%d,"target":%d}},` +
+		`{{"buffer":0,"byteOffset":%d,"byteLength":%d,"target":%d}},` +
+		`{{"buffer":0,"byteOffset":%d,"byteLength":%d,"target":%d}}]`,
+		pos_len,
+		GLB_TARGET_ARRAY_BUFFER,
+		pos_len,
+		nrm_len,
+		GLB_TARGET_ARRAY_BUFFER,
+		pos_len + nrm_len,
+		idx_len,
+		GLB_TARGET_ELEMENT_ARRAY_BUFFER,
+	)
+	fmt.sbprintf(
+		&sb,
+		`,"accessors":[{{"bufferView":0,"componentType":%d,"count":%d,"type":"VEC3",` +
+		`"min":[%.9g,%.9g,%.9g],"max":[%.9g,%.9g,%.9g]}},` +
+		`{{"bufferView":1,"componentType":%d,"count":%d,"type":"VEC3"}},` +
+		`{{"bufferView":2,"componentType":%d,"count":%d,"type":"SCALAR"}}]}}`,
+		GLB_COMPONENT_F32,
+		corners,
+		bmin[0],
+		bmin[1],
+		bmin[2],
+		bmax[0],
+		bmax[1],
+		bmax[2],
+		GLB_COMPONENT_F32,
+		corners,
+		GLB_COMPONENT_U32,
+		corners,
+	)
+
+	json_str := strings.to_string(sb)
+	json_len := len(json_str)
+	json_pad := glb_pad_for(json_len)
+	json_total := json_len + json_pad
+	bin_pad := glb_pad_for(bin_len)
+	bin_total := bin_len + bin_pad
+
+	total := GLB_HEADER_BYTES + GLB_CHUNK_HEADER_BYTES + json_total + GLB_CHUNK_HEADER_BYTES + bin_total
+	out := make([]byte, total, allocator)
+
+	glb_put_u32(out, 0, GLB_MAGIC)
+	glb_put_u32(out, 4, GLB_VERSION)
+	glb_put_u32(out, 8, u32(total))
+
+	glb_put_u32(out, 12, u32(json_total))
+	glb_put_u32(out, 16, GLB_CHUNK_JSON)
+	json_base := 20
+	for i := 0; i < json_len; i += 1 {
+		out[json_base + i] = json_str[i]
+	}
+	for i := 0; i < json_pad; i += 1 {
+		out[json_base + json_len + i] = GLB_PAD_JSON
+	}
+
+	bin_hdr := json_base + json_total
+	glb_put_u32(out, bin_hdr, u32(bin_total))
+	glb_put_u32(out, bin_hdr + 4, GLB_CHUNK_BIN)
+	bin_base := bin_hdr + GLB_CHUNK_HEADER_BYTES
+	for i := 0; i < bin_len; i += 1 {
+		out[bin_base + i] = bin[i]
+	}
+	// Remaining bin_pad bytes stay zero (already so from make).
+
+	return out
+}
+
+// Write the .glb encoding of m to path, returning true on success.
+glb_write_file :: proc(
+	path: string,
+	m: ^Tri_Mesh,
+	name := "hw_cad_mesh",
+	base_color := [4]f32{0.72, 0.71, 0.68, 1.0},
+	smooth := true,
+	crease_deg: f32 = 45.0,
+) -> bool {
+	buf := glb_encode(m, name, base_color, smooth, crease_deg, context.allocator)
+	if len(buf) == 0 {
+		return false
+	}
+	defer delete(buf)
+	return os.write_entire_file_from_bytes(path, buf) == nil
+}

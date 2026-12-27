@@ -31,6 +31,8 @@ print_usage :: proc() {
 	fmt.println("  hw_cad asm-tree <file.step> [--limit N]")
 	fmt.println("  hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--hwcb out.hwcb] [--step out.step]")
 	fmt.println("  hw_cad export-step <in.stl> <out.step> [--name PART]")
+	fmt.println("  hw_cad export-glb <in.stl|in.obj> <out.glb> [--flat]")
+	fmt.println("  hw_cad gear <teeth> <module_mm> <width_mm> <bore_r_mm> <out.stl>")
 	fmt.println("  hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>")
 	fmt.println("  hw_cad repair <in.stl|in.obj> [out.stl]")
 	fmt.println("  hw_cad interference <a.stl> <b.stl> [--dx N] [--dy N] [--dz N]")
@@ -557,6 +559,50 @@ cmd_csg :: proc(args: []string) -> int {
 	return 0
 }
 
+cmd_gear :: proc(args: []string) -> int {
+	if len(args) < 5 { fmt.eprintln("usage: hw_cad gear <teeth> <module_mm> <width_mm> <bore_r_mm> <out.stl>"); return 2 }
+	teeth, _ := strconv.parse_int(args[0])
+	mod_mm, _ := strconv.parse_f64(args[1])
+	width_mm, _ := strconv.parse_f64(args[2])
+	bore_r, _ := strconv.parse_f64(args[3])
+	doc: ir.Document
+	ir.document_init(&doc, "gear")
+	defer ir.document_destroy(&doc)
+	m, _, err := brep.make_involute_spur_gear_mesh(&doc, "spur_gear", teeth, mod_mm, width_mm, 20.0, bore_r)
+	if err.kind != .None { fmt.eprintln("error:", err.message); return 1 }
+	defer mesh.mesh_destroy(&m)
+	bin := mesh.stl_encode_binary(&m)
+	defer delete(bin)
+	if werr := os.write_entire_file_from_bytes(args[4], bin); werr != nil { fmt.eprintln("error:", werr); return 1 }
+	fmt.printf("Wrote gear %s: Z=%d m=%.2f w=%.2f tris=%d wt=%v vol=%.2f mm^3\n", args[4], teeth, mod_mm, width_mm, m.tri_count, m.watertight, m.volume_mm3)
+	return 0
+}
+
+cmd_export_glb :: proc(args: []string) -> int {
+	if len(args) < 2 { fmt.eprintln("usage: hw_cad export-glb <in.stl|in.obj> <out.glb> [--flat]"); return 2 }
+	smooth := true
+	for i := 2; i < len(args); i += 1 {
+		if args[i] == "--flat" { smooth = false }
+	}
+	lower := strings.to_lower(args[0], context.temp_allocator)
+	m: mesh.Tri_Mesh
+	msg: string
+	ok: bool
+	if strings.has_suffix(lower, ".obj") {
+		m, msg, ok = mesh.obj_load_file(args[0], context.allocator, false)
+	} else {
+		m, msg, ok = mesh.stl_load_file(args[0], context.allocator, false)
+	}
+	if !ok { fmt.eprintln("error:", msg); return 1 }
+	defer mesh.mesh_destroy(&m)
+	if !mesh.glb_write_file(args[1], &m, "hw_cad_mesh", {0.72, 0.71, 0.68, 1.0}, smooth, 45.0) {
+		fmt.eprintln("error: GLB export failed")
+		return 1
+	}
+	fmt.printf("Wrote GLB: %s (%d tris, smooth=%v)\n", args[1], m.tri_count, smooth)
+	return 0
+}
+
 cmd_export_step :: proc(args: []string) -> int {
 	if len(args) < 2 { fmt.eprintln("usage: hw_cad export-step <in.stl> <out.step> [--name PART]"); return 2 }
 	part_name := "hw_cad_part"
@@ -646,6 +692,10 @@ main :: proc() {
 		code = cmd_eval(os.args[2:])
 	case "export-step":
 		code = cmd_export_step(os.args[2:])
+	case "export-glb":
+		code = cmd_export_glb(os.args[2:])
+	case "gear":
+		code = cmd_gear(os.args[2:])
 	case "csg":
 		code = cmd_csg(os.args[2:])
 	case "repair":

@@ -108,15 +108,29 @@ append_edge_curve_samples :: proc(
 			u0 := crv.knots[crv.degree]
 			u1 := crv.knots[len(crv.ctrl)]
 			if u1 > u0 {
-				n := max(segs, 6)
-				p0, e0 := nurbs.curve_eval(&crv, u0)
-				pn, en := nurbs.curve_eval(&crv, u1)
-				if e0 == .None && en == .None {
-					forward := (dist3_sq(p0, p_start) + dist3_sq(pn, p_end)) <= (dist3_sq(pn, p_start) + dist3_sq(p0, p_end))
+				// Find closest parameter on [u0, u1] for trimmed endpoints (avoids bowties when
+				// a B-spline curve's full knot domain extends beyond the EDGE_CURVE vertices).
+				probe_n :: 32
+				best_s_u := u0
+				best_e_u := u1
+				best_s_d := math.F64_MAX
+				best_e_d := math.F64_MAX
+				for k := 0; k <= probe_n; k += 1 {
+					u := u0 + (u1 - u0) * f64(k) / f64(probe_n)
+					pt, ep := nurbs.curve_eval(&crv, u)
+					if ep != .None { continue }
+					ds := dist3_sq(pt, p_start)
+					de := dist3_sq(pt, p_end)
+					if ds < best_s_d { best_s_d = ds; best_s_u = u }
+					if de < best_e_d { best_e_d = de; best_e_u = u }
+				}
+				// Only emit interior samples when both curve endpoints actually agree with the edge vertices.
+				if best_s_d < 1.0 && best_e_d < 1.0 && math.abs(best_e_u - best_s_u) > 1e-9 {
+					n := max(segs, 6)
 					append(out, p_start)
 					for k := 1; k < n; k += 1 {
 						t := f64(k) / f64(n)
-						u := (u0 + (u1 - u0) * t) if forward else (u1 - (u1 - u0) * t)
+						u := best_s_u + (best_e_u - best_s_u) * t
 						pt, ep := nurbs.curve_eval(&crv, u)
 						if ep == .None {
 							append(out, pt)
