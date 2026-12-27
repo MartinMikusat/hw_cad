@@ -59,6 +59,11 @@ ssi_length :: proc(v: [3]f64) -> f64 {
 	return math.sqrt(ssi_dot(v, v))
 }
 
+// NaN and ±Inf both fail this test, so it rejects every non-finite scalar.
+ssi_finite :: proc(v: f64) -> bool {
+	return abs(v) <= math.F64_MAX
+}
+
 ssi_unit :: proc(v: [3]f64) -> [3]f64 {
 	d := ssi_length(v)
 	if d == 0 {return {}}
@@ -81,17 +86,24 @@ intersect_line_plane :: proc(line: SSI_Line, plane: SSI_Plane, eps := 1e-12) -> 
 intersect_plane_plane :: proc(a, b: SSI_Plane, eps := 1e-12) -> (line: SSI_Line, ok: bool) {
 	n, m := ssi_unit(a.normal), ssi_unit(b.normal)
 	d := ssi_cross(n, m)
-	if ssi_length(d) <= eps {return {}, false}
-	offset := ssi_dot(b.origin - a.origin, m) / ssi_dot(d, d)
-	return {a.origin + ssi_cross(d, n)*offset, ssi_unit(d)}, true
+	// |n x m| is sin(theta) for unit normals. A near-parallel pair must be
+	// rejected with a floor well above 1e-12: the line origin is divided by
+	// sin^2(theta), so an accepted 1e-11 would translate the line by ~1e11.
+	sin_theta := ssi_length(d)
+	if sin_theta <= max(eps, 1e-8) {return {}, false}
+	offset := ssi_dot(b.origin - a.origin, m) / (sin_theta*sin_theta)
+	return {a.origin + ssi_cross(d, n)*offset, d/sin_theta}, true
 }
 
 intersect_plane_sphere :: proc(plane: SSI_Plane, sphere: SSI_Sphere, eps := 1e-12) -> (circle: SSI_Circle, is_point, ok: bool) {
 	n := ssi_unit(plane.normal)
 	r := sphere.radius
+	if !(r > 0) || ssi_dot(n, n) == 0 {return {}, false, false}
 	h := ssi_dot(sphere.center - plane.origin, n)
-	if r <= 0 || ssi_length(n) == 0 || abs(h) > r + eps {return {}, false, false}
-	is_point = abs(h) >= r - eps
+	if abs(h) > r + eps {return {}, false, false}
+	// Radius-relative tangency: a fixed 1e-12 slack would call a grazing plane
+	// a point on a 1e-6 sphere and miss the tangency on a 1e6 one.
+	is_point = abs(h) >= r * (1.0 - eps)
 	rho := 0.0
 	if !is_point {rho = math.sqrt((r - abs(h)) * (r + abs(h)))}
 	return {sphere.center - n*h, n, ssi_perp(n), rho}, is_point, true
@@ -105,7 +117,7 @@ intersect_plane_cylinder :: proc(
 ) {
 	n, axis := ssi_unit(plane.normal), ssi_unit(cyl.axis)
 	r := cyl.radius
-	if r <= 0 || ssi_length(n) == 0 || ssi_length(axis) == 0 {return}
+	if r <= 0 || ssi_dot(n, n) == 0 || ssi_dot(axis, axis) == 0 {return}
 	h := ssi_dot(plane.origin - cyl.origin, n)
 	c := ssi_dot(axis, n)
 	// Near-grazing: treat a nearly parallel plane as the line section so that
@@ -140,15 +152,21 @@ intersect_plane_cylinder :: proc(
 
 // Solve a*t^2 + 2*b*t + c = 0. Use the root product to avoid cancellation.
 // A cone also clips roots to the forward half-space h + slope*t >= 0.
-// scale carries the geometric magnitude (length^2) of the coefficients so the
-// epsilons stay relative: a fixed 1e-12 misclassifies tangencies for tiny
-// radii and treats every large-radius discriminant as tangent. scale <= 1
-// reproduces the absolute behaviour.
+// The epsilons are relative to the coefficient magnitude max(b^2, |a*c|, 1) of
+// this quadratic, i.e. the size of the discriminant itself, so a fixed 1e-12
+// cannot misclassify a tangency for a small sphere nor call every large-radius
+// discriminant tangent. scale is kept for signature compatibility only: using
+// the geometric scale (dot(p, p) of the ray start) would make a ray far from a
+// small sphere report phantom tangent hits.
 ssi_roots :: proc(a, b, c, eps: f64, h := 0.0, slope := 0.0, scale := 0.0) -> (t0, t1: f64, hits: int) {
+	// A non-finite coefficient (NaN from a degenerate frame, Inf from a blown-up
+	// projection) can only yield garbage roots, so reject the whole solve.
+	if !ssi_finite(a) || !ssi_finite(b) || !ssi_finite(c) {return}
 	roots: [2]f64
 	count := 1
-	e_len := eps*math.sqrt(max(scale, 1.0))
-	e_sqr := eps*max(scale, 1.0)
+	mag := max(b*b, abs(a*c), 1.0)
+	e_len := eps*math.sqrt(mag)
+	e_sqr := eps*mag
 	if abs(a) <= e_len*e_len {
 		if abs(b) <= e_len {return}
 		roots[0] = -0.5*c/b
@@ -166,6 +184,9 @@ ssi_roots :: proc(a, b, c, eps: f64, h := 0.0, slope := 0.0, scale := 0.0) -> (t
 		}
 	}
 	for root in roots[:count] {
+		// A non-finite root is never a hit: returning Inf/NaN would place a
+		// phantom point at the ends of an unbounded ray.
+		if !ssi_finite(root) {continue}
 		if root < -e_len || h + slope*root < -e_len {continue}
 		t1 = max(0.0, root)
 		if hits == 0 {t0 = t1}
@@ -178,27 +199,30 @@ intersect_ray_sphere :: proc(origin, dir: [3]f64, sphere: SSI_Sphere, eps := 1e-
 	speed := ssi_length(dir)
 	if speed == 0 || sphere.radius <= 0 {return}
 	p := origin - sphere.center
-	scale := max(ssi_dot(p, p), sphere.radius*sphere.radius)
-	t0, t1, hits = ssi_roots(1, ssi_dot(p, dir/speed), ssi_dot(p, p) - sphere.radius*sphere.radius, eps, 0, 0, scale)
+	t0, t1, hits = ssi_roots(1, ssi_dot(p, dir/speed), ssi_dot(p, p) - sphere.radius*sphere.radius, eps)
 	return t0/speed, t1/speed, hits
 }
 
 intersect_ray_cylinder :: proc(origin, dir: [3]f64, cyl: SSI_Cylinder, eps := 1e-12) -> (t0, t1: f64, hits: int) {
 	axis := ssi_unit(cyl.axis)
-	if ssi_length(axis) == 0 || cyl.radius <= 0 {return}
+	if ssi_dot(axis, axis) == 0 || cyl.radius <= 0 {return}
 	p := ssi_cross(origin - cyl.origin, axis)
 	d := ssi_cross(dir, axis)
 	speed := ssi_length(d)
 	if speed <= eps*ssi_length(dir) {return}
-	scale := max(ssi_dot(p, p), cyl.radius*cyl.radius)
-	t0, t1, hits = ssi_roots(1, ssi_dot(p, d/speed), ssi_dot(p, p) - cyl.radius*cyl.radius, eps, 0, 0, scale)
+	t0, t1, hits = ssi_roots(1, ssi_dot(p, d/speed), ssi_dot(p, p) - cyl.radius*cyl.radius, eps)
 	return t0/speed, t1/speed, hits
 }
 
 intersect_ray_cone :: proc(origin, dir: [3]f64, cone: SSI_Cone, eps := 1e-12) -> (t0, t1: f64, hits: int) {
 	axis := ssi_unit(cone.axis)
 	speed := ssi_length(dir)
-	if ssi_length(axis) == 0 || speed == 0 || cone.half_angle_rad <= 0 || cone.half_angle_rad >= math.PI/2 {return}
+	// NaN-safe half angle: NaN passes both range comparisons below, so it is
+	// rejected explicitly (as is ±Inf) before cos() turns it into a NaN cone.
+	if ssi_dot(axis, axis) == 0 || speed == 0 || !ssi_finite(cone.half_angle_rad) ||
+	   !(cone.half_angle_rad > 0) || cone.half_angle_rad >= math.PI/2 {
+		return
+	}
 	p, d := origin - cone.apex, dir/speed
 	h, slope := ssi_dot(p, axis), ssi_dot(d, axis)
 	k := math.cos(cone.half_angle_rad)
@@ -206,8 +230,7 @@ intersect_ray_cone :: proc(origin, dir: [3]f64, cone: SSI_Cone, eps := 1e-12) ->
 	if abs(a) <= eps {a = 0}
 	b := k*k*ssi_dot(p, d) - h*slope
 	c := k*k*ssi_dot(p, p) - h*h
-	scale := max(ssi_dot(p, p), h*h)
-	t0, t1, hits = ssi_roots(a, b, c, eps, h, slope, scale)
+	t0, t1, hits = ssi_roots(a, b, c, eps, h, slope)
 	return t0/speed, t1/speed, hits
 }
 
@@ -216,11 +239,14 @@ intersect_ray_cone :: proc(origin, dir: [3]f64, cone: SSI_Cone, eps := 1e-12) ->
 intersect_cylinder_cylinder_perp :: proc(
 	a, b: SSI_Cylinder, samples := 64, allocator := context.allocator,
 ) -> (pts_a: [][3]f64, ok: bool) {
-	if samples < 4 || a.radius <= 0 || b.radius <= 0 {return nil, false}
+	// Bound the sample count so a hostile argument cannot request an enormous
+	// allocation (2 points per sample); 4 is the minimum resolvable sweep.
+	n := clamp(samples, 4, 4096)
+	if a.radius <= 0 || b.radius <= 0 {return nil, false}
 	small, large := a, b
 	if a.radius > b.radius {small, large = b, a}
 	x, y := ssi_unit(small.axis), ssi_unit(large.axis)
-	if ssi_length(x) == 0 || ssi_length(y) == 0 || abs(ssi_dot(x, y)) > 1e-12 {return nil, false}
+	if ssi_dot(x, x) == 0 || ssi_dot(y, y) == 0 || abs(ssi_dot(x, y)) > 1e-12 {return nil, false}
 	z := ssi_unit(ssi_cross(x, y))
 	delta := large.origin - small.origin
 	base := small.origin + x*ssi_dot(delta, x)
@@ -239,14 +265,13 @@ intersect_cylinder_cylinder_perp :: proc(
 	}
 	limit := math.acos(clamp((offset - big)/r, -1.0, 1.0))
 	limit2 := math.acos(clamp((offset + big)/r, -1.0, 1.0))
-	out := make([dynamic][3]f64, 0, samples*2, allocator)
-	defer delete(out)
-	for i in 0..<samples {
-		angle := 2*math.PI*f64(i)/f64(samples)
+	out := make([dynamic][3]f64, 0, n*2, allocator)
+	for i in 0..<n {
+		angle := 2*math.PI*f64(i)/f64(n)
 		if offset + r > big {
 			// Walk only the arc where |r*cos(theta) - offset| <= big; limit is
 			// the larger of the two (acos is decreasing) so the sweep descends.
-			angle = limit + (limit2 - limit)*(f64(i)/f64(samples - 1))
+			angle = limit + (limit2 - limit)*(f64(i)/f64(n - 1))
 		}
 		height := r*math.cos(angle)
 		d := abs(height - offset)
@@ -258,7 +283,13 @@ intersect_cylinder_cylinder_perp :: proc(
 		append(&out, p + span)
 		append(&out, p - span)
 	}
-	return ssi_copy(out[:], allocator), len(out) > 0
+	// Hand the dynamic array's storage to the caller instead of copying it into
+	// a right-sized slice; ownership of out transfers with the returned slice.
+	if len(out) == 0 {
+		delete(out)
+		return nil, false
+	}
+	return out[:], true
 }
 
 // === Section: Plane sections (intersect_surface_plane) ===
@@ -321,11 +352,20 @@ intersect_surface_plane :: proc(
 ) -> (segments: [][2][3]f64, ok: bool) {
 	lo, hi, valid := ssi_domain(s)
 	n := ssi_unit(plane.normal)
-	if !valid || ssi_length(n) == 0 {return nil, false}
+	if !valid || ssi_dot(n, n) == 0 {return nil, false}
 	// Bounded sampling: a hostile or accidental count would otherwise overflow
 	// the grid allocation (u_samples*v_samples nodes).
 	us := int(clamp(u_samples, 1, 4096))
 	vs := int(clamp(v_samples, 1, 4096))
+	// Bound the total node count, not just each axis, so a pair of legal counts
+	// cannot still request a multi-gigabyte grid.
+	for us*vs > 1 << 20 {
+		if us >= vs {
+			us = max(1, us/2)
+		} else {
+			vs = max(1, vs/2)
+		}
+	}
 	stride := vs + 1
 	grid := make([]SSI_Node, (us + 1)*stride, allocator)
 	defer delete(grid, allocator)
@@ -352,7 +392,6 @@ intersect_surface_plane :: proc(
 	tol_cross := 1e-9*max(scale, 1.0)
 	pt := SSI_Plane{plane.origin, n}
 	out := make([dynamic][2][3]f64, 0, us + vs, allocator)
-	defer delete(out)
 	for i in 0..<us {
 		for j in 0..<vs {
 			k := i*stride + j
@@ -395,9 +434,21 @@ intersect_surface_plane :: proc(
 				}
 			}
 			if failed && count < 2 {continue}
-			// Bilinear asymptotic decider for alternating corner signs.
-			if !failed && count == 4 && q[0].h*q[2].h < q[1].h*q[3].h {
-				p[1], p[3] = p[3], p[1]
+			// Nielson-Hamann asymptotic decider for a cell with four crossings.
+			// The bilinear interpolant's saddle value Q decides which diagonal
+			// the two branches must follow; comparing the raw corner products
+			// mis-pairs whenever the corners are unevenly distributed.
+			if !failed && count == 4 {
+				h0, h1, h2, h3 := q[0].h, q[1].h, q[2].h, q[3].h
+				d := h0 + h2 - h1 - h3
+				// Degenerate saddle (d == 0) falls back to the corner average.
+				saddle := 0.25*(h0 + h1 + h2 + h3)
+				if d != 0 {
+					saddle = (h0*h2 - h1*h3) / d
+				}
+				if (saddle >= 0) != (h0 >= 0) {
+					p[1], p[3] = p[3], p[1]
+				}
 			}
 			for e := 0; e + 1 < count; e += 2 {
 				if p[e] == p[e + 1] {continue}
@@ -407,7 +458,13 @@ intersect_surface_plane :: proc(
 			}
 		}
 	}
-	return ssi_copy(out[:], allocator), len(out) > 0
+	// Hand the dynamic array's storage to the caller instead of copying it into
+	// a right-sized slice; ownership of out transfers with the returned slice.
+	if len(out) == 0 {
+		delete(out)
+		return nil, false
+	}
+	return out[:], true
 }
 
 intersect_curve_plane :: proc(
@@ -415,7 +472,7 @@ intersect_curve_plane :: proc(
 ) -> (params: []f64, points: [][3]f64) {
 	n := ssi_unit(plane.normal)
 	if c == nil || c.degree < 1 || len(c.ctrl) <= c.degree || len(c.knots) != len(c.ctrl) + c.degree + 1 ||
-	   samples < 1 || tol <= 0 || ssi_length(n) == 0 {return nil, nil}
+	   samples < 1 || tol <= 0 || ssi_dot(n, n) == 0 {return nil, nil}
 	lo, hi := c.knots[c.degree], c.knots[len(c.ctrl)]
 	if hi <= lo {return nil, nil}
 	us := make([dynamic]f64, 0, 4, allocator)

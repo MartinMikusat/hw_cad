@@ -80,6 +80,24 @@ section_svg_project :: proc(place: Section_SVG_View, p: [2]f64) -> [2]f64 {
 // instead of emitted. The rune budget keeps a runaway title from bloating both
 // the header strip and the title block.
 SECTION_SVG_TITLE_MAX_RUNES :: 72
+// Per-cell budgets: the 15 px header strip has room for a long part name, but
+// the 40%-wide footer cell must stay short enough that it can never overrun
+// its neighbour `Z = ... mm` cell.
+SECTION_SVG_HEADER_TITLE_MAX_RUNES :: 56
+SECTION_SVG_FOOTER_TITLE_MAX_RUNES :: 40
+
+// Shared millimetre readout. A fixed `%.2f` collapses every sub-0.01 mm span to
+// `0.00 mm`, which reads as a broken sheet, so tiny magnitudes keep their
+// significant digits through `%g` instead.
+section_svg_fmt_mm :: proc(mm: f64) -> string {
+	if !section_svg_finite(mm) {
+		return "-- mm"
+	}
+	if abs(mm) < 0.01 {
+		return fmt.tprintf("%g mm", mm)
+	}
+	return fmt.tprintf("%.2f mm", mm)
+}
 
 section_svg_escape :: proc(sb: ^strings.Builder, value: string, max_runes := SECTION_SVG_TITLE_MAX_RUNES) {
 	written := 0
@@ -153,10 +171,10 @@ section_svg_dimension :: proc(
 	)
 	fmt.sbprintf(
 		sb,
-		`<text x="%.2f" y="-4" text-anchor="middle" font-size="10" fill="%s">%.2f mm</text></g>`,
+		`<text x="%.2f" y="-4" text-anchor="middle" font-size="10" fill="%s">%s</text></g>`,
 		span_px * 0.5,
 		label_ink,
-		mm,
+		section_svg_fmt_mm(mm),
 	)
 }
 
@@ -173,6 +191,40 @@ section_svg_loop_area2 :: proc(loop: [][2]f64) -> f64 {
 	return sum
 }
 
+// Absolute threshold for both the signed area and the per-edge cross terms.
+// Model units are millimetres, so this only rejects truly collapsed geometry.
+SECTION_SVG_LOOP_AREA_TOL :: 1e-12
+
+// Non-cancelling region test. The signed shoelace sum of a self-intersecting
+// bowtie cancels to nearly zero even though the loop encloses two real
+// triangles, so a shoelace-only check drops valid geometry. The maximum
+// |cross| of every edge against the loop's first vertex cannot cancel that way,
+// so a loop is kept when either measure clears the tolerance.
+section_svg_loop_has_region :: proc(loop: [][2]f64) -> bool {
+	n := len(loop)
+	if n < 3 {
+		return false
+	}
+	area2 := section_svg_loop_area2(loop)
+	if !section_svg_finite(area2) {
+		return false
+	}
+	origin := loop[0]
+	max_abs_cross := 0.0
+	for i in 1 ..< (n - 1) {
+		ax := loop[i][0] - origin[0]
+		ay := loop[i][1] - origin[1]
+		bx := loop[i + 1][0] - origin[0]
+		by := loop[i + 1][1] - origin[1]
+		cross := abs(ax * by - ay * bx)
+		if !section_svg_finite(cross) {
+			return false
+		}
+		max_abs_cross = max(max_abs_cross, cross)
+	}
+	return abs(area2) > SECTION_SVG_LOOP_AREA_TOL || max_abs_cross > SECTION_SVG_LOOP_AREA_TOL
+}
+
 // Every closed loop becomes one subpath; with `fill-rule="evenodd"` the inner
 // loops stay hollow, so holes are never hatched regardless of winding.
 section_svg_loop_path :: proc(db: ^strings.Builder, loops: [][][2]f64, place: Section_SVG_View) {
@@ -182,7 +234,7 @@ section_svg_loop_path :: proc(db: ^strings.Builder, loops: [][][2]f64, place: Se
 		}
 		// Degenerate (zero-area) loops add nothing but bytes, so skip them here
 		// exactly as the bounds pass does.
-		if !(abs(section_svg_loop_area2(loop)) * 0.5 > 0) {
+		if !section_svg_loop_has_region(loop) {
 			continue
 		}
 		first := section_svg_project(place, loop[0])
@@ -219,10 +271,11 @@ render_section_svg :: proc(
 				return "", false
 			}
 		}
-		// Zero-area loops (collinear, repeated or doubled-back vertices) would
-		// only widen the bounds or emit an empty subpath, so drop them here.
-		area2 := section_svg_loop_area2(loop)
-		if !section_svg_finite(area2) || !(abs(area2) * 0.5 > 0) {
+		// Region-free loops (collinear, repeated or doubled-back vertices)
+		// would only widen the bounds or emit an empty subpath, so drop them
+		// here. A bowtie keeps its triangles because the test is not a bare
+		// shoelace sum.
+		if !section_svg_loop_has_region(loop) {
 			continue
 		}
 		for p in loop {
@@ -247,10 +300,6 @@ render_section_svg :: proc(
 	pad = clamp(pad, 4.0, max(8.0, min(w, h) * 0.30))
 
 	theme := SECTION_SVG_DARK if opts.dark_theme else SECTION_SVG_LIGHT
-	z_mm := opts.z_mm
-	if !section_svg_finite(z_mm) {
-		z_mm = 0
-	}
 
 	span_x := max(bx1 - bx0, 1e-9)
 	span_y := max(by1 - by0, 1e-9)
@@ -357,7 +406,13 @@ render_section_svg :: proc(
 				theme.grid,
 			)
 		}
-		gx += step
+		// An extreme coordinate/extent ratio can make `gx + step == gx`, which
+		// would spin out 160 identical hairlines; stop instead.
+		next_gx := gx + step
+		if !(next_gx > gx) {
+			break
+		}
+		gx = next_gx
 		n += 1
 	}
 	gy_lo := mid_y + (cy - plot_bottom) / scale
@@ -377,7 +432,11 @@ render_section_svg :: proc(
 				theme.grid,
 			)
 		}
-		gy += step
+		next_gy := gy + step
+		if !(next_gy > gy) {
+			break
+		}
+		gy = next_gy
 		n += 1
 	}
 
@@ -447,11 +506,11 @@ render_section_svg :: proc(
 			)
 			fmt.sbprintf(
 				&sb,
-				`<text x="%.2f" y="%.2f" font-size="9" fill="%s">SCALE BAR %.2f mm</text>`,
+				`<text x="%.2f" y="%.2f" font-size="9" fill="%s">SCALE BAR %s</text>`,
 				plot_left + bar_px + 8.0,
 				bar_y + 8.0,
 				theme.muted,
-				bar_mm,
+				section_svg_fmt_mm(bar_mm),
 			)
 		}
 	}
@@ -464,7 +523,7 @@ render_section_svg :: proc(
 		pad + 6.0,
 		theme.text,
 	)
-	section_svg_escape(&sb, opts.title)
+	section_svg_escape(&sb, opts.title, SECTION_SVG_HEADER_TITLE_MAX_RUNES)
 	strings.write_string(&sb, "</text>")
 	fmt.sbprintf(
 		&sb,
@@ -497,11 +556,18 @@ render_section_svg :: proc(
 		ty := foot_y + 12.0
 		by := foot_y + 22.0
 		fmt.sbprintf(&sb, `<text x="%.2f" y="%.2f" font-size="11" font-weight="700" fill="%s">`, pad + 8.0, ty, theme.text)
-		section_svg_escape(&sb, opts.title)
+		section_svg_escape(&sb, opts.title, SECTION_SVG_FOOTER_TITLE_MAX_RUNES)
 		strings.write_string(&sb, "</text>")
 		fmt.sbprintf(&sb, `<text x="%.2f" y="%.2f" font-size="8" fill="%s">UNITS: MM &#183; SECTION PLANE XY</text>`, pad + 8.0, by, theme.muted)
 		x := pad + foot_w * cell[0] + 8.0
-		fmt.sbprintf(&sb, `<text x="%.2f" y="%.2f" font-size="11" font-weight="700" fill="%s">Z = %.2f mm</text>`, x, ty, theme.accent, z_mm)
+		// A non-finite slice plane must read as unset, not as a real `0.00 mm`.
+		z_text: string
+		if section_svg_finite(opts.z_mm) {
+			z_text = fmt.tprintf("Z = %s", section_svg_fmt_mm(opts.z_mm))
+		} else {
+			z_text = "Z = ---"
+		}
+		fmt.sbprintf(&sb, `<text x="%.2f" y="%.2f" font-size="11" font-weight="700" fill="%s">%s</text>`, x, ty, theme.accent, z_text)
 		fmt.sbprintf(&sb, `<text x="%.2f" y="%.2f" font-size="8" fill="%s">HATCH: ANSI31 45&#176;</text>`, x, by, theme.muted)
 		x = pad + foot_w * cell[1] + 8.0
 		// Beyond a sane px/mm range a fixed `%.2f` readout collapses to 0.00 or

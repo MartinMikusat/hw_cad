@@ -40,7 +40,7 @@ DFM_REPORT_OVERHANG_FAIL :: 0.5
 // applied after escaping, so an entity is never cut in half.
 DFM_REPORT_PART_MAX_RUNES :: 44
 DFM_REPORT_NAME_MAX_RUNES :: 20
-DFM_REPORT_DETAIL_MAX_RUNES :: 72
+DFM_REPORT_DETAIL_MAX_RUNES :: 64
 
 DFM_Scorecard_Status :: enum u8 {
 	Pass,
@@ -106,16 +106,22 @@ dfm_report_write_metric :: proc(sb: ^strings.Builder, value: f64, digits: int) {
 
 // Escape the five XML metacharacters so a part name such as `<tag>&"name"`
 // cannot break the sheet. Anything outside the XML 1.0 `Char` production is
-// dropped rather than emitted: C0 controls (including tab/LF/CR, which would
-// break the one-line label), DEL/C1 (0x7F..0x9F), UTF-16 surrogates,
-// U+FDD0..U+FDEF and the *FFFE / *FFFF noncharacters of every plane.
+// dropped rather than emitted: C0 controls, DEL/C1 (0x7F..0x9F), UTF-16
+// surrogates, U+FDD0..U+FDEF and the *FFFE / *FFFF noncharacters of every
+// plane. The line-breaking whitespace controls (tab/LF/CR/vertical tab/form
+// feed) become a single space instead of vanishing: dropping them would fuse
+// the two words they separated into one nonsense token. A value longer than
+// the rune budget is cut and marked with an ASCII ellipsis so the reader can
+// tell a shortened label from a complete one.
 dfm_report_escape :: proc(sb: ^strings.Builder, value: string, max_runes: int) {
 	if max_runes <= 0 {
 		return
 	}
 	written := 0
+	truncated := false
 	for ch in value {
 		if written >= max_runes {
+			truncated = true
 			break
 		}
 		emit := true
@@ -130,6 +136,9 @@ dfm_report_escape :: proc(sb: ^strings.Builder, value: string, max_runes: int) {
 			strings.write_string(sb, "&quot;")
 		case '\'':
 			strings.write_string(sb, "&apos;")
+		case '\t', '\n', '\r', '\v', '\f':
+			// Keep the word break, keep the one-line contract.
+			strings.write_rune(sb, ' ')
 		case:
 			// `noncharacter` covers U+FDD0..U+FDEF and the last two runes of
 			// every plane; surrogates would decode to an invalid XML document.
@@ -144,6 +153,9 @@ dfm_report_escape :: proc(sb: ^strings.Builder, value: string, max_runes: int) {
 		if emit {
 			written += 1
 		}
+	}
+	if truncated {
+		strings.write_string(sb, "...")
 	}
 }
 
@@ -250,7 +262,29 @@ dfm_report_card :: proc(sb: ^strings.Builder, card: DFM_Process_Card, x: f64, y:
 		DFM_REPORT_FRAME,
 	)
 
-	fmt.sbprintf(sb, `<text x="%.2f" y="%.2f" font-size="9" fill="%s">`, x + 16.0, y + 100.0, DFM_REPORT_TEXT)
+	// The detail line lives inside a clip rect matching the card interior
+	// (`w - 32`, i.e. the 16pt gutters on both sides): even a message the rune
+	// budget cannot tame stops at the card edge instead of bleeding into the
+	// gutter or under the neighbouring card. The id is derived from the card
+	// origin, which is unique per cell, so no counter state is needed.
+	clip_id := fmt.tprintf("dfm-detail-%d-%d", i32(x), i32(y))
+	fmt.sbprintf(
+		sb,
+		`<defs><clipPath id="%s"><rect x="%.2f" y="%.2f" width="%.2f" height="%.2f"/></clipPath></defs>`,
+		clip_id,
+		x + 16.0,
+		y + 86.0,
+		w - 32.0,
+		20.0,
+	)
+	fmt.sbprintf(
+		sb,
+		`<g clip-path="url(#%s)"><text x="%.2f" y="%.2f" font-size="9" fill="%s">`,
+		clip_id,
+		x + 16.0,
+		y + 100.0,
+		DFM_REPORT_TEXT,
+	)
 	if len(card.detail) > 0 {
 		dfm_report_escape(sb, card.detail, DFM_REPORT_DETAIL_MAX_RUNES)
 	} else if findings > 0 {
@@ -260,11 +294,25 @@ dfm_report_card :: proc(sb: ^strings.Builder, card: DFM_Process_Card, x: f64, y:
 	} else {
 		strings.write_string(sb, "NO FINDINGS RECORDED")
 	}
-	strings.write_string(sb, "</text>")
+	strings.write_string(sb, "</text></g>")
+}
+
+// Pick the text anchor that keeps a gauge label's glyph box inside its track: a
+// label pinned near an end grows inwards, everything else centres on its tick.
+// `half_w` is the half-width of the widest label the caller prints there.
+dfm_report_gauge_anchor :: proc(x: f64, x0: f64, x1: f64, half_w: f64) -> string {
+	if x <= x0 + half_w {
+		return "start"
+	}
+	if x >= x1 - half_w {
+		return "end"
+	}
+	return "middle"
 }
 
 // Footer: wall-thickness range bar (min / med / p95), overhang meter and bed
-// contact readout, all on one baseline.
+// contact readout, all on one baseline. A negative `overhang` means the source
+// metric was NaN/Inf, i.e. the caller has no reading to show.
 dfm_report_footer :: proc(
 	sb: ^strings.Builder,
 	t_min, t_med, t_p95, overhang, bed_area: f64,
@@ -273,6 +321,10 @@ dfm_report_footer :: proc(
 	margin: f64,
 ) {
 	bar_h := 52.0
+	// Three equal columns derived from `margin` and `w`: a non-default sheet
+	// width or margin still divides into clean thirds instead of colliding with
+	// the 800pt hard-coded dividers.
+	col_w := (w - 2.0 * margin) / 3.0
 	fmt.sbprintf(
 		sb,
 		`<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" fill="%s" stroke="%s" stroke-width="1"/>`,
@@ -283,7 +335,8 @@ dfm_report_footer :: proc(
 		DFM_REPORT_PANEL,
 		DFM_REPORT_FRAME,
 	)
-	for divider_x in ([2]f64{336.0, 560.0}) {
+	for col in 1..<3 {
+		divider_x := margin + f64(col) * col_w
 		fmt.sbprintf(
 			sb,
 			`<line x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f" stroke="%s" stroke-width="1"/>`,
@@ -297,7 +350,8 @@ dfm_report_footer :: proc(
 
 	// Wall thickness: the track spans 0..p95 so the ticks sit where the numbers
 	// suggest, and the min..p95 band reads as the bulk of the wall stock.
-	th_x0, th_x1 := 44.0, 324.0
+	th_x0 := margin + 12.0
+	th_x1 := margin + col_w - 12.0
 	th_w := th_x1 - th_x0
 	track_y := bar_y + 20.0
 	fmt.sbprintf(
@@ -345,11 +399,16 @@ dfm_report_footer :: proc(
 			DFM_REPORT_TEXT,
 		)
 	}
+	// MIN and P95 ride their own ticks so the numbers line up with the marks
+	// above them; both are clamped inside the track so a degenerate span cannot
+	// push a label past the column.
+	min_label_x := clamp(th_x0 + frac_min * th_w, th_x0, th_x1)
 	fmt.sbprintf(
 		sb,
-		`<text x="%.2f" y="%.2f" font-size="8" fill="%s">MIN `,
-		th_x0,
+		`<text x="%.2f" y="%.2f" text-anchor="%s" font-size="8" fill="%s">MIN `,
+		min_label_x,
 		bar_y + 42.0,
+		dfm_report_gauge_anchor(min_label_x, th_x0, th_x1, 30.0),
 		DFM_REPORT_MUTED,
 	)
 	dfm_report_write_metric(sb, t_min, 2)
@@ -366,18 +425,26 @@ dfm_report_footer :: proc(
 	)
 	dfm_report_write_metric(sb, t_med, 2)
 	strings.write_string(sb, "</text>")
+	p95_label_x := clamp(th_x0 + frac_p95 * th_w, th_x0, th_x1)
 	fmt.sbprintf(
 		sb,
-		`<text x="%.2f" y="%.2f" text-anchor="end" font-size="8" fill="%s">P95 `,
-		th_x1,
+		`<text x="%.2f" y="%.2f" text-anchor="%s" font-size="8" fill="%s">P95 `,
+		p95_label_x,
 		bar_y + 42.0,
+		dfm_report_gauge_anchor(p95_label_x, th_x0, th_x1, 32.0),
 		DFM_REPORT_MUTED,
 	)
 	dfm_report_write_metric(sb, t_p95, 2)
 	strings.write_string(sb, "</text>")
 
-	// Overhang: share of the surface past the 45 degree support limit.
-	oh_x0, oh_x1 := 356.0, 548.0
+	// Overhang: share of the surface past the 45 degree support limit. A
+	// negative input means the caller had no finite reading, which is *not* the
+	// same as a perfect 0%: it renders as a neutral, muted "N/A" instead of a
+	// green PASS that would vouch for a number nobody measured.
+	have_overhang := overhang >= 0.0
+	oh_frac := clamp(overhang, 0.0, 1.0)
+	oh_x0 := margin + col_w + 12.0
+	oh_x1 := margin + 2.0 * col_w - 12.0
 	oh_w := oh_x1 - oh_x0
 	fmt.sbprintf(
 		sb,
@@ -395,31 +462,56 @@ dfm_report_footer :: proc(
 		DFM_REPORT_BG,
 	)
 	oh_color := DFM_REPORT_PASS
-	if overhang > DFM_REPORT_OVERHANG_FAIL {
+	if !have_overhang {
+		oh_color = DFM_REPORT_MUTED
+	} else if oh_frac > DFM_REPORT_OVERHANG_FAIL {
 		oh_color = DFM_REPORT_FAIL
-	} else if overhang > DFM_REPORT_OVERHANG_WARN {
+	} else if oh_frac > DFM_REPORT_OVERHANG_WARN {
 		oh_color = DFM_REPORT_ACCENT
 	}
-	fmt.sbprintf(
-		sb,
-		`<rect x="%.2f" y="%.2f" width="%.2f" height="8" fill="%s" stroke="none"/>`,
-		oh_x0,
-		track_y,
-		oh_w * overhang,
-		oh_color,
-	)
-	fmt.sbprintf(
-		sb,
-		`<text x="%.2f" y="%.2f" font-size="8" fill="%s">%.1f%% OVER 45&#176;</text>`,
-		oh_x0,
-		bar_y + 42.0,
-		oh_color,
-		overhang * 100.0,
-	)
+	if have_overhang {
+		fmt.sbprintf(
+			sb,
+			`<rect x="%.2f" y="%.2f" width="%.2f" height="8" fill="%s" stroke="none"/>`,
+			oh_x0,
+			track_y,
+			oh_w * oh_frac,
+			oh_color,
+		)
+	} else {
+		// Neutral hatch-free muted track: shows the meter exists without
+		// implying a measured value.
+		fmt.sbprintf(
+			sb,
+			`<rect x="%.2f" y="%.2f" width="%.2f" height="8" fill="%s" fill-opacity="0.25" stroke="none"/>`,
+			oh_x0,
+			track_y,
+			oh_w,
+			DFM_REPORT_MUTED,
+		)
+	}
+	if have_overhang {
+		fmt.sbprintf(
+			sb,
+			`<text x="%.2f" y="%.2f" font-size="8" fill="%s">%.1f%% OVER 45&#176;</text>`,
+			oh_x0,
+			bar_y + 42.0,
+			oh_color,
+			oh_frac * 100.0,
+		)
+	} else {
+		fmt.sbprintf(
+			sb,
+			`<text x="%.2f" y="%.2f" font-size="8" fill="%s">N/A &#183; NO READING</text>`,
+			oh_x0,
+			bar_y + 42.0,
+			oh_color,
+		)
+	}
 
 	// Bed contact area: the single number that decides if the part needs
 	// supports, a raft or a re-orientation before the first layer.
-	bed_x := 580.0
+	bed_x := margin + 2.0 * col_w + 12.0
 	fmt.sbprintf(
 		sb,
 		`<text x="%.2f" y="%.2f" font-size="8" letter-spacing="1.5" fill="%s">BED CONTACT</text>`,
@@ -462,7 +554,13 @@ render_dfm_scorecard_svg :: proc(
 	t_min := dfm_report_non_negative(data.thickness_min_mm)
 	t_med := dfm_report_non_negative(data.thickness_med_mm)
 	t_p95 := dfm_report_non_negative(data.thickness_p95_mm)
+	// Whether the source actually measured an overhang is decided *before*
+	// sanitising: `dfm_report_finite` would happily turn NaN/Inf into 0.0, and a
+	// fabricated 0% would read as a green PASS for a number nobody measured. The
+	// footer takes a negative value as "no reading" (it is otherwise 0..1).
+	have_overhang := !math.is_nan(data.overhang_ratio) && !math.is_inf(data.overhang_ratio, 0)
 	overhang := clamp(dfm_report_finite(data.overhang_ratio, 0), 0.0, 1.0)
+	overhang_arg := overhang if have_overhang else -1.0
 	bed_area := dfm_report_non_negative(data.bed_area_mm2)
 
 	sb := strings.builder_make_len_cap(0, 8192, allocator)
@@ -525,7 +623,7 @@ render_dfm_scorecard_svg :: proc(
 		dfm_report_card(&sb, data.processes[i], card_x, card_y, card_w, card_h)
 	}
 
-	dfm_report_footer(&sb, t_min, t_med, t_p95, overhang, bed_area, 376.0, w, margin)
+	dfm_report_footer(&sb, t_min, t_med, t_p95, overhang_arg, bed_area, 376.0, w, margin)
 
 	fmt.sbprintf(
 		&sb,

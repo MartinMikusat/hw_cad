@@ -110,7 +110,7 @@ emit_contour_gcode :: proc(
 			z := -depth
 
 			fmt.sbprintf(&sb, "G0 X%.3f Y%.3f\n", cnc_gcode_coord(start[0]), cnc_gcode_coord(start[1]))
-			fmt.sbprintf(&sb, "G1 Z%.3f F%.1f\n", z, opts.feed_z_mmpm)
+			fmt.sbprintf(&sb, "G1 Z%.3f F%.1f\n", cnc_gcode_coord(z), opts.feed_z_mmpm)
 
 			prev := start
 			for i in 1 ..< len(loop) {
@@ -223,10 +223,9 @@ cnc_gcode_loops_validate :: proc(loops: [][][2]f64) -> (point_count: int, ok: bo
 }
 
 // Straight-line byte estimate, saturated in f64 space so an extreme loop/pass product cannot wrap
-// an int before the clamp.
+// an int before the clamp. `point_count` is already summed across all loops.
 cnc_gcode_capacity :: proc(loop_count, passes, point_count: int) -> int {
-	bytes_per_pass := CNC_GCODE_BYTES_PER_PASS + point_count * CNC_GCODE_BYTES_PER_MOVE
-	total := f64(loop_count) * f64(passes) * f64(bytes_per_pass) + 256.0
+	total := f64(passes) * (f64(loop_count) * CNC_GCODE_BYTES_PER_PASS + f64(point_count) * CNC_GCODE_BYTES_PER_MOVE) + 256.0
 	if !cnc_gcode_finite(total) || !(total > 0) {
 		return CNC_GCODE_MIN_CAPACITY
 	}
@@ -238,11 +237,7 @@ cnc_gcode_capacity :: proc(loop_count, passes, point_count: int) -> int {
 cnc_gcode_write_program_name :: proc(sb: ^strings.Builder, name: string) {
 	written := 0
 	for r in name {
-		keep := true
-		switch r {
-		case '(', ')', '\r', '\n':
-			keep = false
-		}
+		keep := r >= ' ' && r != 0x7f && r != '(' && r != ')'
 		if keep {
 			strings.write_rune(sb, r)
 			written += 1

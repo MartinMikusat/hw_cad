@@ -126,7 +126,7 @@ test_dfm_scorecard_svg_nan_safe_and_no_leaks :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(svg, "MIN 0.00"), "thickness must fall back to zero")
 	testing.expect(t, strings.contains(svg, "MED 0.00"), "median must fall back to zero")
 	testing.expect(t, strings.contains(svg, "P95 0.00"), "p95 must fall back to zero")
-	testing.expect(t, strings.contains(svg, "0.0% OVER 45"), "overhang must fall back to zero")
+	testing.expect(t, strings.contains(svg, "N/A"), "non-finite overhang must report N/A instead of a fake 0.0% PASS")
 	testing.expect(t, strings.contains(svg, "0.0 MM&#178;"), "bed area must fall back to zero")
 	testing.expect(t, strings.contains(svg, "0 FINDINGS"), "negative findings must clamp to zero")
 	testing.expect(t, strings.contains(svg, "0 TRIANGLES"), "negative triangles must clamp to zero")

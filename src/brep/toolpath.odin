@@ -49,12 +49,25 @@ TOOLPATH_MAX_TOOL_MM :: f64(10.0)
 TOOLPATH_MAX_SPEED_MM_S :: f64(10_000.0)
 TOOLPATH_MAX_DENSITY_G_CM3 :: f64(100.0)
 
+	// Lower bounds reject denormal/absurd geometry up front (a 1e-300 mm layer is sub-atomic, not a
+	// print setting): layer height 0.01 mm, nozzle 0.05 mm, filament 0.1 mm.
+	TOOLPATH_MIN_LAYER_HEIGHT_MM :: f64(0.01)
+	TOOLPATH_MIN_NOZZLE_D_MM :: f64(0.05)
+	TOOLPATH_MIN_FILAMENT_D_MM :: f64(0.1)
+
+	// Z-only rapids (`G0 Z...`) are capped at 10 mm/s. Running them at the full XY travel feed (e.g.
+	// 150 mm/s) makes stepper-driven Z axes skip steps on real printers, so every Z move uses at most
+	// this feed while XY travels keep `travel_feed`.
+	TOOLPATH_DEFAULT_Z_FEED_MMPM :: f64(600.0)
+
 // Wall passes and heater setpoints are normalized (not rejected) into these windows so a caller
 // cannot turn `perimeters = 10^9` into an effectively unbounded emit loop, or `M104 S-40` into an
 // invalid program.
 TOOLPATH_MAX_PERIMETERS :: 64
 TOOLPATH_MAX_BED_TEMP_C :: 150
 TOOLPATH_MAX_NOZZLE_TEMP_C :: 350
+	// Negative heater setpoints are rejected by toolpath_config_sane; 0 is accepted (cold extrusion)
+	// and flagged with a comment in the emitted program.
 
 // Initial stroke-list capacity: kept in both modes so the measure-only pass never regrows the
 // buffer on the first layer (the strokes are needed for travel parity even when nothing is written).
@@ -64,16 +77,16 @@ TOOLPATH_INFILL_SEGMENT_CAPACITY :: 256
 TOOLPATH_SECONDS_PER_MINUTE :: f64(60.0)
 
 Toolpath_Config :: struct {
-	layer_height_mm:        f64, // Slicing plane spacing (mm), validated to (0, 100].
-	nozzle_d_mm:            f64, // Extrusion width and nozzle diameter (mm), validated to (0, 10].
-	filament_d_mm:          f64, // Feedstock filament diameter (mm), validated to (0, 10].
+	layer_height_mm:        f64, // Slicing plane spacing (mm), validated to [0.01, 100].
+	nozzle_d_mm:            f64, // Extrusion width and nozzle diameter (mm), validated to [0.05, 10].
+	filament_d_mm:          f64, // Feedstock filament diameter (mm), validated to [0.1, 10].
 	material_density_g_cm3: f64, // Bulk density of the extruded plastic (g/cm3), clamped to 0 .. 100.
 	infill_ratio:           f64, // 0 .. 1, clamped. 0 disables infill entirely.
 	perimeters:             int, // Closed wall passes per layer, clamped to 1 .. 64.
 	print_speed_mm_s:       f64, // Extrusion feed rate (mm/s), validated to (0, 10_000].
 	travel_speed_mm_s:      f64, // Non-extruding feed rate (mm/s), validated to (0, 10_000].
-	bed_temp_c:             int, // Heated bed setpoint (C), clamped to 0 .. 150.
-	nozzle_temp_c:          int, // Hotend setpoint (C), clamped to 0 .. 350.
+	bed_temp_c:             int, // Heated bed setpoint (C), validated >= 0, clamped to <= 150.
+	nozzle_temp_c:          int, // Hotend setpoint (C), validated >= 0, clamped to <= 350. 0 means cold.
 }
 
 DEFAULT_TOOLPATH_CONFIG :: Toolpath_Config{
@@ -127,6 +140,13 @@ toolpath_config_sane :: proc(cfg: Toolpath_Config) -> bool {
 		cfg.print_speed_mm_s,
 		cfg.travel_speed_mm_s,
 	}
+	lower := [5]f64{
+		TOOLPATH_MIN_LAYER_HEIGHT_MM,
+		TOOLPATH_MIN_NOZZLE_D_MM,
+		TOOLPATH_MIN_FILAMENT_D_MM,
+		0.0,
+		0.0,
+	}
 	upper := [5]f64{
 		TOOLPATH_MAX_LAYER_HEIGHT_MM,
 		TOOLPATH_MAX_TOOL_MM,
@@ -135,16 +155,20 @@ toolpath_config_sane :: proc(cfg: Toolpath_Config) -> bool {
 		TOOLPATH_MAX_SPEED_MM_S,
 	}
 	for v, i in positive {
-		if !toolpath_finite(v) || !(v > 0) || v > upper[i] {
+		if !toolpath_finite(v) || !(v > lower[i]) || v > upper[i] {
 			return false
 		}
+	}
+	if cfg.bed_temp_c < 0 || cfg.nozzle_temp_c < 0 {
+		return false // Negative heater setpoints are never valid G-code.
 	}
 	return toolpath_finite(cfg.infill_ratio) && toolpath_finite(cfg.material_density_g_cm3)
 }
 
 // Clamp the ranges that stay meaningful instead of failing: 0..1 infill, 1..64 perimeters, a
 // non-negative bounded density (a negative density would otherwise produce negative filament mass,
-// an Inf one a NaN mass), and printable heater setpoints.
+// an Inf one a NaN mass), and heater setpoints already validated as non-negative, capped at the
+// printable maximum.
 toolpath_config_normalize :: proc(cfg: Toolpath_Config) -> Toolpath_Config {
 	c := cfg
 	c.infill_ratio = clamp(c.infill_ratio, 0.0, 1.0)
@@ -226,6 +250,17 @@ toolpath_sort_f64 :: proc(values: []f64) {
 	}
 }
 
+// One loop edge projected onto the current scanline frame: `ac`/`bc` are the endpoints on the scan
+// axis (the constant coordinate of each scanline) and `ap`/`bp` the crossing coordinate on the other
+// axis. Precomputing this once per layer removes the modulo, loop indexing, and horizontal-edge test
+// from the per-scanline inner loop.
+Toolpath_Sweep_Edge :: struct {
+	ac: f64,
+	bc: f64,
+	ap: f64,
+	bp: f64,
+}
+
 // Even-odd scanline fill: intersect the sweep line with every loop edge, sort the crossings, and
 // pair them (0-1, 2-3, ...). Parity already excludes holes, so the strokes stay inside the walls and
 // out of every bore. Even layers sweep along X, odd layers along Y, and every other scanline is
@@ -259,6 +294,30 @@ toolpath_layer_infill :: proc(
 		}
 	}
 	reserve(crossings, edges)
+	// Project every non-horizontal loop edge once; the per-scanline sweep only walks this flat list.
+	// The scratch list lives on the same allocator as the caller-owned crossings buffer and is freed
+	// before return.
+	scratch_alloc := crossings.allocator
+	if scratch_alloc.procedure == nil {
+		scratch_alloc = context.allocator // Caller passed a zero-initialized stack array.
+	}
+	edge_scratch := make([dynamic]Toolpath_Sweep_Edge, 0, edges, scratch_alloc)
+	defer delete(edge_scratch)
+	for loop in loops {
+		n := len(loop)
+		if n < 2 {
+			continue
+		}
+		for i in 0 ..< n {
+			a := loop[i]
+			b := loop[(i + 1) % n]
+			ac, bc := a[axis], b[axis]
+			if ac == bc {
+				continue // Horizontal edge: never crosses a scanline.
+			}
+			append(&edge_scratch, Toolpath_Sweep_Edge{ac = ac, bc = bc, ap = a[1 - axis], bp = b[1 - axis]})
+		}
+	}
 	// Stroke count: one scanline per `spacing_mm` of span, widened only when the cap is hit so a
 	// pathological spacing cannot ask for millions of passes. The ratio is clamped in f64 *before*
 	// the int cast: converting an infinite/out-of-range float to int is undefined.
@@ -277,21 +336,13 @@ toolpath_layer_infill :: proc(
 	for k in 0 ..< count {
 		c := lo[axis] + (f64(k) + 0.5) * step
 		clear(crossings)
-		for loop in loops {
-			n := len(loop)
-			if n < 2 {
+		for &e in edge_scratch {
+			// Half-open test: a vertex lying exactly on the scanline is counted once.
+			if (e.ac > c) == (e.bc > c) {
 				continue
 			}
-			for i in 0 ..< n {
-				a := loop[i]
-				b := loop[(i + 1) % n]
-				// Half-open test: a vertex lying exactly on the scanline is counted once.
-				if (a[axis] > c) == (b[axis] > c) {
-					continue
-				}
-				t := (c - a[axis]) / (b[axis] - a[axis])
-				append(crossings, a[1 - axis] + t * (b[1 - axis] - a[1 - axis]))
-			}
+			t := (c - e.ac) / (e.bc - e.ac)
+			append(crossings, e.ap + t * (e.bp - e.ap))
 		}
 		xs := crossings^
 		crossing_count := len(xs)
@@ -388,6 +439,8 @@ toolpath_run :: proc(
 	}
 	print_feed := c.print_speed_mm_s * TOOLPATH_SECONDS_PER_MINUTE
 	travel_feed := c.travel_speed_mm_s * TOOLPATH_SECONDS_PER_MINUTE
+	// Z-only rapids are capped so the Z axis never runs at the full XY travel feed.
+	z_feed := min(travel_feed, TOOLPATH_DEFAULT_Z_FEED_MMPM)
 
 	crossings := make([dynamic]f64, 0, 64, allocator)
 	defer delete(crossings)
@@ -415,7 +468,7 @@ toolpath_run :: proc(
 			return {}, false // Never emit `G0 Znan` even if a slice plane came back non-finite.
 		}
 		if sb != nil {
-			fmt.sbprintf(sb, ";LAYER_CHANGE\n;Z:%.3f\nG0 Z%.3f F%.1f\n", bed_z, bed_z, travel_feed)
+			fmt.sbprintf(sb, ";LAYER_CHANGE\n;Z:%.3f\nG0 Z%.3f F%.1f\n", bed_z, bed_z, z_feed)
 		}
 		for loop in layer.loops {
 			if len(loop) < 2 {
@@ -560,6 +613,9 @@ toolpath_emit_gcode :: proc(
 	fmt.sbprintf(&sb, "; layer_height=%.4f nozzle_d=%.3f filament_d=%.3f\n", c.layer_height_mm, c.nozzle_d_mm, c.filament_d_mm)
 	fmt.sbprintf(&sb, "; infill=%.3f perimeters=%d density=%.3f g_cm3\n", c.infill_ratio, c.perimeters, c.material_density_g_cm3)
 	fmt.sbprintf(&sb, "; print=%.1f mm_s travel=%.1f mm_s\n", c.print_speed_mm_s, c.travel_speed_mm_s)
+	if c.nozzle_temp_c == 0 {
+		strings.write_string(&sb, ";WARNING: nozzle_temp_c=0 (cold extrusion) - set a hotend setpoint above 0\n")
+	}
 	strings.write_string(&sb, "G21\nG90\nM82\n")
 	fmt.sbprintf(&sb, "M140 S%d\nM104 S%d\n", c.bed_temp_c, c.nozzle_temp_c)
 	strings.write_string(&sb, "G28 X Y Z\n")
@@ -582,8 +638,10 @@ toolpath_emit_gcode :: proc(
 	if !toolpath_finite(lift) || !(lift > top_plane) {
 		lift = top_plane + 2.0
 	}
-	fmt.sbprintf(&sb, "G0 Z%.3f F%.1f\n", lift, c.travel_speed_mm_s * TOOLPATH_SECONDS_PER_MINUTE)
-	strings.write_string(&sb, "M104 S0\nM140 S0\nM84\n")
+	// The final Z lift is Z-only too, so it uses the same capped Z feed as the layer changes.
+	final_z_feed := min(c.travel_speed_mm_s * TOOLPATH_SECONDS_PER_MINUTE, TOOLPATH_DEFAULT_Z_FEED_MMPM)
+	fmt.sbprintf(&sb, "G0 Z%.3f F%.1f\n", lift, final_z_feed)
+	strings.write_string(&sb, "M104 S0\nM140 S0\nM84\nM30\n")
 	// Ownership of the builder's buffer transfers to the caller: no clone, no double free.
 	program := strings.to_string(sb)
 	if len(program) == 0 {

@@ -96,6 +96,57 @@ offset_curve_domain :: proc(c: ^Curve) -> (lo, hi: f64, err: Basis_Error) {
 	return lo, hi, .None
 }
 
+// Hot-path kernel of `curve_eval_derivs`: the caller guarantees `offset_curve_domain` passed
+// for `c` and that `u` is finite. `max_d` (0, 1 or 2) selects how many derivative orders are
+// accumulated, so the arc-length quadrature — which only needs the speed — never pays for the
+// second-derivative blade. Skips the per-node `knots_sane`/length/weight walks that the checked
+// wrapper repeats on every sample.
+@(private = "file")
+offset_curve_derivs_unchecked :: proc(c: ^Curve, u: f64, max_d: int) -> (p, d1, d2: [3]f64, err: Basis_Error) {
+	top := clamp(max_d, 0, min(2, MAX_DERIV))
+	// `basis_derivs_unchecked` writes every entry of [0..=top][0..=degree], so the
+	// 408-byte stack zero-fill of the checked wrapper is redundant.
+	ders: [MAX_DERIV + 1][MAX_DEGREE + 1]f64 = ---
+	spn, basis_err := basis_derivs_unchecked(c.knots, c.degree, u, top, &ders)
+	if basis_err != .None {
+		return {}, {}, {}, basis_err
+	}
+	a: [3][3]f64
+	wsum: [3]f64
+	rational := len(c.weights) == len(c.ctrl)
+	for k in 0..=top {
+		for j in 0..=c.degree {
+			idx := spn - c.degree + j
+			w := c.weights[idx] if rational else 1.0
+			bw := ders[k][j] * w
+			a[k][0] += bw * c.ctrl[idx][0]
+			a[k][1] += bw * c.ctrl[idx][1]
+			a[k][2] += bw * c.ctrl[idx][2]
+			wsum[k] += bw
+		}
+	}
+	if !(math.abs(wsum[0]) > 1e-24) {
+		return {}, {}, {}, .Degenerate_Span
+	}
+	inv := 1.0 / wsum[0]
+	p = {a[0][0] * inv, a[0][1] * inv, a[0][2] * inv}
+	if top >= 1 {
+		d1 = {
+			(a[1][0] - wsum[1] * p[0]) * inv,
+			(a[1][1] - wsum[1] * p[1]) * inv,
+			(a[1][2] - wsum[1] * p[2]) * inv,
+		}
+	}
+	if top >= 2 {
+		d2 = {
+			(a[2][0] - 2.0 * wsum[1] * d1[0] - wsum[2] * p[0]) * inv,
+			(a[2][1] - 2.0 * wsum[1] * d1[1] - wsum[2] * p[1]) * inv,
+			(a[2][2] - 2.0 * wsum[1] * d1[2] - wsum[2] * p[2]) * inv,
+		}
+	}
+	return p, d1, d2, .None
+}
+
 // Split uniform Gauss-Legendre panels at knots so no rule straddles a speed jump.
 // Assumes the curve was already validated by `offset_curve_domain` (used by the
 // Newton loop in `curve_param_at_length`, which would otherwise re-walk the whole
@@ -123,13 +174,19 @@ offset_arc_length_span :: proc(c: ^Curve, u0, u1: f64, panels: int) -> (length: 
 			half := (b - a) * 0.5
 			sum := 0.0
 			for node, j in nodes {
-				_, d1, _, eval_err := curve_eval_derivs(c, a + half * (1 + node))
+				// Only the speed is needed, and the curve is already validated, so the
+				// checked wrapper's per-node `knots_sane` walk stays off the hot path.
+				_, d1, _, eval_err := offset_curve_derivs_unchecked(c, a + half * (1 + node), 1)
 				if eval_err != .None {
 					return 0, eval_err
 				}
 				sum += weights[j] * la.length(d1)
 			}
 			length += half * sum
+			// Long arcs or near-cusp speeds can overflow the accumulated length.
+			if !offset_is_finite(length) {
+				return 0, .Degenerate_Span
+			}
 			a = b
 		}
 	}
@@ -190,7 +247,9 @@ curve_param_at_length :: proc(c: ^Curve, target_len: f64, tol := 1e-8) -> (u: f6
 		} else {
 			lo = u
 		}
-		_, d1, _, eval_err := curve_eval_derivs(c, u)
+		// Validated once by `offset_curve_domain`, so the Newton speed query uses the
+		// unchecked kernel instead of re-walking the knot vector.
+		_, d1, _, eval_err := offset_curve_derivs_unchecked(c, u, 1)
 		if eval_err != .None {
 			return 0, eval_err
 		}
@@ -268,7 +327,7 @@ curve_offset_planar :: proc(
 	have_prev := false
 	for i in 0..<samples {
 		u := hi if i == samples - 1 else lo + (hi - lo) * (f64(i) / f64(samples - 1))
-		p, d1, _, eval_err := curve_eval_derivs(c, u)
+		p, d1, d2, eval_err := offset_curve_derivs_unchecked(c, u, 2)
 		if eval_err != .None {
 			delete(pts, allocator)
 			return nil, eval_err
@@ -285,6 +344,21 @@ curve_offset_planar :: proc(
 		// A tangent reversal (cusp) flips the offset to the other side, which would
 		// silently emit a self-intersecting path. Reject instead of emitting it.
 		if have_prev && la.dot(prev_side, unit) < 0 {
+			delete(pts, allocator)
+			return nil, .Degenerate_Span
+		}
+		// Reject offsets that reach or pass the local center of curvature: there
+		// `1 - distance * kappa` flips sign and the path silently becomes an
+		// inverted, self-intersecting curve (an R=10 circle offset by -12 would be
+		// emitted as a plausible-looking R=2 circle). `signed_kappa` is the signed
+		// curvature along the offset direction `unit`.
+		speed_sq := la.dot(d1, d1)
+		if !(speed_sq > 0) || !offset_is_finite(speed_sq) {
+			delete(pts, allocator)
+			return nil, .Degenerate_Span
+		}
+		signed_kappa := la.dot(d2, unit) / speed_sq
+		if !offset_is_finite(signed_kappa) || 1.0 - distance * signed_kappa <= 1e-9 {
 			delete(pts, allocator)
 			return nil, .Degenerate_Span
 		}
@@ -326,43 +400,77 @@ surface_eval_second_derivs :: proc(
 	if !offset_ctrl_valid(s.ctrl) {
 		return {}, {}, {}, {}, {}, {}, .Degenerate_Span
 	}
-	bu, bv: [MAX_DERIV + 1][MAX_DEGREE + 1]f64
-	su, eu := basis_derivs(s.knots_u, s.deg_u, u, 2, &bu)
+	return surface_eval_second_derivs_unchecked(s, u, v)
+}
+
+// Hot-path kernel of `surface_eval_second_derivs`: the caller guarantees a non-nil, structurally
+// valid `Surface` with sane knot vectors, positive weights and finite (u, v). Skips the O(nu * nv)
+// topology/knot/weight/control-point walks and both `basis_derivs` span validations, which is what
+// dominated the sample cost when this ran once per quadrature or tessellation node.
+surface_eval_second_derivs_unchecked :: proc(
+	s: ^Surface,
+	u, v: f64,
+) -> (p, du, dv, duu, duv, dvv: [3]f64, err: Basis_Error) {
+	// `basis_derivs_unchecked` writes every entry of [0..=2][0..=degree], so the
+	// 2 x 408-byte stack zero-fill of the checked wrapper is not needed here.
+	bu: [MAX_DERIV + 1][MAX_DEGREE + 1]f64 = ---
+	bv: [MAX_DERIV + 1][MAX_DEGREE + 1]f64 = ---
+	su, eu := basis_derivs_unchecked(s.knots_u, s.deg_u, u, 2, &bu)
 	if eu != .None {
 		return {}, {}, {}, {}, {}, {}, eu
 	}
-	sv, ev := basis_derivs(s.knots_v, s.deg_v, v, 2, &bv)
+	sv, ev := basis_derivs_unchecked(s.knots_v, s.deg_v, v, 2, &bv)
 	if ev != .None {
 		return {}, {}, {}, {}, {}, {}, ev
 	}
 	a: [6][3]f64
 	w: [6]f64
+	// Hoisted out of the inner control-point loop: a polynomial patch never re-tests
+	// this and never scales every contribution by the exact constant 1.0.
+	rational := len(s.weights) > 0
 	for i in 0..=s.deg_u {
 		row := (su - s.deg_u + i) * s.nv
+		bu0 := bu[0][i]
+		bu1 := bu[1][i]
+		bu2 := bu[2][i]
 		for j in 0..=s.deg_v {
 			idx := row + sv - s.deg_v + j
-			weight := s.weights[idx] if len(s.weights) > 0 else 1.0
-			terms := [6]f64{
-				bu[0][i] * bv[0][j], bu[1][i] * bv[0][j], bu[0][i] * bv[1][j],
-				bu[2][i] * bv[0][j], bu[1][i] * bv[1][j], bu[0][i] * bv[2][j],
-			}
-			for term, k in terms {
-				factor := weight * term
-				a[k] += s.ctrl[idx] * factor
-				w[k] += factor
-			}
+			weight := s.weights[idx] if rational else 1.0
+			cp := s.ctrl[idx]
+			// Six unrolled scalar terms replace the `[6]f64` temporary plus its inner
+			// loop; the grouping keeps every product bit-identical to the old form.
+			t0 := weight * (bu0 * bv[0][j])
+			t1 := weight * (bu1 * bv[0][j])
+			t2 := weight * (bu0 * bv[1][j])
+			t3 := weight * (bu2 * bv[0][j])
+			t4 := weight * (bu1 * bv[1][j])
+			t5 := weight * (bu0 * bv[2][j])
+			a[0] += cp * t0
+			a[1] += cp * t1
+			a[2] += cp * t2
+			a[3] += cp * t3
+			a[4] += cp * t4
+			a[5] += cp * t5
+			w[0] += t0
+			w[1] += t1
+			w[2] += t2
+			w[3] += t3
+			w[4] += t4
+			w[5] += t5
 		}
 	}
 	// NaN must not slip through: `!(x > eps)` also rejects NaN denominators.
 	if !(math.abs(w[0]) > 1e-24) {
 		return {}, {}, {}, {}, {}, {}, .Degenerate_Span
 	}
-	p = a[0] / w[0]
-	du = (a[1] - p * w[1]) / w[0]
-	dv = (a[2] - p * w[2]) / w[0]
-	duu = (a[3] - du * (2 * w[1]) - p * w[3]) / w[0]
-	duv = (a[4] - dv * w[1] - du * w[2] - p * w[4]) / w[0]
-	dvv = (a[5] - dv * (2 * w[2]) - p * w[5]) / w[0]
+	// One reciprocal drives all six quotients instead of six separate divisions.
+	inv := 1.0 / w[0]
+	p = a[0] * inv
+	du = (a[1] - p * w[1]) * inv
+	dv = (a[2] - p * w[2]) * inv
+	duu = (a[3] - du * (2 * w[1]) - p * w[3]) * inv
+	duv = (a[4] - dv * w[1] - du * w[2] - p * w[4]) * inv
+	dvv = (a[5] - dv * (2 * w[2]) - p * w[5]) * inv
 	return p, du, dv, duu, duv, dvv, .None
 }
 
