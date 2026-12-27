@@ -1,6 +1,7 @@
 package step_brep
 
 import "core:math"
+import "core:mem"
 import "hwcad:nurbs"
 import p21 "hwcad:step_p21"
 
@@ -16,6 +17,10 @@ FACE_LOOP_MAX_POINTS :: 65536  // samples emitted per resolved loop
 FACE_LOOP_MAX_SEGS   :: 256    // per-edge sample count upper bound
 CURVE_UNWRAP_DEPTH   :: 8      // SURFACE_CURVE/SEAM_CURVE/INTERSECTION_CURVE peel depth
 FACE_LOOP_VERT_CACHE :: 4      // id -> point slots per face (tri/quad corners + neighbours)
+// Generous closing-gap allowance (millimetres) used when a loop lost an ORIENTED_EDGE:
+// larger than real STEP vertex drift, so a repairable gap is still published, but small
+// enough that a genuinely open wire is rejected instead of bridged by a bogus chord.
+LOOP_CLOSE_TOL_MM    :: 1e-2
 
 Face_Loop_3D :: struct {
 	is_outer: bool,
@@ -320,7 +325,9 @@ fast_parse_ref_list :: proc(args_raw: string, out: ^[dynamic]u32) -> bool {
 	if !fast_scan_ws(&sc) {
 		return false // a comment inside the list: the allocating path owns it
 	}
-	buf: [16]u32
+	// 64 staged ids cover virtually every real EDGE_LOOP (the fast path is per-ref-free
+	// until the buffer fills), so the shared dynamic array is appended in bulk.
+	buf: [64]u32
 	nbuf := 0
 	for {
 		if sc.i >= n {
@@ -334,7 +341,7 @@ fast_parse_ref_list :: proc(args_raw: string, out: ^[dynamic]u32) -> bool {
 		id, ok_ref := fast_scan_ref(&sc)
 		// Non-ref members (a name string, `$`, nested list) and absurdly long ref runs
 		// keep the allocating path, which also owns the ARGS value cap.
-		if !ok_ref || start + nbuf >= FACE_LOOP_MAX_EDGES {
+		if !ok_ref || len(out) + nbuf >= FACE_LOOP_MAX_EDGES {
 			fast_scan_rollback(out, start)
 			return false
 		}
@@ -485,8 +492,11 @@ reverse_loop_points :: proc(p: [][3]f64) {
 // inside each group: the published loop order then never depends on hash-map or
 // entity-index iteration order.
 order_loops_outer_first :: proc(loops: ^[dynamic]Face_Loop_3D) {
+	n := len(loops)
 	out_i := 0
-	for i in 0 ..< len(loops) {
+	for i in 0 ..< n {
+		// Every slot is already outer-first: nothing left to rotate.
+		if out_i == n { return }
 		if !loops[i].is_outer { continue }
 		if out_i != i {
 			moved := loops[i]
@@ -552,6 +562,7 @@ append_edge_curve_samples :: proc(
 	scale_mm: f64,
 	curve_segs: int,
 	out: ^[dynamic][3]f64,
+	scratch: type_of(context.allocator),
 ) {
 	if f == nil || out == nil || !is_finite_scale(scale_mm) { return }
 	if !is_finite_pt(p_start) || !is_finite_pt(p_end) { return }
@@ -598,7 +609,11 @@ append_edge_curve_samples :: proc(
 		}
 	}
 	if is_bs {
-		crv, _, ok_c := extract_bspline_curve(f, ent, scale_mm, context.temp_allocator)
+		// The knot vector and control points are needed for this one edge only, and the
+		// walk visits up to ~1.35 million edges, so they come from the caller's per-loop
+		// scratch arena (released wholesale once the loop is filled) instead of piling up
+		// dead curves on the persisting temp arena.
+		crv, _, ok_c := extract_bspline_curve(f, ent, scale_mm, scratch)
 		// knots must hold knots[degree] and knots[len(ctrl)]; a malformed record (or a
 		// truncated one) would index out of bounds otherwise.
 		if ok_c && crv.degree >= 0 && len(crv.ctrl) > crv.degree && len(crv.knots) > len(crv.ctrl) {
@@ -723,12 +738,27 @@ append_edge_curve_samples :: proc(
 				if is_closed_edge {
 					if best_s_d < 1e-2 {
 						// Closed edge (p_start == p_end): best_s_u and best_e_u collapse onto the
-						// same parameter, so a windowed sweep would emit a single point. When the
-						// domain start still matches p_start, sample all of [u0, u1] instead.
+						// same parameter, so a windowed sweep would emit a single point. Sample the
+						// whole round instead.
+						//
+						// The seam of a full-round closed edge need not sit at `u0` (OCCT and most
+						// kernels put it wherever the original curve started), so sweeping from `u0`
+						// while the vertices live elsewhere on the curve would jump from p_start to
+						// the u0 end of the domain and back -- a self-crossing bowtie chord that
+						// breaks `poly.triangulate`. Start at the projected parameter and wrap past
+						// `u1` back to `u0`, keeping the parametrisation monotone around the round.
+						span := u1 - u0
+						u_start := u0
+						if best_s_u > u0 + 1e-9 && best_s_u < u1 - 1e-9 {
+							u_start = best_s_u
+						}
 						n := max(segs, 12)
 						append_loop_point(out, p_start)
 						for k := 1; k < n; k += 1 {
-							u := u0 + (u1 - u0) * f64(k) / f64(n)
+							u := u_start + span * f64(k) / f64(n)
+							if u > u1 {
+								u -= span
+							}
 							pt, ep := nurbs.curve_eval(&crv, u)
 							if ep == .None {
 								append_loop_point(out, pt)
@@ -818,7 +848,9 @@ append_edge_curve_samples :: proc(
 		return
 	}
 	n := max(4, int(math.ceil(math.abs(delta) / (2.0 * math.PI) * f64(segs * 2))))
-	if n > 64 { n = 64 }
+	// Cap at the per-edge sample budget: a hard 64 silently flattened large circles, and
+	// `segs` is already clamped to [4, FACE_LOOP_MAX_SEGS] by the caller of this path.
+	if n > FACE_LOOP_MAX_SEGS { n = FACE_LOOP_MAX_SEGS }
 	append_loop_point(out, p_start)
 	for k := 1; k < n; k += 1 {
 		ang := a0 + delta * f64(k) / f64(n)
@@ -843,7 +875,9 @@ append_oriented_edge :: proc(
 	scale_mm: f64,
 	curve_segs: int,
 	out: ^[dynamic][3]f64,
-	vcache: ^Vertex_Pt_Cache = nil,
+	vcache: ^Vertex_Pt_Cache,
+	scratch: type_of(context.allocator),
+	last_end: ^[3]f64,
 ) -> bool {
 	if f == nil || oe == nil || out == nil {
 		return false
@@ -906,8 +940,10 @@ append_oriented_edge :: proc(
 	p_start := v0 if edge_orient else v1
 	p_end := v1 if edge_orient else v0
 	before := len(out)
-	append_edge_curve_samples(f, curve_id, p_start, p_end, same_sense, edge_orient, scale_mm, curve_segs, out)
-	return len(out) > before
+	append_edge_curve_samples(f, curve_id, p_start, p_end, same_sense, edge_orient, scale_mm, curve_segs, out, scratch)
+	if len(out) <= before { return false }
+	if last_end != nil { last_end^ = p_end }
+	return true
 }
 
 // Appends the samples of one EDGE_LOOP's ORIENTED_EDGEs to `out` (temp-allocated by the
@@ -920,13 +956,23 @@ fill_edge_loop :: proc(
 	scale_mm: f64,
 	curve_segs: int,
 	out: ^[dynamic][3]f64,
-	vcache: ^Vertex_Pt_Cache = nil,
+	vcache: ^Vertex_Pt_Cache,
 ) {
 	if f == nil || loop_ent == nil || out == nil { return }
 	// Hoisted before any parsing: a non-finite/zero scale makes every edge in this loop
 	// fail in `resolve_vertex_point` anyway, so the loop arg parse and the whole
 	// ORIENTED_EDGE walk would be pure wasted work.
 	if !is_finite_scale(scale_mm) { return }
+	base := len(out)
+	// Per-loop scratch arena: `extract_bspline_curve` materialises a knot vector and a
+	// control-point array per B-spline edge, and those curves die as soon as the edge's
+	// samples are emitted. Releasing them wholesale here keeps a sweep from accumulating
+	// millions of dead control points on the persisting temp arena. A line-only loop never
+	// allocates from it, so this stays free for the common case.
+	scratch_arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch_arena)
+	defer mem.dynamic_arena_destroy(&scratch_arena)
+	scratch := mem.dynamic_arena_allocator(&scratch_arena)
 	// Fast path: `'name',(#e1,#e2,...)` scanned straight into a caller-owned temp slice,
 	// so the ~296k EDGE_LOOPs of a sweep never materialise a `p21.Parsed_Args` buffer.
 	// Any comment or unexpected token falls back to `p21.parse_args` below, which then
@@ -940,6 +986,9 @@ fill_edge_loop :: proc(
 		if len(largs) < 2 || largs[1].kind != .List { return }
 		for lref in step_values_bounded(&lpa, largs[1].list) {
 			if lref.kind != .Ref { continue }
+			// Same cap the fast path enforces, so a hostile ref list cannot grow the slice
+			// past the traversal budget on this route either.
+			if len(edge_ids) >= FACE_LOOP_MAX_EDGES { break }
 			append(&edge_ids, lref.ref_id)
 		}
 	}
@@ -950,12 +999,37 @@ fill_edge_loop :: proc(
 		reserve(out, min(n, FACE_LOOP_MAX_POINTS))
 	}
 	n_edges := 0
+	failed_edges := 0
+	last_end := [3]f64{}
+	have_last := false
 	for oeref_id in edge_ids {
 		if n_edges >= FACE_LOOP_MAX_EDGES { break }
 		oe, ok_oe := p21.file_find_entity(f, oeref_id)
-		if !ok_oe || oe.type_name != "ORIENTED_EDGE" { continue }
-		if append_oriented_edge(f, oe, scale_mm, curve_segs, out, vcache) {
+		if !ok_oe || oe.type_name != "ORIENTED_EDGE" {
+			failed_edges += 1
+			continue
+		}
+		if append_oriented_edge(f, oe, scale_mm, curve_segs, out, vcache, scratch, &last_end) {
 			n_edges += 1
+			have_last = true
+		} else {
+			failed_edges += 1
+		}
+	}
+	// A dropped ORIENTED_EDGE leaves a hole in the loop, and publishing the surviving
+	// points would silently bridge that hole with a chord the model does not contain (an
+	// open wire published as a closed loop, which then triangulates as garbage). Reject the
+	// loop instead -- but only when it really stays open: the tolerance is a generous
+	// vertex-drift allowance in millimetres, so valid files whose redundant closing edge
+	// was dropped for a tiny gap still publish.
+	if failed_edges > 0 {
+		if !have_last || len(out) - base < 3 {
+			clear(out)
+			return
+		}
+		if dist3_sq(out[base], last_end) > LOOP_CLOSE_TOL_MM * LOOP_CLOSE_TOL_MM {
+			clear(out)
+			return
 		}
 	}
 }

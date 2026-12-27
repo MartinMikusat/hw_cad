@@ -9,6 +9,9 @@ import "hwcad:nurbs"
 // Wiring: Part 21 spans borrow temporary storage. Returned arrays use the caller's allocator.
 
 step_values :: proc(pa: ^p21.Parsed_Args, span: p21.Span_U32) -> []p21.Value {
+	if pa == nil || !span_in_bounds(span, len(pa.values)) {
+		return nil
+	}
 	return pa.values[span.offset:span.offset + span.count]
 }
 
@@ -28,19 +31,32 @@ extract_bspline_curve :: proc(
 		return {}, fmt.tprintf("B-spline curve requires a positive finite length scale, got %v", scale_mm), false
 	}
 	base_pa, knot_pa, weights_pa: p21.Parsed_Args
+	defer {
+		p21.parsed_args_destroy(&base_pa)
+		if ent.is_complex {
+			p21.parsed_args_destroy(&knot_pa)
+		}
+		p21.parsed_args_destroy(&weights_pa)
+	}
 	base, knot_args, weights: []p21.Value
 	if ent.is_complex {
+		if !span_in_bounds(ent.parts, len(f.complex_parts)) {
+			return {}, "complex entity part span out of bounds", false
+		}
 		for part in f.complex_parts[ent.parts.offset:ent.parts.offset + ent.parts.count] {
 			switch part.type_name {
 			case "B_SPLINE_CURVE":
+				p21.parsed_args_destroy(&base_pa)
 				base_pa = p21.parse_args(part.args_raw, context.temp_allocator)
 				base = step_values(&base_pa, base_pa.top)
 			case "B_SPLINE_CURVE_WITH_KNOTS":
+				p21.parsed_args_destroy(&knot_pa)
 				knot_pa = p21.parse_args(part.args_raw, context.temp_allocator)
 				knot_args = step_values(&knot_pa, knot_pa.top)
 			case "RATIONAL_B_SPLINE_CURVE":
+				p21.parsed_args_destroy(&weights_pa)
 				weights_pa = p21.parse_args(part.args_raw, context.temp_allocator)
-				if weights_pa.top.count < 1 {
+				if weights_pa.top.count < 1 || !span_in_bounds(weights_pa.top, len(weights_pa.values)) {
 					return {}, "RATIONAL_B_SPLINE_CURVE requires a weight list", false
 				}
 				list := weights_pa.values[weights_pa.top.offset]
@@ -92,16 +108,17 @@ extract_bspline_curve :: proc(
 	}
 	// Bound the expanded allocation before accepting multiplicities from the file.
 	remaining := len(points) + degree + 1
+	prev_knot: f64
 	for m, i in mults {
 		if m.kind != .Int || m.int_val < 1 || m.int_val > i64(degree + 1) {
 			return {}, "invalid curve knot multiplicity", false
 		}
 		remaining -= int(m.int_val)
-		k := knots[i]
-		if (k.kind != .Real && k.kind != .Int) || math.is_nan(k.real_val) || math.is_inf(k.real_val) ||
-		   (i > 0 && k.real_val <= knots[i - 1].real_val) {
+		kv, kv_ok := value_as_real(knots[i])
+		if !kv_ok || math.is_nan(kv) || math.is_inf(kv, 0) || (i > 0 && kv <= prev_knot) {
 			return {}, "curve knots must be finite and strictly increasing", false
 		}
+		prev_knot = kv
 	}
 	if remaining != 0 {
 		return {}, "expanded knot count must equal control point count plus degree plus one", false
@@ -144,10 +161,11 @@ extract_bspline_curve :: proc(
 	if len(weights) > 0 {
 		result.weights = make([]f64, len(weights), allocator)
 		for &w, i in weights {
-			if (w.kind != .Real && w.kind != .Int) || !(w.real_val > 0) || math.is_inf(w.real_val) {
+			wv, w_ok := value_as_real(w)
+			if !w_ok || !(wv > 0) || math.is_nan(wv) || math.is_inf(wv, 0) {
 				return {}, fmt.tprintf("expected positive finite weight at index %d", i), false
 			}
-			result.weights[i] = w.real_val
+			result.weights[i] = wv
 		}
 	}
 	crv = result
@@ -193,6 +211,7 @@ extract_face_bound :: proc(f: ^p21.File, ref: p21.Value) -> (Face_Bound_Info, bo
 		return {}, false
 	}
 	pa := p21.parse_args(bound.args_raw, context.temp_allocator)
+	defer p21.parsed_args_destroy(&pa)
 	args := step_values(&pa, pa.top)
 	if len(args) < 3 || args[1].kind != .Ref {
 		return {}, false
@@ -208,6 +227,7 @@ extract_face_bound :: proc(f: ^p21.File, ref: p21.Value) -> (Face_Bound_Info, bo
 		loop_id     = loop.id,
 	}
 	loop_pa := p21.parse_args(loop.args_raw, context.temp_allocator)
+	defer p21.parsed_args_destroy(&loop_pa)
 	fields := step_values(&loop_pa, loop_pa.top)
 	if len(fields) < 2 {
 		return {}, false
@@ -241,6 +261,7 @@ extract_face_topology :: proc(
 		return {}, false
 	}
 	pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+	defer p21.parsed_args_destroy(&pa)
 	args := step_values(&pa, pa.top)
 	if len(args) < 4 || args[1].kind != .List || args[1].list.count == 0 || args[2].kind != .Ref {
 		return {}, false
@@ -251,20 +272,26 @@ extract_face_topology :: proc(
 		return {}, false
 	}
 	refs := step_values(&pa, args[1].list)
-	bounds := make([]Face_Bound_Info, len(refs), allocator)
-	for ref, i in refs {
+	if len(refs) == 0 {
+		return {}, false
+	}
+	bounds := make([dynamic]Face_Bound_Info, 0, len(refs), allocator)
+	for ref in refs {
 		bound, resolved := extract_face_bound(f, ref)
 		if !resolved {
-			delete(bounds, allocator)
-			return {}, false
+			continue
 		}
-		bounds[i] = bound
+		append(&bounds, bound)
+	}
+	if len(bounds) == 0 {
+		delete(bounds)
+		return {}, false
 	}
 	return Face_Info{
 		face_id    = ent.id,
 		surface_id = args[2].ref_id,
 		same_sense = sense,
-		bounds     = bounds,
+		bounds     = bounds[:],
 		allocator  = allocator,
 	}, true
 }

@@ -135,11 +135,9 @@ project_surface_domain :: proc(s: ^Surface) -> (lo, hi: [2]f64, err: Basis_Error
 	if axis_err := validate_knot_axis(s.knots_v, s.deg_v, s.nv); axis_err != .None {
 		return {}, {}, axis_err
 	}
-	// `validate_knot_axis` already rejects non-finite/descending knots; the explicit
-	// `knots_sane` pass states the exact contract the unchecked kernel relies on.
-	if !knots_sane(s.knots_u) || !knots_sane(s.knots_v) {
-		return {}, {}, .Invalid_Knots
-	}
+	// `validate_knot_axis` already enforces the finiteness and non-decreasing
+	// contract the unchecked kernels rely on, so no separate `knots_sane` pass
+	// is needed for either axis here.
 	if !project_ctrl_valid(s.ctrl) || !project_weights_valid(s.weights) {
 		return {}, {}, .Invalid_Knots
 	}
@@ -182,7 +180,6 @@ curve_closest_point :: proc(
 	best: f64
 	// Seed the scan with squared distances: `sqrt` is only needed for the reported
 	// distance, so the sample loop compares `d2` directly against the best `d2`.
-	tol2 := tol * tol
 	for i in 0..=samples {
 		u := project_grid(lo, hi, i, samples)
 		p, eval_err := curve_eval(c, u)
@@ -211,7 +208,11 @@ curve_closest_point :: proc(
 		if !project_is_finite(g) || !project_is_finite(speed2) {
 			break
 		}
-		if best <= tol2 || project_active(res.u, lo, hi, g) ||
+		// Convergence is decided by stationarity alone. A pure squared-distance
+		// test also fired for a coarse grid seed that merely happened to lie close
+		// to the target, which returned an unrefined parameter with
+		// `converged = true`.
+		if project_active(res.u, lo, hi, g) ||
 		   (speed2 > 0 && math.abs(g) <= tol * math.sqrt(speed2)) {
 			res.converged = true
 			break
@@ -294,13 +295,14 @@ project_refine :: proc(
 ) -> Basis_Error {
 	d := res.p1 - res.p2
 	best := la.dot(d, d)
-	tol2 := tol * tol
 	for iter in 0..=max_iters {
 		u, v := res.u1, res.u2
 		p, q, du, dv, duu, duv, dvv: [3]f64
 		err: Basis_Error
 		if job.s != nil {
-			p, du, dv, duu, duv, dvv, err = surface_eval_second_derivs(job.s, u, v)
+			// The surface was validated once at the solver entry point, so the
+			// Newton trial can skip the repeated per-call structural/knot checks.
+			p, du, dv, duu, duv, dvv, err = surface_eval_second_derivs_unchecked(job.s, u, v)
 			q = job.target
 		} else {
 			p, du, duu, err = curve_eval_derivs(job.c1, u)
@@ -324,9 +326,10 @@ project_refine :: proc(
 		}
 		fix_u := project_active(u, job.lo[0], job.hi[0], gu)
 		fix_v := project_active(v, job.lo[1], job.hi[1], gv)
-		if best <= tol2 ||
-		   ((fix_u || math.abs(gu) <= tol * math.sqrt(e)) &&
-		    (fix_v || math.abs(gv) <= tol * math.sqrt(g))) {
+		// Stationarity (or a clamped edge minimum) alone decides convergence; the
+		// old `best <= tol2` shortcut returned an unrefined grid seed as converged.
+		if (fix_u || math.abs(gu) <= tol * math.sqrt(e)) &&
+		   (fix_v || math.abs(gv) <= tol * math.sqrt(g)) {
 			res.converged = true
 			break
 		}
@@ -435,17 +438,23 @@ surface_closest_point_hinted :: proc(
 		return {}, domain_err
 	}
 	job := Projection_Problem{s = s, target = target, lo = lo, hi = hi}
+	warm: Curve_Pair_Closest
+	have_warm := false
 	if project_is_finite(u_hint) && project_is_finite(v_hint) {
 		uh := clamp(u_hint, job.lo[0], job.hi[0])
 		vh := clamp(v_hint, job.lo[1], job.hi[1])
 		sample, eval_err := surface_eval_sample_unchecked(s, uh, vh)
-		if eval_err == .None {
-			best: Curve_Pair_Closest
-			if project_seed(&best, uh, vh, sample.pos, target, true) {
-				if refine_err := project_refine(&job, &best, max_iters, tol); refine_err == .None && best.converged && best.dist <= dist_accept {
-					return {best.u1, best.u2, best.p1, best.dist, best.converged}, .None
-				}
+		if eval_err != .None {
+			return {}, eval_err
+		}
+		if project_seed(&warm, uh, vh, sample.pos, target, true) {
+			if refine_err := project_refine(&job, &warm, max_iters, tol); refine_err != .None {
+				return {}, refine_err
 			}
+			if warm.converged && warm.dist <= dist_accept {
+				return {warm.u1, warm.u2, warm.p1, warm.dist, warm.converged}, .None
+			}
+			have_warm = true
 		}
 	}
 	best: Curve_Pair_Closest
@@ -464,11 +473,20 @@ surface_closest_point_hinted :: proc(
 		}
 	}
 	if !seeded {
-		return {}, .Invalid_Knots
+		if !have_warm {
+			return {}, .Invalid_Knots
+		}
+		return {warm.u1, warm.u2, warm.p1, warm.dist, warm.converged}, .None
 	}
 	err = project_refine(&job, &best, max_iters, tol)
 	if err != .None {
 		return {}, err
+	}
+	// The hint stays a competing candidate: a warm start that converged just
+	// outside `dist_accept` beats a worse coarse-grid seed, so it is never thrown
+	// away only to pay a second full Newton solve.
+	if have_warm && warm.dist < best.dist {
+		return {warm.u1, warm.u2, warm.p1, warm.dist, warm.converged}, .None
 	}
 	return {best.u1, best.u2, best.p1, best.dist, best.converged}, .None
 }
@@ -521,6 +539,12 @@ surface_closest_point :: proc(
 	return {best.u1, best.u2, best.p1, best.dist, best.converged}, .None
 }
 
+// Stack scratch bound for the `samples + 1` curve samples cached by
+// `curve_curve_closest_points`. The seed scan is quadratic in `samples`, so any
+// larger count is already far past the useful range of the query.
+@(private = "file")
+PROJECT_SEED_CAP :: 1024
+
 curve_curve_closest_points :: proc(
 	c1, c2: ^Curve,
 	samples := 24,
@@ -542,6 +566,24 @@ curve_curve_closest_points :: proc(
 	if err != .None {
 		return {}, err
 	}
+	// Precompute every sample of `c2` once: the nested seed scan is quadratic, so
+	// evaluating `c2` inside the inner loop re-evaluated the same `v` sample
+	// `samples + 1` times per row.
+	// Every entry of the `samples + 1` slice is written before it is read, so the
+	// 24 KB zero-fill of the scratch buffer is skipped.
+	qs_buf: [PROJECT_SEED_CAP][3]f64 = ---
+	if samples + 1 > len(qs_buf) {
+		return {}, .Invalid_Knots
+	}
+	qs := qs_buf[:samples + 1]
+	for j in 0..=samples {
+		v := project_grid(job.lo[1], job.hi[1], j, samples)
+		q, q_err := curve_eval(c2, v)
+		if q_err != .None {
+			return {}, q_err
+		}
+		qs[j] = q
+	}
 	seeded := false
 	for i in 0..=samples {
 		u := project_grid(job.lo[0], job.hi[0], i, samples)
@@ -551,11 +593,7 @@ curve_curve_closest_points :: proc(
 		}
 		for j in 0..=samples {
 			v := project_grid(job.lo[1], job.hi[1], j, samples)
-			q, second_err := curve_eval(c2, v)
-			if second_err != .None {
-				return {}, second_err
-			}
-			if project_seed(&res, u, v, p, q, !seeded) {
+			if project_seed(&res, u, v, p, qs[j], !seeded) {
 				seeded = true
 			}
 		}
@@ -581,7 +619,10 @@ point_on_curve :: proc(
 	if !project_vec_finite(target) {
 		return false, 0, 0, .Invalid_Knots
 	}
-	res, query_err := curve_closest_point(c, target, tol = min(1e-9, max(1e-15, tol * 0.01)))
+	// Refine well below the membership tolerance but never past 1e-6, so the
+	// `tol * 0.01` scaling still bites for `tol >= 1e-7` instead of being capped away.
+	tol_refine := min(1e-6, max(1e-15, tol * 0.01))
+	res, query_err := curve_closest_point(c, target, tol = tol_refine)
 	return query_err == .None && res.dist <= tol, res.u, res.dist, query_err
 }
 
@@ -596,6 +637,8 @@ point_on_surface :: proc(
 	if !project_vec_finite(target) {
 		return false, 0, 0, 0, .Invalid_Knots
 	}
-	res, query_err := surface_closest_point(s, target, tol = min(1e-8, max(1e-15, tol * 0.01)))
+	// Same refine floor as `point_on_curve`: keep `tol * 0.01` effective below 1e-6.
+	tol_refine := min(1e-6, max(1e-15, tol * 0.01))
+	res, query_err := surface_closest_point(s, target, tol = tol_refine)
 	return query_err == .None && res.dist <= tol, res.u, res.v, res.dist, query_err
 }

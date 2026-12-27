@@ -23,19 +23,15 @@ Topology_Report :: struct {
 // Quantized integer vertex identity used for welding.
 Repair_Key :: [3]i64
 
-// Undirected welded edge key (ordered so that a < b lexicographically).
-// Retained for API compatibility; welding and topology passes key edges on `[2]u32` welded
-// indices so the quantized coordinates are only computed once per vertex.
-Repair_Edge_Key :: [2][3]i64
-
 // Sentinel welded index for vertices that cannot be welded: NaN/±Inf coordinates or values
 // that would saturate the i64 quantized grid. Consumers drop triangles that reference it.
 REPAIR_INVALID_INDEX :: u32(0xFFFF_FFFF)
 
-// Inverse grid scale for a tolerance in millimeters; non-positive tolerances degrade to 1/1mm.
+// Inverse grid scale for a tolerance in millimeters; non-positive tolerances return 0 so
+// callers can reject them instead of silently welding on a 1 mm grid.
 repair_quant_inv :: proc(quant_mm: f64) -> f64 {
 	if !(quant_mm > 0.0) {
-		return 1.0
+		return 0.0
 	}
 	return 1.0 / quant_mm
 }
@@ -56,16 +52,6 @@ repair_quantize :: proc(x, y, z: f32, inv: f64) -> Repair_Key {
 		i64(math.round(f64(y) * inv)),
 		i64(math.round(f64(z) * inv)),
 	}
-}
-
-repair_key_less :: proc(a, b: Repair_Key) -> bool {
-	if a[0] != b[0] {
-		return a[0] < b[0]
-	}
-	if a[1] != b[1] {
-		return a[1] < b[1]
-	}
-	return a[2] < b[2]
 }
 
 // Resolves one source vertex index to its welded class. `ok` is false for out-of-range indices
@@ -130,6 +116,9 @@ repair_weld_indices :: proc(
 	ny := len(m.vy)
 	nz := len(m.vz)
 	inv := repair_quant_inv(quant_mm)
+	if !(inv > 0.0) {
+		return remap, unique
+	}
 	key_to_new := make(map[Repair_Key]u32, vc, allocator)
 	next: u32 = 0
 	for i := 0; i < vc; i += 1 {
@@ -248,7 +237,7 @@ repair_build_edges :: proc(
 	size: []u32 = nil,
 ) -> map[[2]u32]Repair_Edge_Info {
 	tc := len(idx) / 3
-	edges := make(map[[2]u32]Repair_Edge_Info, tc * 3, context.temp_allocator)
+	edges := make(map[[2]u32]Repair_Edge_Info, tc + tc / 2, context.temp_allocator)
 	if tc == 0 {
 		return edges
 	}
@@ -480,7 +469,7 @@ mesh_analyze_topology :: proc(
 	}
 
 	// Reuse cached per-face areas when the caller already ran mesh_compute_derived.
-	have_areas := len(m.tri_area) >= tc
+	have_areas := m.tri_count == tc && len(m.tri_area) == tc
 	face_count := 0
 	degenerate := 0
 	for t := 0; t < tc; t += 1 {
@@ -589,8 +578,10 @@ mesh_flip_winding :: proc(m: ^Tri_Mesh) {
 }
 
 // Flips only the connected shells whose signed volume came out negative (inside-out normals),
-// leaving correctly wound shells untouched. Shells are connected components over welded
-// vertices. Returns true when at least one triangle was flipped.
+// leaving correctly wound shells untouched. Shells are connected components over shared welded
+// edges; components with any open or non-manifold edge (count != 2 or net != 0) are skipped so
+// open patches are never inverted on a meaningless volume sign. Returns true when at least one
+// triangle was flipped.
 mesh_ensure_outward_winding :: proc(m: ^Tri_Mesh) -> bool {
 	if m == nil {
 		return false
@@ -607,15 +598,23 @@ mesh_ensure_outward_winding :: proc(m: ^Tri_Mesh) -> bool {
 		return false
 	}
 
-	parent := make([]u32, uniq, context.temp_allocator)
-	size := make([]u32, uniq, context.temp_allocator)
-	vol6 := make([]f64, uniq, context.temp_allocator)
+	parent := make([]u32, tc, context.temp_allocator)
+	size := make([]u32, tc, context.temp_allocator)
+	bad := make([]bool, tc, context.temp_allocator)
+	seen_edge := make([]bool, tc, context.temp_allocator)
+	vol6 := make([]f64, tc, context.temp_allocator)
+	welded := make([dynamic]u32, 0, tc * 3, context.temp_allocator)
+	face_ids := make([dynamic]u32, 0, tc, context.temp_allocator)
 	defer delete(parent, context.temp_allocator)
 	defer delete(size, context.temp_allocator)
+	defer delete(bad, context.temp_allocator)
+	defer delete(seen_edge, context.temp_allocator)
 	defer delete(vol6, context.temp_allocator)
-	for u := 0; u < uniq; u += 1 {
-		parent[u] = u32(u)
-		size[u] = 1
+	defer delete(welded)
+	defer delete(face_ids)
+	for t := 0; t < tc; t += 1 {
+		parent[t] = u32(t)
+		size[t] = 1
 	}
 	for t := 0; t < tc; t += 1 {
 		a, ok_a := repair_welded_of(remap, m.idx[t * 3 + 0], vc)
@@ -624,8 +623,17 @@ mesh_ensure_outward_winding :: proc(m: ^Tri_Mesh) -> bool {
 		if !ok_a || !ok_b || !ok_c {
 			continue
 		}
-		repair_uf_union(parent, size, a, b)
-		repair_uf_union(parent, size, b, c)
+		append(&welded, a, b, c)
+		append(&face_ids, u32(t))
+	}
+	edges := repair_build_edges(welded[:], face_ids[:], parent, size)
+	defer delete(edges)
+	for _, info in edges {
+		root := repair_uf_find(parent, info.face)
+		seen_edge[root] = true
+		if info.count != 2 || info.net != 0 {
+			bad[root] = true
+		}
 	}
 
 	// Signed volume x6 accumulated per shell, shifted to a reference vertex to keep f64
@@ -644,7 +652,7 @@ mesh_ensure_outward_winding :: proc(m: ^Tri_Mesh) -> bool {
 		i0 := m.idx[t * 3 + 0]
 		i1 := m.idx[t * 3 + 1]
 		i2 := m.idx[t * 3 + 2]
-		a, ok_a := repair_welded_of(remap, i0, vc)
+		_, ok_a := repair_welded_of(remap, i0, vc)
 		_, ok_b := repair_welded_of(remap, i1, vc)
 		_, ok_c := repair_welded_of(remap, i2, vc)
 		if !ok_a || !ok_b || !ok_c {
@@ -656,39 +664,43 @@ mesh_ensure_outward_winding :: proc(m: ^Tri_Mesh) -> bool {
 		rax, ray, raz := ax - ox, ay - oy, az - oz
 		rbx, rby, rbz := bx - ox, by - oy, bz - oz
 		rcx, rcy, rcz := cx - ox, cy - oy, cz - oz
-		vol6[repair_uf_find(parent, a)] +=
+		vol6[repair_uf_find(parent, u32(t))] +=
 			rax * (rby * rcz - rbz * rcy) +
 			ray * (rbz * rcx - rbx * rcz) +
 			raz * (rbx * rcy - rby * rcx)
 	}
 
 	flipped := 0
+	has_allocator := m.allocator.procedure != nil
+	negate_normals := !has_allocator && len(m.nx) == tc && len(m.ny) == tc && len(m.nz) == tc
 	for t := 0; t < tc; t += 1 {
-		a, ok_a := repair_welded_of(remap, m.idx[t * 3 + 0], vc)
+		_, ok_a := repair_welded_of(remap, m.idx[t * 3 + 0], vc)
 		_, ok_b := repair_welded_of(remap, m.idx[t * 3 + 1], vc)
 		_, ok_c := repair_welded_of(remap, m.idx[t * 3 + 2], vc)
 		if !ok_a || !ok_b || !ok_c {
 			continue
 		}
-		if vol6[repair_uf_find(parent, a)] < 0.0 {
-			tmp := m.idx[t * 3 + 1]
-			m.idx[t * 3 + 1] = m.idx[t * 3 + 2]
-			m.idx[t * 3 + 2] = tmp
-			flipped += 1
+		root := repair_uf_find(parent, u32(t))
+		if !seen_edge[root] || bad[root] || !(vol6[root] < 0.0) {
+			continue
 		}
+		tmp := m.idx[t * 3 + 1]
+		m.idx[t * 3 + 1] = m.idx[t * 3 + 2]
+		m.idx[t * 3 + 2] = tmp
+		if negate_normals {
+			m.nx[t] = -m.nx[t]
+			m.ny[t] = -m.ny[t]
+			m.nz[t] = -m.nz[t]
+		}
+		flipped += 1
 	}
-	has_allocator := m.allocator.procedure != nil
 	if flipped > 0 {
 		if has_allocator {
 			repair_free_derived(m)
 			mesh_compute_derived(m)
+		} else {
+			m.volume_mm3 = -m.volume_mm3
 		}
-		return true
-	}
-
-	// No shell qualified (fully open or degenerate soup): fall back to the whole-mesh test.
-	if has_allocator && m.watertight && m.volume_mm3 < 0.0 {
-		mesh_flip_winding(m)
 		return true
 	}
 	return false

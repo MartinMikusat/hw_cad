@@ -71,11 +71,28 @@ is_finite3 :: proc(v: [3]f64) -> bool {
 	return is_finite(v[0]) && is_finite(v[1]) && is_finite(v[2])
 }
 
+// Numeric payload of a parsed argument: `.Real` and `.Int` only. Every other kind
+// (`$`, `*`, `#ref`, `'string'`, `.T.`, `KEYWORD(...)`, `(...)`) reports `false` so a
+// list slot never silently degrades into a 0.0 coordinate.
+@(private = "file")
+value_f64 :: proc(v: ^p21.Value) -> (f64, bool) {
+	#partial switch v.kind {
+	case .Real:
+		return v.real_val, true
+	case .Int:
+		return f64(v.int_val), true
+	}
+	return 0, false
+}
+
 // Read argument `i` as a strictly-positive, finite length in millimetres.
 // Rejects non-numeric kinds (`$`, `*`, `#ref`, lists, strings) and non-finite or
 // non-positive magnitudes, so no NaN/Inf leaks into downstream geometry math.
-read_len :: proc(pa: p21.Parsed_Args, i: u32, scale: f64) -> (f64, bool) {
-	if int(i) >= len(pa.values) { return 0, false }
+read_len :: proc(pa: ^p21.Parsed_Args, i: u32, scale: f64) -> (f64, bool) {
+	// Bound the read to the top-level argument span: nested list elements share the
+	// same `values` array, so `len(pa.values)` would let a list element be read as
+	// an argument.
+	if i < pa.top.offset || i >= pa.top.offset + pa.top.count { return 0, false }
 	v := &pa.values[i]
 	raw: f64
 	#partial switch v.kind {
@@ -526,17 +543,21 @@ resolve_direction_any :: proc(f: ^p21.File, id: u32) -> (dir: [3]f64, is_2d: boo
 		return n, is_2d, ok_n
 	}
 	pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+	defer p21.parsed_args_destroy(&pa)
 	if pa.top.count < 2 { return {}, false, false }
 	list := pa.values[pa.top.offset + 1]
 	if list.kind != .List || list.list.count < 2 { return {}, false, false }
 	is_2d = list.list.count == 2
-	z := pa.values[list.list.offset + 2].real_val if !is_2d else 0.0
-	raw := [3]f64{
-		pa.values[list.list.offset + 0].real_val,
-		pa.values[list.list.offset + 1].real_val,
-		z,
+	cx, ok_x := value_f64(&pa.values[list.list.offset + 0])
+	cy, ok_y := value_f64(&pa.values[list.list.offset + 1])
+	if !ok_x || !ok_y { return {}, is_2d, false }
+	cz: f64
+	if !is_2d {
+		z_val, ok_z := value_f64(&pa.values[list.list.offset + 2])
+		if !ok_z { return {}, is_2d, false }
+		cz = z_val
 	}
-	n, ok_n := vec3_norm(raw)
+	n, ok_n := vec3_norm({cx, cy, cz})
 	return n, is_2d, ok_n
 }
 
@@ -557,16 +578,21 @@ resolve_cartesian_point_any :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> (pt
 		return {coords[0] * scale_mm, coords[1] * scale_mm, z}, is_2d, true
 	}
 	pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+	defer p21.parsed_args_destroy(&pa)
 	if pa.top.count < 2 { return {}, false, false }
 	list := pa.values[pa.top.offset + 1]
 	if list.kind != .List || list.list.count < 2 { return {}, false, false }
 	is_2d = list.list.count == 2
-	z := pa.values[list.list.offset + 2].real_val * scale_mm if !is_2d else 0.0
-	return {
-		pa.values[list.list.offset + 0].real_val * scale_mm,
-		pa.values[list.list.offset + 1].real_val * scale_mm,
-		z,
-	}, is_2d, true
+	cx, ok_x := value_f64(&pa.values[list.list.offset + 0])
+	cy, ok_y := value_f64(&pa.values[list.list.offset + 1])
+	if !ok_x || !ok_y { return {}, is_2d, false }
+	cz: f64
+	if !is_2d {
+		z_val, ok_z := value_f64(&pa.values[list.list.offset + 2])
+		if !ok_z { return {}, is_2d, false }
+		cz = z_val
+	}
+	return {cx * scale_mm, cy * scale_mm, cz * scale_mm}, is_2d, true
 }
 
 resolve_axis2_placement_any :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> (frame: Axis2_Placement_3D, is_2d: bool, ok: bool) {
@@ -586,9 +612,12 @@ resolve_axis2_placement_any :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> (fr
 					x = dx
 				}
 			}
-			return build_ortho_frame(origin, {0, 0, 1}, x, true), true, true
+			fr, ok_b := build_ortho_frame_ok(origin, {0, 0, 1}, x, true)
+			if !ok_b { return {}, true, false }
+			return fr, true, true
 		}
 		pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+		defer p21.parsed_args_destroy(&pa)
 		if pa.top.count < 2 || pa.values[pa.top.offset + 1].kind != .Ref { return {}, true, false }
 		origin, _, ok_o := resolve_cartesian_point_any(f, pa.values[pa.top.offset + 1].ref_id, 1.0)
 		if !ok_o { return {}, true, false }
@@ -598,22 +627,33 @@ resolve_axis2_placement_any :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> (fr
 				x = dx
 			}
 		}
-		return build_ortho_frame(origin, {0, 0, 1}, x, true), true, true
+		fr, ok_b := build_ortho_frame_ok(origin, {0, 0, 1}, x, true)
+		if !ok_b { return {}, true, false }
+		return fr, true, true
 	}
 	if ent.type_name != "AXIS2_PLACEMENT_3D" {
 		return {}, false, false
 	}
-	fr, ok_f := resolve_axis2_placement(f, id, scale_mm)
+	// `ent` is already resolved: reuse it instead of re-hashing the id inside
+	// `resolve_axis2_placement`.
+	fr, ok_f := resolve_axis2_placement_entity(f, ent, scale_mm)
 	return fr, false, ok_f
 }
 
-build_ortho_frame :: proc(origin, z_raw: [3]f64, x_opt: [3]f64, has_x: bool) -> Axis2_Placement_3D {
+// Orthonormal frame from `origin`, axis `z_raw` and optional reference `x_opt`.
+// Reports `false` instead of silently inventing a frame when the axis is degenerate,
+// the origin is non-finite, or no orthogonal reference direction exists — a fabricated
+// `{0, 0, 1}` axis would quietly place a surface on the wrong plane.
+@(private = "file")
+build_ortho_frame_ok :: proc(origin, z_raw: [3]f64, x_opt: [3]f64, has_x: bool) -> (Axis2_Placement_3D, bool) {
+	if !is_finite3(origin) || !is_finite3(z_raw) { return {}, false }
 	z, ok_z := vec3_norm(z_raw)
-	if !ok_z { z = {0, 0, 1} }
+	if !ok_z { return {}, false }
 	x_seed := x_opt
 	if !has_x {
 		x_seed = {1, 0, 0} if math.abs(z[0]) < 0.9 else {0, 1, 0}
 	}
+	if !is_finite3(x_seed) { return {}, false }
 	// Gram-Schmidt orthogonalization against z. When x_seed is (anti)parallel to
 	// z the projection collapses to ~0, so reseed from a fixed axis chosen to be
 	// provably non-parallel to z instead of relying on the near-zero normalize.
@@ -628,15 +668,29 @@ build_ortho_frame :: proc(origin, z_raw: [3]f64, x_opt: [3]f64, has_x: bool) -> 
 	if !ok_x {
 		alt := [3]f64{1, 0, 0} if math.abs(z[0]) < 0.9 else {0, 1, 0}
 		x, ok_x = ortho_project(alt, z)
-		if !ok_x { x = {1, 0, 0} }
+		if !ok_x { return {}, false }
 	}
 	y := vec3_cross(z, x)
-	return Axis2_Placement_3D{origin = origin, z_dir = z, x_dir = x, y_dir = y}
+	return Axis2_Placement_3D{origin = origin, z_dir = z, x_dir = x, y_dir = y}, true
+}
+
+// Unchecked wrapper kept for existing callers that cannot act on a failure.
+build_ortho_frame :: proc(origin, z_raw: [3]f64, x_opt: [3]f64, has_x: bool) -> Axis2_Placement_3D {
+	frame, _ := build_ortho_frame_ok(origin, z_raw, x_opt, has_x)
+	return frame
 }
 
 resolve_axis2_placement :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> (Axis2_Placement_3D, bool) {
 	ent, ok := p21.file_find_entity(f, id)
-	if !ok || ent.type_name != "AXIS2_PLACEMENT_3D" {
+	if !ok { return {}, false }
+	return resolve_axis2_placement_entity(f, ent, scale_mm)
+}
+
+// `resolve_axis2_placement` for an entity the caller has already resolved, so a
+// second `file_find_entity` probe (hash/dense-table load) is skipped.
+@(private = "file")
+resolve_axis2_placement_entity :: proc(f: ^p21.File, ent: ^p21.Entity, scale_mm: f64) -> (Axis2_Placement_3D, bool) {
+	if ent.type_name != "AXIS2_PLACEMENT_3D" {
 		return {}, false
 	}
 	// Zero-allocation fast path: `'name',#origin[,#z|$[,#x|$]]`.
@@ -661,9 +715,10 @@ resolve_axis2_placement :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> (Axis2_
 			x = dx
 			has_x_dir = true
 		}
-		return build_ortho_frame(origin, z, x, has_x_dir), true
+		return build_ortho_frame_ok(origin, z, x, has_x_dir)
 	}
 	pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+	defer p21.parsed_args_destroy(&pa)
 	if pa.top.count < 2 || pa.values[pa.top.offset + 1].kind != .Ref {
 		return {}, false
 	}
@@ -695,7 +750,7 @@ resolve_axis2_placement :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> (Axis2_
 			return {}, false
 		}
 	}
-	return build_ortho_frame(origin, z, x, has_x), true
+	return build_ortho_frame_ok(origin, z, x, has_x)
 }
 
 extract_analytic_surface :: proc(f: ^p21.File, ent: ^p21.Entity, scale_mm := 1.0, angle_scale_rad := 1.0) -> (Analytic_Surface, bool) {
@@ -734,18 +789,20 @@ extract_analytic_surface :: proc(f: ^p21.File, ent: ^p21.Entity, scale_mm := 1.0
 		)
 	}
 	pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+	defer p21.parsed_args_destroy(&pa)
 	if pa.top.count < 2 || pa.values[pa.top.offset + 1].kind != .Ref {
 		return {}, false
 	}
 	frame, ok_f := resolve_axis2_placement(f, pa.values[pa.top.offset + 1].ref_id, scale_mm)
 	if !ok_f { return {}, false }
+	// A non-finite placement poisons every surface kind, so reject it before dispatch.
+	if !is_finite3(frame.origin) { return {}, false }
 
 	switch ent.type_name {
 	case "PLANE":
-		if !is_finite3(frame.origin) { return {}, false }
 		return Analytic_Surface{kind = .Plane, frame = frame}, true
 	case "CYLINDRICAL_SURFACE":
-		r, ok_r := read_len(pa, pa.top.offset + 2, scale_mm)
+		r, ok_r := read_len(&pa, pa.top.offset + 2, scale_mm)
 		if !ok_r { return {}, false }
 		return Analytic_Surface{kind = .Cylinder, frame = frame, radius = r}, true
 	case "CONICAL_SURFACE":
@@ -760,19 +817,22 @@ extract_analytic_surface :: proc(f: ^p21.File, ent: ^p21.Entity, scale_mm := 1.0
 		case: return {}, false
 		}
 		r := raw_r * scale_mm
-		ang, ok_a := read_len(pa, pa.top.offset + 3, angle_scale_rad)
+		ang, ok_a := read_len(&pa, pa.top.offset + 3, angle_scale_rad)
 		if !(r >= 0 && is_finite(r)) || !ok_a || !(ang < math.PI * 0.5) {
 			return {}, false
 		}
 		return Analytic_Surface{kind = .Cone, frame = frame, radius = r, semi_angle = ang}, true
 	case "SPHERICAL_SURFACE":
-		r, ok_r := read_len(pa, pa.top.offset + 2, scale_mm)
+		r, ok_r := read_len(&pa, pa.top.offset + 2, scale_mm)
 		if !ok_r { return {}, false }
 		return Analytic_Surface{kind = .Sphere, frame = frame, radius = r}, true
 	case "TOROIDAL_SURFACE":
-		rmaj, ok_maj := read_len(pa, pa.top.offset + 2, scale_mm)
-		rmin, ok_min := read_len(pa, pa.top.offset + 3, scale_mm)
+		rmaj, ok_maj := read_len(&pa, pa.top.offset + 2, scale_mm)
+		rmin, ok_min := read_len(&pa, pa.top.offset + 3, scale_mm)
 		if !ok_maj || !ok_min { return {}, false }
+		// `rmin >= rmaj` (spindle torus) makes `analytic_surface_eval`'s r(v) negative
+		// and flips its outward normal, so refuse it instead of emitting bad frames.
+		if !(rmin < rmaj) { return {}, false }
 		return Analytic_Surface{kind = .Torus, frame = frame, radius = rmaj, radius_minor = rmin}, true
 	}
 	return {}, false
@@ -800,9 +860,10 @@ extract_analytic_surface_fast :: proc(
 	}
 	frame, ok_f := resolve_axis2_placement(f, placement_id, scale_mm)
 	if !ok_f { return {}, false }
+	// A non-finite placement poisons every surface kind, so reject it before dispatch.
+	if !is_finite3(frame.origin) { return {}, false }
 	switch type_name {
 	case "PLANE":
-		if !is_finite3(frame.origin) { return {}, false }
 		return Analytic_Surface{kind = .Plane, frame = frame}, true
 	case "CYLINDRICAL_SURFACE":
 		if count < 2 { return {}, false }
@@ -829,6 +890,9 @@ extract_analytic_surface_fast :: proc(
 		rmaj, ok_maj := fast_len(nums[0], scale_mm)
 		rmin, ok_min := fast_len(nums[1], scale_mm)
 		if !ok_maj || !ok_min { return {}, false }
+		// `rmin >= rmaj` (spindle torus) makes `analytic_surface_eval`'s r(v) negative
+		// and flips its outward normal, so refuse it instead of emitting bad frames.
+		if !(rmin < rmaj) { return {}, false }
 		return Analytic_Surface{kind = .Torus, frame = frame, radius = rmaj, radius_minor = rmin}, true
 	}
 	return {}, false
@@ -846,6 +910,7 @@ extract_analytic_curve :: proc(f: ^p21.File, ent: ^p21.Entity, scale_mm := 1.0) 
 		return {}, false
 	}
 	pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+	defer p21.parsed_args_destroy(&pa)
 	switch ent.type_name {
 	case "LINE":
 		if pa.top.count < 3 || pa.values[pa.top.offset + 1].kind != .Ref || pa.values[pa.top.offset + 2].kind != .Ref {
@@ -858,6 +923,7 @@ extract_analytic_curve :: proc(f: ^p21.File, ent: ^p21.Entity, scale_mm := 1.0) 
 		vec_ent, ok_v := p21.file_find_entity(f, pa.values[pa.top.offset + 2].ref_id)
 		if !ok_v || vec_ent.type_name != "VECTOR" { return {}, false }
 		vpa := p21.parse_args(vec_ent.args_raw, context.temp_allocator)
+		defer p21.parsed_args_destroy(&vpa)
 		if vpa.top.count < 3 || vpa.values[vpa.top.offset + 1].kind != .Ref { return {}, false }
 		dir, dir_2d, ok_d := resolve_direction_any(f, vpa.values[vpa.top.offset + 1].ref_id)
 		if !ok_d { return {}, false }
@@ -865,15 +931,16 @@ extract_analytic_curve :: proc(f: ^p21.File, ent: ^p21.Entity, scale_mm := 1.0) 
 		if !is_2d {
 			origin = {origin[0] * scale_mm, origin[1] * scale_mm, origin[2] * scale_mm}
 		}
-		mag, ok_m := read_len(vpa, vpa.top.offset + 2, 1.0 if is_2d else scale_mm)
+		mag, ok_m := read_len(&vpa, vpa.top.offset + 2, 1.0 if is_2d else scale_mm)
 		if !ok_m { return {}, false }
-		frame := build_ortho_frame(origin, dir, {}, false)
+		frame, ok_b := build_ortho_frame_ok(origin, dir, {}, false)
+		if !ok_b { return {}, false }
 		return Analytic_Curve{kind = .Line, frame = frame, r1 = mag, is_2d = is_2d}, true
 	case "CIRCLE":
 		if pa.top.count < 3 || pa.values[pa.top.offset + 1].kind != .Ref { return {}, false }
 		frame, is_2d, ok_f := resolve_axis2_placement_any(f, pa.values[pa.top.offset + 1].ref_id, scale_mm)
 		if !ok_f { return {}, false }
-		r1, ok_r := read_len(pa, pa.top.offset + 2, 1.0 if is_2d else scale_mm)
+		r1, ok_r := read_len(&pa, pa.top.offset + 2, 1.0 if is_2d else scale_mm)
 		if !ok_r { return {}, false }
 		return Analytic_Curve{kind = .Circle, frame = frame, r1 = r1, is_2d = is_2d}, true
 	case "ELLIPSE":
@@ -881,8 +948,8 @@ extract_analytic_curve :: proc(f: ^p21.File, ent: ^p21.Entity, scale_mm := 1.0) 
 		frame, is_2d, ok_f := resolve_axis2_placement_any(f, pa.values[pa.top.offset + 1].ref_id, scale_mm)
 		if !ok_f { return {}, false }
 		s := 1.0 if is_2d else scale_mm
-		r1, ok_r1 := read_len(pa, pa.top.offset + 2, s)
-		r2, ok_r2 := read_len(pa, pa.top.offset + 3, s)
+		r1, ok_r1 := read_len(&pa, pa.top.offset + 2, s)
+		r2, ok_r2 := read_len(&pa, pa.top.offset + 3, s)
 		if !ok_r1 || !ok_r2 { return {}, false }
 		return Analytic_Curve{
 			kind  = .Ellipse,
@@ -898,14 +965,17 @@ extract_analytic_curve :: proc(f: ^p21.File, ent: ^p21.Entity, scale_mm := 1.0) 
 // Exact signed distance from point p to an analytic STEP surface (positive = outside/normal side).
 analytic_surface_signed_distance :: proc(s: ^Analytic_Surface, p: [3]f64) -> f64 {
 	d := [3]f64{p[0] - s.frame.origin[0], p[1] - s.frame.origin[1], p[2] - s.frame.origin[2]}
+	lz := vec3_dot(d, s.frame.z_dir)
+	// A plane only needs the axial projection, so return before the two in-plane dot
+	// products that every other arm needs.
+	if s.kind == .Plane {
+		return lz
+	}
 	lx := vec3_dot(d, s.frame.x_dir)
 	ly := vec3_dot(d, s.frame.y_dir)
-	lz := vec3_dot(d, s.frame.z_dir)
 	// NOTE: `rho` is only needed by the rotationally-symmetric arms, so it is
 	// computed inside them instead of unconditionally before the switch.
-	switch s.kind {
-	case .Plane:
-		return lz
+	#partial switch s.kind {
 	case .Cylinder:
 		return math.sqrt(lx * lx + ly * ly) - s.radius
 	case .Sphere:

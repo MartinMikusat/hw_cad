@@ -748,37 +748,86 @@ bvs_collect_edge_splits :: proc(
 	box_hi := BVSP_QP{x = max(lo.x, hi.x) + pad_q, y = max(lo.y, hi.y) + pad_q, z = max(lo.z, hi.z) + pad_q}
 	tol2 := tol * tol
 
-	i := bvs_lower_bound(cells, box_lo)
-	for i < len(cells) {
-		c := cells[i]
-		if bvs_qp_less(box_hi, c.q) {
-			break
+	// March in narrow X-slabs along long edges so the lexicographic (x,y,z) binary search skips
+	// unrelated vertices whose Y/Z are far from the segment at that X slice.
+	x_span := i64(box_hi.x) - i64(box_lo.x)
+	slabs := 1
+	if x_span > i64(pad_q) * 8 {
+		slabs = min(16, int(x_span / max(i64(1), i64(pad_q) * 4)))
+	}
+	for s in 0 ..< slabs {
+		sx_lo := i32(i64(box_lo.x) + x_span * i64(s) / i64(slabs))
+		sx_hi := i32(i64(box_lo.x) + x_span * i64(s + 1) / i64(slabs))
+		if s > 0 {
+			sx_lo -= pad_q
 		}
-		i += 1
-		if c.vi == iu || c.vi == iv || !bvs_qp_in_box(c.q, box_lo, box_hi) {
-			continue
+		if s + 1 < slabs {
+			sx_hi += pad_q
 		}
-		w := pos[c.vi]
-		tt := bvs_dot(bvs_sub(w, u), d) / l2
-		if tt <= 0 || tt >= 1 {
-			continue
+		slab_lo := box_lo
+		slab_hi := box_hi
+		slab_lo.x = sx_lo
+		slab_hi.x = sx_hi
+		if slabs > 1 && math.abs(d[0]) > 1e-12 {
+			// Clamp Y/Z to the segment's span across this X-slab (+ pad).
+			t0 := clamp((f64(sx_lo) / grid_scale - u[0]) / d[0], 0.0, 1.0)
+			t1 := clamp((f64(sx_hi) / grid_scale - u[0]) / d[0], 0.0, 1.0)
+			if t0 > t1 {
+				t0, t1 = t1, t0
+			}
+			y0 := bvs_qi((u[1] + d[1] * t0) * grid_scale)
+			y1 := bvs_qi((u[1] + d[1] * t1) * grid_scale)
+			z0 := bvs_qi((u[2] + d[2] * t0) * grid_scale)
+			z1 := bvs_qi((u[2] + d[2] * t1) * grid_scale)
+			slab_lo.y = min(y0, y1) - pad_q
+			slab_hi.y = max(y0, y1) + pad_q
+			slab_lo.z = min(z0, z1) - pad_q
+			slab_hi.z = max(z0, z1) + pad_q
 		}
-		off := bvs_sub(w, bvs_add(u, bvs_scale(d, tt)))
-		if bvs_dot(off, off) > tol2 {
-			continue
+
+		i := bvs_lower_bound(cells, slab_lo)
+		for i < len(cells) {
+			c := cells[i]
+			if bvs_qp_less(slab_hi, c.q) {
+				break
+			}
+			i += 1
+			if c.vi == iu || c.vi == iv || !bvs_qp_in_box(c.q, slab_lo, slab_hi) {
+				continue
+			}
+			// Avoid duplicate inserts when overlapping slab pads cover the same vertex.
+			dup := false
+			for prev in 0 ..< splits.n {
+				if splits.i[prev] == c.vi {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			w := pos[c.vi]
+			tt := bvs_dot(bvs_sub(w, u), d) / l2
+			if tt <= 0 || tt >= 1 {
+				continue
+			}
+			off := bvs_sub(w, bvs_add(u, bvs_scale(d, tt)))
+			if bvs_dot(off, off) > tol2 {
+				continue
+			}
+			if splits.n >= BVSP_MAX_EDGE_SPLITS {
+				continue
+			}
+			slot := splits.n
+			for slot > 0 && splits.t[slot - 1] > tt {
+				splits.i[slot] = splits.i[slot - 1]
+				splits.t[slot] = splits.t[slot - 1]
+				slot -= 1
+			}
+			splits.i[slot] = c.vi
+			splits.t[slot] = tt
+			splits.n += 1
 		}
-		if splits.n >= BVSP_MAX_EDGE_SPLITS {
-			continue
-		}
-		slot := splits.n
-		for slot > 0 && splits.t[slot - 1] > tt {
-			splits.i[slot] = splits.i[slot - 1]
-			splits.t[slot] = splits.t[slot - 1]
-			slot -= 1
-		}
-		splits.i[slot] = c.vi
-		splits.t[slot] = tt
-		splits.n += 1
 	}
 }
 

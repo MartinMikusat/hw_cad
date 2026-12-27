@@ -414,6 +414,89 @@ threemf_import_attr :: proc(attrs, want: string) -> (val: string, found: bool) {
 	return "", false
 }
 
+// Look up three attribute values inside a tag body in a single forward scan. Matching is
+// case-insensitive and namespace prefixes are stripped, exactly like `threemf_import_attr`.
+@(private = "file")
+threemf_import_attr3 :: proc(
+	attrs: string,
+	want0, want1, want2: string,
+) -> (
+	val0: string,
+	ok0: bool,
+	val1: string,
+	ok1: bool,
+	val2: string,
+	ok2: bool,
+) {
+	i := 0
+	for i < len(attrs) && (!ok0 || !ok1 || !ok2) {
+		for i < len(attrs) && (threemf_import_ws(attrs[i]) || attrs[i] == '/') {
+			i += 1
+		}
+		if i >= len(attrs) {
+			break
+		}
+
+		name_start := i
+		for i < len(attrs) && !threemf_import_ws(attrs[i]) && attrs[i] != '=' && attrs[i] != '/' {
+			i += 1
+		}
+		name_end := i
+		name := threemf_import_local_name(attrs[name_start:name_end])
+
+		for i < len(attrs) && threemf_import_ws(attrs[i]) {
+			i += 1
+		}
+		if i >= len(attrs) || attrs[i] != '=' {
+			// Not a `name=value` pair; resume at the next whitespace-delimited token.
+			for i < len(attrs) && !threemf_import_ws(attrs[i]) {
+				i += 1
+			}
+			continue
+		}
+		i += 1 // '='
+		for i < len(attrs) && threemf_import_ws(attrs[i]) {
+			i += 1
+		}
+		if i >= len(attrs) {
+			break
+		}
+
+		val: string
+		quote := attrs[i]
+		if quote == '"' || quote == '\'' {
+			i += 1
+			val_start := i
+			for i < len(attrs) && attrs[i] != quote {
+				i += 1
+			}
+			val = attrs[val_start:i]
+			if i < len(attrs) {
+				i += 1 // closing quote
+			}
+		} else {
+			// Tolerate unquoted values produced by hand-written fixtures.
+			val_start := i
+			for i < len(attrs) && !threemf_import_ws(attrs[i]) && attrs[i] != '/' {
+				i += 1
+			}
+			val = attrs[val_start:i]
+		}
+
+		if !ok0 && threemf_import_eq_ci(name, want0) {
+			val0 = val
+			ok0 = true
+		} else if !ok1 && threemf_import_eq_ci(name, want1) {
+			val1 = val
+			ok1 = true
+		} else if !ok2 && threemf_import_eq_ci(name, want2) {
+			val2 = val
+			ok2 = true
+		}
+	}
+	return val0, ok0, val1, ok1, val2, ok2
+}
+
 // Map a `<model unit="...">` attribute to a millimetre scale factor. Unknown units are rejected
 // rather than silently treated as millimetres, so a mis-scaled part never reaches the kernel.
 @(private = "file")
@@ -463,11 +546,17 @@ threemf_import_parse_model :: proc(
 	ok: bool,
 ) {
 	// Per-object parse state. 3MF vertex indices are local to the enclosing `<object>`, so every
-	// triangle reference is lifted by `obj_base_v` into the shared vertex array. `in_vertices` /
-	// `in_triangles` make stray `<vertex>` / `<triangle>` tags outside the mesh body inert.
+	// triangle reference is lifted by `obj_base_v` into the shared vertex array. `obj_v_count` is
+	// frozen when `</vertices>` closes so triangles validate against the object's final vertex
+	// list rather than whatever the shared array happens to hold. `in_vertices` / `in_triangles`
+	// make stray `<vertex>` / `<triangle>` tags outside the mesh body inert.
 	obj_base_v := 0
+	obj_v_count := 0
+	in_object := false
 	in_vertices := false
 	in_triangles := false
+	has_vertices := false
+	has_triangles := false
 	unit_scale := f64(1.0) // `<model unit="millimeter">` is the 3MF default
 	i := 0
 	for i < len(xml) {
@@ -563,8 +652,26 @@ threemf_import_parse_model :: proc(
 			closing := threemf_import_local_name(strings.trim_space(body[1:]))
 			if threemf_import_eq_ci(closing, "vertices") {
 				in_vertices = false
+				has_vertices = true
+				obj_v_count = len(s.verts) - obj_base_v
 			} else if threemf_import_eq_ci(closing, "triangles") {
 				in_triangles = false
+			} else if threemf_import_eq_ci(closing, "mesh") || threemf_import_eq_ci(closing, "object") {
+				if in_vertices {
+					return fmt.tprintf(
+						"threemf_load_bytes: part %q: </%s> at payload byte %d appears before </vertices> has closed the object's vertex list",
+						THREEMF_PART_MODEL,
+						closing,
+						tag_start,
+					), false
+				}
+				if threemf_import_eq_ci(closing, "object") {
+					in_object = false
+					in_triangles = false
+					has_vertices = false
+					has_triangles = false
+					obj_v_count = 0
+				}
 			}
 			continue
 		}
@@ -596,17 +703,28 @@ threemf_import_parse_model :: proc(
 			// Every `<object>` owns its own vertex numbering: re-anchor the base at the current
 			// shared vertex count so the triangles below lift into absolute indices.
 			obj_base_v = len(s.verts)
+			obj_v_count = 0
+			in_object = true
 			in_vertices = false
 			in_triangles = false
+			has_vertices = false
+			has_triangles = false
 
 		case threemf_import_eq_ci(name, "vertices"):
+			if in_vertices || has_vertices || has_triangles {
+				return fmt.tprintf(
+					"threemf_load_bytes: part %q: <vertices> at payload byte %d is a second vertex block (or follows <triangles>); a 3MF <object> must declare <vertices> exactly once before <triangles>",
+					THREEMF_PART_MODEL,
+					tag_start,
+				), false
+			}
 			in_vertices = true
 			in_triangles = false
 			obj_base_v = len(s.verts)
 
 		case threemf_import_eq_ci(name, "triangles"):
 			in_triangles = true
-			in_vertices = false
+			has_triangles = true
 
 		case threemf_import_eq_ci(name, "vertex"):
 			if in_vertices {
@@ -618,9 +736,7 @@ threemf_import_parse_model :: proc(
 						MAX_THREEMF_VERTS,
 					), false
 				}
-				xs, okx := threemf_import_attr(attrs, "x")
-				ys, oky := threemf_import_attr(attrs, "y")
-				zs, okz := threemf_import_attr(attrs, "z")
+				xs, okx, ys, oky, zs, okz := threemf_import_attr3(attrs, "x", "y", "z")
 				if !okx || !oky || !okz {
 					return fmt.tprintf(
 						"threemf_load_bytes: part %q: vertex #%d is missing a coordinate attribute (need x, y and z)",
@@ -660,6 +776,20 @@ threemf_import_parse_model :: proc(
 			}
 
 		case threemf_import_eq_ci(name, "triangle"):
+			if !in_object {
+				return fmt.tprintf(
+					"threemf_load_bytes: part %q: <triangle> at payload byte %d appears outside an <object>",
+					THREEMF_PART_MODEL,
+					tag_start,
+				), false
+			}
+			if in_vertices || !has_vertices {
+				return fmt.tprintf(
+					"threemf_load_bytes: part %q: <triangle> at payload byte %d appears before </vertices> has closed the object's vertex list",
+					THREEMF_PART_MODEL,
+					tag_start,
+				), false
+			}
 			if in_triangles {
 				t_idx := len(s.tris)
 				if t_idx >= MAX_THREEMF_TRIS {
@@ -669,9 +799,7 @@ threemf_import_parse_model :: proc(
 						MAX_THREEMF_TRIS,
 					), false
 				}
-				v1s, ok1 := threemf_import_attr(attrs, "v1")
-				v2s, ok2 := threemf_import_attr(attrs, "v2")
-				v3s, ok3 := threemf_import_attr(attrs, "v3")
+				v1s, ok1, v2s, ok2, v3s, ok3 := threemf_import_attr3(attrs, "v1", "v2", "v3")
 				if !ok1 || !ok2 || !ok3 {
 					return fmt.tprintf(
 						"threemf_load_bytes: part %q: triangle #%d is missing a vertex reference (need v1, v2 and v3)",
@@ -702,11 +830,13 @@ threemf_import_parse_model :: proc(
 						v3,
 					), false
 				}
-				// Indices are local to the enclosing `<object>`: validate them against that
-				// object's vertex count *before* adding the base. Comparing the parsed index
-				// (never `base + idx`) keeps a hostile near-max index from overflowing into a
-				// negative shared-array index that every later bounds test would pass.
-				obj_v_count := len(s.verts) - obj_base_v
+				// Indices are local to the enclosing `<object>`: validate them against the
+				// object-local vertex count frozen at `</vertices>` *before* adding the base.
+				// Comparing the parsed index (never `base + idx`) keeps a hostile near-max index
+				// from overflowing into a negative shared-array index that every later bounds test
+				// would pass. `obj_base_v + obj_v_count` is exactly `len(s.verts)` at `</vertices>`,
+				// and no further `<vertex>` can be accepted before `</object>` closes, so every
+				// lifted index is guaranteed in range without a second validation pass.
 				if v1 >= obj_v_count || v2 >= obj_v_count || v3 >= obj_v_count {
 					return fmt.tprintf(
 						"threemf_load_bytes: part %q: triangle #%d references object-local vertices (v1=%d v2=%d v3=%d) but that object only defines %d vertices",
@@ -771,22 +901,6 @@ threemf_import_parse_model :: proc(
 		), false
 	}
 
-	for tri, t in s.tris {
-		for k := 0; k < 3; k += 1 {
-			vi := tri[k]
-			// Negative indices are rejected too: a negative index passes a `>= len` test and
-			// would then read out of bounds while flattening the triangle soup.
-			if vi < 0 || vi >= len(s.verts) {
-				return fmt.tprintf(
-					"threemf_load_bytes: part %q: triangle #%d references vertex %d but the part only defines %d vertices",
-					THREEMF_PART_MODEL,
-					t,
-					vi,
-					len(s.verts),
-				), false
-			}
-		}
-	}
 	return "", true
 }
 
@@ -1025,6 +1139,10 @@ threemf_load_bytes :: proc(
 	for tri, t in scratch.tris {
 		flat[t] = [3][3]f32{scratch.verts[tri[0]], scratch.verts[tri[1]], scratch.verts[tri[2]]}
 	}
+	// Release the index scratch before building the mesh: on large parts it holds hundreds of
+	// megabytes that `flat` no longer needs, and keeping it alive only inflates peak RSS.
+	delete(scratch.tris)
+	scratch.tris = nil
 
 	m = mesh_from_triangles(flat[:], allocator, compute_watertight)
 	return m, "", true
@@ -1047,6 +1165,7 @@ threemf_load_file :: proc(
 	if stat_err != nil {
 		return {}, fmt.tprintf("threemf_load_file: cannot stat %q: %v", path, stat_err), false
 	}
+	defer os.file_info_delete(fi, context.temp_allocator)
 	if fi.type != .Regular {
 		return {}, fmt.tprintf("threemf_load_file: %q is not a regular file", path), false
 	}

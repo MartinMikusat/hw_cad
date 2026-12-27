@@ -38,7 +38,6 @@ is_finite_val :: proc(x: f64) -> bool {
 }
 
 // True when `span` addresses a sub-range that actually exists inside a buffer of `n` values.
-@(private = "file")
 span_in_bounds :: proc(span: p21.Span_U32, n: int) -> bool {
 	if n <= 0 { return false }
 	off := int(span.offset)
@@ -65,7 +64,6 @@ top_args :: proc(pa: ^p21.Parsed_Args) -> ([]p21.Value, bool) {
 }
 
 // STEP numbers are written as `.Int` or `.Real`; accept both and reject non-finite reals.
-@(private = "file")
 value_as_real :: proc(v: p21.Value) -> (f64, bool) {
 	#partial switch v.kind {
 	case .Int:
