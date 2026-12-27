@@ -137,7 +137,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [72]string{
+	names := [73]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -210,6 +210,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_dfm_matrix",
 		"cad_dfm_v2_scorecard_svg",
 		"cad_brep_dfm",
+		"cad_brep_dfm_svg",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -255,6 +256,60 @@ test_mcp_brep_dfm_tool :: proc(t: ^testing.T) {
 
 	bad_ext_reply := handle_request(`{"jsonrpc":"2.0","id":283,"method":"tools/call","params":{"name":"cad_brep_dfm","arguments":{"path":"not_a_step.stl"}}}`)
 	testing.expect(t, strings.contains(bad_ext_reply, `"isError":true`), bad_ext_reply)
+}
+
+// cad_brep_dfm_svg renders the exact B-rep DFM report card SVG: inline markup on request and a
+// written file when out_svg is given, with clean tool errors for bad paths.
+@(test)
+test_mcp_brep_dfm_svg_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	tmp := fmt.tprintf("/tmp/hwcad_mcp_brep_dfm_svg_%d.step", os.get_pid())
+	out_svg := fmt.tprintf("/tmp/hwcad_mcp_brep_dfm_svg_%d.svg", os.get_pid())
+	defer _ = os.remove(tmp)
+	defer _ = os.remove(out_svg)
+
+	export_req := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":290,"method":"tools/call","params":{{"name":"cad_export_mech_step","arguments":{{"shape":"hex-standoff","across_flats":10,"bore_r":2.5,"h":15,"out_step":"%s"}}}}}}`,
+		tmp,
+	)
+	export_reply := handle_request(export_req)
+	testing.expect(t, strings.contains(export_reply, `"isError":false`), export_reply)
+	testing.expect(t, os.exists(tmp), "hex-standoff STEP must be written")
+
+	inline_req := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":291,"method":"tools/call","params":{{"name":"cad_brep_dfm_svg","arguments":{{"path":"%s"}}}}}}`,
+		tmp,
+	)
+	inline_reply := handle_request(inline_req)
+	testing.expect(t, strings.contains(inline_reply, `"isError":false`), inline_reply)
+	obj := tool_text_json(t, inline_reply)
+	testing.expect(t, tool_bool(obj, "ok"), "embedded extracted JSON must parse and report ok")
+	inline_svg := tool_str(obj, "svg")
+	testing.expect(t, strings.contains(inline_svg, "<svg"), "inline SVG must open an svg element")
+	testing.expect(t, strings.contains(inline_svg, "</svg>"), "inline SVG must close the svg element")
+	testing.expect(t, strings.contains(inline_svg, "960"), "inline SVG must use the 960-wide Swiss Grid card")
+
+	write_req := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":292,"method":"tools/call","params":{{"name":"cad_brep_dfm_svg","arguments":{{"path":"%s","out_svg":"%s"}}}}}}`,
+		tmp, out_svg,
+	)
+	write_reply := handle_request(write_req)
+	testing.expect(t, strings.contains(write_reply, `"isError":false`), write_reply)
+	testing.expect(t, os.exists(out_svg), "out_svg must be written")
+	svg_bytes, svg_err := os.read_entire_file_from_path(out_svg, context.temp_allocator)
+	testing.expectf(t, svg_err == nil, "written SVG must be readable (err=%v)", svg_err)
+	testing.expect(t, len(svg_bytes) > 0, "written SVG must be non-empty")
+
+	bad_ext_reply := handle_request(`{"jsonrpc":"2.0","id":293,"method":"tools/call","params":{"name":"cad_brep_dfm_svg","arguments":{"path":"not_a_step.stl"}}}`)
+	testing.expect(t, strings.contains(bad_ext_reply, `"isError":true`), bad_ext_reply)
+
+	bad_svg_reply := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":294,"method":"tools/call","params":{"name":"cad_brep_dfm_svg","arguments":{"path":"`,
+		tmp,
+		`","out_svg":"/tmp/not_an_svg.txt"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(bad_svg_reply, `"isError":true`), bad_svg_reply)
 }
 
 // A missing STL must surface as a tool-level error while keeping the JSON-RPC id intact.

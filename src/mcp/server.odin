@@ -7,6 +7,7 @@ import "core:io"
 import "core:math"
 import "core:os"
 import "core:strings"
+import "core:time"
 import "hwcad:brep"
 import "hwcad:dfm"
 import "hwcad:hwcad_text"
@@ -1448,6 +1449,15 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"description":"Exact zero-tessellation-error analytic STEP B-rep DFM check: walks ADVANCED_FACE entities to count planes, cylinders, cones, spheres, tori, swept (extrusion/revolution/offset) faces, and B-spline ratio, measure exact hole diameters and fillet radii, report zero/low draft plane counts and cone semi-angle draft without meshing chord error, and report the optimal cardinal pull axis among +X/+Y/+Z (best_pull_axis) with its zero-draft planar wall count (best_zero_draft_planes).",`,
 		`"inputSchema":{"type":"object","properties":{`,
 		`"path":{"type":"string","description":"Input .step or .stp STEP file path"},`,
+		`"pull_axis":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Optional mold pull axis [x,y,z] with non-zero length (default [0,0,1])"}},`,
+		`"required":["path"]}}`,
+		`,`,
+		`{"name":"cad_brep_dfm_svg",`,
+		`"description":"Run the exact analytic STEP B-rep DFM check and render the Swiss-Grid Dark 960x540 report card SVG, returning JSON with the byte count, overall pass flag, and either the written out_svg path or the inline SVG markup.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"path":{"type":"string","description":"Input .step or .stp STEP file path"},`,
+		`"out_svg":{"type":"string","description":"Optional output SVG path (must end in .svg and may not overwrite 'path'); omit to return inline SVG"},`,
+		`"part_name":{"type":"string","description":"Part name shown in the SVG header (default: input file base name)"},`,
 		`"pull_axis":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Optional mold pull axis [x,y,z] with non-zero length (default [0,0,1])"}},`,
 		`"required":["path"]}}`,
 		`]}`,
@@ -6508,6 +6518,116 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			strings.write_byte(&sb, '}')
 		}
 		strings.write_string(&sb, `]}`)
+		return wrap(strings.to_string(sb), false, allocator)
+	}
+
+	case "cad_brep_dfm_svg": {
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		lower := strings.to_lower(path, context.temp_allocator)
+		if !strings.has_suffix(lower, ".step") && !strings.has_suffix(lower, ".stp") {
+			return wrap("cad_brep_dfm_svg expects a .step or .stp file", true, allocator)
+		}
+		out_svg := get_str_arg(args, "out_svg")
+		if len(out_svg) > 0 {
+			if !strings.has_suffix(strings.to_lower(out_svg, context.temp_allocator), ".svg") {
+				return wrap(fmt.tprintf("out_svg must end in .svg, got '%s'", out_svg), true, allocator)
+			}
+			if tool_same_path(path, out_svg) {
+				return wrap(tool_overwrite_msg("path", path, "out_svg", allocator), true, allocator)
+			}
+		}
+		pull := [3]f64{0, 0, 1}
+		if pv, has_pull := args["pull_axis"]; has_pull {
+			arr, arr_ok := pv.(json.Array)
+			if !arr_ok || len(arr) != 3 {
+				return wrap("pull_axis must be an array of 3 finite numbers with non-zero length", true, allocator)
+			}
+			for i in 0 ..< 3 {
+				v, v_ok := mcp_num_value(arr[i])
+				if !v_ok || !f64_is_finite(v) {
+					return wrap("pull_axis must be an array of 3 finite numbers with non-zero length", true, allocator)
+				}
+				pull[i] = v
+			}
+			if pull[0] * pull[0] + pull[1] * pull[1] + pull[2] * pull[2] <= 1e-24 {
+				return wrap("pull_axis must be an array of 3 finite numbers with non-zero length", true, allocator)
+			}
+		}
+		raw, rmsg := tool_file_read(path, allocator)
+		if len(rmsg) > 0 { return wrap(rmsg, true, allocator) }
+		defer delete(raw, allocator)
+		f: p21.File
+		perr := p21.parse(raw, &f, allocator)
+		defer p21.file_destroy(&f)
+		if perr.message != "" {
+			return wrap(fmt.tprintf("STEP parse error line %d: %s", perr.line, perr.message), true, allocator)
+		}
+		t0 := time.tick_now()
+		rep := brep.analyze_step_brep_dfm(&f, pull, allocator)
+		elapsed_ms := time.duration_milliseconds(time.tick_since(t0))
+		defer brep.brep_dfm_report_destroy(&rep)
+
+		part_name := get_str_arg(args, "part_name", "")
+		if len(part_name) == 0 {
+			_, base := os.split_path(path)
+			part_name = base
+		}
+		svg_findings := make([]render.DFM_BRep_Finding_SVG, len(rep.findings), context.temp_allocator)
+		for fn, i in rep.findings {
+			svg_findings[i] = render.DFM_BRep_Finding_SVG{
+				is_error = fn.is_error,
+				code     = fn.code,
+				measured = fn.measured,
+				limit    = fn.limit,
+				message  = fn.message,
+			}
+		}
+		inp := render.DFM_BRep_Report_SVG_Input{
+			part_name              = part_name,
+			ok                     = rep.ok,
+			pull_axis              = pull,
+			best_pull_axis         = rep.best_pull_axis,
+			best_zero_draft_planes = rep.best_zero_draft_planes,
+			faces_total            = rep.faces_total,
+			faces_plane            = rep.faces_plane,
+			faces_cyl              = rep.faces_cyl,
+			faces_cone             = rep.faces_cone,
+			faces_sphere           = rep.faces_sphere,
+			faces_torus            = rep.faces_torus,
+			faces_bspline          = rep.faces_bspline,
+			faces_swept            = rep.faces_swept,
+			bspline_ratio          = rep.bspline_ratio,
+			hole_count             = rep.hole_count,
+			min_hole_diam_mm       = rep.min_hole_diam_mm,
+			max_hole_diam_mm       = rep.max_hole_diam_mm,
+			min_fillet_r_mm        = rep.min_fillet_r_mm,
+			zero_draft_planes      = rep.zero_draft_planes,
+			low_draft_planes       = rep.low_draft_planes,
+			min_cone_draft_deg     = rep.min_cone_draft_deg,
+			elapsed_ms             = elapsed_ms,
+			findings               = svg_findings,
+		}
+		svg := render.render_dfm_brep_report_svg(inp, allocator)
+
+		sb := strings.builder_make(allocator)
+		strings.write_byte(&sb, '{')
+		strings.write_string(&sb, `"path":`)
+		strings.write_string(&sb, json_quote(path, allocator))
+		strings.write_string(&sb, `,"ok":`)
+		strings.write_string(&sb, "true" if rep.ok else "false")
+		fmt.sbprintf(&sb, `,"bytes":%d`, len(svg))
+		if len(out_svg) > 0 {
+			if werr := os.write_entire_file_from_string(out_svg, svg); werr != nil {
+				return wrap(fmt.tprintf("B-rep DFM SVG write failed: '%s' -> '%s': %v", path, out_svg, werr), true, allocator)
+			}
+			strings.write_string(&sb, `,"out_svg":`)
+			strings.write_string(&sb, json_quote(out_svg, allocator))
+		} else {
+			strings.write_string(&sb, `,"svg":`)
+			strings.write_string(&sb, json_quote(svg, allocator))
+		}
+		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
 	}
 	}
