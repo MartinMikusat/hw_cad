@@ -303,13 +303,13 @@ threemf_write_rels :: proc(sb: ^strings.Builder) {
 
 // Byte budget for the `3D/3dmodel.model` part, shared by the pre-weld ZIP32 size check and the
 // model builder's initial capacity so the two can never disagree. A vertex line is ~72 bytes and
-// a triangle line ~52 at `%.9g` (worst-case magnitudes, not averages), plus 512 for the fixed XML
+// a triangle line up to 60 at worst-case 10-digit indices, plus 512 for the fixed XML
 // and name_len * 6 for worst-case attribute escaping. All products use i64 so a huge mesh cannot
 // wrap into a small budget, and a budget beyond the ZIP32 u32 limit is rejected rather than
 // truncated. `ok` is false when the estimate cannot be represented.
 @(private = "file")
 threemf_model_cap :: proc(vertex_count: int, tri_count: int, name_len: int) -> (cap: int, ok: bool) {
-	total := i64(vertex_count) * 72 + i64(tri_count) * 52 + i64(name_len) * 6 + 512
+	total := i64(vertex_count) * 72 + i64(tri_count) * 60 + i64(name_len) * 6 + 512
 	if total < 0 || total > i64(max(u32)) || total > i64(max(int)) {
 		return 0, false
 	}
@@ -408,7 +408,7 @@ threemf_write_model :: proc(sb: ^strings.Builder, w: ^Tri_Mesh, name: string) {
 // exceeding the index buffer), for non-finite vertex coordinates, or when the archive would
 // exceed the ZIP32 field limits.
 threemf_encode :: proc(m: ^Tri_Mesh, name := "hw_cad_part", allocator := context.allocator) -> []byte {
-	if m == nil || len(m.vx) == 0 || len(m.idx) < 3 {
+	if allocator.procedure == nil || m == nil || len(m.vx) == 0 || len(m.idx) < 3 {
 		return nil
 	}
 	if len(m.vy) != len(m.vx) || len(m.vz) != len(m.vx) {

@@ -817,13 +817,21 @@ render_sketch_svg :: proc(
 		if !sketch_svg_is_finite(b.x) || !sketch_svg_is_finite(b.y) {
 			continue
 		}
+		x1 := to_x + a.x * scale
+		y1 := to_y - a.y * scale
+		x2 := to_x + b.x * scale
+		y2 := to_y - b.y * scale
+		if !sketch_svg_is_finite(x1) || !sketch_svg_is_finite(y1) ||
+		   !sketch_svg_is_finite(x2) || !sketch_svg_is_finite(y2) {
+			continue
+		}
 		fmt.sbprintf(
 			&sb,
 			`<line x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f" stroke="%s" stroke-width="1.8" stroke-linecap="round"/>`,
-			to_x + a.x * scale,
-			to_y - a.y * scale,
-			to_x + b.x * scale,
-			to_y - b.y * scale,
+			x1,
+			y1,
+			x2,
+			y2,
 			geom_ink,
 		)
 	}
@@ -835,6 +843,9 @@ render_sketch_svg :: proc(
 		}
 		px := to_x + p.x * scale
 		py := to_y - p.y * scale
+		if !sketch_svg_is_finite(px) || !sketch_svg_is_finite(py) {
+			continue
+		}
 		if p.fixed {
 			fmt.sbprintf(
 				&sb,
@@ -869,6 +880,9 @@ render_sketch_svg :: proc(
 		}
 		bx := to_x + b.x * scale
 		by := to_y - b.y * scale
+		if !sketch_svg_is_finite(bx) || !sketch_svg_is_finite(by) {
+			continue
+		}
 		runes := sketch_svg_rune_count(b.text, SKETCH_SVG_BADGE_MAX_RUNES)
 		pill_w := 12.0 + 6.4 * f64(runes)
 		if pill_w < 22.0 {

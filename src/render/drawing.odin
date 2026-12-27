@@ -83,6 +83,7 @@ drawing_edges :: proc(m: ^mesh.Tri_Mesh, span: f64) -> [dynamic]Drawing_Edge {
 	// Quantize each vertex exactly once; the triangle loop only reuses the keys.
 	vcount := min(len(m.vx), min(len(m.vy), len(m.vz)))
 	tcount := min(m.tri_count, min(len(m.idx) / 3, len(m.tri_area)))
+	tcount = min(tcount, min(len(m.nx), min(len(m.ny), len(m.nz))))
 	if vcount == 0 || tcount == 0 {
 		return edges
 	}
@@ -530,6 +531,9 @@ render_engineering_drawing_svg :: proc(
 	opts := DEFAULT_DRAWING_OPTIONS,
 	allocator := context.allocator,
 ) -> string {
+	if m == nil {
+		return ""
+	}
 	width := drawing_extent(opts.width_mm, DEFAULT_DRAWING_OPTIONS.width_mm)
 	height := drawing_extent(opts.height_mm, DEFAULT_DRAWING_OPTIONS.height_mm)
 	// Preserve the drafting margins and type proportions on smaller sheets.
@@ -555,10 +559,11 @@ render_engineering_drawing_svg :: proc(
 	// punched through by the ray start point. The floor keeps the f32 cast of a
 	// huge part non-zero, and the ceiling (a thousandth of the span) keeps a
 	// small part from sampling past the geometry it is testing.
-	min_pos := max(min(size[0], min(size[1], size[2])), 0.0)
 	thinnest := span
-	if min_pos > 0 {
-		thinnest = min_pos
+	for ax in 0..<3 {
+		if size[ax] > 0 && (thinnest <= 0 || size[ax] < thinnest) {
+			thinnest = size[ax]
+		}
 	}
 	eps_floor :: 4e-5
 	eps := f32(clamp(thinnest * 1e-4, eps_floor, max(span * 1e-3, eps_floor)))
