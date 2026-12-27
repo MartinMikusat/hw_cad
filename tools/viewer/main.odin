@@ -44,6 +44,7 @@ Uniforms :: struct #align(16) {
 App :: struct {
 	mesh_data:    mesh.Tri_Mesh,
 	bvh_data:     mesh.BVH,
+	feat_rec:     brep.Feature_Recognition,
 	verts:        []GPU_Vertex,
 	center:       [3]f32,
 	radius:       f32,
@@ -288,6 +289,10 @@ load_cad_file :: proc(path: string, app: ^App) -> bool {
 		mesh.bvh_destroy(&app.bvh_data)
 	}
 	app.bvh_data = mesh.bvh_build(&app.mesh_data, context.allocator)
+	brep.feature_recognition_destroy(&app.feat_rec)
+	if app.mesh_data.tri_count > 0 && app.mesh_data.tri_count <= 20000 {
+		app.feat_rec = brep.recognize_mesh_features(&app.mesh_data, 2.0, 30.0, context.allocator)
+	}
 	app.verts = build_gpu_verts(&app.mesh_data, false, context.allocator)
 	app.vert_count = len(app.verts)
 	app.center = {
@@ -330,21 +335,25 @@ maybe_hot_reload :: proc(app: ^App) {
 
 	old_mesh := app.mesh_data
 	old_bvh := app.bvh_data
+	old_feat := app.feat_rec
 	old_verts := app.verts
 	old_title := app.title
 	app.mesh_data = {}
 	app.bvh_data = {}
+	app.feat_rec = {}
 	app.verts = nil
 	app.title = ""
 	if !load_cad_file(app.in_path, app) {
 		app.mesh_data = old_mesh
 		app.bvh_data = old_bvh
+		app.feat_rec = old_feat
 		app.verts = old_verts
 		app.title = old_title
 		app.last_mtime = fi.modification_time
 		return
 	}
 	mesh.bvh_destroy(&old_bvh)
+	brep.feature_recognition_destroy(&old_feat)
 	mesh.mesh_destroy(&old_mesh)
 	delete(old_verts)
 	delete(old_title)
@@ -652,8 +661,20 @@ on_frame :: proc(f: ^platform.Frame) -> bool {
 					u := ev.pos.x / f32(app.view_w)
 					v := ev.pos.y / f32(app.view_h)
 					if rh, pt, norm, hit := pick_at_uv(app, u, v, app.view_w, app.view_h); hit {
-						fmt.printf("pick: tri=%d pt=[%.3f, %.3f, %.3f] mm n=[%.3f, %.3f, %.3f]\n",
-							rh.tri, pt[0], pt[1], pt[2], norm[0], norm[1], norm[2])
+						feat_label := ""
+						ti := int(rh.tri)
+						if ti >= 0 && ti < len(app.feat_rec.tri_to_id) {
+							fi := app.feat_rec.tri_to_id[ti]
+							if fi >= 0 && fi < len(app.feat_rec.features) {
+								feat_label = brep.format_rec_feature(app.feat_rec.features[fi], context.temp_allocator)
+							}
+						}
+						if feat_label != "" {
+							fmt.printf("pick: tri=%d pt=[%.3f, %.3f, %.3f] mm | %s\n", rh.tri, pt[0], pt[1], pt[2], feat_label)
+						} else {
+							fmt.printf("pick: tri=%d pt=[%.3f, %.3f, %.3f] mm n=[%.3f, %.3f, %.3f]\n",
+								rh.tri, pt[0], pt[1], pt[2], norm[0], norm[1], norm[2])
+						}
 						if app.caliper_mode {
 							if !app.has_pick_a {
 								app.pick_a = pt
@@ -826,6 +847,7 @@ main :: proc() {
 	}
 	defer delete(app.verts)
 	defer mesh.bvh_destroy(&app.bvh_data)
+	defer brep.feature_recognition_destroy(&app.feat_rec)
 	defer mesh.mesh_destroy(&app.mesh_data)
 	defer delete(app.title)
 
@@ -836,8 +858,21 @@ main :: proc() {
 			pv, ok_v := strconv.parse_f32(pick_spec[comma + 1:])
 			if ok_u && ok_v {
 				if rh, pt, norm, hit := pick_at_uv(&app, pu, pv, max(width, 64), max(height, 64)); hit {
-					fmt.printf("pick(%.2f,%.2f): tri=%d pt=[%.3f, %.3f, %.3f] mm n=[%.3f, %.3f, %.3f]\n",
-						pu, pv, rh.tri, pt[0], pt[1], pt[2], norm[0], norm[1], norm[2])
+					feat_label := ""
+					ti := int(rh.tri)
+					if ti >= 0 && ti < len(app.feat_rec.tri_to_id) {
+						fi := app.feat_rec.tri_to_id[ti]
+						if fi >= 0 && fi < len(app.feat_rec.features) {
+							feat_label = brep.format_rec_feature(app.feat_rec.features[fi], context.temp_allocator)
+						}
+					}
+					if feat_label != "" {
+						fmt.printf("pick(%.2f,%.2f): tri=%d pt=[%.3f, %.3f, %.3f] mm | %s\n",
+							pu, pv, rh.tri, pt[0], pt[1], pt[2], feat_label)
+					} else {
+						fmt.printf("pick(%.2f,%.2f): tri=%d pt=[%.3f, %.3f, %.3f] mm n=[%.3f, %.3f, %.3f]\n",
+							pu, pv, rh.tri, pt[0], pt[1], pt[2], norm[0], norm[1], norm[2])
+					}
 				} else {
 					fmt.printf("pick(%.2f,%.2f): miss\n", pu, pv)
 				}
