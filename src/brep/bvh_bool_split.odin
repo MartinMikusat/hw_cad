@@ -238,7 +238,7 @@ bvs_append_tri :: proc(
 	min_dbl_area: f64,
 ) {
 	dbl := bvs_len(bvs_cross(bvs_sub(p1, p0), bvs_sub(p2, p0)))
-	if dbl <= min_dbl_area {
+	if !(dbl > min_dbl_area) {
 		return
 	}
 	append(dst, [3][3]f64{p0, p1, p2})
@@ -530,11 +530,19 @@ bvs_poly_aabb :: proc(p: ^BVSP_Poly) -> (lo, hi: [3]f64) {
 // extra fragment instead of abandoning the remaining partner planes, which would leave this
 // triangle unsplit against facets it really crosses and punch a hole in the result.
 @(private = "file")
-bvs_append_frag :: proc(dst: ^[dynamic]BVSP_Poly, p: BVSP_Poly) {
+bvs_append_frag :: proc(dst: ^[dynamic]BVSP_Poly, p: ^BVSP_Poly) {
 	if len(dst^) >= BVSP_MAX_POLYS {
 		return
 	}
-	append(dst, p)
+	append(dst, p^)
+}
+
+@(private = "file")
+BVSP_Partner_Cache :: struct {
+	plane: BVSP_Plane,
+	lo:    [3]f64,
+	hi:    [3]f64,
+	state: u8, // 0 = uninitialized, 1 = valid, 2 = degenerate
 }
 
 // Splits and classifies every crossing triangle of `m` against the actual facets of `other` that
@@ -564,6 +572,10 @@ bvs_split_crossing_side :: proc(
 		delete(buf_cur)
 		delete(buf_nxt)
 	}
+	// Cache partner facet planes and AABBs lazily so a partner referenced by many crossing
+	// triangles is only unpacked and normalized once.
+	partner_cache := make([]BVSP_Partner_Cache, max(other.tri_count, 0), allocator)
+	defer delete(partner_cache, allocator)
 	cur := &buf_cur
 	nxt := &buf_nxt
 	aabb_pad := max(eps * 16.0, max(round_eps, probe))
@@ -598,32 +610,47 @@ bvs_split_crossing_side :: proc(
 			if len(cur^) == 0 {
 				break
 			}
-			pv := bvs_tri_verts(other, p)
-			plane, has_plane := bvs_tri_plane(pv)
-			if !has_plane {
+			if p < 0 || p >= len(partner_cache) {
 				continue
 			}
-			p_lo, p_hi := bvs_tri_aabb(pv)
+			pc := &partner_cache[p]
+			if pc.state == 0 {
+				pv := bvs_tri_verts(other, p)
+				pl, has_plane := bvs_tri_plane(pv)
+				if has_plane {
+					pc.plane = pl
+					pc.lo, pc.hi = bvs_tri_aabb(pv)
+					pc.state = 1
+				} else {
+					pc.state = 2
+				}
+			}
+			if pc.state != 1 {
+				continue
+			}
+			plane := pc.plane
+			p_lo := pc.lo
+			p_hi := pc.hi
 			clear(nxt)
 			for &frag in cur^ {
 				f_lo, f_hi := bvs_poly_aabb(&frag)
 				if !bvs_aabb_overlap(f_lo, f_hi, p_lo, p_hi, aabb_pad) {
-					bvs_append_frag(nxt, frag)
+					bvs_append_frag(nxt, &frag)
 					continue
 				}
 				front, back: BVSP_Poly
 				if !bvs_split_poly(&frag, plane, eps, round_eps, weld, &front, &back) {
 					// Preserve fragment on vertex-cap overflow instead of punching a hole.
-					bvs_append_frag(nxt, frag)
+					bvs_append_frag(nxt, &frag)
 					continue
 				}
 				bvs_close_poly(&front, weld)
 				bvs_close_poly(&back, weld)
 				if front.n >= 3 {
-					bvs_append_frag(nxt, front)
+					bvs_append_frag(nxt, &front)
 				}
 				if back.n >= 3 {
-					bvs_append_frag(nxt, back)
+					bvs_append_frag(nxt, &back)
 				}
 			}
 			cur, nxt = nxt, cur
@@ -949,7 +976,7 @@ bvs_emit_mesh :: proc(
 			}
 			// Zero-area facet: emitting it would sew three corners onto edges no neighbour shares.
 			dbl := bvs_len(bvs_cross(bvs_sub(pos[i1], pos[i0]), bvs_sub(pos[i2], pos[i0])))
-			if dbl <= area_floor {
+			if !(dbl > area_floor) {
 				return
 			}
 			// Sort vertex ids to match both same-winding and opposite-winding copies.
@@ -1050,8 +1077,20 @@ bvh_csg_boolean :: proc(
 	// Tolerances follow the part SPAN, never scattered constants, and the f32 round-off floors are
 	// kept separate because they scale with coordinate magnitude instead: a facet's f32 storage
 	// already carries ~1e-7 of its |coordinate|, not of the part's span.
+	// Reject non-finite cached mesh bounds before bvs_extent/bvs_coord_mag can swallow NaN via max().
+	meshes := [2]^mesh.Tri_Mesh{a, b}
+	for mp in meshes {
+		for k in 0 ..< 3 {
+			if !bvs_finite(f64(mp.bounds_min[k])) || !bvs_finite(f64(mp.bounds_max[k])) {
+				return {}, false
+			}
+		}
+	}
 	extent := bvs_extent(a, b)
 	coord_mag := bvs_coord_mag(a, b)
+	if !bvs_finite(extent) || !(extent > 0) || !bvs_finite(coord_mag) {
+		return {}, false
+	}
 	plane_eps := max(eps, extent * 1e-15)
 	// Absolute cancellation floor of `dot(unit_normal, v) - d` in f64 at this coordinate magnitude.
 	// Using f32 ulp (~1e-7) here over-snaps thin slivers on 100 mm parts; f64 cancellation is ~1e-13.
@@ -1081,7 +1120,7 @@ bvh_csg_boolean :: proc(
 	probe := max(max(extent * 1e-4, 1e-4), bvs_probe_floor(coord_mag))
 
 	// 1. Exact crossing segments (dual-BVH broad phase).
-	hits := extract_boolean_intersection_segments(a, &bvh_a, b, &bvh_b, 1e-9, allocator)
+	hits := extract_boolean_intersection_segments(a, &bvh_a, b, &bvh_b, plane_eps, allocator)
 	defer delete(hits, allocator)
 
 	// 2a. Crossing/non-crossing partition per side, straight from the exact crossing pairs.
@@ -1109,9 +1148,9 @@ bvh_csg_boolean :: proc(
 			continue
 		}
 		if flip {
-			append(&out_tris, [3][3]f64{v[0], v[2], v[1]})
+			bvs_append_tri(&out_tris, v[0], v[2], v[1], min_dbl_area)
 		} else {
-			append(&out_tris, v)
+			bvs_append_tri(&out_tris, v[0], v[1], v[2], min_dbl_area)
 		}
 	}
 	for tri in b_non {
@@ -1126,9 +1165,9 @@ bvh_csg_boolean :: proc(
 			continue
 		}
 		if flip {
-			append(&out_tris, [3][3]f64{v[0], v[2], v[1]})
+			bvs_append_tri(&out_tris, v[0], v[2], v[1], min_dbl_area)
 		} else {
-			append(&out_tris, v)
+			bvs_append_tri(&out_tris, v[0], v[1], v[2], min_dbl_area)
 		}
 	}
 

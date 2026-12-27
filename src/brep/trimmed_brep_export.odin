@@ -488,12 +488,6 @@ tbrep_step_positive :: proc(x: f64) -> bool {
 	return tbrep_step_finite(x) && x > 0
 }
 
-@(private = "file")
-tbrep_step_same_point :: proc(a: [3]f64, b: [3]f64) -> bool {
-	d := [3]f64{a[0] - b[0], a[1] - b[1], a[2] - b[2]}
-	return math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) <= TBREP_STEP_DUP_EPS
-}
-
 // Normalised `v`, or false for a degenerate/non-finite direction.
 @(private = "file")
 tbrep_step_unit :: proc(v: [3]f64) -> ([3]f64, bool) {
@@ -882,7 +876,7 @@ tbrep_step_begin_document :: proc(sb: ^strings.Builder, name: string, next_id: ^
 	strings.write_string(sb, ".step'")
 	strings.write_byte(sb, ',')
 	step_ap242_write_escaped(sb, STEP_AP242_TIMESTAMP)
-	strings.write_string(sb, ",(''),(''),'hw_cad','hw_cad_step_ab_export','');\n")
+	strings.write_string(sb, ",(''),(''),'hw_cad','hw_cad_trimmed_brep_export','');\n")
 	strings.write_string(sb, "FILE_SCHEMA(('")
 	strings.write_string(sb, STEP_AP242_SCHEMA)
 	strings.write_string(sb, "'));\n")

@@ -123,12 +123,11 @@ read_len :: proc(pa: ^p21.Parsed_Args, i: u32, scale: f64) -> (f64, bool) {
 // `p21.parse_args` path and keeps bit-identical results and error behavior.
 // ---------------------------------------------------------------------------
 
-// Exact powers of ten for the inline decimal parser. Odin cannot index a constant
-// array with a runtime index, so `fast_parse_f64` copies this into a local first —
-// but only on the rare `exp10 != 0` branch: values with no decimal shift (`0.`, `1`,
-// `-1`, `12.`, single-digit integers) never touch the table at all.
+// Exact powers of ten for the inline decimal parser. Stored as a package-level var
+// (not a constant) so `fast_parse_f64` can index it directly at runtime without copying
+// 184 bytes onto the stack on every `exp10 != 0` token.
 @(private = "file")
-POW10_TBL :: [23]f64{
+pow10_rodata := [23]f64{
 	1e0,
 	1e1,
 	1e2,
@@ -361,9 +360,8 @@ fast_parse_f64 :: proc(s: []byte, p: ^int) -> (value: f64, is_int: bool, ok: boo
 	if mant > (u64(1) << 53) || exp10 > 22 || exp10 < -22 {
 		return 0, false, false
 	}
-	pow10 := POW10_TBL
 	m := f64(mant)
-	v := m * pow10[exp10] if exp10 >= 0 else m / pow10[-exp10]
+	v := m * pow10_rodata[exp10] if exp10 >= 0 else m / pow10_rodata[-exp10]
 	if neg {
 		v = -v
 	}
@@ -575,7 +573,8 @@ resolve_cartesian_point_any :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> (pt
 	if coords, count, ok_c := fast_named_coords(transmute([]byte)ent.args_raw); ok_c {
 		is_2d = count == 2
 		z := coords[2] * scale_mm if !is_2d else 0.0
-		return {coords[0] * scale_mm, coords[1] * scale_mm, z}, is_2d, true
+		pt = {coords[0] * scale_mm, coords[1] * scale_mm, z}
+		return pt, is_2d, is_finite3(pt)
 	}
 	pa := p21.parse_args(ent.args_raw, context.temp_allocator)
 	defer p21.parsed_args_destroy(&pa)
@@ -592,7 +591,8 @@ resolve_cartesian_point_any :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> (pt
 		if !ok_z { return {}, is_2d, false }
 		cz = z_val
 	}
-	return {cx * scale_mm, cy * scale_mm, cz * scale_mm}, is_2d, true
+	pt = {cx * scale_mm, cy * scale_mm, cz * scale_mm}
+	return pt, is_2d, is_finite3(pt)
 }
 
 resolve_axis2_placement_any :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> (frame: Axis2_Placement_3D, is_2d: bool, ok: bool) {
@@ -608,9 +608,9 @@ resolve_axis2_placement_any :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> (fr
 			if !ok_o { return {}, true, false }
 			x := [3]f64{1, 0, 0}
 			if count >= 2 && has_ref[1] {
-				if dx, _, ok_x := resolve_direction_any(f, ids[1]); ok_x {
-					x = dx
-				}
+				dx, _, ok_x := resolve_direction_any(f, ids[1])
+				if !ok_x { return {}, true, false }
+				x = dx
 			}
 			fr, ok_b := build_ortho_frame_ok(origin, {0, 0, 1}, x, true)
 			if !ok_b { return {}, true, false }
@@ -623,9 +623,9 @@ resolve_axis2_placement_any :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> (fr
 		if !ok_o { return {}, true, false }
 		x := [3]f64{1, 0, 0}
 		if pa.top.count >= 3 && pa.values[pa.top.offset + 2].kind == .Ref {
-			if dx, _, ok_x := resolve_direction_any(f, pa.values[pa.top.offset + 2].ref_id); ok_x {
-				x = dx
-			}
+			dx, _, ok_x := resolve_direction_any(f, pa.values[pa.top.offset + 2].ref_id)
+			if !ok_x { return {}, true, false }
+			x = dx
 		}
 		fr, ok_b := build_ortho_frame_ok(origin, {0, 0, 1}, x, true)
 		if !ok_b { return {}, true, false }
@@ -927,11 +927,12 @@ extract_analytic_curve :: proc(f: ^p21.File, ent: ^p21.Entity, scale_mm := 1.0) 
 		if vpa.top.count < 3 || vpa.values[vpa.top.offset + 1].kind != .Ref { return {}, false }
 		dir, dir_2d, ok_d := resolve_direction_any(f, vpa.values[vpa.top.offset + 1].ref_id)
 		if !ok_d { return {}, false }
-		is_2d := pt_2d || dir_2d
-		if !is_2d {
+		is_2d := pt_2d && dir_2d
+		if !pt_2d {
 			origin = {origin[0] * scale_mm, origin[1] * scale_mm, origin[2] * scale_mm}
+			if !is_finite3(origin) { return {}, false }
 		}
-		mag, ok_m := read_len(&vpa, vpa.top.offset + 2, 1.0 if is_2d else scale_mm)
+		mag, ok_m := read_len(&vpa, vpa.top.offset + 2, 1.0 if dir_2d else scale_mm)
 		if !ok_m { return {}, false }
 		frame, ok_b := build_ortho_frame_ok(origin, dir, {}, false)
 		if !ok_b { return {}, false }
@@ -1011,6 +1012,9 @@ analytic_surface_signed_distance :: proc(s: ^Analytic_Surface, p: [3]f64) -> f64
 
 // Exact surface point & outward unit normal at parametric (u, v).
 analytic_surface_eval :: proc(s: ^Analytic_Surface, u, v: f64) -> (pos, norm: [3]f64) {
+	if s == nil || !is_finite(u) || !is_finite(v) {
+		return {}, {}
+	}
 	f := s.frame
 	local_p, local_n: [3]f64
 	switch s.kind {
