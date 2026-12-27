@@ -347,10 +347,10 @@ cmd_dfm :: proc(args: []string) -> int {
 		rep := brep.analyze_step_brep_dfm(&f, pull_axis, context.allocator)
 		defer brep.brep_dfm_report_destroy(&rep)
 		bms := time.duration_milliseconds(time.since(tb))
-		fmt.printf("DFM-BREP %s: ok=%v faces=%d (plane=%d cyl=%d cone=%d sphere=%d torus=%d bspline=%d swept=%d ratio=%.3f) holes=%d min_hole_mm=%.4f max_hole_mm=%.4f min_fillet_mm=%.4f zero_draft=%d low_draft=%d min_cone_deg=%.2f best_pull=(%.0f,%.0f,%.0f) best_zero_draft=%d elapsed=%.2f ms\n",
+		fmt.printf("DFM-BREP %s: ok=%v faces=%d (plane=%d cyl=%d cone=%d sphere=%d torus=%d bspline=%d swept=%d ratio=%.3f) holes=%d min_hole_mm=%.4f max_hole_mm=%.4f deep_holes=%d max_ld=%.2f min_fillet_mm=%.4f zero_draft=%d low_draft=%d min_cone_deg=%.2f best_pull=(%.0f,%.0f,%.0f) best_zero_draft=%d elapsed=%.2f ms\n",
 			path, rep.ok, rep.faces_total, rep.faces_plane, rep.faces_cyl, rep.faces_cone, rep.faces_sphere,
 			rep.faces_torus, rep.faces_bspline, rep.faces_swept, rep.bspline_ratio, rep.hole_count,
-			rep.min_hole_diam_mm, rep.max_hole_diam_mm, rep.min_fillet_r_mm,
+			rep.min_hole_diam_mm, rep.max_hole_diam_mm, rep.deep_hole_count, rep.max_hole_ld_ratio, rep.min_fillet_r_mm,
 			rep.zero_draft_planes, rep.low_draft_planes, rep.min_cone_draft_deg,
 			rep.best_pull_axis.x, rep.best_pull_axis.y, rep.best_pull_axis.z,
 			rep.best_zero_draft_planes, bms)

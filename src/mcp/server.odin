@@ -6686,8 +6686,8 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			rep.faces_total, rep.faces_plane, rep.faces_cyl, rep.faces_cone, rep.faces_sphere, rep.faces_torus, rep.faces_bspline, rep.faces_swept, rep.bspline_ratio)
 		fmt.sbprintf(&sb, `,"best_pull_axis":[%.4f,%.4f,%.4f],"best_zero_draft_planes":%d`,
 			rep.best_pull_axis.x, rep.best_pull_axis.y, rep.best_pull_axis.z, rep.best_zero_draft_planes)
-		fmt.sbprintf(&sb, `,"hole_count":%d,"min_hole_diam_mm":%.4f,"max_hole_diam_mm":%.4f,"min_fillet_r_mm":%.4f`,
-			rep.hole_count, rep.min_hole_diam_mm, rep.max_hole_diam_mm, rep.min_fillet_r_mm)
+		fmt.sbprintf(&sb, `,"hole_count":%d,"min_hole_diam_mm":%.4f,"max_hole_diam_mm":%.4f,"deep_hole_count":%d,"max_hole_ld_ratio":%.4f,"min_fillet_r_mm":%.4f`,
+			rep.hole_count, rep.min_hole_diam_mm, rep.max_hole_diam_mm, rep.deep_hole_count, rep.max_hole_ld_ratio, rep.min_fillet_r_mm)
 		fmt.sbprintf(&sb, `,"zero_draft_planes":%d,"low_draft_planes":%d,"min_cone_draft_deg":%.4f,"findings":[`,
 			rep.zero_draft_planes, rep.low_draft_planes, rep.min_cone_draft_deg)
 		for fn, i in rep.findings {
