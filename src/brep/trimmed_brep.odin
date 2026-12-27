@@ -48,7 +48,6 @@ TBRep_Solid :: struct {
 	allocator:      mem.Allocator,
 }
 
-@(private = "file")
 tbrep_finite :: proc(x: f64) -> bool {
 	return !math.is_nan(x) && !math.is_inf(x, 0)
 }
