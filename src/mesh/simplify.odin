@@ -58,11 +58,13 @@ simplify_mesh_valid :: proc(m: ^Tri_Mesh) -> bool {
 		return false
 	}
 	tc := m.tri_count
-	if tc <= 0 || len(m.idx) < tc * 3 {
+	// Division form on purpose: `tc * 3` wraps for a corrupt/oversized `tri_count`, and the wrapped
+	// bound would then accept a short `idx` so every later pass reads past its end.
+	if tc <= 0 || tc > len(m.idx) / 3 {
 		return false
 	}
 	// Every referenced index must be in range, otherwise the `vcell[...]` / vertex reads below
-	// would run off the end of the SoA storage.
+	// would run off the end of the SoA storage. `tc <= len(idx)/3` keeps `tc * 3` overflow-free.
 	for t in 0 ..< tc * 3 {
 		if int(m.idx[t]) >= vn {
 			return false
@@ -87,12 +89,13 @@ simplify_origin :: proc(m: ^Tri_Mesh) -> (ox, oy, oz: f64) {
 }
 
 // Bounding-box diagonal in millimeters (falls back to a vertex scan when the cached bounds are
-// stale or non-finite). Zero/inf for a degenerate mesh; callers must reject those.
+// non-finite or not a valid min/max pair). Zero/inf for a degenerate mesh; callers must reject those.
 simplify_bounds_diag :: proc(m: ^Tri_Mesh) -> f64 {
 	bmin := m.bounds_min
 	bmax := m.bounds_max
 	if !simplify_triple_finite(bmin[0], bmin[1], bmin[2]) ||
-	   !simplify_triple_finite(bmax[0], bmax[1], bmax[2]) {
+	   !simplify_triple_finite(bmax[0], bmax[1], bmax[2]) ||
+	   !(bmax[0] >= bmin[0] && bmax[1] >= bmin[1] && bmax[2] >= bmin[2]) {
 		have := false
 		for i := 0; i < len(m.vx); i += 1 {
 			if !simplify_triple_finite(m.vx[i], m.vy[i], m.vz[i]) {
@@ -162,11 +165,13 @@ simplify_cell_key :: proc(
 // watertight flag are copied straight across (no triangle-soup unpacking, so vertex sharing and
 // memory stay identical) and only the derived per-triangle data is recomputed.
 simplify_clone_mesh :: proc(m: ^Tri_Mesh, allocator: type_of(context.allocator)) -> (out: Tri_Mesh, ok: bool) {
-	src_tc := m.tri_count
-	vn := len(m.vx)
-	if src_tc <= 0 || vn == 0 || len(m.vy) != vn || len(m.vz) != vn || len(m.idx) < src_tc * 3 {
+	// Same gate as the entry points, so the copy can never read a short `idx` or an out-of-range
+	// index even when it is called directly.
+	if !simplify_mesh_valid(m) {
 		return {}, false
 	}
+	src_tc := m.tri_count
+	vn := len(m.vx)
 	out = Tri_Mesh{
 		vx        = make([]f32, vn, allocator),
 		vy        = make([]f32, vn, allocator),
@@ -185,11 +190,21 @@ simplify_clone_mesh :: proc(m: ^Tri_Mesh, allocator: type_of(context.allocator))
 
 // Per-vertex weight: the summed area of its incident triangles. Zero for isolated vertices and for
 // triangles touching a non-finite or out-of-range vertex (the remap drops those anyway). Computed
-// once per simplify call and shared by every budget probe.
-simplify_vertex_weights :: proc(m: ^Tri_Mesh) -> []f64 {
+// once per simplify call and shared by every budget probe. The caller owns the returned slice and
+// must `delete(it, allocator)` with the same allocator.
+simplify_vertex_weights :: proc(
+	m: ^Tri_Mesh,
+	allocator := context.temp_allocator,
+) -> []f64 {
 	vn := len(m.vx)
 	src_tc := m.tri_count
-	w := make([]f64, vn, context.temp_allocator)
+	w := make([]f64, vn, allocator)
+	// `tc <= len(idx)/3` was enforced by simplify_mesh_valid; re-derive it locally so a direct call
+	// with a corrupt mesh cannot walk off `idx`.
+	limit := len(m.idx) / 3
+	if src_tc > limit {
+		src_tc = limit
+	}
 	for t := 0; t < src_tc; t += 1 {
 		i0 := m.idx[t * 3 + 0]
 		i1 := m.idx[t * 3 + 1]
@@ -227,12 +242,18 @@ simplify_cell_triple_key :: proc(a, b, c: u32) -> [3]u32 {
 
 // Cluster `m` onto `cell` and return the surviving triangles as triples of cell indices.
 // `cells` holds one accumulator/representative per occupied cell; `tri_cells` is deduplicated and
-// free of collapsed, non-finite and collinear (zero-area) faces. Only cell indices are emitted, so
-// a count-only budget probe needs no positions and no Tri_Mesh at all.
+// free of collapsed, non-finite, collinear (zero-area) and folded (inverted-normal) faces. Only
+// cell indices are emitted, so a count-only budget probe needs no positions and no Tri_Mesh at all.
+//
+// `stop_above` is a budget probe early-out: when it is > 0 the triangle pass stops as soon as the
+// survivor count exceeds it, so an over-budget probe never scans or deduplicates the rest of the
+// mesh. A count above `stop_above` is then a lower bound, which is all the bisection needs (it only
+// asks "over budget?"); pass 0 to build the complete list.
 simplify_cluster_cells :: proc(
 	m: ^Tri_Mesh,
 	cell: f64,
 	w: []f64,
+	stop_above := 0,
 ) -> (
 	cells: [dynamic]Simplify_Cell,
 	tri_cells: [dynamic][3]u32,
@@ -241,6 +262,14 @@ simplify_cluster_cells :: proc(
 	src_tc := m.tri_count
 	vn := len(m.vx)
 	if len(w) < vn {
+		return [dynamic]Simplify_Cell{}, [dynamic][3]u32{}, false
+	}
+	// Clamp against `idx`: `mesh_compute_derived` always keeps these equal, but a hand-built mesh
+	// must never make the triangle pass read past the index buffer.
+	if limit := len(m.idx) / 3; src_tc > limit {
+		src_tc = limit
+	}
+	if src_tc <= 0 {
 		return [dynamic]Simplify_Cell{}, [dynamic][3]u32{}, false
 	}
 	ox, oy, oz := simplify_origin(m)
@@ -303,27 +332,39 @@ simplify_cluster_cells :: proc(
 		c.pz = f32(rz)
 	}
 
-	// 3) Remap triangles onto representatives, dropping collapsed and non-finite faces.
-	//    Cell indices are 1:1 with cell keys, so `c0 == c1` is exactly `k0 == k1`.
-	tri_cells = make([dynamic][3]u32, 0, src_tc, context.temp_allocator)
-	seen := make(map[[3]u32]bool, src_tc, context.temp_allocator)
+	// 3) Remap triangles onto representatives, dropping collapsed, non-finite, zero-area and
+	//    inverted faces. Cell indices are 1:1 with cell keys, so `c0 == c1` is exactly `k0 == k1`.
+	//    Both containers are bounded by the stop budget so a probe that is already over budget does
+	//    not reserve the full source triangle count.
+	cap_hint := src_tc
+	if stop_above > 0 && stop_above < cap_hint {
+		cap_hint = stop_above + 1
+	}
+	tri_cells = make([dynamic][3]u32, 0, cap_hint, context.temp_allocator)
+	seen := make(map[[3]u32]bool, cap_hint, context.temp_allocator)
 	defer delete(seen)
 	// A clustered face is collinear when |e1 x e2|^2 falls under a cell-relative epsilon: edges are
-	// O(cell) long, so |cross|^2 is O(cell^4).
+	// O(cell) long, so |cross|^2 is O(cell^4). The per-face `scale2` term below adds the same test
+	// relative to the face's own edge lengths, so a sliver whose normal is below f64 resolution of
+	// its own size is dropped instead of poisoning the downstream normals.
 	collinear_eps := 1e-24 * cell * cell * cell * cell
 	for t := 0; t < src_tc; t += 1 {
-		c0 := vcell[m.idx[t * 3 + 0]]
-		c1 := vcell[m.idx[t * 3 + 1]]
-		c2 := vcell[m.idx[t * 3 + 2]]
+		i0 := m.idx[t * 3 + 0]
+		i1 := m.idx[t * 3 + 1]
+		i2 := m.idx[t * 3 + 2]
+		c0 := vcell[i0]
+		c1 := vcell[i1]
+		c2 := vcell[i2]
 		if c0 == SIMPLIFY_INVALID_CELL || c1 == SIMPLIFY_INVALID_CELL || c2 == SIMPLIFY_INVALID_CELL {
 			continue
 		}
 		if c0 == c1 || c1 == c2 || c0 == c2 {
 			continue
 		}
-		p0 := cells[c0]
-		p1 := cells[c1]
-		p2 := cells[c2]
+		// Pointers, not copies: Simplify_Cell is ~90 bytes and this loop is the hot path.
+		p0 := &cells[c0]
+		p1 := &cells[c1]
+		p2 := &cells[c2]
 		if !simplify_triple_finite(p0.px, p0.py, p0.pz) ||
 		   !simplify_triple_finite(p1.px, p1.py, p1.pz) ||
 		   !simplify_triple_finite(p2.px, p2.py, p2.pz) {
@@ -346,18 +387,40 @@ simplify_cluster_cells :: proc(
 		if !(cross2 > collinear_eps) {
 			continue
 		}
+		scale2 := e1x * e1x + e1y * e1y + e1z * e1z + e2x * e2x + e2y * e2y + e2z * e2z
+		if !(cross2 > 1e-30 * scale2 * scale2) {
+			continue
+		}
+		// Orientation guard: clustering moves every corner inside its own cell, which can invert a
+		// face on tight curvature. The clustered normal must still point the way the authored
+		// triangle pointed, otherwise the folded face is dropped rather than emitted with a normal
+		// that points into the part (and flips the sign of volume/DFM results downstream).
+		ax, ay, az := f64(m.vx[i0]), f64(m.vy[i0]), f64(m.vz[i0])
+		bx, by, bz := f64(m.vx[i1]), f64(m.vy[i1]), f64(m.vz[i1])
+		cx, cy, cz := f64(m.vx[i2]), f64(m.vy[i2]), f64(m.vz[i2])
+		srx := (by - ay) * (cz - az) - (bz - az) * (cy - ay)
+		sry := (bz - az) * (cx - ax) - (bx - ax) * (cz - az)
+		srz := (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+		if crx * srx + cry * sry + crz * srz < 0.0 {
+			continue
+		}
 		seen[key] = true
 		append(&tri_cells, [3]u32{u32(c0), u32(c1), u32(c2)})
+		if stop_above > 0 && len(tri_cells) > stop_above {
+			break
+		}
 	}
 	return cells, tri_cells, true
 }
 
 // Count-only probe: how many triangles survive clustering at `cell`. Used by the bisection so it
 // never builds a throwaway Tri_Mesh; `cell` is f32 so the probe measures exactly what
-// mesh_simplify_cluster would emit.
-simplify_count_out_tris :: proc(m: ^Tri_Mesh, cell: f32, w: []f64) -> (n: int, ok: bool) {
-	cells, tri_cells, cells_ok := simplify_cluster_cells(m, f64(cell), w)
+// mesh_simplify_cluster would emit. `stop_above` is forwarded to the early-out: a returned count
+// above it is a lower bound, which is still exactly "over budget".
+simplify_count_out_tris :: proc(m: ^Tri_Mesh, cell: f32, w: []f64, stop_above := 0) -> (n: int, ok: bool) {
+	cells, tri_cells, cells_ok := simplify_cluster_cells(m, f64(cell), w, stop_above)
 	n = len(tri_cells)
+	// Both are `[dynamic]`, so `delete` takes no allocator (they carry their own).
 	delete(cells)
 	delete(tri_cells)
 	if !cells_ok {
@@ -372,8 +435,9 @@ simplify_count_out_tris :: proc(m: ^Tri_Mesh, cell: f32, w: []f64) -> (n: int, o
 // representative position (incident-triangle-area weighted, so flat faces and curved silhouettes
 // keep accurate centroids instead of drifting toward the cell center). Triangles are then
 // re-mapped onto the representatives and every triangle whose corners land in fewer than three
-// distinct cells is dropped, which is exactly the collapsed-triangle test. Duplicated faces and
-// collinear (zero-area) faces are dropped too, and the output is emitted as welded indexed SoA
+// distinct cells is dropped, which is exactly the collapsed-triangle test. Duplicated faces,
+// collinear (zero-area) faces and folded faces (clustered normal opposed to the authored normal)
+// are dropped too, and the output is emitted as welded indexed SoA
 // (one vertex per referenced cell), so vertex memory stays ~3x smaller than a triangle soup and
 // `watertight` is recomputed on the shared vertices.
 //
@@ -399,7 +463,7 @@ mesh_simplify_cluster :: proc(
 
 	// Weights and the cell-triangle list are shared with the count-only budget probe so a target
 	// search pays for no throwaway Tri_Mesh and only one weighting pass.
-	w := simplify_vertex_weights(m)
+	w := simplify_vertex_weights(m, context.temp_allocator)
 	defer delete(w, context.temp_allocator)
 	cells, tri_cells, cells_ok := simplify_cluster_cells(m, cell, w)
 	defer delete(cells)
@@ -503,7 +567,7 @@ mesh_simplify_target :: proc(
 	}
 
 	// One weighting pass for the whole search; every probe reuses it.
-	w := simplify_vertex_weights(m)
+	w := simplify_vertex_weights(m, context.temp_allocator)
 	defer delete(w, context.temp_allocator)
 
 	lo := diag / 10000.0
@@ -519,7 +583,9 @@ mesh_simplify_target :: proc(
 	for _ in 0 ..< 12 {
 		mid := math.sqrt(lo * hi)
 		cand_cell := f32(mid)
-		cand_tris, cand_ok := simplify_count_out_tris(m, cand_cell, w)
+		// `stop_above = target_tris`: an over-budget probe stops as soon as it exceeds the budget
+		// instead of finishing the whole triangle pass, and still reports "over budget" exactly.
+		cand_tris, cand_ok := simplify_count_out_tris(m, cand_cell, w, target_tris)
 		if !cand_ok {
 			return res, false
 		}
@@ -535,6 +601,7 @@ mesh_simplify_target :: proc(
 			continue
 		}
 		// Over budget: keep the closest attempt so an unreachable budget still degrades gracefully.
+		// `cand_tris` may be a truncated lower bound here, which is enough to rank the attempts.
 		if cand_tris > 0 && (!has_fallback || cand_tris < fallback_tris) {
 			fallback_cell = cand_cell
 			fallback_tris = cand_tris
@@ -543,8 +610,8 @@ mesh_simplify_target :: proc(
 		lo = mid
 	}
 
-	// Build the winning mesh exactly once: `cand_cell` is f32, so the probe count above is exactly
-	// what this call emits.
+	// Build the winning mesh exactly once: the probe used the very same `cell` value and the very
+	// same weights, so its count is exactly what this call emits.
 	if has_best {
 		return mesh_simplify_cluster(m, best_cell, allocator)
 	}

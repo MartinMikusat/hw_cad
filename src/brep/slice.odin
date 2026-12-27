@@ -29,6 +29,12 @@ slice_result_destroy :: proc(sr: ^Slice_Result) {
 
 SLICE_SCALE_INV :: 10_000
 
+// Hard cap on the layer count. A sub-micron layer height on a tall part would
+// otherwise turn into a multi-gigabyte Slice_Result allocation before a single
+// triangle is read; the request is rejected instead of becoming an allocation
+// DoS. Matches the toolpath layer budget so a valid toolpath request still fits.
+SLICE_MAX_LAYERS :: 10_000
+
 slice_dot :: proc(a, b: [3]f64) -> f64 {
 	return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
 }
@@ -73,7 +79,7 @@ slice_mesh_plane :: proc(
 		}
 	}
 	scale := max(abs(plane_normal[0]), abs(plane_normal[1]), abs(plane_normal[2]))
-	if !(scale > 0) {
+	if !(scale > 0) || !slice_finite(scale) {
 		return {}, false
 	}
 	n := plane_normal / scale
@@ -83,8 +89,19 @@ slice_mesh_plane :: proc(
 		ref = {0, 0, 1}
 	}
 	u := slice_cross(ref, n)
-	u /= math.sqrt(slice_dot(u, u))
+	uu := slice_dot(u, u)
+	if !(uu > 0) || !slice_finite(uu) {
+		return {}, false // A degenerate basis would divide by zero into Inf coordinates.
+	}
+	u /= math.sqrt(uu)
 	v := slice_cross(n, u)
+	if !(slice_dot(v, v) > 0) {
+		return {}, false
+	}
+
+	// Grid-space gate on the projected millimetre coordinates: anything at or
+	// past it would clip inside mm_to_grid and weld unrelated contours together.
+	limit :: f64(poly.COORDINATE_MAX) / f64(SLICE_SCALE_INV)
 
 	// Every transient buffer dies with this arena, so a 1,000-layer stack keeps
 	// the caller's allocator (and context.temp_allocator) free of per-layer churn.
@@ -93,32 +110,53 @@ slice_mesh_plane :: proc(
 	defer mem.dynamic_arena_destroy(&arena)
 	scratch := mem.dynamic_arena_allocator(&arena)
 
+	// One pass over the shared vertex array: validate the coordinates once and
+	// cache each plane distance, instead of repeating subtract+dot per triangle
+	// corner (an indexed mesh touches every vertex about six times).
+	vcount := len(m.vx)
+	vdist := make([]f64, vcount, scratch)
+	if vcount > 0 && vdist == nil {
+		return {}, false
+	}
+	for i in 0 ..< vcount {
+		x := f64(m.vx[i]) - plane_origin[0]
+		y := f64(m.vy[i]) - plane_origin[1]
+		z := f64(m.vz[i]) - plane_origin[2]
+		// Degenerate geometry: never interpolate from a NaN vertex.
+		if !slice_finite(x) || !slice_finite(y) || !slice_finite(z) {
+			return {}, false
+		}
+		d := x*n[0] + y*n[1] + z*n[2]
+		if abs(d) <= eps {
+			d = 0
+		}
+		vdist[i] = d
+	}
+
 	// Scratch lives in the arena: individual buffers are reclaimed wholesale by
 	// dynamic_arena_destroy, so nothing here is freed one allocation at a time.
 	capacity := max(len(m.idx)/12, 16)
 	heads := make(map[poly.Point64]int, capacity, scratch)
 	ends := make([dynamic]Slice_End, 0, capacity, scratch)
-	for tri in 0 ..< len(m.idx)/3 {
-		p: [3][3]f64
-		d: [3]f64
+	trigrams := len(m.idx) / 3
+	for tri in 0 ..< trigrams {
+		vidx: [3]int
 		for i in 0 ..< 3 {
 			id := m.idx[3*tri + i]
-			if int(id) >= len(m.vx) {
-				return {}, false
+			if id >= u32(vcount) {
+				return {}, false // Out-of-range index: the mesh is corrupt.
 			}
-			raw := [3]f64{f64(m.vx[id]), f64(m.vy[id]), f64(m.vz[id])}
-			if !slice_finite(raw[0]) || !slice_finite(raw[1]) || !slice_finite(raw[2]) {
-				return {}, false // Degenerate geometry: never interpolate from a NaN vertex.
-			}
-			p[i] = raw - plane_origin
-			d[i] = slice_dot(p[i], n)
-			if abs(d[i]) <= eps {
-				d[i] = 0
-			}
+			vidx[i] = int(id)
+		}
+		d := [3]f64{vdist[vidx[0]], vdist[vidx[1]], vdist[vidx[2]]}
+		// Half-open [lo, hi) rule: an on-plane vertex counts as "above", so an
+		// edge from below to a plane vertex is a crossing while the reverse edge
+		// is not. A triangle whose three vertices share a side contributes
+		// nothing, which also skips work for every triangle outside the band.
+		if (d[0] < 0) == (d[1] < 0) && (d[1] < 0) == (d[2] < 0) {
+			continue
 		}
 
-		// Treat on-plane vertices as nonnegative. Always interpolate from
-		// the negative endpoint so adjacent triangles round identically.
 		hits: [2]poly.Point64
 		count := 0
 		for i in 0 ..< 3 {
@@ -126,16 +164,28 @@ slice_mesh_plane :: proc(
 			if (d[a] < 0) == (d[b] < 0) {
 				continue
 			}
+			// Always interpolate from the below-plane endpoint so the two
+			// triangles sharing this edge produce bit-identical crossings.
 			if d[b] < 0 {
 				a, b = b, a
 			}
-			q := p[b]
+			ia, ib := vidx[a], vidx[b]
+			qx := f64(m.vx[ib]) - plane_origin[0]
+			qy := f64(m.vy[ib]) - plane_origin[1]
+			qz := f64(m.vz[ib]) - plane_origin[2]
 			if d[b] != 0 {
-				q = p[a] + (p[b] - p[a]) * (-d[a] / (d[b] - d[a]))
+				// The crossing is inside the edge; t == 0 at the below endpoint.
+				ax := f64(m.vx[ia]) - plane_origin[0]
+				ay := f64(m.vy[ia]) - plane_origin[1]
+				az := f64(m.vz[ia]) - plane_origin[2]
+				t := -d[a] / (d[b] - d[a])
+				qx = ax + (qx - ax) * t
+				qy = ay + (qy - ay) * t
+				qz = az + (qz - az) * t
 			}
-			x, y := slice_dot(q, u), slice_dot(q, v)
-			limit :: f64(poly.COORDINATE_MAX) / SLICE_SCALE_INV
-			if !(abs(x) < limit && abs(y) < limit) {
+			x := qx*u[0] + qy*u[1] + qz*u[2]
+			y := qx*v[0] + qy*v[1] + qz*v[2]
+			if !slice_finite(x) || !slice_finite(y) || !(abs(x) < limit && abs(y) < limit) {
 				return {}, false
 			}
 			hits[count] = {
@@ -145,7 +195,7 @@ slice_mesh_plane :: proc(
 			count += 1
 		}
 		if count != 2 || hits[0] == hits[1] {
-			continue
+			continue // Empty or quantized-degenerate segment.
 		}
 		for point in hits {
 			append(&ends, Slice_End{point = point, next = heads[point]})
@@ -161,6 +211,9 @@ slice_mesh_plane :: proc(
 	used := make([]bool, len(ends)/2, scratch)
 	points := make(poly.Path64, len(used), scratch)
 	paths := make([dynamic]poly.Path64, 0, len(used)/4 + 1, scratch)
+	if used == nil || points == nil {
+		return {}, false
+	}
 	cursor := 0
 	for seed in 0 ..< len(used) {
 		if used[seed] {
@@ -170,6 +223,7 @@ slice_mesh_plane :: proc(
 		start := ends[2*seed].point
 		at := start
 		for {
+			// Skip already-consumed links so shared points cannot reopen a stitch.
 			link := heads[at]
 			for link != 0 && used[(link - 1)/2] {
 				link = ends[link - 1].next
@@ -194,23 +248,38 @@ slice_mesh_plane :: proc(
 	if len(paths) == 0 {
 		return {}, false
 	}
-	clean, valid := poly.boolean(.Union, .Even_Odd, paths[:], nil, scratch, preserve_collinear = false)
-	if !valid || len(clean) == 0 {
+	clean, valid_union := poly.boolean(.Union, .Even_Odd, paths[:], nil, scratch, preserve_collinear = false)
+	if !valid_union || len(clean) == 0 {
+		return {}, false
+	}
+	// Count usable contours first: the returned array must be exactly sized for
+	// the loops it owns, so a failure path never has to free phantom entries.
+	kept := 0
+	for path in clean {
+		if len(path) >= 3 {
+			kept += 1
+		}
+	}
+	if kept == 0 {
 		return {}, false
 	}
 	area := sketch2d.paths_area_mm2(clean, SLICE_SCALE_INV)
-	if area <= 0 {
+	if !slice_finite(area) || area <= 0 {
 		return {}, false
 	}
 	// Only the returned contours touch the caller's allocator.
-	sr.loops = make([][][2]f64, len(clean), allocator)
+	sr.loops = make([][][2]f64, kept, allocator)
 	if sr.loops == nil {
 		return {}, false
 	}
-	for path, i in clean {
+	written := 0
+	for path in clean {
+		if len(path) < 3 {
+			continue
+		}
 		loop := make([][2]f64, len(path) + 1, allocator)
 		if loop == nil {
-			for prev in 0 ..< i {
+			for prev in 0 ..< written {
 				delete(sr.loops[prev], allocator)
 			}
 			delete(sr.loops, allocator)
@@ -223,7 +292,8 @@ slice_mesh_plane :: proc(
 			}
 		}
 		loop[len(path)] = loop[0]
-		sr.loops[i] = loop
+		sr.loops[written] = loop
+		written += 1
 	}
 	sr.z_mm = plane_origin[2]
 	sr.area_mm2 = area
@@ -237,6 +307,9 @@ slice_mesh_z :: proc(
 	eps := 1e-6,
 	allocator := context.allocator,
 ) -> (sr: Slice_Result, ok: bool) {
+	if !slice_finite(z_mm) {
+		return {}, false
+	}
 	return slice_mesh_plane(m, {0, 0, z_mm}, {0, 0, 1}, eps, allocator)
 }
 
@@ -247,26 +320,43 @@ slice_stack_z :: proc(
 	layer_height_mm: f64,
 	allocator := context.allocator,
 ) -> []Slice_Result {
-	if m == nil || !(layer_height_mm > 0) || !slice_finite(layer_height_mm) {
+	if m == nil || !slice_finite(layer_height_mm) || !(layer_height_mm > 0) {
 		return nil
 	}
 	bottom := f64(m.bounds_min[2])
-	height := f64(m.bounds_max[2]) - bottom
-	if !slice_finite(bottom) || !slice_finite(height) || !(height > 0) {
+	top := f64(m.bounds_max[2])
+	if !slice_finite(bottom) || !slice_finite(top) {
 		return nil // A NaN/Inf bounding box must not invent a layer count.
 	}
-	count := math.floor(height / layer_height_mm + 0.5)
-	if !slice_finite(count) || !(count >= 1 && count < f64(max(int) / size_of(Slice_Result))) {
+	height := top - bottom
+	if !slice_finite(height) || !(height > 0) {
+		return nil // An inverted or degenerate span yields no layers.
+	}
+	// Reject before allocating: a 1e-9 mm layer height over a 100 mm part would
+	// otherwise ask for 1e11 layers and a multi-gigabyte Slice_Result array.
+	ratio := height / layer_height_mm
+	if !slice_finite(ratio) || ratio > f64(SLICE_MAX_LAYERS) + 0.5 {
 		return nil
 	}
-	stack := make([]Slice_Result, int(count), allocator)
+	count := math.floor(ratio + 0.5)
+	if !slice_finite(count) || !(count >= 1) || count > f64(SLICE_MAX_LAYERS) {
+		return nil
+	}
+	n := int(count)
+	if n <= 0 || n > SLICE_MAX_LAYERS {
+		return nil
+	}
+	stack := make([]Slice_Result, n, allocator)
 	if stack == nil {
 		return nil
 	}
 	for k in 0 ..< len(stack) {
+		// Mid-plane cut, so every layer has material from both sides of it.
 		z := bottom + (f64(k) + 0.5) * layer_height_mm
 		layer, ok := slice_mesh_z(m, z, allocator = allocator)
 		if !ok {
+			// Empty layers keep their height; slice_mesh_z already returned a
+			// zero record, so slice_result_destroy stays a no-op on them.
 			layer.z_mm = z
 		}
 		stack[k] = layer
