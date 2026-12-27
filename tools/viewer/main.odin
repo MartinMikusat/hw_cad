@@ -1197,7 +1197,7 @@ main :: proc() {
 		show_grid       = true,
 		show_hud        = true,
 		clip_frac       = 1.0,
-		step_res        = 12,
+		step_res        = 16,
 		picked_feat_idx = -1,
 	}
 	for i := 2; i < len(os.args); i += 1 {
