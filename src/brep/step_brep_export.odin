@@ -63,7 +63,7 @@ STEP_AB_BOX_FACE_AXIS :: [6][3]f64 {
 // (~110 B each), 12 LINE-backed EDGE_CURVEs (~260 B), 6 PLANE faces with 4 ORIENTED_EDGEs (~900 B).
 STEP_AB_BOX_BYTES :: 8192
 STEP_AB_CYLINDER_BYTES :: 4096
-STEP_AB_SPHERE_BYTES :: 2048
+STEP_AB_SPHERE_BYTES :: 3072
 STEP_AB_BOX_HOLE_BYTES :: 16384
 
 // Smallest |x| for which a coordinate still counts as a distinct position. Only used to reject

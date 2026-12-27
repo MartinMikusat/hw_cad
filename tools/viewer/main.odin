@@ -41,6 +41,8 @@ Uniforms :: struct #align(16) {
 }
 #assert(size_of(Uniforms) == 160)
 
+VIEWER_CLIP_FRAC_MIN :: f32(0.05)
+
 App :: struct {
 	mesh_data:    mesh.Tri_Mesh,
 	bvh_data:     mesh.BVH,
@@ -65,6 +67,9 @@ App :: struct {
 	dragging:        bool,
 	dragging_slider: bool,
 	slider_rect:     [4]f32, // x, y, w, h in drawable pixels (valid when show_hud)
+	hud_card_rect:   [4]f32, // x, y, w, h of the HUD card (blocks click-through to 3D scene)
+	slider_drag_x:   f32,    // snapshot on Mouse_Down so value changes cannot shift the drag track
+	slider_drag_w:   f32,
 	panning:         bool,
 	down_pos:     [2]f32,
 	last_mouse:   [2]f32,
@@ -253,6 +258,7 @@ load_cad_file :: proc(path: string, app: ^App) -> bool {
 			m, stats, ok_m = brep.tessellate_step_file(&f, max(app.step_res, 6), context.allocator)
 		}
 		if !ok_m {
+			mesh.mesh_destroy(&m)
 			fmt.eprintln("viewer: STEP file produced 0 triangles (skipped:", stats.faces_skipped, "/", stats.faces_total, ")")
 			return false
 		}
@@ -672,7 +678,7 @@ make_uniforms :: proc(app: ^App, w, h: int) -> Uniforms {
 	z_min := app.mesh_data.bounds_min[2]
 	z_ext := max(app.mesh_data.bounds_max[2] - z_min, 0.001)
 	clip_on := f32(1.0) if app.clip_frac < 0.999 else f32(0.0)
-	clip_z := z_min + clamp(app.clip_frac, 0.02, 1.0) * z_ext
+	clip_z := z_min + clamp(app.clip_frac, VIEWER_CLIP_FRAC_MIN, 1.0) * z_ext
 	band_mm := max(z_ext * 0.015, 0.12)
 
 	mat_rgb := MATERIAL_PRESETS[clamp(app.material_idx, 0, len(MATERIAL_PRESETS) - 1)].rgb
@@ -829,6 +835,8 @@ hud_basename :: proc(path: string) -> string {
 }
 
 build_hud_verts :: proc(app: ^App, w, h: int, allocator := context.temp_allocator) -> []HUD_Vertex {
+	app.slider_rect = {}
+	app.hud_card_rect = {}
 	if w < 220 || h < 160 {
 		return nil
 	}
@@ -872,6 +880,7 @@ build_hud_verts :: proc(app: ^App, w, h: int, allocator := context.temp_allocato
 	card_w = clamp(card_w + pad * 2.0, 220.0, fw * 0.44)
 	card_h := pad * 2.0 + f32(lines_n) * lh + 18.0
 
+	app.hud_card_rect = {margin, margin, card_w, card_h}
 	verts := make([dynamic]HUD_Vertex, 0, 1024, allocator)
 	hud_push_rect(&verts, margin, margin, card_w, card_h, fw, fh, HUD_BG)
 	hud_push_border(&verts, margin, margin, card_w, card_h, 1.0, fw, fh, HUD_BORDER)
@@ -950,9 +959,15 @@ on_frame :: proc(f: ^platform.Frame) -> bool {
 				px := ev.pos.x * app.view_scale
 				py := ev.pos.y * app.view_scale
 				sr := app.slider_rect
+				cr := app.hud_card_rect
 				if app.show_hud && sr[2] > 0 && px >= sr[0] && px <= sr[0] + sr[2] && py >= sr[1] && py <= sr[1] + sr[3] {
 					app.dragging_slider = true
-					app.clip_frac = clamp((px - sr[0]) / sr[2], 0.05, 1.0)
+					app.slider_drag_x = sr[0]
+					app.slider_drag_w = sr[2]
+					app.clip_frac = clamp((px - sr[0]) / sr[2], VIEWER_CLIP_FRAC_MIN, 1.0)
+				} else if app.show_hud && cr[2] > 0 && px >= cr[0] && px <= cr[0] + cr[2] && py >= cr[1] && py <= cr[1] + cr[3] {
+					// Absorb clicks on the HUD card so they never orbit or pick hidden geometry.
+					continue
 				} else {
 					app.dragging = true
 					app.down_pos = ev.pos
@@ -1023,9 +1038,9 @@ on_frame :: proc(f: ^platform.Frame) -> bool {
 				app.panning = false
 			}
 		case .Mouse_Move:
-			if app.dragging_slider && app.slider_rect[2] > 0 {
+			if app.dragging_slider && app.slider_drag_w > 0 {
 				px := ev.pos.x * app.view_scale
-				app.clip_frac = clamp((px - app.slider_rect[0]) / app.slider_rect[2], 0.05, 1.0)
+				app.clip_frac = clamp((px - app.slider_drag_x) / app.slider_drag_w, VIEWER_CLIP_FRAC_MIN, 1.0)
 			} else if app.dragging {
 				d := ev.pos - app.last_mouse
 				app.last_mouse = ev.pos
@@ -1063,8 +1078,8 @@ on_frame :: proc(f: ^platform.Frame) -> bool {
 			case .T: _ = apply_view_preset(app, "top")
 			case .L: _ = apply_view_preset(app, "left")
 			case .I: _ = apply_view_preset(app, "iso")
-			case .Left_Bracket:  app.clip_frac = clamp(app.clip_frac - 0.05, 0.05, 1.0)
-			case .Right_Bracket: app.clip_frac = clamp(app.clip_frac + 0.05, 0.05, 1.0)
+			case .Left_Bracket:  app.clip_frac = clamp(app.clip_frac - 0.05, VIEWER_CLIP_FRAC_MIN, 1.0)
+			case .Right_Bracket: app.clip_frac = clamp(app.clip_frac + 0.05, VIEWER_CLIP_FRAC_MIN, 1.0)
 			case .R:
 				app.azimuth_deg = 42.0
 				app.elevation_deg = 24.0
@@ -1075,7 +1090,12 @@ on_frame :: proc(f: ^platform.Frame) -> bool {
 				os.exit(0)
 			case:
 			}
-		case .Mouse_Exit, .Key_Up, .Text, .Marked_Text:
+		case .Mouse_Exit:
+			// Clear latch flags so a lost Mouse_Up cannot leave orbit/slider stuck on hover.
+			app.dragging = false
+			app.panning = false
+			app.dragging_slider = false
+		case .Key_Up, .Text, .Marked_Text:
 		}
 	}
 	encode_frame(app, f.command, f.target)
@@ -1090,6 +1110,11 @@ render_headless_png :: proc(app: ^App, out_path: string, w, h: int) -> bool {
 		return false
 	}
 	queue := device->newCommandQueue()
+	if queue == nil {
+		fmt.eprintln("viewer: failed to create Metal command queue")
+		return false
+	}
+	defer queue->release()
 	if !init_metal(device, .RGBA8Unorm_sRGB, app) {
 		return false
 	}
@@ -1098,6 +1123,10 @@ render_headless_png :: proc(app: ^App, out_path: string, w, h: int) -> bool {
 	tdesc->setUsage({.RenderTarget})
 	tdesc->setStorageMode(.Shared)
 	tex := device->newTextureWithDescriptor(tdesc)
+	if tex == nil {
+		fmt.eprintf("viewer: failed to create %dx%d Metal render target texture\n", w, h)
+		return false
+	}
 	defer tex->release()
 
 	cmd := queue->commandBuffer()
@@ -1182,8 +1211,8 @@ main :: proc() {
 				cli_fail("--clip-z needs a fraction of the model height (0..1)")
 			}
 			cv, ok_c := strconv.parse_f32(os.args[i + 1])
-			if !ok_c {
-				cli_fail(fmt.tprintf("--clip-z expects a number, got \"%s\"", os.args[i + 1]))
+			if !ok_c || !(cv >= 0.0 && cv <= 1.0) {
+				cli_fail(fmt.tprintf("--clip-z expects a finite fraction in [0, 1], got \"%s\"", os.args[i + 1]))
 			}
 			app.clip_frac = cv
 			i += 1

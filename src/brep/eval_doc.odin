@@ -383,9 +383,11 @@ evaluate_document :: proc(
 			// plates without BSP cap fan bloat); fall back to BSP only if BVH fails or opens.
 			m_r: mesh.Tri_Mesh
 			b_err: ir.Eval_Error
+			bvh_verr: ir.Eval_Error
 			used_bvh := false
 			if bvh_m, bvh_ok := bvh_csg_boolean(&bodies[ia].mesh_data, &bodies[ib].mesh_data, op, bool_eps, allocator); bvh_ok && bvh_m.tri_count > 0 {
-				if eval_validate_body(&bvh_m, feat.id, feat.label, true).kind == .None {
+				bvh_verr = eval_validate_body(&bvh_m, feat.id, feat.label, true)
+				if bvh_verr.kind == .None {
 					m_r = bvh_m
 					used_bvh = true
 				} else {
@@ -396,7 +398,12 @@ evaluate_document :: proc(
 			}
 			if !used_bvh {
 				m_r, b_err = csg_boolean_mesh(&bodies[ia].mesh_data, &bodies[ib].mesh_data, op, bool_eps, allocator)
-				if b_err.kind != .None { return {}, b_err }
+				if b_err.kind != .None {
+					if bvh_verr.kind != .None {
+						b_err.message = fmt.tprintf("BVH failed (%s); BSP fallback failed (%s)", bvh_verr.message, b_err.message)
+					}
+					return {}, b_err
+				}
 			}
 			if m_r.tri_count <= 0 {
 				mesh.mesh_destroy(&m_r)
@@ -503,7 +510,17 @@ evaluate_document :: proc(
 					message    = fmt.tprintf("extrude rounded plate '%s' requires w,d,h > 0 and 2*corner_r < min(w,d)", feat.label),
 				}
 			}
-			loop := reverse_build_rounded_plate_profile(p[0], p[1], p[3], 12, scratch_alloc)
+			// Derive quarter-arc segments from document chordal tolerance so large radii
+			// stay within `doc.tolerance.chordal_mm`, never dropping below 12 segments.
+			arc_segs := 12
+			if doc.tolerance.chordal_mm > 0 && p[3] > doc.tolerance.chordal_mm {
+				c := clamp(1.0 - doc.tolerance.chordal_mm/p[3], -1.0, 1.0)
+				dtheta := 2.0 * math.acos(c)
+				if dtheta > 0 {
+					arc_segs = clamp(int(math.ceil((math.PI*0.5)/dtheta)), 12, RVX_PROFILE_MAX_SEGS)
+				}
+			}
+			loop := reverse_build_rounded_plate_profile(p[0], p[1], p[3], arc_segs, scratch_alloc)
 			if len(loop) < 3 {
 				return {}, ir.Eval_Error{kind = .Topology_Invalid, feature_id = feat.id, message = fmt.tprintf("failed to build rounded plate profile for '%s'", feat.label)}
 			}
@@ -536,17 +553,27 @@ evaluate_document :: proc(
 			}
 			src_m := &bodies[src_idx].mesh_data
 			dx, dy, dz := f32(p[0]), f32(p[1]), f32(p[2])
-			tris := make([][3][3]f32, src_m.tri_count, scratch_alloc)
-			for ti in 0 ..< src_m.tri_count {
-				i0 := src_m.idx[ti * 3 + 0]
-				i1 := src_m.idx[ti * 3 + 1]
-				i2 := src_m.idx[ti * 3 + 2]
-				tris[ti][0] = {src_m.vx[i0] + dx, src_m.vy[i0] + dy, src_m.vz[i0] + dz}
-				tris[ti][1] = {src_m.vx[i1] + dx, src_m.vy[i1] + dy, src_m.vz[i1] + dz}
-				tris[ti][2] = {src_m.vx[i2] + dx, src_m.vy[i2] + dy, src_m.vz[i2] + dz}
+			vcount := len(src_m.vx)
+			if vcount <= 0 || src_m.vy == nil || src_m.vz == nil || src_m.idx == nil {
+				return {}, ir.Eval_Error{kind = .Topology_Invalid, feature_id = feat.id, message = fmt.tprintf("transform '%s' source mesh is empty", feat.label)}
 			}
+			// Translate indexed SoA buffers directly instead of expanding to a 3x triangle soup.
+			m_t := mesh.Tri_Mesh{
+				vx        = make([]f32, vcount, allocator),
+				vy        = make([]f32, vcount, allocator),
+				vz        = make([]f32, vcount, allocator),
+				idx       = make([]u32, len(src_m.idx), allocator),
+				allocator = allocator,
+			}
+			for i in 0 ..< vcount {
+				m_t.vx[i] = src_m.vx[i] + dx
+				m_t.vy[i] = src_m.vy[i] + dy
+				m_t.vz[i] = src_m.vz[i] + dz
+			}
+			copy(m_t.idx, src_m.idx)
+			mesh.mesh_compute_derived(&m_t)
 			src_watertight := src_m.watertight
-			m_t := mesh.mesh_from_triangles(tris, allocator, true)
+			m_t.watertight = src_watertight
 			if verr := eval_validate_body(&m_t, feat.id, feat.label, src_watertight); verr.kind != .None {
 				mesh.mesh_destroy(&m_t)
 				return {}, verr

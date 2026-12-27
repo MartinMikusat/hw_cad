@@ -67,12 +67,17 @@ Corner_Fillet_Result :: struct {
 	corners_matched: int, // corners that passed every check (4 on success)
 }
 
-// Per-corner arc statistics: how many vertices sit on the fitted quarter arc, and how many
-// sit strictly outside it (which falsifies the radius).
+// Per-corner arc statistics: how many vertices sit on the fitted quarter arc, how many
+// distinct XY positions form that arc, and how many sit strictly outside it (protruding
+// corner material that falsifies the radius). Also tracks the diagonal span `dx + dy`
+// across matched arc vertices so a flat chamfer (constant `dx + dy`) is rejected.
 Rvx_Arc_Stats :: struct {
-	matched: int,
-	outside: int,
-	max_res: f64,
+	matched:     int,
+	distinct_xy: int,
+	outside:     int,
+	max_res:     f64,
+	diag_min:    f64,
+	diag_max:    f64,
 }
 
 rvx_finite :: proc(v: f64) -> bool {
@@ -93,6 +98,12 @@ rvx_corner_arc_stats :: proc(
 		return stats
 	}
 	box := radius + tol
+	// Track up to RVX_MIN_ARC_VERTS distinct quantized XY positions on the arc so
+	// extruded vertical edges (repeated at z=0 and z=h) never fake a 3-point arc.
+	seen_xy: [RVX_MIN_ARC_VERTS][2]f64
+	seen_n := 0
+	xy_eps := max(1e-6, tol * 0.25)
+	xy_eps2 := xy_eps * xy_eps
 	for i in 0 ..< nv {
 		dx := (f64(m.vx[i]) - cx) * sx
 		dy := (f64(m.vy[i]) - cy) * sy
@@ -103,17 +114,45 @@ rvx_corner_arc_stats :: proc(
 		if !(dx <= box) || !(dy <= box) {
 			continue
 		}
+		// Only vertices inside the corner wedge (between corner and tangent chord)
+		// can falsify a fillet; deeper plate interior points belong to bores/bosses.
 		ax := dx - radius
 		ay := dy - radius
 		dist := math.sqrt(ax * ax + ay * ay)
 		res := math.abs(dist - radius)
 		if res <= tol {
+			diag := dx + dy
+			if stats.matched == 0 {
+				stats.diag_min = diag
+				stats.diag_max = diag
+			} else {
+				stats.diag_min = min(stats.diag_min, diag)
+				stats.diag_max = max(stats.diag_max, diag)
+			}
 			stats.matched += 1
 			stats.max_res = max(stats.max_res, res)
-		} else if dist > radius + tol {
+			if seen_n < RVX_MIN_ARC_VERTS {
+				dup := false
+				for k in 0 ..< seen_n {
+					ex := dx - seen_xy[k][0]
+					ey := dy - seen_xy[k][1]
+					if ex*ex + ey*ey <= xy_eps2 {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					seen_xy[seen_n] = {dx, dy}
+					seen_n += 1
+				}
+			}
+		} else if dist > radius + tol && dx <= radius && dy <= radius {
+			// Only outside the circular arc in the outer corner quadrant (protruding
+			// corner material); deeper interior vertices may belong to bolt holes.
 			stats.outside += 1
 		}
 	}
+	stats.distinct_xy = seen_n
 	return stats
 }
 
@@ -296,7 +335,8 @@ detect_vertical_corner_radius :: proc(m: ^mesh.Tri_Mesh, tol_mm := RVX_DEFAULT_T
 			continue
 		}
 		stats := rvx_corner_arc_stats(m, nv, corner_x[c], corner_y[c], corner_sx[c], corner_sy[c], r, tol)
-		if stats.matched < RVX_MIN_ARC_VERTS || stats.outside > 0 {
+		// A true quarter arc spans (sqrt(2)-1)*R = 0.414*R along the diagonal; a flat chamfer spans 0.
+		if stats.distinct_xy < RVX_MIN_ARC_VERTS || stats.outside > 0 || (stats.diag_max - stats.diag_min) <= 0.1*r {
 			continue
 		}
 		r_est[c] = r
@@ -331,7 +371,7 @@ detect_vertical_corner_radius :: proc(m: ^mesh.Tri_Mesh, tol_mm := RVX_DEFAULT_T
 	max_residual := 0.0
 	for c in 0 ..< 4 {
 		stats := rvx_corner_arc_stats(m, nv, corner_x[c], corner_y[c], corner_sx[c], corner_sy[c], mean, tol)
-		if stats.matched < RVX_MIN_ARC_VERTS || stats.outside > 0 {
+		if stats.distinct_xy < RVX_MIN_ARC_VERTS || stats.outside > 0 || (stats.diag_max - stats.diag_min) <= 0.1*mean {
 			return result
 		}
 		max_residual = max(max_residual, stats.max_res)
