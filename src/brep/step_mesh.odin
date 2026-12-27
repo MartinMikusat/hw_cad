@@ -29,6 +29,13 @@ f32_pt :: proc(p: [3]f64) -> [3]f32 {
 	return {f32(p[0]), f32(p[1]), f32(p[2])}
 }
 
+// Squared distance between two 3D points; used to collapse exporter-duplicated loop samples.
+@(private = "file")
+pt3_dist2_f64 :: proc(a, b: [3]f64) -> f64 {
+	d := a - b
+	return d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+}
+
 @(private = "file")
 finite_f64 :: proc(x: f64) -> bool {
 	return !math.is_nan(x) && !math.is_inf(x, 0)
@@ -217,42 +224,94 @@ tessellate_planar_face :: proc(
 			if len(out) > before {
 				return true
 			}
-		} else if len(pts) >= 4 && len(pts) <= 64 {
-			uv: [64][2]f64 = ---
-			max_e2 := 0.0
+		} else if len(pts) >= 4 && len(pts) <= 128 {
+			// P8: exporters repeat sample points on seam / split edges. Those duplicates make the
+			// turn-angle sign ambiguous and silently dropped whole faces onto the CDT, so keep only
+			// the distinct consecutive vertices and fan those instead.
+			ridx: [128]int = ---
+			n := 0
 			for p, i in pts {
-				d := p - s.frame.origin
-				uv[i][0] = step_brep.vec3_dot(d, s.frame.x_dir)
-				uv[i][1] = step_brep.vec3_dot(d, s.frame.y_dir)
-				q := pts[(i + 1) % len(pts)]
-				ed := q - p
-				e2 := ed[0] * ed[0] + ed[1] * ed[1] + ed[2] * ed[2]
-				if e2 > max_e2 { max_e2 = e2 }
-			}
-			// Collinear vertices would make the cross product pure rounding noise and flip the
-			// sign test arbitrarily, so only turn-angles above the edge-scale epsilon count.
-			eps := 1e-12 * max_e2
-			sign := 0.0
-			convex := true
-			for i := 0; i < len(pts); i += 1 {
-				prev := uv[(i + len(pts) - 1) % len(pts)]
-				cur := uv[i]
-				next := uv[(i + 1) % len(pts)]
-				c := (cur[0] - prev[0]) * (next[1] - cur[1]) - (cur[1] - prev[1]) * (next[0] - cur[0])
-				if math.abs(c) <= eps { continue }
-				if sign != 0 && c * sign < 0 {
-					convex = false
-					break
+				if n > 0 && pt3_dist2_f64(pts[ridx[n - 1]], p) <= 1e-18 {
+					continue
 				}
-				sign = c
+				ridx[n] = i
+				n += 1
 			}
-			if convex && sign != 0 {
-				before := len(out)
-				for i := 1; i + 1 < len(pts); i += 1 {
-					append_oriented_tri(out, pts[0], pts[i], pts[i + 1], tn)
+			if n > 1 && pt3_dist2_f64(pts[ridx[0]], pts[ridx[n - 1]]) <= 1e-18 {
+				n -= 1
+			}
+			if n >= 3 {
+				uv: [128][2]f64 = ---
+				max_e2 := 0.0
+				for k := 0; k < n; k += 1 {
+					p := pts[ridx[k]]
+					d := p - s.frame.origin
+					uv[k][0] = step_brep.vec3_dot(d, s.frame.x_dir)
+					uv[k][1] = step_brep.vec3_dot(d, s.frame.y_dir)
+					q := pts[ridx[(k + 1) % n]]
+					ed := q - p
+					e2 := ed[0] * ed[0] + ed[1] * ed[1] + ed[2] * ed[2]
+					if e2 > max_e2 { max_e2 = e2 }
 				}
-				if len(out) > before {
-					return true
+				// Collinear vertices would make the cross product pure rounding noise and flip the
+				// sign test arbitrarily, so only turn-angles above the edge-scale epsilon count.
+				eps := 1e-12 * max_e2
+				if n == 4 {
+					// P9: exact quad fast path. Four corners with four real same-signed turns are a
+					// convex quad, which is two triangles with no CDT and no boolean.
+					sign_q := 0.0
+					quad_ok := true
+					for k := 0; k < 4; k += 1 {
+						prev := uv[(k + 3) % 4]
+						cur := uv[k]
+						next := uv[(k + 1) % 4]
+						c := (cur[0] - prev[0]) * (next[1] - cur[1]) - (cur[1] - prev[1]) * (next[0] - cur[0])
+						// A bowtie / concave corner, or a collinear midpoint that carries no turn
+						// direction at all, must fall through to hw_polygon.
+						if math.abs(c) <= eps || (sign_q != 0 && c * sign_q < 0) {
+							quad_ok = false
+							break
+						}
+						sign_q = c
+					}
+					if quad_ok && sign_q != 0 {
+						before := len(out)
+						append_oriented_tri(out, pts[ridx[0]], pts[ridx[1]], pts[ridx[2]], tn)
+						append_oriented_tri(out, pts[ridx[0]], pts[ridx[2]], pts[ridx[3]], tn)
+						if len(out) > before {
+							return true
+						}
+					}
+				} else {
+					sign := 0.0
+					turns := 0
+					convex := true
+					for k := 0; k < n; k += 1 {
+						prev := uv[(k + n - 1) % n]
+						cur := uv[k]
+						next := uv[(k + 1) % n]
+						c := (cur[0] - prev[0]) * (next[1] - cur[1]) - (cur[1] - prev[1]) * (next[0] - cur[0])
+						// Non-strict collinear midpoints are ignored (no turn direction) instead of
+						// poisoning the sign test.
+						if math.abs(c) <= eps { continue }
+						if sign != 0 && c * sign < 0 {
+							convex = false
+							break
+						}
+						sign = c
+						turns += 1
+					}
+					// A convex loop needs at least three real turns; fewer means it collapsed to a
+					// spike, which the CDT must decide.
+					if convex && sign != 0 && turns >= 3 {
+						before := len(out)
+						for k := 1; k + 1 < n; k += 1 {
+							append_oriented_tri(out, pts[ridx[0]], pts[ridx[k]], pts[ridx[k + 1]], tn)
+						}
+						if len(out) > before {
+							return true
+						}
+					}
 				}
 			}
 		}
@@ -599,16 +658,30 @@ tessellate_curved_analytic_face :: proc(
 			v_pole := math.PI * 0.5 if v_rim >= 0 else -math.PI * 0.5
 			nu := clamp(max(grid_res, 12) * 2, 16, 48)
 			nv := clamp(grid_res, 6, 16)
+			// P11: evaluate the surface once per grid node ((nu+1)*(nv+1) evals) instead of four
+			// times per quad, matching Special case 2. The node parameters are the same
+			// expressions the per-quad calls used, so the emitted triangles are bit-identical.
+			stride := nu + 1
+			pos_grid := make([][3]f64, stride * (nv + 1), context.temp_allocator)
+			nrm_grid := make([][3]f64, stride * (nv + 1), context.temp_allocator)
+			for iv := 0; iv <= nv; iv += 1 {
+				vv := v_rim + (v_pole - v_rim) * f64(iv) / f64(nv)
+				row := iv * stride
+				for iu := 0; iu <= nu; iu += 1 {
+					gp, gn := step_brep.analytic_surface_eval(s, 2.0 * math.PI * f64(iu) / f64(nu), vv)
+					pos_grid[row + iu] = gp
+					nrm_grid[row + iu] = gn
+				}
+			}
 			for iv := 0; iv < nv; iv += 1 {
-				va := v_rim + (v_pole - v_rim) * f64(iv) / f64(nv)
-				vb := v_rim + (v_pole - v_rim) * f64(iv + 1) / f64(nv)
+				r0 := iv * stride
+				r1 := r0 + stride
 				for iu := 0; iu < nu; iu += 1 {
-					ua := 2.0 * math.PI * f64(iu) / f64(nu)
-					ub := 2.0 * math.PI * f64(iu + 1) / f64(nu)
-					p00, n00 := step_brep.analytic_surface_eval(s, ua, va)
-					p10, _ := step_brep.analytic_surface_eval(s, ub, va)
-					p11, _ := step_brep.analytic_surface_eval(s, ub, vb)
-					p01, _ := step_brep.analytic_surface_eval(s, ua, vb)
+					p00 := pos_grid[r0 + iu]
+					p10 := pos_grid[r0 + iu + 1]
+					p11 := pos_grid[r1 + iu + 1]
+					p01 := pos_grid[r1 + iu]
+					n00 := nrm_grid[r0 + iu]
 					tn := n00 if rf.same_sense else [3]f64{-n00[0], -n00[1], -n00[2]}
 					append_oriented_tri(out, p00, p10, p11, tn)
 					append_oriented_tri(out, p00, p11, p01, tn)
@@ -644,16 +717,29 @@ tessellate_curved_analytic_face :: proc(
 				nv := clamp(max(grid_res, 10), 12, 24)
 				step_u := 2.0 * math.PI / f64(nu)
 				step_v := math.PI / f64(nv)
+				// P11: node-cached grid (one eval per vertex instead of four per quad); the node
+				// parameters match the former per-quad `ua/ub/va/vb` expressions exactly.
+				stride := nu + 1
+				pos_grid := make([][3]f64, stride * (nv + 1), context.temp_allocator)
+				nrm_grid := make([][3]f64, stride * (nv + 1), context.temp_allocator)
+				for iv := 0; iv <= nv; iv += 1 {
+					vv := -math.PI * 0.5 + f64(iv) * step_v
+					row := iv * stride
+					for iu := 0; iu <= nu; iu += 1 {
+						gp, gn := step_brep.analytic_surface_eval(s, f64(iu) * step_u, vv)
+						pos_grid[row + iu] = gp
+						nrm_grid[row + iu] = gn
+					}
+				}
 				for iv := 0; iv < nv; iv += 1 {
-					va := -math.PI * 0.5 + f64(iv) * step_v
-					vb := va + step_v
+					r0 := iv * stride
+					r1 := r0 + stride
 					for iu := 0; iu < nu; iu += 1 {
-						ua := f64(iu) * step_u
-						ub := ua + step_u
-						p00, n00 := step_brep.analytic_surface_eval(s, ua, va)
-						p10, _ := step_brep.analytic_surface_eval(s, ub, va)
-						p11, _ := step_brep.analytic_surface_eval(s, ub, vb)
-						p01, _ := step_brep.analytic_surface_eval(s, ua, vb)
+						p00 := pos_grid[r0 + iu]
+						p10 := pos_grid[r0 + iu + 1]
+						p11 := pos_grid[r1 + iu + 1]
+						p01 := pos_grid[r1 + iu]
+						n00 := nrm_grid[r0 + iu]
 						tn := n00 if rf.same_sense else [3]f64{-n00[0], -n00[1], -n00[2]}
 						append_oriented_tri(out, p00, p10, p11, tn)
 						append_oriented_tri(out, p00, p11, p01, tn)
@@ -664,16 +750,29 @@ tessellate_curved_analytic_face :: proc(
 			if (u0_max - u0_min) > 1e-3 && raw_u_max > raw_u_min + 1e-3 {
 				nu := clamp(int(math.ceil((raw_u_max - raw_u_min) / (2.0 * math.PI) * f64(max(grid_res, 12) * 2))), 6, 48)
 				nv := clamp(int(math.ceil((v0_max - v0_min) / math.PI * f64(max(grid_res, 10)))), 6, 24)
+				// P11: node-cached grid (one eval per vertex instead of four per quad); the node
+				// parameters match the former per-quad `ua/ub/va/vb` expressions exactly.
+				stride := nu + 1
+				pos_grid := make([][3]f64, stride * (nv + 1), context.temp_allocator)
+				nrm_grid := make([][3]f64, stride * (nv + 1), context.temp_allocator)
+				for iv := 0; iv <= nv; iv += 1 {
+					vv := v0_min + (v0_max - v0_min) * f64(iv) / f64(nv)
+					row := iv * stride
+					for iu := 0; iu <= nu; iu += 1 {
+						gp, gn := step_brep.analytic_surface_eval(s, raw_u_min + (raw_u_max - raw_u_min) * f64(iu) / f64(nu), vv)
+						pos_grid[row + iu] = gp
+						nrm_grid[row + iu] = gn
+					}
+				}
 				for iv := 0; iv < nv; iv += 1 {
-					va := v0_min + (v0_max - v0_min) * f64(iv) / f64(nv)
-					vb := v0_min + (v0_max - v0_min) * f64(iv + 1) / f64(nv)
+					r0 := iv * stride
+					r1 := r0 + stride
 					for iu := 0; iu < nu; iu += 1 {
-						ua := raw_u_min + (raw_u_max - raw_u_min) * f64(iu) / f64(nu)
-						ub := raw_u_min + (raw_u_max - raw_u_min) * f64(iu + 1) / f64(nu)
-						p00, n00 := step_brep.analytic_surface_eval(s, ua, va)
-						p10, _ := step_brep.analytic_surface_eval(s, ub, va)
-						p11, _ := step_brep.analytic_surface_eval(s, ub, vb)
-						p01, _ := step_brep.analytic_surface_eval(s, ua, vb)
+						p00 := pos_grid[r0 + iu]
+						p10 := pos_grid[r0 + iu + 1]
+						p11 := pos_grid[r1 + iu + 1]
+						p01 := pos_grid[r1 + iu]
+						n00 := nrm_grid[r0 + iu]
 						tn := n00 if rf.same_sense else [3]f64{-n00[0], -n00[1], -n00[2]}
 						append_oriented_tri(out, p00, p10, p11, tn)
 						append_oriented_tri(out, p00, p11, p01, tn)
@@ -1156,6 +1255,11 @@ tessellate_step_file :: proc(
 	length_scale_mm, angle_scale_rad := step_brep.detect_unit_scales(f)
 	tris := make([dynamic][3][3]f32, allocator)
 	defer delete(tris)
+	// P10: size the triangle buffer from the entity count up front (ADVANCED_FACEs are a
+	// fraction of the entity table, so entities/4 is a safe upper bound) and cap it so
+	// pathological files cannot over-reserve. This avoids the repeated regrow + memmove chain
+	// that dominated large assemblies.
+	reserve(&tris, min(len(f.entities) / 4, 1 << 18))
 
 	// P7: the per-face temp arena reset used to run once per face (261k free_all calls on a 60k
 	// face file). Batch it every 64 faces, and additionally force a reset after any heavy face

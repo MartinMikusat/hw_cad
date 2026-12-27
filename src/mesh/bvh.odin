@@ -79,6 +79,8 @@ is_finite_f32 :: #force_inline proc(x: f32) -> bool {
 	return math.abs(x) <= math.F32_MAX
 }
 
+// Perf: no longer on the build hot path — `bvh_build` sanitises the scratch AABBs once (see
+// `node_update_bounds_cached`), so this defensive variant remains for callers with raw geometry.
 aabb_grow_finite :: #force_inline proc(mn, mx: ^[3]f32, pmn, pmx: [3]f32) {
 	if !is_finite_f32(pmn[0]) || !is_finite_f32(pmn[1]) || !is_finite_f32(pmn[2]) ||
 	   !is_finite_f32(pmx[0]) || !is_finite_f32(pmx[1]) || !is_finite_f32(pmx[2]) {
@@ -93,12 +95,13 @@ node_update_bounds_cached :: proc(b: ^BVH, sc: ^Build_Scratch, node_idx: u32) {
 	end := start + int(node.tri_count)
 	mn := [3]f32{math.F32_MAX, math.F32_MAX, math.F32_MAX}
 	mx := [3]f32{-math.F32_MAX, -math.F32_MAX, -math.F32_MAX}
+	// Perf: this is the hottest loop in the whole build (every node, at every tree level re-grows its
+	// children). `bvh_build` already sanitises every `sc.bmin/sc.bmax` entry to a finite AABB and
+	// `tri_indices` is filled with `u32(t)` for `t < tri_count == len(sc.bmin)`, so the per-triangle
+	// range guard and the 6-`abs` finiteness test of `aabb_grow_finite` are both dead weight here.
 	for i := start; i < end; i += 1 {
-		ti := int(b.tri_indices[i])
-		if ti < 0 || ti >= len(sc.bmin) {
-			continue // H2/H3: never index past the scratch bounds
-		}
-		aabb_grow_finite(&mn, &mx, sc.bmin[ti], sc.bmax[ti])
+		ti := b.tri_indices[i]
+		aabb_grow(&mn, &mx, sc.bmin[ti], sc.bmax[ti])
 	}
 	if mn[0] > mx[0] || mn[1] > mx[1] || mn[2] > mx[2] {
 		// Every triangle in this node was non-finite/degenerate: collapse to a point at the origin
@@ -110,6 +113,9 @@ node_update_bounds_cached :: proc(b: ^BVH, sc: ^Build_Scratch, node_idx: u32) {
 	node.bmax = mx
 }
 
+// Note: the SAH binning pass and the partition loop now read `m.cx/m.cy/m.cz` directly (one axis
+// component per specialised branch) instead of paying for this dispatch per element, so this remains
+// only as a convenience accessor.
 tri_centroid_axis :: #force_inline proc(m: ^Tri_Mesh, t: u32, axis: int) -> f32 {
 	switch axis {
 	case 0: return m.cx[t]
@@ -143,9 +149,15 @@ find_best_sah_split :: proc(b: ^BVH, m: ^Tri_Mesh, sc: ^Build_Scratch, node: ^BV
 	if extent[longest] <= 1e-12 {
 		return 0, 0, false
 	}
-	axis_lo, axis_hi := longest, longest
+	// Perf: axis selection is a 3-bit mask instead of a `axis_lo..=axis_hi` range, so the binning
+	// pass can visit every active axis in one sweep and skip degenerate (flat) axes outright.
+	active := [3]bool{false, false, false}
 	if all_axes {
-		axis_lo, axis_hi = 0, 2
+		active[0] = extent[0] > 1e-12
+		active[1] = extent[1] > 1e-12
+		active[2] = extent[2] > 1e-12
+	} else {
+		active[longest] = true
 	}
 
 	// Perf: one pass over the node's triangles fills the centroid bounds of all three axes at once,
@@ -153,33 +165,85 @@ find_best_sah_split :: proc(b: ^BVH, m: ^Tri_Mesh, sc: ^Build_Scratch, node: ^BV
 	cmin := [3]f32{math.F32_MAX, math.F32_MAX, math.F32_MAX}
 	cmax := [3]f32{-math.F32_MAX, -math.F32_MAX, -math.F32_MAX}
 	for i := start; i < end; i += 1 {
-		ti := int(b.tri_indices[i])
+		ti := b.tri_indices[i]
 		cx, cy, cz := m.cx[ti], m.cy[ti], m.cz[ti]
 		cmin[0] = min(cmin[0], cx); cmax[0] = max(cmax[0], cx)
 		cmin[1] = min(cmin[1], cy); cmax[1] = max(cmax[1], cy)
 		cmin[2] = min(cmin[2], cz); cmax[2] = max(cmax[2], cz)
 	}
 
-	for axis := axis_lo; axis <= axis_hi; axis += 1 {
-		cext := cmax[axis] - cmin[axis]
-		if cext <= 1e-12 {
+	// Perf: `= ---` skips the 768-byte zero-fill of `bins`. `count == 0` marks an empty bin and the
+	// first triangle landing in a bin *stores* its AABB instead of min/max-ing against +/-F32_MAX
+	// sentinels, so neither a bulk memset nor a per-bin sentinel setup is needed — only the 24 counts.
+	bins: [3][SAH_BINS]SAH_Bin = ---
+	lo := [3]f32{}
+	scale := [3]f32{}
+	for axis in 0..<3 {
+		if !active[axis] {
 			continue
 		}
-		lo := cmin[axis]
-		scale := f32(SAH_BINS) / cext
+		cext := cmax[axis] - cmin[axis]
+		if cext <= 1e-12 {
+			active[axis] = false
+			continue
+		}
+		lo[axis] = cmin[axis]
+		scale[axis] = f32(SAH_BINS) / cext
+		for k in 0..<SAH_BINS {
+			bins[axis][k].count = 0
+		}
+	}
 
-		bins: [SAH_BINS]SAH_Bin
-		for &bin in bins {
-			bin.bmin = {math.F32_MAX, math.F32_MAX, math.F32_MAX}
-			bin.bmax = {-math.F32_MAX, -math.F32_MAX, -math.F32_MAX}
+	// Perf: a single binning pass over the node's triangles that updates every active axis at once.
+	// The triangle index, its scratch AABB and its three centroids are each loaded exactly once per
+	// triangle; the old axis-at-a-time version re-scanned `tri_indices` 3x and called
+	// `tri_centroid_axis` (an extra `switch`) for every single bin update.
+	for i := start; i < end; i += 1 {
+		ti := b.tri_indices[i]
+		pmn := sc.bmin[ti]
+		pmx := sc.bmax[ti]
+		if active[0] {
+			bin := &bins[0][clamp(int((m.cx[ti] - lo[0]) * scale[0]), 0, SAH_BINS - 1)]
+			if bin.count == 0 {
+				bin.bmin = pmn
+				bin.bmax = pmx
+			} else {
+				aabb_grow(&bin.bmin, &bin.bmax, pmn, pmx)
+			}
+			bin.count += 1
 		}
-		for i := start; i < end; i += 1 {
-			ti := b.tri_indices[i]
-			c := tri_centroid_axis(m, ti, axis)
-			bi := clamp(int((c - lo) * scale), 0, SAH_BINS - 1)
-			bins[bi].count += 1
-			aabb_grow(&bins[bi].bmin, &bins[bi].bmax, sc.bmin[ti], sc.bmax[ti])
+		if active[1] {
+			bin := &bins[1][clamp(int((m.cy[ti] - lo[1]) * scale[1]), 0, SAH_BINS - 1)]
+			if bin.count == 0 {
+				bin.bmin = pmn
+				bin.bmax = pmx
+			} else {
+				aabb_grow(&bin.bmin, &bin.bmax, pmn, pmx)
+			}
+			bin.count += 1
 		}
+		if active[2] {
+			bin := &bins[2][clamp(int((m.cz[ti] - lo[2]) * scale[2]), 0, SAH_BINS - 1)]
+			if bin.count == 0 {
+				bin.bmin = pmn
+				bin.bmax = pmx
+			} else {
+				aabb_grow(&bin.bmin, &bin.bmax, pmn, pmx)
+			}
+			bin.count += 1
+		}
+	}
+
+	// Perf: `1.0 / SAH_BINS` is an exact power-of-two reciprocal, so fold the plane position into a
+	// single multiply (bit-identical to `f32(k + 1) / f32(SAH_BINS)`).
+	inv_bins := 1.0 / f32(SAH_BINS)
+	for axis in 0..<3 {
+		if !active[axis] {
+			continue
+		}
+		cext := cmax[axis] - cmin[axis]
+		lo_a := lo[axis]
+		ax_bins := &bins[axis]
 
 		left_area: [SAH_BINS - 1]f32
 		left_cnt: [SAH_BINS - 1]u32
@@ -187,9 +251,10 @@ find_best_sah_split :: proc(b: ^BVH, m: ^Tri_Mesh, sc: ^Build_Scratch, node: ^BV
 		lmax := [3]f32{-math.F32_MAX, -math.F32_MAX, -math.F32_MAX}
 		lacc: u32 = 0
 		for k := 0; k < SAH_BINS - 1; k += 1 {
-			if bins[k].count > 0 {
-				aabb_grow(&lmin, &lmax, bins[k].bmin, bins[k].bmax)
-				lacc += bins[k].count
+			bin := &ax_bins[k]
+			if bin.count > 0 {
+				aabb_grow(&lmin, &lmax, bin.bmin, bin.bmax)
+				lacc += bin.count
 			}
 			left_cnt[k] = lacc
 			left_area[k] = aabb_surface_area(lmin, lmax) if lacc > 0 else 0
@@ -199,9 +264,10 @@ find_best_sah_split :: proc(b: ^BVH, m: ^Tri_Mesh, sc: ^Build_Scratch, node: ^BV
 		rmax := [3]f32{-math.F32_MAX, -math.F32_MAX, -math.F32_MAX}
 		racc: u32 = 0
 		for k := SAH_BINS - 2; k >= 0; k -= 1 {
-			if bins[k + 1].count > 0 {
-				aabb_grow(&rmin, &rmax, bins[k + 1].bmin, bins[k + 1].bmax)
-				racc += bins[k + 1].count
+			bin := &ax_bins[k + 1]
+			if bin.count > 0 {
+				aabb_grow(&rmin, &rmax, bin.bmin, bin.bmax)
+				racc += bin.count
 			}
 			if left_cnt[k] == 0 || racc == 0 {
 				continue
@@ -210,7 +276,7 @@ find_best_sah_split :: proc(b: ^BVH, m: ^Tri_Mesh, sc: ^Build_Scratch, node: ^BV
 			if cost < best_cost {
 				best_cost = cost
 				best_axis = axis
-				best_pos = lo + (f32(k + 1) / f32(SAH_BINS)) * cext
+				best_pos = lo_a + (f32(k + 1) * inv_bins) * cext
 				found = true
 			}
 		}
@@ -242,14 +308,42 @@ bvh_subdivide :: proc(b: ^BVH, m: ^Tri_Mesh, sc: ^Build_Scratch, node_idx: u32, 
 		}
 	}
 
+	// Perf: the axis `switch` is hoisted *outside* the partition loop, so each of the three variants is
+	// a tight swap loop that reads `m.cx`/`m.cy`/`m.cz` directly — no per-iteration `switch` dispatch
+	// and no `tri_centroid_axis` call. The partition predicate itself is unchanged (centroid < split).
+	tris := b.tri_indices
 	i := int(node.left_first)
 	j := i + int(node.tri_count) - 1
-	for i <= j {
-		if tri_centroid_axis(m, b.tri_indices[i], axis) < split_pos {
-			i += 1
-		} else {
-			b.tri_indices[i], b.tri_indices[j] = b.tri_indices[j], b.tri_indices[i]
-			j -= 1
+	switch axis {
+	case 0:
+		cx := m.cx
+		for i <= j {
+			if cx[tris[i]] < split_pos {
+				i += 1
+			} else {
+				tris[i], tris[j] = tris[j], tris[i]
+				j -= 1
+			}
+		}
+	case 1:
+		cy := m.cy
+		for i <= j {
+			if cy[tris[i]] < split_pos {
+				i += 1
+			} else {
+				tris[i], tris[j] = tris[j], tris[i]
+				j -= 1
+			}
+		}
+	case:
+		cz := m.cz
+		for i <= j {
+			if cz[tris[i]] < split_pos {
+				i += 1
+			} else {
+				tris[i], tris[j] = tris[j], tris[i]
+				j -= 1
+			}
 		}
 	}
 	left_count := u32(i - int(node.left_first))

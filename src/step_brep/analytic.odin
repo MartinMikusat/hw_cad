@@ -92,6 +92,391 @@ read_len :: proc(pa: p21.Parsed_Args, i: u32, scale: f64) -> (f64, bool) {
 	return out, true
 }
 
+// ---------------------------------------------------------------------------
+// Zero-allocation argument fast paths.
+//
+// A live `sample` profile of `step_tess_sweep` showed the analytic resolvers below
+// spending nearly all of their time inside `p21.parse_args`, materializing a
+// `Value` array (plus temp-allocator churn) just to read two or three floats or one
+// or two `#ref` ids per entity. These helpers byte-scan `Entity.args_raw` directly:
+// no allocation, no value buffer, no arena traffic. Every input whose syntax they do
+// not reproduce exactly (a `/* */` comment, a typed value, a nested list, a long
+// mantissa, an out-of-range exponent, a trailing token, an unexpected argument
+// count) makes them report `false`, so the caller falls back onto the original
+// `p21.parse_args` path and keeps bit-identical results and error behavior.
+// ---------------------------------------------------------------------------
+
+// Exact powers of ten for the inline decimal parser. Odin cannot index a constant
+// array with a runtime index, so `fast_parse_f64` copies this into a local first.
+@(private = "file")
+POW10_TBL :: [23]f64{
+	1e0,
+	1e1,
+	1e2,
+	1e3,
+	1e4,
+	1e5,
+	1e6,
+	1e7,
+	1e8,
+	1e9,
+	1e10,
+	1e11,
+	1e12,
+	1e13,
+	1e14,
+	1e15,
+	1e16,
+	1e17,
+	1e18,
+	1e19,
+	1e20,
+	1e21,
+	1e22,
+}
+
+// Skips Part 21 whitespace. `false` means "syntax we do not fast-path" (a `/* ... */`
+// comment, which `parse_args` skips for us), so the caller must fall back.
+@(private = "file")
+fast_skip_ws :: proc(s: []byte, p: ^int) -> bool {
+	n := len(s)
+	for p^ < n {
+		b := s[p^]
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			p^ += 1
+			continue
+		}
+		if b == '/' && p^ + 1 < n && s[p^ + 1] == '*' {
+			return false
+		}
+		break
+	}
+	return true
+}
+
+// Skips a `'...'` Part 21 string, honoring doubled `''` escapes. `false` on an
+// unterminated name or an embedded comment.
+@(private = "file")
+fast_skip_quoted_name :: proc(s: []byte, p: ^int) -> bool {
+	n := len(s)
+	if p^ >= n || s[p^] != '\'' {
+		return false
+	}
+	p^ += 1
+	for p^ < n {
+		if s[p^] == '\'' {
+			if p^ + 1 < n && s[p^ + 1] == '\'' {
+				p^ += 2
+				continue
+			}
+			p^ += 1
+			return true
+		}
+		if s[p^] == '/' && p^ + 1 < n && s[p^ + 1] == '*' {
+			return false // comment inside the name: leave it to `parse_args`
+		}
+		p^ += 1
+	}
+	return false
+}
+
+// Parses `#123` (`has_ref = true`) or `$` (`is_null = true`). `ok = false` means the
+// token is neither (or the reference is empty/zero/overflowing), i.e. fall back.
+@(private = "file")
+fast_parse_ref :: proc(s: []byte, p: ^int) -> (id: u32, has_ref: bool, is_null: bool, ok: bool) {
+	n := len(s)
+	if p^ >= n {
+		return 0, false, false, false
+	}
+	if s[p^] == '$' {
+		p^ += 1
+		return 0, false, true, true
+	}
+	if s[p^] != '#' {
+		return 0, false, false, false
+	}
+	p^ += 1
+	start := p^
+	val: u64
+	overflow := false
+	for p^ < n && s[p^] >= '0' && s[p^] <= '9' {
+		if !overflow {
+			val = val * 10 + u64(s[p^] - '0')
+			if val > u64(max(u32)) {
+				overflow = true
+			}
+		}
+		p^ += 1
+	}
+	// `parse_args` rejects an empty, zero, or overflowing reference id outright.
+	if p^ == start || overflow || val == 0 {
+		return 0, false, false, false
+	}
+	return u32(val), true, false, true
+}
+
+// Inline exact decimal+optional-exponent parser for
+// `[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?` tokens.
+//
+// It only accepts inputs whose double arithmetic result provably equals the value
+// `strconv.parse_f64` (used by `parse_args`) produces: with mantissa <= 2^53 and
+// |decimal exponent| <= 22 the power of ten is exactly representable, so a single
+// multiply/divide is correctly rounded (Clinger). Long mantissas, |exp| > 22, i64
+// overflow and trailing garbage report `ok = false` so the caller falls back.
+//
+// `is_int` mirrors the `parse_args` value kind: a token without '.' and without a
+// usable exponent becomes `.Int` (`real_val = f64(int_val)`), otherwise `.Real`.
+@(private = "file")
+fast_parse_f64 :: proc(s: []byte, p: ^int) -> (value: f64, is_int: bool, ok: bool) {
+	n := len(s)
+	i := p^
+	if i >= n {
+		return 0, false, false
+	}
+	neg := false
+	if s[i] == '+' || s[i] == '-' {
+		neg = s[i] == '-'
+		i += 1
+	}
+	dig_start := i
+	mant: u64
+	ndigits := 0
+	exact := true
+	for i < n && s[i] >= '0' && s[i] <= '9' {
+		if ndigits < 19 {
+			mant = mant * 10 + u64(s[i] - '0')
+			ndigits += 1
+		} else {
+			exact = false
+		}
+		i += 1
+	}
+	if i == dig_start {
+		return 0, false, false
+	}
+	is_int = true
+	exp10 := 0
+	if i < n && s[i] == '.' {
+		is_int = false
+		i += 1
+		for i < n && s[i] >= '0' && s[i] <= '9' {
+			if ndigits < 19 {
+				mant = mant * 10 + u64(s[i] - '0')
+				ndigits += 1
+				exp10 -= 1
+			} else {
+				exact = false
+			}
+			i += 1
+		}
+	}
+	if i < n && (s[i] == 'e' || s[i] == 'E') {
+		j := i + 1
+		exp_neg := false
+		if j < n && (s[j] == '+' || s[j] == '-') {
+			exp_neg = s[j] == '-'
+			j += 1
+		}
+		if j < n && s[j] >= '0' && s[j] <= '9' {
+			e := 0
+			for j < n && s[j] >= '0' && s[j] <= '9' {
+				if e <= 100000 {
+					e = e * 10 + int(s[j] - '0')
+				} else {
+					exact = false
+				}
+				j += 1
+			}
+			if exp_neg {
+				e = -e
+			}
+			exp10 += e
+			is_int = false
+			i = j
+		}
+	}
+	p^ = i
+	if !exact {
+		return 0, false, false
+	}
+	if is_int {
+		// `parse_args` parses the integer first and only falls back to a real parse
+		// when it overflows i64; let it do that instead of guessing here.
+		if mant > u64(max(i64)) {
+			return 0, false, false
+		}
+		iv := i64(mant)
+		if neg {
+			iv = -iv
+		}
+		return f64(iv), true, true
+	}
+	if mant > (u64(1) << 53) || exp10 > 22 || exp10 < -22 {
+		return 0, false, false
+	}
+	pow10 := POW10_TBL
+	m := f64(mant)
+	v := m * pow10[exp10] if exp10 >= 0 else m / pow10[-exp10]
+	if neg {
+		v = -v
+	}
+	return v, false, true
+}
+
+// `'name',(x,y[,z])` — the exact shape `parse_args` decodes for DIRECTION and
+// CARTESIAN_POINT args. `count` is the coordinate count (2 or 3); extra elements,
+// non-numeric elements and trailing tokens all fall back.
+@(private = "file")
+fast_named_coords :: proc(s: []byte) -> (coords: [3]f64, count: int, ok: bool) {
+	p := 0
+	if !fast_skip_ws(s, &p) || !fast_skip_quoted_name(s, &p) {
+		return {}, 0, false
+	}
+	if !fast_skip_ws(s, &p) || p >= len(s) || s[p] != ',' {
+		return {}, 0, false
+	}
+	p += 1
+	if !fast_skip_ws(s, &p) || p >= len(s) || s[p] != '(' {
+		return {}, 0, false
+	}
+	p += 1
+	for {
+		if count > 0 {
+			if !fast_skip_ws(s, &p) {
+				return {}, 0, false
+			}
+			if p >= len(s) || s[p] != ',' {
+				break
+			}
+			p += 1
+		}
+		if !fast_skip_ws(s, &p) {
+			return {}, 0, false
+		}
+		v, _, ok_n := fast_parse_f64(s, &p)
+		if !ok_n {
+			return {}, 0, false // `$`, `#ref`, string or odd number: let `parse_args` decide
+		}
+		coords[count] = v
+		count += 1
+		if count == 3 {
+			break
+		}
+	}
+	if count < 2 {
+		return {}, 0, false
+	}
+	if !fast_skip_ws(s, &p) || p >= len(s) || s[p] != ')' {
+		return {}, 0, false
+	}
+	p += 1
+	if !fast_skip_ws(s, &p) || p != len(s) {
+		return {}, 0, false
+	}
+	return coords, count, true
+}
+
+// `'name',#ref[,#ref|$[,#ref|$]]` — the exact shape `parse_args` decodes for
+// AXIS2_PLACEMENT_2D / AXIS2_PLACEMENT_3D args. `count` counts the reference
+// arguments (the leading name is skipped), so `ids[0]` is the origin.
+@(private = "file")
+fast_named_refs :: proc(s: []byte, ids: ^[3]u32, has_ref: ^[3]bool) -> (count: int, ok: bool) {
+	p := 0
+	if !fast_skip_ws(s, &p) || !fast_skip_quoted_name(s, &p) {
+		return 0, false
+	}
+	for {
+		if !fast_skip_ws(s, &p) {
+			return 0, false
+		}
+		if p >= len(s) || s[p] != ',' {
+			break
+		}
+		p += 1
+		if !fast_skip_ws(s, &p) {
+			return 0, false
+		}
+		id, ref, _, ok_r := fast_parse_ref(s, &p)
+		if !ok_r {
+			return 0, false
+		}
+		ids[count] = id
+		has_ref[count] = ref
+		count += 1
+		if count == 3 {
+			break
+		}
+	}
+	if count == 0 {
+		return 0, false
+	}
+	if !fast_skip_ws(s, &p) || p != len(s) {
+		return 0, false
+	}
+	return count, true
+}
+
+// `'name',#placement[,#num[,#num]]` — the argument shape of the five analytic
+// surface entities. `count` counts the arguments after the leading name, so a
+// cylinder/sphere has `count >= 2` and a cone/torus `count >= 3`.
+@(private = "file")
+fast_surface_args :: proc(s: []byte, placement: ^u32, has_placement: ^bool, nums: ^[3]f64) -> (count: int, ok: bool) {
+	p := 0
+	if !fast_skip_ws(s, &p) || !fast_skip_quoted_name(s, &p) {
+		return 0, false
+	}
+	if !fast_skip_ws(s, &p) || p >= len(s) || s[p] != ',' {
+		return 0, false
+	}
+	p += 1
+	if !fast_skip_ws(s, &p) {
+		return 0, false
+	}
+	id, ref, _, ok_r := fast_parse_ref(s, &p)
+	if !ok_r {
+		return 0, false
+	}
+	placement^ = id
+	has_placement^ = ref
+	count = 1
+	for count < 4 {
+		if !fast_skip_ws(s, &p) {
+			return 0, false
+		}
+		if p >= len(s) || s[p] != ',' {
+			break
+		}
+		p += 1
+		if !fast_skip_ws(s, &p) {
+			return 0, false
+		}
+		v, _, ok_n := fast_parse_f64(s, &p)
+		if !ok_n {
+			return 0, false
+		}
+		nums[count - 1] = v
+		count += 1
+	}
+	if !fast_skip_ws(s, &p) || p != len(s) {
+		return 0, false
+	}
+	return count, true
+}
+
+// `read_len` for an already-scanned numeric token: strictly positive, finite, and a
+// finite product with `scale` (rejects NaN/Inf leaks exactly like `read_len`).
+@(private = "file")
+fast_len :: proc(raw, scale: f64) -> (f64, bool) {
+	if !(raw > 0) || !is_finite(raw) {
+		return 0, false
+	}
+	out := raw * scale
+	if !is_finite(out) {
+		return 0, false
+	}
+	return out, true
+}
+
 // Gram-Schmidt projection of `seed` onto the plane orthogonal to `z`, normalized.
 ortho_project :: proc(seed, z: [3]f64) -> ([3]f64, bool) {
 	d := vec3_dot(seed, z)
@@ -102,6 +487,13 @@ resolve_direction_any :: proc(f: ^p21.File, id: u32) -> (dir: [3]f64, is_2d: boo
 	ent, found := p21.file_find_entity(f, id)
 	if !found || ent.type_name != "DIRECTION" {
 		return {}, false, false
+	}
+	// Zero-allocation fast path: `'name',(x,y[,z])` needs no `parse_args` buffer.
+	if coords, count, ok_c := fast_named_coords(transmute([]byte)ent.args_raw); ok_c {
+		is_2d = count == 2
+		z := coords[2] if !is_2d else 0.0
+		n, ok_n := vec3_norm({coords[0], coords[1], z})
+		return n, is_2d, ok_n
 	}
 	pa := p21.parse_args(ent.args_raw, context.temp_allocator)
 	if pa.top.count < 2 { return {}, false, false }
@@ -128,6 +520,12 @@ resolve_cartesian_point_any :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> (pt
 	if !found || ent.type_name != "CARTESIAN_POINT" {
 		return {}, false, false
 	}
+	// Zero-allocation fast path: `'name',(x,y[,z])` needs no `parse_args` buffer.
+	if coords, count, ok_c := fast_named_coords(transmute([]byte)ent.args_raw); ok_c {
+		is_2d = count == 2
+		z := coords[2] * scale_mm if !is_2d else 0.0
+		return {coords[0] * scale_mm, coords[1] * scale_mm, z}, is_2d, true
+	}
 	pa := p21.parse_args(ent.args_raw, context.temp_allocator)
 	if pa.top.count < 2 { return {}, false, false }
 	list := pa.values[pa.top.offset + 1]
@@ -145,6 +543,21 @@ resolve_axis2_placement_any :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> (fr
 	ent, found := p21.file_find_entity(f, id)
 	if !found { return {}, false, false }
 	if ent.type_name == "AXIS2_PLACEMENT_2D" {
+		// Zero-allocation fast path: `'name',#origin[,#x|$]`.
+		ids: [3]u32
+		has_ref: [3]bool
+		if count, ok_r := fast_named_refs(transmute([]byte)ent.args_raw, &ids, &has_ref); ok_r {
+			if !has_ref[0] { return {}, true, false }
+			origin, _, ok_o := resolve_cartesian_point_any(f, ids[0], 1.0)
+			if !ok_o { return {}, true, false }
+			x := [3]f64{1, 0, 0}
+			if count >= 2 && has_ref[1] {
+				if dx, _, ok_x := resolve_direction_any(f, ids[1]); ok_x {
+					x = dx
+				}
+			}
+			return build_ortho_frame(origin, {0, 0, 1}, x, true), true, true
+		}
 		pa := p21.parse_args(ent.args_raw, context.temp_allocator)
 		if pa.top.count < 2 || pa.values[pa.top.offset + 1].kind != .Ref { return {}, true, false }
 		origin, _, ok_o := resolve_cartesian_point_any(f, pa.values[pa.top.offset + 1].ref_id, 1.0)
@@ -196,6 +609,30 @@ resolve_axis2_placement :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> (Axis2_
 	if !ok || ent.type_name != "AXIS2_PLACEMENT_3D" {
 		return {}, false
 	}
+	// Zero-allocation fast path: `'name',#origin[,#z|$[,#x|$]]`.
+	fast_ids: [3]u32
+	fast_has: [3]bool
+	if fast_count, fast_ok := fast_named_refs(transmute([]byte)ent.args_raw, &fast_ids, &fast_has); fast_ok {
+		// A non-reference origin is rejected exactly like the `parse_args` path.
+		if !fast_has[0] { return {}, false }
+		origin, _, ok_o := resolve_cartesian_point_any(f, fast_ids[0], scale_mm)
+		if !ok_o { return {}, false }
+		z := [3]f64{0, 0, 1}
+		if fast_count >= 2 && fast_has[1] {
+			dz, ok_z := resolve_direction(f, fast_ids[1])
+			if !ok_z { return {}, false }
+			z = dz
+		}
+		x := [3]f64{1, 0, 0}
+		has_x_dir := false
+		if fast_count >= 3 && fast_has[2] {
+			dx, ok_x := resolve_direction(f, fast_ids[2])
+			if !ok_x { return {}, false }
+			x = dx
+			has_x_dir = true
+		}
+		return build_ortho_frame(origin, z, x, has_x_dir), true
+	}
 	pa := p21.parse_args(ent.args_raw, context.temp_allocator)
 	if pa.top.count < 2 || pa.values[pa.top.offset + 1].kind != .Ref {
 		return {}, false
@@ -243,6 +680,29 @@ extract_analytic_surface :: proc(f: ^p21.File, ent: ^p21.Entity, scale_mm := 1.0
 	case:
 		return {}, false
 	}
+	// Zero-allocation fast path: only fall back to `parse_args` when the byte scan
+	// meets syntax it does not reproduce exactly (comments, typed values, a
+	// non-reference placement, extra/odd arguments).
+	fast_placement: u32
+	fast_has_placement: bool
+	fast_nums: [3]f64
+	if fast_count, fast_ok := fast_surface_args(
+		transmute([]byte)ent.args_raw,
+		&fast_placement,
+		&fast_has_placement,
+		&fast_nums,
+	); fast_ok {
+		return extract_analytic_surface_fast(
+			f,
+			ent.type_name,
+			fast_placement,
+			fast_has_placement,
+			fast_count,
+			fast_nums,
+			scale_mm,
+			angle_scale_rad,
+		)
+	}
 	pa := p21.parse_args(ent.args_raw, context.temp_allocator)
 	if pa.top.count < 2 || pa.values[pa.top.offset + 1].kind != .Ref {
 		return {}, false
@@ -282,6 +742,62 @@ extract_analytic_surface :: proc(f: ^p21.File, ent: ^p21.Entity, scale_mm := 1.0
 	case "TOROIDAL_SURFACE":
 		rmaj, ok_maj := read_len(pa, pa.top.offset + 2, scale_mm)
 		rmin, ok_min := read_len(pa, pa.top.offset + 3, scale_mm)
+		if !ok_maj || !ok_min { return {}, false }
+		return Analytic_Surface{kind = .Torus, frame = frame, radius = rmaj, radius_minor = rmin}, true
+	}
+	return {}, false
+}
+
+// `extract_analytic_surface` body for arguments already scanned by
+// `fast_surface_args`: `count` counts the arguments after the leading name, so
+// `nums[0]` is the first numeric argument (radius / major radius / cone radius).
+// All validation mirrors the `parse_args` path exactly (kind acceptance, strictly
+// positive finite lengths, finite scaled values, cone half-angle bound).
+@(private = "file")
+extract_analytic_surface_fast :: proc(
+	f: ^p21.File,
+	type_name: string,
+	placement_id: u32,
+	has_placement: bool,
+	count: int,
+	nums: [3]f64,
+	scale_mm: f64,
+	angle_scale_rad: f64,
+) -> (Analytic_Surface, bool) {
+	// A non-reference placement is rejected exactly like the `parse_args` path.
+	if !has_placement {
+		return {}, false
+	}
+	frame, ok_f := resolve_axis2_placement(f, placement_id, scale_mm)
+	if !ok_f { return {}, false }
+	switch type_name {
+	case "PLANE":
+		if !is_finite3(frame.origin) { return {}, false }
+		return Analytic_Surface{kind = .Plane, frame = frame}, true
+	case "CYLINDRICAL_SURFACE":
+		if count < 2 { return {}, false }
+		r, ok_r := fast_len(nums[0], scale_mm)
+		if !ok_r { return {}, false }
+		return Analytic_Surface{kind = .Cylinder, frame = frame, radius = r}, true
+	case "CONICAL_SURFACE":
+		if count < 3 { return {}, false }
+		// Cone base radius may legitimately be 0 (pure cone), so validate finiteness
+		// here rather than through the strictly-positive `fast_len`.
+		r := nums[0] * scale_mm
+		ang, ok_a := fast_len(nums[1], angle_scale_rad)
+		if !(r >= 0 && is_finite(r)) || !ok_a || !(ang < math.PI * 0.5) {
+			return {}, false
+		}
+		return Analytic_Surface{kind = .Cone, frame = frame, radius = r, semi_angle = ang}, true
+	case "SPHERICAL_SURFACE":
+		if count < 2 { return {}, false }
+		r, ok_r := fast_len(nums[0], scale_mm)
+		if !ok_r { return {}, false }
+		return Analytic_Surface{kind = .Sphere, frame = frame, radius = r}, true
+	case "TOROIDAL_SURFACE":
+		if count < 3 { return {}, false }
+		rmaj, ok_maj := fast_len(nums[0], scale_mm)
+		rmin, ok_min := fast_len(nums[1], scale_mm)
 		if !ok_maj || !ok_min { return {}, false }
 		return Analytic_Surface{kind = .Torus, frame = frame, radius = rmaj, radius_minor = rmin}, true
 	}

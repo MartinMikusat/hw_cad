@@ -15,6 +15,7 @@ FACE_LOOP_MAX_EDGES  :: 4096   // ORIENTED_EDGEs honoured per EDGE_LOOP
 FACE_LOOP_MAX_POINTS :: 65536  // samples emitted per resolved loop
 FACE_LOOP_MAX_SEGS   :: 256    // per-edge sample count upper bound
 CURVE_UNWRAP_DEPTH   :: 8      // SURFACE_CURVE/SEAM_CURVE/INTERSECTION_CURVE peel depth
+FACE_LOOP_VERT_CACHE :: 4      // id -> point slots per face (tri/quad corners + neighbours)
 
 Face_Loop_3D :: struct {
 	is_outer: bool,
@@ -58,6 +59,276 @@ is_finite_scale :: proc(s: f64) -> bool {
 	return s > 0 && !math.is_nan(s) && !math.is_inf(s, 0)
 }
 
+// ---------------------------------------------------------------------------
+// Zero-allocation argument scanners for the face-loop walk.
+//
+// `p21.parse_args` + `p21.parsed_args_destroy` materialise a `[]p21.Value` (plus a
+// scratch stack) on the temp arena for every VERTEX_POINT, ORIENTED_EDGE, EDGE_CURVE and
+// EDGE_LOOP of a file, and a sweep walks ~1.35 million edges. Those four records all have
+// one fixed, trivial shape, so they are scanned straight out of `args_raw` instead.
+//
+// Every scanner is deliberately strict: it accepts only the exact shape it understands and
+// reports ok=false for comments (`/* ... */`), `*`/`$` derived values, extra arguments,
+// unterminated strings or trailing garbage. The caller then falls back to
+// `p21.parse_args`, so parity with the allocating path is structural, not statistical.
+// ---------------------------------------------------------------------------
+
+Fast_Scan :: struct {
+	s: string,
+	i: int,
+}
+
+// Skips Part 21 whitespace (` `, `\t`, `\r`, `\n`, exactly like `p21.is_ws`). Returns
+// false only when a comment starts here: the allocating parser accepts comments, so the
+// caller has to fall back to it instead of guessing.
+fast_scan_ws :: proc(sc: ^Fast_Scan) -> bool {
+	s := sc.s
+	for sc.i < len(s) {
+		c := s[sc.i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			sc.i += 1
+			continue
+		}
+		if c == '/' && sc.i + 1 < len(s) && s[sc.i + 1] == '*' {
+			return false
+		}
+		return true
+	}
+	return true
+}
+
+// Consumes one `'...'` Part 21 string at `sc.i`, honouring the doubled-quote escape.
+fast_scan_string :: proc(sc: ^Fast_Scan) -> bool {
+	s := sc.s
+	if sc.i >= len(s) || s[sc.i] != '\'' {
+		return false
+	}
+	sc.i += 1
+	for sc.i < len(s) {
+		if s[sc.i] != '\'' {
+			sc.i += 1
+			continue
+		}
+		// `''` inside a string is an escaped quote, not the terminator.
+		if sc.i + 1 < len(s) && s[sc.i + 1] == '\'' {
+			sc.i += 2
+			continue
+		}
+		sc.i += 1
+		return true
+	}
+	return false // unterminated: let `p21.parse_args` report it
+}
+
+// Consumes one decimal `u32` magnitude. Zero and overflow are rejected here exactly as
+// `p21.parse_u32` rejects them for a `#ref`.
+fast_scan_u32 :: proc(sc: ^Fast_Scan) -> (v: u32, ok: bool) {
+	s := sc.s
+	start := sc.i
+	acc: u64 = 0
+	for sc.i < len(s) {
+		c := s[sc.i]
+		if c < '0' || c > '9' {
+			break
+		}
+		acc = acc * 10 + u64(c - '0')
+		if acc > 0xFFFF_FFFF {
+			return 0, false
+		}
+		sc.i += 1
+	}
+	if sc.i == start || acc == 0 {
+		return 0, false
+	}
+	return u32(acc), true
+}
+
+// Consumes a `,` argument separator plus the whitespace around it.
+fast_scan_comma :: proc(sc: ^Fast_Scan) -> bool {
+	if !fast_scan_ws(sc) {
+		return false
+	}
+	if sc.i >= len(sc.s) || sc.s[sc.i] != ',' {
+		return false
+	}
+	sc.i += 1
+	return fast_scan_ws(sc)
+}
+
+// Consumes a `#ref` argument.
+fast_scan_ref :: proc(sc: ^Fast_Scan) -> (id: u32, ok: bool) {
+	if sc.i >= len(sc.s) || sc.s[sc.i] != '#' {
+		return 0, false
+	}
+	sc.i += 1
+	return fast_scan_u32(sc)
+}
+
+// Consumes a `.T.` / `.F.` enumeration only. `step_boolean` returns `valid = false` for
+// every other spelling (`.TRUE.`, a non-enum, ...), so rejecting them here matches it.
+fast_scan_boolean :: proc(sc: ^Fast_Scan) -> (v: bool, ok: bool) {
+	s := sc.s
+	if sc.i + 3 > len(s) || s[sc.i] != '.' || s[sc.i + 2] != '.' {
+		return false, false
+	}
+	mid := s[sc.i + 1]
+	if mid != 'T' && mid != 'F' {
+		return false, false
+	}
+	sc.i += 3
+	return mid == 'T', true
+}
+
+// Rolls `out` back to `n` elements after a rejected scan, so the allocating fallback sees
+// exactly the buffer it would have built on its own.
+fast_scan_rollback :: proc(out: ^[dynamic]u32, n: int) {
+	for len(out) > n {
+		pop(out)
+	}
+}
+
+// `VERTEX_POINT(name, point)` -> `'name',#123`. Replaces
+// `p21.parse_args` + `parsed_args_destroy` on every VERTEX_POINT (two per edge).
+fast_parse_vertex_point :: proc(args_raw: string) -> (pt_id: u32, ok: bool) {
+	sc := Fast_Scan{s = args_raw}
+	if !fast_scan_ws(&sc) || !fast_scan_string(&sc) || !fast_scan_comma(&sc) {
+		return 0, false
+	}
+	id, ok_ref := fast_scan_ref(&sc)
+	if !ok_ref {
+		return 0, false
+	}
+	if !fast_scan_ws(&sc) || sc.i != len(args_raw) {
+		return 0, false
+	}
+	return id, true
+}
+
+// `ORIENTED_EDGE(name, edge_start, edge_end, edge_element, orientation)` ->
+// `'name',*,*,#123,.T.`. Replaces `p21.parse_args` + `parsed_args_destroy` on every
+// ORIENTED_EDGE of every boundary loop.
+fast_parse_oriented_edge :: proc(args_raw: string) -> (edge_id: u32, orient: bool, ok: bool) {
+	sc := Fast_Scan{s = args_raw}
+	if !fast_scan_ws(&sc) || !fast_scan_string(&sc) || !fast_scan_comma(&sc) {
+		return 0, false, false
+	}
+	// A boundary ORIENTED_EDGE always carries the `*` derived value for both partial
+	// vertex slots; anything else keeps the allocating path.
+	for _ in 0 ..< 2 {
+		if sc.i >= len(sc.s) || sc.s[sc.i] != '*' {
+			return 0, false, false
+		}
+		sc.i += 1
+		if !fast_scan_comma(&sc) {
+			return 0, false, false
+		}
+	}
+	id, ok_ref := fast_scan_ref(&sc)
+	if !ok_ref || !fast_scan_comma(&sc) {
+		return 0, false, false
+	}
+	o, ok_b := fast_scan_boolean(&sc)
+	if !ok_b {
+		return 0, false, false
+	}
+	if !fast_scan_ws(&sc) || sc.i != len(args_raw) {
+		return 0, false, false
+	}
+	return id, o, true
+}
+
+// `EDGE_CURVE(name, edge_start, edge_end, edge_geometry, same_sense)` ->
+// `'name',#v1,#v2,#crv,.T.`. Replaces `p21.parse_args` + `parsed_args_destroy` on every
+// EDGE_CURVE of every boundary loop.
+fast_parse_edge_curve :: proc(args_raw: string) -> (
+	v_start: u32,
+	v_end: u32,
+	crv_id: u32,
+	same_sense: bool,
+	ok: bool,
+) {
+	sc := Fast_Scan{s = args_raw}
+	if !fast_scan_ws(&sc) || !fast_scan_string(&sc) || !fast_scan_comma(&sc) {
+		return 0, 0, 0, false, false
+	}
+	id1, ok1 := fast_scan_ref(&sc)
+	if !ok1 || !fast_scan_comma(&sc) {
+		return 0, 0, 0, false, false
+	}
+	id2, ok2 := fast_scan_ref(&sc)
+	if !ok2 || !fast_scan_comma(&sc) {
+		return 0, 0, 0, false, false
+	}
+	cid, ok3 := fast_scan_ref(&sc)
+	if !ok3 || !fast_scan_comma(&sc) {
+		return 0, 0, 0, false, false
+	}
+	ss, ok_b := fast_scan_boolean(&sc)
+	if !ok_b {
+		return 0, 0, 0, false, false
+	}
+	if !fast_scan_ws(&sc) || sc.i != len(args_raw) {
+		return 0, 0, 0, false, false
+	}
+	return id1, id2, cid, ss, true
+}
+
+// `EDGE_LOOP(name, (edge_list))` -> `'name',(#e1,#e2,...)`. Collects the ORIENTED_EDGE
+// refs into the caller's temp-allocated slice, replacing `p21.parse_args` +
+// `parsed_args_destroy` on every loop. A rejected scan rolls the slice back to its entry
+// length so the allocating fallback cannot see a partial list.
+fast_parse_ref_list :: proc(args_raw: string, out: ^[dynamic]u32) -> bool {
+	if out == nil {
+		return false
+	}
+	start := len(out)
+	sc := Fast_Scan{s = args_raw}
+	if !fast_scan_ws(&sc) || !fast_scan_string(&sc) || !fast_scan_comma(&sc) {
+		return false
+	}
+	if sc.i >= len(sc.s) || sc.s[sc.i] != '(' {
+		return false
+	}
+	sc.i += 1
+	for {
+		if !fast_scan_ws(&sc) || sc.i >= len(sc.s) {
+			fast_scan_rollback(out, start)
+			return false // unterminated list
+		}
+		if sc.s[sc.i] == ')' {
+			sc.i += 1
+			break // empty list `()` is legal and yields no refs
+		}
+		id, ok_ref := fast_scan_ref(&sc)
+		// Non-ref members (a name string, `$`, nested list) and absurdly long ref runs
+		// keep the allocating path, which also owns the ARGS value cap.
+		if !ok_ref || len(out) >= FACE_LOOP_MAX_EDGES {
+			fast_scan_rollback(out, start)
+			return false
+		}
+		append(out, id)
+		if !fast_scan_ws(&sc) || sc.i >= len(sc.s) {
+			fast_scan_rollback(out, start)
+			return false
+		}
+		if sc.s[sc.i] == ',' {
+			sc.i += 1
+			continue
+		}
+		if sc.s[sc.i] == ')' {
+			sc.i += 1
+			break
+		}
+		fast_scan_rollback(out, start)
+		return false
+	}
+	if !fast_scan_ws(&sc) || sc.i != len(args_raw) {
+		fast_scan_rollback(out, start)
+		return false
+	}
+	return true
+}
+
 resolve_vertex_point :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> ([3]f64, bool) {
 	if f == nil || !is_finite_scale(scale_mm) {
 		return {}, false
@@ -66,13 +337,21 @@ resolve_vertex_point :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> ([3]f64, b
 	if !ok || ent.type_name != "VERTEX_POINT" {
 		return {}, false
 	}
-	pa := p21.parse_args(ent.args_raw, context.temp_allocator)
-	defer p21.parsed_args_destroy(&pa)
-	args := step_values_bounded(&pa, pa.top)
-	if len(args) < 2 || args[1].kind != .Ref {
-		return {}, false
+	// `'name',#point` is the whole VERTEX_POINT record: scan it in place and only pay for
+	// `p21.parse_args` when the shape is anything else (comment, extra args, ...).
+	pt_id: u32
+	if fast_id, ok_fast := fast_parse_vertex_point(ent.args_raw); ok_fast {
+		pt_id = fast_id
+	} else {
+		pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+		defer p21.parsed_args_destroy(&pa)
+		args := step_values_bounded(&pa, pa.top)
+		if len(args) < 2 || args[1].kind != .Ref {
+			return {}, false
+		}
+		pt_id = args[1].ref_id
 	}
-	pt, is_2d, ok_p := resolve_cartesian_point_any(f, args[1].ref_id, scale_mm)
+	pt, is_2d, ok_p := resolve_cartesian_point_any(f, pt_id, scale_mm)
 	if !ok_p || is_2d || !is_finite_pt(pt) {
 		return {}, false
 	}
@@ -83,13 +362,15 @@ resolve_vertex_point :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> ([3]f64, b
 // (`edge[i].v_end == edge[i+1].v_start`, and `edge[last].v_end == edge[0].v_start`), and a
 // face's vertices are touched at least twice by its own edges. Re-resolving a shared
 // vertex costs a `file_find_entity` plus two `parse_args` arena allocations
-// (VERTEX_POINT + CARTESIAN_POINT), so a two-slot id -> point cache removes that duplicate
-// work from every edge in the walk. Vertex ids are global, so the cache stays valid across
-// the loops of one face (and one loop may revisit a vertex).
+// (VERTEX_POINT + CARTESIAN_POINT), so a `FACE_LOOP_VERT_CACHE`-slot id -> point cache
+// removes that duplicate work from every edge in the walk. Four round-robin slots cover a
+// triangle/quad face completely, so a corner shared by its two incident edges (and by the
+// neighbouring loop of the same face) is resolved once. Vertex ids are global, so the
+// cache stays valid across the loops of one face (and one loop may revisit a vertex).
 Vertex_Pt_Cache :: struct {
-	ids:  [2]u32,
-	pts:  [2][3]f64,
-	have: [2]bool,
+	ids:  [FACE_LOOP_VERT_CACHE]u32,
+	pts:  [FACE_LOOP_VERT_CACHE][3]f64,
+	have: [FACE_LOOP_VERT_CACHE]bool,
 	next: int,
 }
 
@@ -103,7 +384,7 @@ resolve_vertex_point_cached :: proc(
 	cache: ^Vertex_Pt_Cache,
 ) -> ([3]f64, bool) {
 	if cache != nil {
-		for i in 0 ..< 2 {
+		for i in 0 ..< FACE_LOOP_VERT_CACHE {
 			if cache.have[i] && cache.ids[i] == id {
 				return cache.pts[i], true
 			}
@@ -115,7 +396,7 @@ resolve_vertex_point_cached :: proc(
 		cache.ids[slot] = id
 		cache.pts[slot] = pt
 		cache.have[slot] = true
-		cache.next = 1 - slot
+		cache.next = (slot + 1) % FACE_LOOP_VERT_CACHE
 	}
 	return pt, ok
 }
@@ -522,29 +803,56 @@ append_oriented_edge :: proc(
 	if f == nil || oe == nil || out == nil {
 		return false
 	}
-	opa := p21.parse_args(oe.args_raw, context.temp_allocator)
-	defer p21.parsed_args_destroy(&opa)
-	oargs := step_values_bounded(&opa, opa.top)
-	if len(oargs) < 5 || oargs[3].kind != .Ref {
-		return false
+	// `'name',*,*,#edge,.T.` is the whole ORIENTED_EDGE shape, so a 1.35-million-edge sweep
+	// never allocates a `p21.Parsed_Args` buffer here.
+	edge_id: u32
+	edge_orient := false
+	if fast_edge, fast_orient, ok_fast := fast_parse_oriented_edge(oe.args_raw); ok_fast {
+		edge_id = fast_edge
+		edge_orient = fast_orient
+	} else {
+		opa := p21.parse_args(oe.args_raw, context.temp_allocator)
+		defer p21.parsed_args_destroy(&opa)
+		oargs := step_values_bounded(&opa, opa.top)
+		if len(oargs) < 5 || oargs[3].kind != .Ref {
+			return false
+		}
+		orient, ok_eo := step_boolean(oargs[4])
+		if !ok_eo { return false }
+		edge_id = oargs[3].ref_id
+		edge_orient = orient
 	}
-	edge_orient, ok_eo := step_boolean(oargs[4])
-	if !ok_eo { return false }
 
-	ec, ok_ec := p21.file_find_entity(f, oargs[3].ref_id)
+	ec, ok_ec := p21.file_find_entity(f, edge_id)
 	if !ok_ec || ec.type_name != "EDGE_CURVE" { return false }
-	epa := p21.parse_args(ec.args_raw, context.temp_allocator)
-	defer p21.parsed_args_destroy(&epa)
-	eargs := step_values_bounded(&epa, epa.top)
+	// `'name',#v1,#v2,#crv,.T.` (EDGE_CURVE), scanned the same way.
 	// EDGE_CURVE(name, edge_start, edge_end, edge_geometry, same_sense)
-	if len(eargs) < 5 || eargs[1].kind != .Ref || eargs[2].kind != .Ref || eargs[3].kind != .Ref {
-		return false
+	v_start_id: u32
+	v_end_id: u32
+	curve_id: u32
+	same_sense := false
+	if fast_v0, fast_v1, fast_crv, fast_ss, ok_fast := fast_parse_edge_curve(ec.args_raw); ok_fast {
+		v_start_id = fast_v0
+		v_end_id = fast_v1
+		curve_id = fast_crv
+		same_sense = fast_ss
+	} else {
+		epa := p21.parse_args(ec.args_raw, context.temp_allocator)
+		defer p21.parsed_args_destroy(&epa)
+		eargs := step_values_bounded(&epa, epa.top)
+		if len(eargs) < 5 || eargs[1].kind != .Ref || eargs[2].kind != .Ref || eargs[3].kind != .Ref {
+			return false
+		}
+		ss, ok_ss := step_boolean(eargs[4])
+		if !ok_ss { return false }
+		v_start_id = eargs[1].ref_id
+		v_end_id = eargs[2].ref_id
+		curve_id = eargs[3].ref_id
+		same_sense = ss
 	}
-	same_sense, ok_ss := step_boolean(eargs[4])
-	if !ok_ss { return false }
 
-	v0, ok_v0 := resolve_vertex_point_cached(f, eargs[1].ref_id, scale_mm, vcache)
-	v1, ok_v1 := resolve_vertex_point_cached(f, eargs[2].ref_id, scale_mm, vcache)
+	v0, ok_v0 := resolve_vertex_point_cached(f, v_start_id, scale_mm, vcache)
+	v1, ok_v1 := resolve_vertex_point_cached(f, v_end_id, scale_mm, vcache)
 	if !ok_v0 || !ok_v1 { return false }
 	// Degenerate/degenerate-numeric vertices (NaN/Inf from a malformed or zero-scale
 	// CARTESIAN_POINT) would poison every point appended for this edge: skip just the edge.
@@ -553,14 +861,14 @@ append_oriented_edge :: proc(
 	p_start := v0 if edge_orient else v1
 	p_end := v1 if edge_orient else v0
 	before := len(out)
-	append_edge_curve_samples(f, eargs[3].ref_id, p_start, p_end, same_sense, edge_orient, scale_mm, curve_segs, out)
+	append_edge_curve_samples(f, curve_id, p_start, p_end, same_sense, edge_orient, scale_mm, curve_segs, out)
 	return len(out) > before
 }
 
 // Appends the samples of one EDGE_LOOP's ORIENTED_EDGEs to `out` (temp-allocated by the
-// caller). Kept as its own procedure so the parsed arg buffer that backs the ORIENTED_EDGE
-// ref list lives exactly as long as the walk (a procedure-scoped `defer`), never leaving a
-// dangling slice behind.
+// caller). Kept as its own procedure so the ORIENTED_EDGE ref ids are copied into a
+// loop-local slice and the parsed arg buffer that backs them lives exactly as long as the
+// walk (a `defer`), never leaving a dangling slice behind.
 fill_edge_loop :: proc(
 	f: ^p21.File,
 	loop_ent: ^p21.Entity,
@@ -574,22 +882,32 @@ fill_edge_loop :: proc(
 	// fail in `resolve_vertex_point` anyway, so the loop arg parse and the whole
 	// ORIENTED_EDGE walk would be pure wasted work.
 	if !is_finite_scale(scale_mm) { return }
-	lpa := p21.parse_args(loop_ent.args_raw, context.temp_allocator)
-	defer p21.parsed_args_destroy(&lpa)
-	largs := step_values_bounded(&lpa, lpa.top)
-	if len(largs) < 2 || largs[1].kind != .List { return }
-	edge_refs := step_values_bounded(&lpa, largs[1].list)
+	// Fast path: `'name',(#e1,#e2,...)` scanned straight into a caller-owned temp slice,
+	// so the ~296k EDGE_LOOPs of a sweep never materialise a `p21.Parsed_Args` buffer.
+	// Any comment or unexpected token falls back to `p21.parse_args` below, which then
+	// fills the very same slice.
+	edge_ids := make([dynamic]u32, 0, 16, context.temp_allocator)
+	defer delete(edge_ids)
+	if !fast_parse_ref_list(loop_ent.args_raw, &edge_ids) {
+		lpa := p21.parse_args(loop_ent.args_raw, context.temp_allocator)
+		defer p21.parsed_args_destroy(&lpa)
+		largs := step_values_bounded(&lpa, lpa.top)
+		if len(largs) < 2 || largs[1].kind != .List { return }
+		for lref in step_values_bounded(&lpa, largs[1].list) {
+			if lref.kind != .Ref { continue }
+			append(&edge_ids, lref.ref_id)
+		}
+	}
 	// Every edge emits at least one sample, so the walk would otherwise regrow (and copy)
 	// the arena-backed point buffer along a log2 chain of doublings. One reservation keeps
 	// the append path allocation-free for the whole loop.
-	if n := len(edge_refs); n > 0 && cap(out) < n {
+	if n := len(edge_ids); n > 0 && cap(out) < n {
 		reserve(out, min(n, FACE_LOOP_MAX_POINTS))
 	}
 	n_edges := 0
-	for oeref in edge_refs {
+	for oeref_id in edge_ids {
 		if n_edges >= FACE_LOOP_MAX_EDGES { break }
-		if oeref.kind != .Ref { continue }
-		oe, ok_oe := p21.file_find_entity(f, oeref.ref_id)
+		oe, ok_oe := p21.file_find_entity(f, oeref_id)
 		if !ok_oe || oe.type_name != "ORIENTED_EDGE" { continue }
 		if append_oriented_edge(f, oe, scale_mm, curve_segs, out, vcache) {
 			n_edges += 1
