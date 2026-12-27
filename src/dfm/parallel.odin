@@ -102,8 +102,6 @@ process_worker :: proc(t: ^thread.Thread) {
 	ctx := (^Worker_Ctx)(t.data)
 	for i := ctx.first; i < MAX_PROCESS_WORKERS; i += ctx.stride {
 		r := check_with_thickness(ctx.m, ctx.b, PROCESS_ORDER[i], ctx.ts, ctx.cfg, ctx.allocator)
-		// The template allocations inside check_with_thickness landed in this worker's temp
-		// arena; clone them into the caller allocator before the thread's arena goes away.
 		report_own_messages(&r, ctx.allocator)
 		slot := report_slot(ctx.reports, i)
 		slot^ = r
@@ -121,9 +119,10 @@ check_all :: proc(
 		return {}
 	}
 
-	// Dominant cost: sample inward wall thickness once and share the sorted samples with all
-	// four checks. dfm.check would repeat this BVH ray-cast sweep once per process (3x waste).
-	ts := sample_wall_thickness_stats(m, b, cfg.max_thickness_rays, context.temp_allocator)
+	// Dominant cost: sample inward wall thickness once into a freed slice so batch callers
+	// never leak ts.samples into their temp allocator.
+	ts := sample_wall_thickness_stats(m, b, cfg.max_thickness_rays, allocator)
+	defer if len(ts.samples) > 0 { delete(ts.samples, allocator) }
 
 	ar := All_Reports{}
 	workers := resolve_workers(num_threads, m.tri_count)
@@ -138,6 +137,7 @@ check_all :: proc(
 
 	ctxs: [MAX_PROCESS_WORKERS]Worker_Ctx
 	threads: [MAX_PROCESS_WORKERS]^thread.Thread
+	started := 0
 	for i := 0; i < workers; i += 1 {
 		ctxs[i] = Worker_Ctx{
 			m         = m,
@@ -150,11 +150,21 @@ check_all :: proc(
 			stride    = workers,
 		}
 		w := thread.create(process_worker)
+		if w == nil {
+			// Fall back inline for this worker's slice instead of crashing on nil thread.
+			for k := i; k < MAX_PROCESS_WORKERS; k += workers {
+				r := check_with_thickness(m, b, PROCESS_ORDER[k], ts, cfg, allocator)
+				report_own_messages(&r, allocator)
+				report_slot(&ar, k)^ = r
+			}
+			continue
+		}
 		w.data = &ctxs[i]
-		threads[i] = w
+		threads[started] = w
+		started += 1
 		thread.start(w)
 	}
-	for i := 0; i < workers; i += 1 {
+	for i := 0; i < started; i += 1 {
 		thread.join(threads[i])
 		thread.destroy(threads[i])
 	}

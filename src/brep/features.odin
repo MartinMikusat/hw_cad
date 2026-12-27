@@ -29,19 +29,24 @@ profile_caps :: proc(paths: poly.Paths64, scale: i64) -> (poly.Paths64, bool) {
 	if !ok || len(caps) == 0 {
 		return nil, false
 	}
+	kept := make([dynamic]poly.Path64, 0, len(caps), context.temp_allocator)
 	for tri in caps {
 		if len(tri) != 3 {
 			return nil, false
 		}
 		area := sketch2d.paths_area_mm2(poly.Paths64{tri}, scale)
 		if area == 0 {
-			return nil, false
+			continue // drop collinear sliver emitted after grid snapping
 		}
 		if area < 0 {
 			tri[1], tri[2] = tri[2], tri[1]
 		}
+		append(&kept, tri)
 	}
-	return caps, true
+	if len(kept) == 0 {
+		return nil, false
+	}
+	return kept[:], true
 }
 
 profile_mesh_valid :: proc(m: ^mesh.Tri_Mesh) -> bool {
@@ -160,9 +165,9 @@ revolve_profile_mesh :: proc(
 	}
 	raw := make(poly.Path64, len(profile_rz), context.temp_allocator)
 	for p, i in profile_rz {
-		if !(p[0] >= 0) {
+		if !(p[0] >= 0) || math.is_inf(p[0], 0) || math.is_nan(p[1]) || math.is_inf(p[1], 0) {
 			return {}, 0, ir.Eval_Error{
-				kind = .Param_Out_Of_Range, measured = p[0], message = "keep revolution radii nonnegative",
+				kind = .Param_Out_Of_Range, measured = p[0], message = "revolution profile coordinates must be finite with radii >= 0",
 			}
 		}
 		r := f64(0) if p[0] <= 1e-6 else p[0]
@@ -176,7 +181,7 @@ revolve_profile_mesh :: proc(
 	}
 	path := paths[0]
 	clockwise := sketch2d.paths_area_mm2(paths, scale) < 0
-	full := angle_deg == 360
+	full := angle_deg >= 360.0 - 1e-9
 	caps: poly.Paths64
 	if !full {
 		caps, ok = profile_caps(paths, scale)
@@ -255,7 +260,13 @@ revolve_profile_mesh :: proc(
 	// CCW in (r,z) points along negative azimuth at the start of the sweep.
 	for tri in caps {
 		for p, i in tri {
-			start := base[p]
+			start, found := base[p]
+			if !found {
+				mesh.mesh_destroy(&m)
+				return {}, 0, ir.Eval_Error{
+					kind = .Topology_Invalid, message = "revolution cap vertex missing from profile ring",
+				}
+			}
 			m.idx[k + i] = start
 			m.idx[k + 5 - i] = start + u32(steps) if p.x > 0 else start
 		}

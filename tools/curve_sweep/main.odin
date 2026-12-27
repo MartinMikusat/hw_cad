@@ -256,6 +256,7 @@ main :: proc() {
 				}
 
 				nurbs.curve_destroy(&crv)
+				free_all(context.temp_allocator)
 				continue
 			}
 
@@ -285,6 +286,7 @@ main :: proc() {
 					total_edges += bound.edge_count
 				}
 				step_brep.face_info_destroy(&fi)
+				free_all(context.temp_allocator)
 			}
 		}
 

@@ -100,12 +100,15 @@ extract_bspline_curve :: proc(
 		}
 	}
 	expanded, valid := expand_knots(mults, knots, len(points) + degree + 1, allocator)
+	if !valid {
+		return {}, "invalid curve knot vector", false
+	}
 	result.knots = expanded
-	if !valid || expanded[degree] >= expanded[len(points)] {
+	if expanded[degree] >= expanded[len(points)] {
 		return {}, "empty B-spline parameter domain", false
 	}
 	result.ctrl = make([][3]f64, len(points), allocator)
-	for ref, i in points {
+	for &ref, i in points {
 		if ref.kind != .Ref {
 			return {}, fmt.tprintf("expected CARTESIAN_POINT reference at index %d", i), false
 		}
@@ -114,11 +117,16 @@ extract_bspline_curve :: proc(
 			return {}, fmt.tprintf("unresolved CARTESIAN_POINT #%d", ref.ref_id), false
 		}
 		// Keep 2D UV pcurve control points in their unscaled parametric space.
-		result.ctrl[i] = pt if !is_2d else {pt[0] / scale_mm, pt[1] / scale_mm, 0.0}
+		if is_2d {
+			inv_s := 1.0 / scale_mm if scale_mm != 0 else 1.0
+			result.ctrl[i] = {pt[0] * inv_s, pt[1] * inv_s, 0.0}
+		} else {
+			result.ctrl[i] = pt
+		}
 	}
 	if len(weights) > 0 {
 		result.weights = make([]f64, len(weights), allocator)
-		for w, i in weights {
+		for &w, i in weights {
 			if (w.kind != .Real && w.kind != .Int) || !(w.real_val > 0) || math.is_inf(w.real_val) {
 				return {}, fmt.tprintf("expected positive finite weight at index %d", i), false
 			}
@@ -258,8 +266,8 @@ extract_assembly_transforms :: proc(
 	allocator := context.allocator,
 ) -> []Assembly_Instance {
 	_ = scale_mm
-	instances := make([dynamic]Assembly_Instance, context.temp_allocator)
-	for ent in f.entities {
+	instances := make([dynamic]Assembly_Instance, 0, 64, allocator)
+	for &ent in f.entities {
 		if ent.type_name != "NEXT_ASSEMBLY_USAGE_OCCURRENCE" {
 			continue
 		}
@@ -275,7 +283,5 @@ extract_assembly_transforms :: proc(
 			related_pd  = args[4].ref_id,
 		})
 	}
-	out := make([]Assembly_Instance, len(instances), allocator)
-	copy(out, instances[:])
-	return out
+	return instances[:]
 }

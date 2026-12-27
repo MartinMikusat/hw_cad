@@ -215,6 +215,7 @@ main :: proc() {
 
 		sum := step_brep.summarize(&f)
 		scale_mm := sum.length_scale_mm
+		angle_rad := sum.angle_scale_rad
 
 		file_surfs := 0
 		file_curves := 0
@@ -228,7 +229,7 @@ main :: proc() {
 				st := &surf_stats[slot]
 				st.found += 1
 
-				surf, ex_ok := step_brep.extract_analytic_surface(&f, &ent, scale_mm)
+				surf, ex_ok := step_brep.extract_analytic_surface(&f, &ent, scale_mm, angle_rad)
 				if !ex_ok {
 					st.extract_fail += 1
 					log_sample_failure(
@@ -238,6 +239,7 @@ main :: proc() {
 						ent.id,
 						"analytic extraction returned false",
 					)
+					free_all(context.temp_allocator)
 					continue
 				}
 				st.extracted_ok += 1
@@ -326,6 +328,7 @@ main :: proc() {
 						),
 					)
 				}
+				free_all(context.temp_allocator)
 				continue
 			}
 
@@ -358,6 +361,7 @@ main :: proc() {
 						fmt.tprintf("non-finite radii r1=%f r2=%f", curve.r1, curve.r2),
 					)
 				}
+				free_all(context.temp_allocator)
 			}
 		}
 
