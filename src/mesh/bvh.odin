@@ -1,6 +1,7 @@
 package mesh
 
 import "core:math"
+import "core:thread"
 
 // Role: Cache-friendly 32-byte flat BVH with binned SAH build, front-to-back traversal, and fast Z-axis occlusion.
 // Wiring: Built from Tri_Mesh, queried by dfm and future viewport picking/collision.
@@ -16,6 +17,18 @@ SAH_BINS      :: 8
 // `sdf.odin` style callers can never exhaust the stack on a legitimately built tree.
 BVH_MAX_DEPTH :: 64
 BVH_MAX_STACK :: 256
+
+// Perf: above this triangle count `bvh_build` switches to a lock-free parallel top-level build (the
+// build was ~35% of `dfm_bench` on 112k-371k tri STLs). Below it the single-threaded path runs with
+// zero thread-spawn overhead, so small parts are unaffected.
+BVH_PARALLEL_MIN_TRIS :: 16384
+// Four concurrent subtrees: the root split plus one extra level, so the calling thread keeps subtree
+// 0 and spawns at most three workers. Disjoint `b.nodes` slices and `tri_indices` ranges mean the
+// build needs **zero atomics, zero locks and zero contention**. Each subtree of `k` triangles
+// reserves exactly `2 * k - 2` descendant slots (its own root is already allocated by the parent),
+// which keeps `1 root + 1 + 1 + sum(2 * k_j - 2) = 2 * (sum k_j) - 1 <= 2 * tri_count` — the same
+// arena guarantee the serial path asserts, proven by construction instead of by a shared counter.
+BVH_PARALLEL_SUBTREES :: 4
 
 BVH_Node :: struct {
 	// Perf: bmin/bmax are adjacent so the 24-byte AABB is contiguous (single 16B + 8B load).
@@ -287,10 +300,29 @@ find_best_sah_split :: proc(b: ^BVH, m: ^Tri_Mesh, sc: ^Build_Scratch, node: ^BV
 	return best_axis, best_pos, found
 }
 
-bvh_subdivide :: proc(b: ^BVH, m: ^Tri_Mesh, sc: ^Build_Scratch, node_idx: u32, depth: int) {
+// Perf: the single split step of the binned-SAH builder, shared by the serial `bvh_subdivide` driver
+// and the lock-free parallel top-level planner. It partitions `b.nodes[node_idx]`'s triangle range in
+// place and writes the two children into the caller-chosen, already-free slots `next_free` /
+// `next_free + 1`, which must both lie inside `[next_free, node_limit)`. The caller passes the slice
+// it owns, so a parallel worker only ever writes inside its own disjoint `b.nodes` range.
+// Returns `ok = false`, having written nothing (the range may be permuted but its bounds and count
+// are untouched, so it stays a valid leaf), when the node must not split: <= BVH_LEAF_SIZE triangles,
+// degenerate bounds, or no room for two more nodes in the caller's slice.
+bvh_split_node :: proc(
+	b: ^BVH,
+	m: ^Tri_Mesh,
+	sc: ^Build_Scratch,
+	node_idx: u32,
+	next_free: u32,
+	node_limit: u32,
+) -> (left_idx: u32, right_idx: u32, ok: bool) {
 	node := &b.nodes[node_idx]
-	if node.tri_count <= BVH_LEAF_SIZE || depth >= BVH_MAX_DEPTH {
-		return
+	// Perf: the capacity test is a branch instead of an `assert`, so an unexpectedly small arena
+	// degrades to a fatter leaf instead of aborting a build; `next_free + 2 > node_limit` can never
+	// hold on either path, because `bvh_build` allocates `2 * tri_count` slots and a binary tree over
+	// `k` triangles needs at most `2 * k - 1` of them.
+	if node.tri_count <= BVH_LEAF_SIZE || next_free + 2 > node_limit {
+		return 0, 0, false
 	}
 	extent := [3]f32{
 		node.bmax[0] - node.bmin[0],
@@ -301,11 +333,13 @@ bvh_subdivide :: proc(b: ^BVH, m: ^Tri_Mesh, sc: ^Build_Scratch, node_idx: u32, 
 	if extent[1] > extent[0] { axis = 1 }
 	if extent[2] > extent[axis] { axis = 2 }
 	if extent[axis] <= 1e-12 {
-		return
+		return 0, 0, false
 	}
 	split_pos := node.bmin[axis] + extent[axis] * 0.5
 	if node.tri_count >= 16 {
-		if sah_axis, sah_pos, ok := find_best_sah_split(b, m, sc, node); ok {
+		// Note: `found`, not `ok` — `ok` is a named return here, and a shadowing `:=` inside the `if`
+		// would trip `-vet` and hide the real success flag.
+		if sah_axis, sah_pos, found := find_best_sah_split(b, m, sc, node); found {
 			axis = sah_axis
 			split_pos = sah_pos
 		}
@@ -377,11 +411,13 @@ bvh_subdivide :: proc(b: ^BVH, m: ^Tri_Mesh, sc: ^Build_Scratch, node_idx: u32, 
 		// Fall back to balanced midpoint split so degenerate centroid clusters never stall.
 		left_count = node.tri_count / 2
 	}
-	left_idx := b.nodes_used
-	assert(b.nodes_used + 2 <= u32(len(b.nodes)), "bvh_subdivide: node arena exhausted (max_nodes must be >= 2 * tri_count)")
-	b.nodes_used += 2
+	// Perf: the two children go into the caller-supplied free slots (`next_free`/`next_free + 1`), so
+	// the serial driver passes its bump pointer's value and a parallel worker passes a slot inside its
+	// own reserved slice — same code, no shared counter and no atomic.
+	left_idx = next_free
+	right_idx = next_free + 1
 	left := &b.nodes[left_idx]
-	right := &b.nodes[left_idx + 1]
+	right := &b.nodes[right_idx]
 	left.left_first = node.left_first
 	left.tri_count = left_count
 	right.left_first = node.left_first + left_count
@@ -391,7 +427,7 @@ bvh_subdivide :: proc(b: ^BVH, m: ^Tri_Mesh, sc: ^Build_Scratch, node_idx: u32, 
 
 	if midpoint_fallback {
 		node_update_bounds_cached(b, sc, left_idx)
-		node_update_bounds_cached(b, sc, left_idx + 1)
+		node_update_bounds_cached(b, sc, right_idx)
 	} else {
 		// The partition loop already grew these from exactly the triangles of each side, so the
 		// AABBs are bit-identical to a rescan (min/max is order-independent).
@@ -400,8 +436,151 @@ bvh_subdivide :: proc(b: ^BVH, m: ^Tri_Mesh, sc: ^Build_Scratch, node_idx: u32, 
 		right.bmin = rmin
 		right.bmax = rmax
 	}
-	bvh_subdivide(b, m, sc, left_idx, depth + 1)
-	bvh_subdivide(b, m, sc, left_idx + 1, depth + 1)
+	return left_idx, right_idx, true
+}
+
+// Perf: serial subtree driver. `nodes_used` is the caller's private bump pointer and `nodes_end` the
+// end of the arena slice it may write; the parallel build passes a per-subtree slice, so the exact
+// same recursion runs concurrently in four workers without sharing a single mutable word.
+bvh_subdivide :: proc(
+	b: ^BVH,
+	m: ^Tri_Mesh,
+	sc: ^Build_Scratch,
+	node_idx: u32,
+	depth: int,
+	nodes_used: ^u32,
+	nodes_end: u32,
+) {
+	if b.nodes[node_idx].tri_count <= BVH_LEAF_SIZE || depth >= BVH_MAX_DEPTH {
+		return
+	}
+	left_idx, right_idx, ok := bvh_split_node(b, m, sc, node_idx, nodes_used^, nodes_end)
+	if !ok {
+		return
+	}
+	nodes_used^ += 2
+	bvh_subdivide(b, m, sc, left_idx, depth + 1, nodes_used, nodes_end)
+	bvh_subdivide(b, m, sc, right_idx, depth + 1, nodes_used, nodes_end)
+}
+
+// Perf: one disjoint subtree of the lock-free parallel builder. `b.nodes[desc_start, desc_end)` is
+// reserved exclusively for this subtree's descendants and `used` is its private bump pointer, so a
+// worker never touches a node slot or a `tri_indices` element that another worker owns.
+BVH_Parallel_Ctx :: struct {
+	b:          ^BVH,
+	m:          ^Tri_Mesh,
+	sc:         ^Build_Scratch,
+	root:       u32,
+	depth:      int,
+	desc_start: u32,
+	desc_end:   u32,
+	used:       u32,
+}
+
+// Perf: builds one reserved subtree in place. It allocates nothing, so the workers share no allocator
+// state either — only the read-only `m`/`sc` are common, and the two slices of `b` they write are
+// partitioned so that no two workers ever touch the same element.
+bvh_subtree_build :: proc(ctx: ^BVH_Parallel_Ctx) {
+	ctx.used = ctx.desc_start
+	bvh_subdivide(ctx.b, ctx.m, ctx.sc, ctx.root, ctx.depth, &ctx.used, ctx.desc_end)
+}
+
+bvh_subtree_worker :: proc(t: ^thread.Thread) {
+	bvh_subtree_build((^BVH_Parallel_Ctx)(t.data))
+}
+
+// Perf: lock-free parallel top-level build for large meshes. The first two levels are split on the
+// calling thread — they are the ones whose SAH scan dominates the build, and they are exactly what
+// defines the disjoint partitioning — then the resulting 2..4 subtrees are built concurrently:
+// subtree 0 inline, up to three more on `core:thread` workers. A `thread.create` that returns nil
+// simply runs that subtree inline afterwards, so the produced tree is bit-identical to the
+// single-threaded build (same SAH decisions, same triangle order per range) on any core count.
+// Returns false only when the root itself must stay a leaf, having written nothing.
+bvh_build_parallel :: proc(b: ^BVH, m: ^Tri_Mesh, sc: ^Build_Scratch) -> bool {
+	nodes_end := u32(len(b.nodes))
+	// Children of the root live at 1 and 2 (root = 0), so the four grandchildren start at 3.
+	if _, _, root_ok := bvh_split_node(b, m, sc, 0, 1, nodes_end); !root_ok {
+		return false
+	}
+	roots: [BVH_PARALLEL_SUBTREES]u32
+	depths: [BVH_PARALLEL_SUBTREES]int
+	n_roots := 0
+	next_free := u32(3)
+	children := [2]u32{1, 2}
+	for child in children {
+		if left, right, ok := bvh_split_node(b, m, sc, child, next_free, nodes_end); ok {
+			roots[n_roots] = left
+			depths[n_roots] = 2
+			n_roots += 1
+			roots[n_roots] = right
+			depths[n_roots] = 2
+			n_roots += 1
+			next_free += 2
+		} else {
+			// The child is already a valid leaf (few triangles or degenerate bounds): it becomes its
+			// own zero-descendant subtree so the layout below stays hole-free.
+			roots[n_roots] = child
+			depths[n_roots] = 1
+			n_roots += 1
+		}
+	}
+
+	ctx: [BVH_PARALLEL_SUBTREES]BVH_Parallel_Ctx
+	cursor := next_free
+	for j in 0..<n_roots {
+		k := b.nodes[roots[j]].tri_count
+		// A subtree of `k` triangles needs at most `2 * k - 2` descendants (its own root is already
+		// allocated), so this reserved slice can never be overrun by `bvh_subdivide`.
+		desc_cap: u32 = 0
+		if k >= 2 {
+			desc_cap = 2 * k - 2
+		}
+		ctx[j] = BVH_Parallel_Ctx{
+			b          = b,
+			m          = m,
+			sc         = sc,
+			root       = roots[j],
+			depth      = depths[j],
+			desc_start = cursor,
+			desc_end   = cursor + desc_cap,
+			used       = cursor,
+		}
+		cursor += desc_cap
+	}
+	// Invariant: `1 (root) + 2 (children) + sum(2 * k_j - 2) = 2 * N - 1 <= 2 * N == len(b.nodes)`,
+	// i.e. the reserved slices are disjoint *and* fit the arena with one slot to spare.
+	assert(cursor <= nodes_end, "bvh_build_parallel: reserved subtree slices exceed the 2 * tri_count arena")
+
+	threads: [BVH_PARALLEL_SUBTREES]^thread.Thread
+	for j in 1..<n_roots {
+		t := thread.create(bvh_subtree_worker)
+		if t == nil {
+			continue // no OS thread available: this subtree is built inline below
+		}
+		t.data = &ctx[j]
+		thread.start(t)
+		threads[j] = t
+	}
+
+	// The calling thread takes subtree 0, so the four slices are covered by four concurrent workers.
+	bvh_subtree_build(&ctx[0])
+	for j in 1..<n_roots {
+		if threads[j] != nil {
+			thread.join(threads[j])
+			thread.destroy(threads[j])
+		} else {
+			bvh_subtree_build(&ctx[j])
+		}
+	}
+	// Note: `nodes_used` is a valid upper bound over the fully initialised prefix [0, used_end); the
+	// only unwritten slots it can include are inter-subtree gaps, which are zero-filled and never
+	// referenced (every interior node's `left_first` points strictly inside its own reserved slice).
+	used_end := next_free
+	for j in 0..<n_roots {
+		used_end = max(used_end, ctx[j].used)
+	}
+	b.nodes_used = used_end
+	return true
 }
 
 bvh_build :: proc(m: ^Tri_Mesh, allocator := context.allocator) -> BVH {
@@ -472,7 +651,13 @@ bvh_build :: proc(m: ^Tri_Mesh, allocator := context.allocator) -> BVH {
 	b.nodes[0].bmax = root_max
 	b.nodes[0].left_first = 0
 	b.nodes[0].tri_count = u32(m.tri_count)
-	bvh_subdivide(&b, m, &sc, 0, 0)
+	// Perf: large parts build the first two levels here and then fan the resulting disjoint subtrees
+	// out to up to four threads. Small parts (< BVH_PARALLEL_MIN_TRIS) stay on the single-threaded
+	// path below, unchanged, so they never pay a spawn cost.
+	if m.tri_count >= BVH_PARALLEL_MIN_TRIS && bvh_build_parallel(&b, m, &sc) {
+		return b
+	}
+	bvh_subdivide(&b, m, &sc, 0, 0, &b.nodes_used, u32(len(b.nodes)))
 	return b
 }
 

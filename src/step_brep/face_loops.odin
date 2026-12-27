@@ -81,40 +81,55 @@ Fast_Scan :: struct {
 // Skips Part 21 whitespace (` `, `\t`, `\r`, `\n`, exactly like `p21.is_ws`). Returns
 // false only when a comment starts here: the allocating parser accepts comments, so the
 // caller has to fall back to it instead of guessing.
-fast_scan_ws :: proc(sc: ^Fast_Scan) -> bool {
+//
+// Hottest leaf of the whole walk (`~1.35 million` edges x two scanners per edge), so it is
+// forced inline and keeps its index in a register: one unsigned compare (`b > ' '`) settles
+// the common "not whitespace" case, and only a `/*` prefix can still refuse.
+fast_scan_ws :: #force_inline proc(sc: ^Fast_Scan) -> bool {
 	s := sc.s
-	for sc.i < len(s) {
-		c := s[sc.i]
-		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
-			sc.i += 1
+	n := len(s)
+	i := sc.i
+	for i < n {
+		b := s[i]
+		if b > ' ' {
+			break
+		}
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			i += 1
 			continue
 		}
-		if c == '/' && sc.i + 1 < len(s) && s[sc.i + 1] == '*' {
-			return false
-		}
-		return true
+		// A stray control byte is not Part 21 whitespace; `p21.parse_args` owns that
+		// rejection, so stop here and let the following scanner fail on it.
+		break
+	}
+	sc.i = i
+	if i < n && s[i] == '/' && i + 1 < n && s[i + 1] == '*' {
+		return false
 	}
 	return true
 }
 
 // Consumes one `'...'` Part 21 string at `sc.i`, honouring the doubled-quote escape.
-fast_scan_string :: proc(sc: ^Fast_Scan) -> bool {
+fast_scan_string :: #force_inline proc(sc: ^Fast_Scan) -> bool {
 	s := sc.s
-	if sc.i >= len(s) || s[sc.i] != '\'' {
+	n := len(s)
+	i := sc.i
+	if i >= n || s[i] != '\'' {
 		return false
 	}
-	sc.i += 1
-	for sc.i < len(s) {
-		if s[sc.i] != '\'' {
-			sc.i += 1
+	i += 1
+	for i < n {
+		if s[i] != '\'' {
+			i += 1
 			continue
 		}
 		// `''` inside a string is an escaped quote, not the terminator.
-		if sc.i + 1 < len(s) && s[sc.i + 1] == '\'' {
-			sc.i += 2
+		if i + 1 < n && s[i + 1] == '\'' {
+			i += 2
 			continue
 		}
-		sc.i += 1
+		i += 1
+		sc.i = i
 		return true
 	}
 	return false // unterminated: let `p21.parse_args` report it
@@ -122,12 +137,14 @@ fast_scan_string :: proc(sc: ^Fast_Scan) -> bool {
 
 // Consumes one decimal `u32` magnitude. Zero and overflow are rejected here exactly as
 // `p21.parse_u32` rejects them for a `#ref`.
-fast_scan_u32 :: proc(sc: ^Fast_Scan) -> (v: u32, ok: bool) {
+fast_scan_u32 :: #force_inline proc(sc: ^Fast_Scan) -> (v: u32, ok: bool) {
 	s := sc.s
-	start := sc.i
+	n := len(s)
+	i := sc.i
+	start := i
 	acc: u64 = 0
-	for sc.i < len(s) {
-		c := s[sc.i]
+	for i < n {
+		c := s[i]
 		if c < '0' || c > '9' {
 			break
 		}
@@ -135,16 +152,17 @@ fast_scan_u32 :: proc(sc: ^Fast_Scan) -> (v: u32, ok: bool) {
 		if acc > 0xFFFF_FFFF {
 			return 0, false
 		}
-		sc.i += 1
+		i += 1
 	}
-	if sc.i == start || acc == 0 {
+	if i == start || acc == 0 {
 		return 0, false
 	}
+	sc.i = i
 	return u32(acc), true
 }
 
 // Consumes a `,` argument separator plus the whitespace around it.
-fast_scan_comma :: proc(sc: ^Fast_Scan) -> bool {
+fast_scan_comma :: #force_inline proc(sc: ^Fast_Scan) -> bool {
 	if !fast_scan_ws(sc) {
 		return false
 	}
@@ -156,26 +174,29 @@ fast_scan_comma :: proc(sc: ^Fast_Scan) -> bool {
 }
 
 // Consumes a `#ref` argument.
-fast_scan_ref :: proc(sc: ^Fast_Scan) -> (id: u32, ok: bool) {
-	if sc.i >= len(sc.s) || sc.s[sc.i] != '#' {
+fast_scan_ref :: #force_inline proc(sc: ^Fast_Scan) -> (id: u32, ok: bool) {
+	s := sc.s
+	i := sc.i
+	if i >= len(s) || s[i] != '#' {
 		return 0, false
 	}
-	sc.i += 1
+	sc.i = i + 1
 	return fast_scan_u32(sc)
 }
 
 // Consumes a `.T.` / `.F.` enumeration only. `step_boolean` returns `valid = false` for
 // every other spelling (`.TRUE.`, a non-enum, ...), so rejecting them here matches it.
-fast_scan_boolean :: proc(sc: ^Fast_Scan) -> (v: bool, ok: bool) {
+fast_scan_boolean :: #force_inline proc(sc: ^Fast_Scan) -> (v: bool, ok: bool) {
 	s := sc.s
-	if sc.i + 3 > len(s) || s[sc.i] != '.' || s[sc.i + 2] != '.' {
+	i := sc.i
+	if i + 3 > len(s) || s[i] != '.' || s[i + 2] != '.' {
 		return false, false
 	}
-	mid := s[sc.i + 1]
+	mid := s[i + 1]
 	if mid != 'T' && mid != 'F' {
 		return false, false
 	}
-	sc.i += 3
+	sc.i = i + 3
 	return mid == 'T', true
 }
 
@@ -277,54 +298,78 @@ fast_parse_edge_curve :: proc(args_raw: string) -> (
 // refs into the caller's temp-allocated slice, replacing `p21.parse_args` +
 // `parsed_args_destroy` on every loop. A rejected scan rolls the slice back to its entry
 // length so the allocating fallback cannot see a partial list.
+//
+// The ref ids are staged in a 16-slot stack buffer and flushed in bulk, so a 4-edge loop
+// touches the shared dynamic array once instead of paying a capacity check and length store
+// per ref. A rejected scan simply drops the staged ids: `out` is rolled back to `start`.
 fast_parse_ref_list :: proc(args_raw: string, out: ^[dynamic]u32) -> bool {
 	if out == nil {
 		return false
 	}
 	start := len(out)
+	s := args_raw
+	n := len(s)
 	sc := Fast_Scan{s = args_raw}
 	if !fast_scan_ws(&sc) || !fast_scan_string(&sc) || !fast_scan_comma(&sc) {
 		return false
 	}
-	if sc.i >= len(sc.s) || sc.s[sc.i] != '(' {
+	if sc.i >= n || s[sc.i] != '(' {
 		return false
 	}
 	sc.i += 1
+	if !fast_scan_ws(&sc) {
+		return false // a comment inside the list: the allocating path owns it
+	}
+	buf: [16]u32
+	nbuf := 0
 	for {
-		if !fast_scan_ws(&sc) || sc.i >= len(sc.s) {
+		if sc.i >= n {
 			fast_scan_rollback(out, start)
 			return false // unterminated list
 		}
-		if sc.s[sc.i] == ')' {
+		if s[sc.i] == ')' {
 			sc.i += 1
 			break // empty list `()` is legal and yields no refs
 		}
 		id, ok_ref := fast_scan_ref(&sc)
 		// Non-ref members (a name string, `$`, nested list) and absurdly long ref runs
 		// keep the allocating path, which also owns the ARGS value cap.
-		if !ok_ref || len(out) >= FACE_LOOP_MAX_EDGES {
+		if !ok_ref || start + nbuf >= FACE_LOOP_MAX_EDGES {
 			fast_scan_rollback(out, start)
 			return false
 		}
-		append(out, id)
-		if !fast_scan_ws(&sc) || sc.i >= len(sc.s) {
+		buf[nbuf] = id
+		nbuf += 1
+		if nbuf == len(buf) {
+			append(out, ..buf[:])
+			nbuf = 0
+		}
+		if !fast_scan_ws(&sc) || sc.i >= n {
 			fast_scan_rollback(out, start)
 			return false
 		}
-		if sc.s[sc.i] == ',' {
+		b := s[sc.i]
+		if b == ',' {
 			sc.i += 1
+			if !fast_scan_ws(&sc) {
+				fast_scan_rollback(out, start)
+				return false
+			}
 			continue
 		}
-		if sc.s[sc.i] == ')' {
+		if b == ')' {
 			sc.i += 1
 			break
 		}
 		fast_scan_rollback(out, start)
 		return false
 	}
-	if !fast_scan_ws(&sc) || sc.i != len(args_raw) {
+	if !fast_scan_ws(&sc) || sc.i != n {
 		fast_scan_rollback(out, start)
 		return false
+	}
+	if nbuf > 0 {
+		append(out, ..buf[:nbuf])
 	}
 	return true
 }

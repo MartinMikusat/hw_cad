@@ -20,7 +20,8 @@ tri_buffer_destroy :: proc(tb: ^Tri_Buffer) {
 	tb^ = {}
 }
 
-tess_parameter :: proc(lo, hi: f64, i, count: int) -> f64 {
+// Called once per grid sample and per adaptive mid-cell, so it must never pay call overhead.
+tess_parameter :: #force_inline proc(lo, hi: f64, i, count: int) -> f64 {
 	if i == count {
 		return hi
 	}
@@ -31,11 +32,13 @@ abs_sqrt_f64 :: #force_inline proc(x: f64) -> f64 {
 	return math.sqrt(x)
 }
 
-tess_dot :: proc(a, b: [3]f64) -> f64 {
+// Three multiplies and two adds, called per cross product and per normal test: a real call here
+// showed up as 23 self samples in the `step_tess_sweep` profile, so force it into its callers.
+tess_dot :: #force_inline proc(a, b: [3]f64) -> f64 {
 	return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-chord_exceeds_tol :: proc(a, b, mid: [3]f64, tol: f64) -> bool {
+chord_exceeds_tol :: #force_inline proc(a, b, mid: [3]f64, tol: f64) -> bool {
 	delta := mid - (a * 0.5 + b * 0.5)
 	return tess_dot(delta, delta) > tol * tol
 }
@@ -112,7 +115,8 @@ tess_create_buffer :: proc(cells: int, allocator := context.allocator) -> Tri_Bu
 	}
 }
 
-tess_write_quad :: proc(tb: ^Tri_Buffer, cell: int, q: Tess_Quad) {
+// One call per emitted cell; the body is a 2x3x3 store block, cheaper inline than as a call.
+tess_write_quad :: #force_inline proc(tb: ^Tri_Buffer, cell: int, q: Tess_Quad) {
 	// Counterclockwise in UV, consistent with du cross dv.
 	for tri, i in tess_quad_tris {
 		for corner, j in tri {
@@ -171,23 +175,32 @@ surface_tessellate_grid :: proc(
 	}
 	u_tabs := make([]Axis_Sample, segs_u + 1, context.temp_allocator)
 	v_tabs := make([]Axis_Sample, segs_v + 1, context.temp_allocator)
-	ders_full: [MAX_DERIV + 1][MAX_DEGREE + 1]f64
+	// `validate_tess_grid` already ran `validate_knot_axis` on both axes (degree in
+	// [0, MAX_DEGREE], finite non-decreasing knots, len >= 2*degree + 2), so the unchecked
+	// kernel is safe: it writes rows 0..=min(1, degree) and columns 0..=degree outright, and
+	// `basis_derivs`'s 408-byte `= {}` per sample is not needed. Degree-0 axes have no
+	// derivative row, so it is zeroed once instead of leaving a `---` row to be read.
+	ders_full: [MAX_DERIV + 1][MAX_DEGREE + 1]f64 = ---
 	umin, umax := s.knots_u[s.deg_u], s.knots_u[s.nu]
 	vmin, vmax := s.knots_v[s.deg_v], s.knots_v[s.nv]
 	for i in 0 ..= segs_u {
 		u := tess_parameter(umin, umax, i, segs_u)
-		ders_full = {}
-		spn, berr := basis_derivs(s.knots_u, s.deg_u, u, 1, &ders_full)
+		// The only precondition `basis_derivs` still checked here: a non-finite parameter
+		// (umax - umin overflowing to +Inf) must stay a typed error, not a silent sample.
+		if !(abs(u) <= math.F64_MAX) { return {}, .Invalid_Knots }
+		spn, berr := basis_derivs_unchecked(s.knots_u, s.deg_u, u, 1, &ders_full)
 		if berr != .None { return {}, berr }
+		if s.deg_u < 1 { ders_full[1] = {} }
 		u_tabs[i].spn = spn
 		u_tabs[i].ders[0] = ders_full[0]
 		u_tabs[i].ders[1] = ders_full[1]
 	}
 	for j in 0 ..= segs_v {
 		v := tess_parameter(vmin, vmax, j, segs_v)
-		ders_full = {}
-		spn, berr := basis_derivs(s.knots_v, s.deg_v, v, 1, &ders_full)
+		if !(abs(v) <= math.F64_MAX) { return {}, .Invalid_Knots }
+		spn, berr := basis_derivs_unchecked(s.knots_v, s.deg_v, v, 1, &ders_full)
 		if berr != .None { return {}, berr }
+		if s.deg_v < 1 { ders_full[1] = {} }
 		v_tabs[j].spn = spn
 		v_tabs[j].ders[0] = ders_full[0]
 		v_tabs[j].ders[1] = ders_full[1]

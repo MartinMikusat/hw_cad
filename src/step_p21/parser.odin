@@ -308,9 +308,9 @@ parse :: proc(src: []byte, out: ^File, allocator := context.allocator, build_id_
 		complex_parts = make([dynamic]Complex_Part, 0, max(16, est / 32), allocator),
 		allocator     = allocator,
 	}
-	if build_id_map {
-		f.id_to_index = make(map[u32]u32, est, allocator)
-	}
+	// The id -> entity index is built in one linear pass after the DATA sections close, when both
+	// `max_id` and the final entity count are known: a dense table needs no hashing at all, and
+	// the sparse fallback is sized exactly instead of by a rough pre-estimate.
 
 	fail :: proc(f: ^File, src: []byte, off: int, msg: string) -> Parse_Error {
 		file_destroy(f)
@@ -493,16 +493,9 @@ parse :: proc(src: []byte, out: ^File, allocator := context.allocator, build_id_
 			}
 			p += 1
 
-			if build_id_map {
-				if _, dup := f.id_to_index[eid]; dup {
-					return fail(&f, src, p, fmt.tprintf("duplicate entity id #%d in DATA section", eid))
-				}
-			}
-			idx := u32(len(f.entities))
+			// Duplicate ids are reported while the index is built below, so the hot loop keeps no
+			// hash probe (and no hash-table allocation) per entity.
 			append(&f.entities, ent)
-			if build_id_map {
-				f.id_to_index[eid] = idx
-			}
 			if eid > f.max_id {
 				f.max_id = eid
 			}
@@ -512,6 +505,36 @@ parse :: proc(src: []byte, out: ^File, allocator := context.allocator, build_id_
 	if !saw_end {
 		return fail(&f, src, p, "missing END-ISO-10303-21; terminator")
 	}
+
+	// Build the id -> entity index once `max_id` and the entity count are final. A dense table is
+	// authoritative whenever the id range is not wildly sparse: no hashing, no rehashing, one
+	// linear fill. Ids that are too sparse (or too large to materialize) keep the hash fallback.
+	if build_id_map && len(f.entities) > 0 {
+		dense_limit := max(u64(len(f.entities)) * 4, u64(1024))
+		if u64(f.max_id) + 1 <= dense_limit && f.max_id < 4_000_000 {
+			f.dense_index = make([]u32, int(f.max_id) + 1, allocator)
+			for &v in f.dense_index {
+				v = DENSE_ABSENT
+			}
+			for i in 0 ..< len(f.entities) {
+				eid := f.entities[i].id
+				if f.dense_index[eid] != DENSE_ABSENT {
+					return fail(&f, src, p, fmt.tprintf("duplicate entity id #%d in DATA section", eid))
+				}
+				f.dense_index[eid] = u32(i)
+			}
+		} else {
+			f.id_to_index = make(map[u32]u32, len(f.entities), allocator)
+			for i in 0 ..< len(f.entities) {
+				eid := f.entities[i].id
+				if _, dup := f.id_to_index[eid]; dup {
+					return fail(&f, src, p, fmt.tprintf("duplicate entity id #%d in DATA section", eid))
+				}
+				f.id_to_index[eid] = u32(i)
+			}
+		}
+	}
+
 	// Never leak a previously populated `out` when the same File is reused across parses.
 	if out.allocator.procedure != nil {
 		file_destroy(out)

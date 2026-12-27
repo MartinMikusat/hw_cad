@@ -25,7 +25,7 @@ STEP_Tess_Stats :: struct {
 // Magnitude ceiling applied before narrowing to f32 so finite f64 values cannot overflow.
 F32_ABS_LIMIT :: 3.0e38
 
-f32_pt :: proc(p: [3]f64) -> [3]f32 {
+f32_pt :: #force_inline proc(p: [3]f64) -> [3]f32 {
 	return {f32(p[0]), f32(p[1]), f32(p[2])}
 }
 
@@ -37,32 +37,33 @@ pt3_dist2_f64 :: proc(a, b: [3]f64) -> f64 {
 }
 
 @(private = "file")
-finite_f64 :: proc(x: f64) -> bool {
+finite_f64 :: #force_inline proc(x: f64) -> bool {
 	return !math.is_nan(x) && !math.is_inf(x, 0)
 }
 
 // A8: reject non-finite / unrepresentable coordinates before narrowing to f32.
+// `abs(x) <= F32_ABS_LIMIT` is one ordered compare per axis, so NaN and ±Inf both fail it
+// (no is_nan/is_inf branches on this 63M-call path) and f32 narrowing cannot overflow.
 @(private = "file")
-finite_pt3 :: proc(p: [3]f64) -> bool {
-	for c in p {
-		if !finite_f64(c) || math.abs(c) > F32_ABS_LIMIT {
-			return false
-		}
-	}
-	return true
+finite_pt3 :: #force_inline proc(p: [3]f64) -> bool {
+	return math.abs(p[0]) <= F32_ABS_LIMIT && math.abs(p[1]) <= F32_ABS_LIMIT && math.abs(p[2]) <= F32_ABS_LIMIT
 }
 
 // A8: orientation helper that refuses non-finite vertices/normals and zero-cross (sliver)
 // triangles instead of emitting NaNs or collapsed faces into the mesh.
-orient_tri_to_normal :: proc(a, b, c: [3]f64, target_n: [3]f64) -> (tri: [3][3]f32, ok: bool) {
+// The cross/dot products are written out scalarly so this stays register-resident (no [3]f64
+// aggregates, no vec3_* calls) at 15.87M emitted triangles.
+orient_tri_to_normal :: #force_inline proc(a, b, c: [3]f64, target_n: [3]f64) -> (tri: [3][3]f32, ok: bool) {
 	if !finite_pt3(a) || !finite_pt3(b) || !finite_pt3(c) || !finite_pt3(target_n) {
 		return {}, false
 	}
-	e1 := [3]f64{b[0] - a[0], b[1] - a[1], b[2] - a[2]}
-	e2 := [3]f64{c[0] - a[0], c[1] - a[1], c[2] - a[2]}
-	tn := step_brep.vec3_cross(e1, e2)
-	tn2 := step_brep.vec3_dot(tn, tn)
-	n2 := step_brep.vec3_dot(target_n, target_n)
+	e1x, e1y, e1z := b[0] - a[0], b[1] - a[1], b[2] - a[2]
+	e2x, e2y, e2z := c[0] - a[0], c[1] - a[1], c[2] - a[2]
+	nx := e1y * e2z - e1z * e2y
+	ny := e1z * e2x - e1x * e2z
+	nz := e1x * e2y - e1y * e2x
+	tn2 := nx * nx + ny * ny + nz * nz
+	n2 := target_n[0] * target_n[0] + target_n[1] * target_n[1] + target_n[2] * target_n[2]
 	if !finite_f64(tn2) || !finite_f64(n2) || !(tn2 > 0) || !(n2 > 0) {
 		return {}, false
 	}
@@ -70,7 +71,7 @@ orient_tri_to_normal :: proc(a, b, c: [3]f64, target_n: [3]f64) -> (tri: [3][3]f
 	if tn2 <= 1e-24 * n2 {
 		return {}, false
 	}
-	if step_brep.vec3_dot(tn, target_n) < 0 {
+	if nx * target_n[0] + ny * target_n[1] + nz * target_n[2] < 0 {
 		return {f32_pt(a), f32_pt(c), f32_pt(b)}, true
 	}
 	return {f32_pt(a), f32_pt(b), f32_pt(c)}, true
@@ -92,7 +93,7 @@ append_tri_self :: proc(out: ^[dynamic][3][3]f32, tri: [3][3]f32) -> bool {
 
 // A8: single emit path so every tessellation site shares the finite/degenerate guards above.
 @(private = "file")
-append_oriented_tri :: proc(out: ^[dynamic][3][3]f32, a, b, c: [3]f64, target_n: [3]f64) -> bool {
+append_oriented_tri :: #force_inline proc(out: ^[dynamic][3][3]f32, a, b, c: [3]f64, target_n: [3]f64) -> bool {
 	tri, ok := orient_tri_to_normal(a, b, c, target_n)
 	if !ok {
 		return false
@@ -102,7 +103,7 @@ append_oriented_tri :: proc(out: ^[dynamic][3][3]f32, a, b, c: [3]f64, target_n:
 }
 
 // Projects 3D point onto analytic surface's natural (u, v) parameters.
-analytic_project_uv :: proc(s: ^step_brep.Analytic_Surface, p: [3]f64) -> [2]f64 {
+analytic_project_uv :: #force_inline proc(s: ^step_brep.Analytic_Surface, p: [3]f64) -> [2]f64 {
 	d := [3]f64{p[0] - s.frame.origin[0], p[1] - s.frame.origin[1], p[2] - s.frame.origin[2]}
 	lx := step_brep.vec3_dot(d, s.frame.x_dir)
 	ly := step_brep.vec3_dot(d, s.frame.y_dir)

@@ -37,6 +37,10 @@ File :: struct {
 	entities:           [dynamic]Entity,
 	complex_parts:      [dynamic]Complex_Part,
 	id_to_index:        map[u32]u32,
+	// Flat dense id -> entity index table, sized `max_id + 1` when ids are dense enough that a
+	// hash table would cost more than the array itself. `max(u32)` marks an absent id. When this
+	// slice is non-empty it is authoritative and `id_to_index` stays empty.
+	dense_index:        []u32,
 	max_id:             u32,
 	allocator:          type_of(context.allocator),
 }
@@ -80,10 +84,31 @@ file_destroy :: proc(f: ^File) {
 	delete(f.entities)
 	delete(f.complex_parts)
 	delete(f.id_to_index)
+	if len(f.dense_index) > 0 {
+		delete(f.dense_index, f.allocator)
+	}
 	f^ = {}
 }
 
-file_find_entity :: proc(f: ^File, id: u32) -> (^Entity, bool) {
+DENSE_ABSENT :: max(u32)
+
+// Two loads (bounds test + array read) on the dense path instead of a ~15-cycle hash probe,
+// which dominates reference resolution on multi-million-entity STEP files.
+file_find_entity :: #force_inline proc(f: ^File, id: u32) -> (^Entity, bool) {
+	n := len(f.dense_index)
+	if n > 0 {
+		if u64(id) >= u64(n) {
+			return nil, false
+		}
+		idx := f.dense_index[id]
+		if idx == DENSE_ABSENT {
+			return nil, false
+		}
+		if int(idx) >= len(f.entities) {
+			return nil, false
+		}
+		return &f.entities[idx], true
+	}
 	idx, ok := f.id_to_index[id]
 	if !ok {
 		return nil, false
