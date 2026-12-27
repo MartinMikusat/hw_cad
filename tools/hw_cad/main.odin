@@ -52,7 +52,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad repair <in.stl|in.obj> [out.stl]")
 	fmt.println("  hw_cad mass <in.stl|in.obj> [--material pla|petg|abs|pa12|al6061|steel|brass|ti]")
 	fmt.println("  hw_cad drawing <in.stl|in.obj> <out.svg> [--title T] [--part P]")
-	fmt.println("  hw_cad slice <in.stl|in.obj> --z MM [--dxf out.dxf] | --layer-height MM")
+	fmt.println("  hw_cad slice <in.stl|in.obj|in.3mf> --z MM [--dxf out.dxf] [--svg out.svg] | --layer-height MM")
 	fmt.println("  hw_cad interference <a.stl> <b.stl> [--dx N] [--dy N] [--dz N]")
 	fmt.println("  hw_cad snapshot <file.stl> <out.png> [--width N] [--height N] [--mode studio|normal|overhang] [--az DEG] [--el DEG]")
 	fmt.println("  hw_cad convert <in.hwcad|in.hwcb> <out.hwcb|out.hwcad>")
@@ -563,26 +563,28 @@ cmd_asm_tree :: proc(args: []string) -> int {
 }
 
 cmd_slice :: proc(args: []string) -> int {
-	if len(args) < 1 { fmt.eprintln("usage: hw_cad slice <in.stl|in.obj> --z MM [--dxf out.dxf] | --layer-height MM"); return 2 }
+	if len(args) < 1 { fmt.eprintln("usage: hw_cad slice <in.stl|in.obj|in.3mf> --z MM [--dxf out.dxf] [--svg out.svg] | --layer-height MM"); return 2 }
 	has_z := false
 	z_mm := 0.0
 	layer_h := 0.0
 	dxf_out := ""
+	svg_out := ""
 	for i := 1; i + 1 < len(args); i += 1 {
 		switch args[i] {
 		case "--z":            z_mm, _ = strconv.parse_f64(args[i + 1]); has_z = true; i += 1
 		case "--layer-height": layer_h, _ = strconv.parse_f64(args[i + 1]); i += 1
 		case "--dxf":          dxf_out = args[i + 1]; i += 1
+		case "--svg":          svg_out = args[i + 1]; i += 1
 		}
 	}
 	lower := strings.to_lower(args[0], context.temp_allocator)
 	m: mesh.Tri_Mesh
 	msg: string
 	ok: bool
-	if strings.has_suffix(lower, ".obj") {
-		m, msg, ok = mesh.obj_load_file(args[0], context.allocator, false)
-	} else {
-		m, msg, ok = mesh.stl_load_file(args[0], context.allocator, false)
+	switch {
+	case strings.has_suffix(lower, ".obj"): m, msg, ok = mesh.obj_load_file(args[0], context.allocator, false)
+	case strings.has_suffix(lower, ".3mf"): m, msg, ok = mesh.threemf_load_file(args[0], context.allocator, false)
+	case:                                   m, msg, ok = mesh.stl_load_file(args[0], context.allocator, false)
 	}
 	if !ok { fmt.eprintln("error:", msg); return 1 }
 	defer mesh.mesh_destroy(&m)
@@ -609,6 +611,14 @@ cmd_slice :: proc(args: []string) -> int {
 		defer delete(dxf)
 		if werr := os.write_entire_file_from_string(dxf_out, dxf); werr != nil { fmt.eprintln("error:", werr); return 1 }
 		fmt.printf("  wrote DXF: %s\n", dxf_out)
+	}
+	if len(svg_out) > 0 {
+		opts := render.DEFAULT_SECTION_SVG_OPTIONS
+		_, base := os.split_path(args[0])
+		opts.title = base
+		opts.z_mm = z_mm
+		if !render.write_section_svg_file(svg_out, sr.loops, opts) { fmt.eprintln("error: SVG section write failed"); return 1 }
+		fmt.printf("  wrote SVG: %s\n", svg_out)
 	}
 	return 0
 }

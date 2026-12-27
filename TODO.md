@@ -112,5 +112,7 @@
 - [x] Continue `references/usd-brep` port: Piegl & Tiller A10.3 Gordon bidirectional curve-network interpolating surface (`src/nurbs/gordon.odin`, exact saddle network parity).
 - [x] Expand stdio MCP server (`src/mcp/`) to **36 JSON-validated native tools** (added `cad_sheet_bend`, `cad_sheet_bracket`).
 - [x] Add `hw_cad sheet-bracket` CLI with SendCutSend-ready `CUT`/`BEND` flat-pattern DXF export (visually verified 50×30×40 brushed-steel L-bracket on Metal in 118 ms).
+- [x] Continue `references/usd-brep` port: exact rational NURBS conic & quadric/torus primitives (`src/nurbs/nurbs_primitives.odin` — arc, circle, ellipse, cylinder, cone, sphere, torus `< 1e-11` exactness).
+- [x] Add ANSI-31 Swiss-Grid 2D cross-section SVG renderer (`src/render/section_svg.odin` — `evenodd` hatching, dimensions, scale bar, XML escaping) + `hw_cad slice --svg` (also accepts `.3mf`).
 - [ ] Continue `references/usd-brep` port: general trimmed NURBS surface-surface intersection & B-rep boolean parity against `acid-1` to `acid-10` / `arris` blend operand pairs.
 - [ ] Close remaining 244/261,838 (0.09%) STEP tessellation skips (starting with `hd17-output-preloader.step` 30 cylinder faces) and add true curved-face boundary loop clipping for zero-gap rendering.
