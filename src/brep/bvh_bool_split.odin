@@ -20,16 +20,15 @@ import "hwcad:mesh"
 // only the storage format of the inputs and of the emitted mesh.
 
 // Working polygon = one convex fragment. A triangle clipped by k planes keeps at most 3 + k
-// vertices; a crossing facet set is a handful of planes, so this cap is generous, and hitting it
-// degrades to "stop splitting" (never to corruption).
-BVSP_MAX_VERTS :: 48
+// vertices; 128 handles dense 96-128 facet bores against a single coarse plate face.
+BVSP_MAX_VERTS :: 128
 // Upper bound on simultaneously live fragments of one crossing triangle. A triangle grazed by
 // many facets cannot exceed this in practice; overflow freezes further splitting.
 BVSP_MAX_POLYS :: 4096
-// Inserted T-junction vertices per triangle edge.
-BVSP_MAX_EDGE_SPLITS :: 32
+// Inserted T-junction vertices per triangle edge (generous for 96-128 facet bores crossing a plate diagonal).
+BVSP_MAX_EDGE_SPLITS :: 128
 // Emitted polygon (3 corners + up to BVSP_MAX_EDGE_SPLITS inserted vertices per edge).
-BVSP_MAX_POLY_IDX :: 104
+BVSP_MAX_POLY_IDX :: 400
 // Welding grid cells across the joint span diagonal. The grid is span-derived (see grid_scale in
 // bvh_csg_boolean), never a fixed absolute scale, so mm and metre parts weld identically.
 BVSP_WELD_CELLS :: 1.0e5
