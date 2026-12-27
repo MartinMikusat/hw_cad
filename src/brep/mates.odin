@@ -92,7 +92,6 @@ joint_local_transform :: proc(j: ^Joint_Spec) -> (m: Mat4_F64, ok: bool) {
 	return m, mat4_is_finite(m)
 }
 
-@(private = "file")
 Mate_Node :: struct {
 	// Joint index plus one so zero terminates both lists.
 	first:    int,
@@ -104,7 +103,6 @@ Mate_Node :: struct {
 // inverted limits, one parent per link, and acyclicity. Fills `order` (caller
 // sized both slices to the link count) with a topological traversal. No
 // matrices are computed, so exporters do not pay for an FK solve they discard.
-@(private = "file")
 mate_build_graph :: proc(num_links: int, joints: []Joint_Spec, nodes: []Mate_Node, order: []int) -> (err_msg: string, ok: bool) {
 	for i in 0..<num_links { nodes[i] = {} }
 	tail := 0

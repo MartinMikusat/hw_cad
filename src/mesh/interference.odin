@@ -196,19 +196,81 @@ tri_tri_intersect :: proc(
 	return true
 }
 
+// tri_is_finite reports whether all three vertices are finite. A NaN/Inf vertex would make every
+// SAT comparison fall through (NaN compares false everywhere), turning a corrupt triangle into a
+// false-positive clash, so such triangles are skipped by the narrow phase.
+tri_is_finite :: #force_inline proc(p0, p1, p2: [3]f32) -> bool {
+	for i in 0 ..< 3 {
+		if !is_finite_f32(p0[i]) || !is_finite_f32(p1[i]) || !is_finite_f32(p2[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// mesh_tri_verts_checked resolves one triangle to world-space vertices and reports whether the
+// triangle is well formed. H3: every index access is bounds-checked against the *vertex* count
+// (min of the three SoA arrays) and against `len(idx)`, so malformed meshes can never read out of
+// bounds; an out-of-range index makes the triangle invalid instead of corrupting geometry.
+mesh_tri_verts_checked :: proc(
+	m: ^Tri_Mesh,
+	tri: u32,
+	offset: [3]f32,
+) -> (
+	p0, p1, p2: [3]f32,
+	ok: bool,
+) {
+	if m == nil {
+		return {}, {}, {}, false
+	}
+	vcount := min(len(m.vx), min(len(m.vy), len(m.vz)))
+	if vcount <= 0 {
+		return {}, {}, {}, false
+	}
+	base := int(tri) * 3
+	if base < 0 || base + 2 >= len(m.idx) {
+		return {}, {}, {}, false
+	}
+	i0 := int(m.idx[base + 0])
+	i1 := int(m.idx[base + 1])
+	i2 := int(m.idx[base + 2])
+	if i0 >= vcount || i1 >= vcount || i2 >= vcount {
+		return {}, {}, {}, false // malformed index: skip this triangle
+	}
+	p0 = [3]f32{m.vx[i0] + offset[0], m.vy[i0] + offset[1], m.vz[i0] + offset[2]}
+	p1 = [3]f32{m.vx[i1] + offset[0], m.vy[i1] + offset[1], m.vz[i1] + offset[2]}
+	p2 = [3]f32{m.vx[i2] + offset[0], m.vy[i2] + offset[1], m.vz[i2] + offset[2]}
+	return p0, p1, p2, true
+}
+
 mesh_tri_verts :: proc(
 	m: ^Tri_Mesh,
 	tri: u32,
 	offset := [3]f32{0, 0, 0},
 ) -> ([3]f32, [3]f32, [3]f32) {
-	base := int(tri) * 3
-	i0 := m.idx[base + 0]
-	i1 := m.idx[base + 1]
-	i2 := m.idx[base + 2]
-	p0 := [3]f32{m.vx[i0] + offset[0], m.vy[i0] + offset[1], m.vz[i0] + offset[2]}
-	p1 := [3]f32{m.vx[i1] + offset[0], m.vy[i1] + offset[1], m.vz[i1] + offset[2]}
-	p2 := [3]f32{m.vx[i2] + offset[0], m.vy[i2] + offset[1], m.vz[i2] + offset[2]}
+	p0, p1, p2, _ := mesh_tri_verts_checked(m, tri, offset)
 	return p0, p1, p2
+}
+
+// tri_aabb_reject is the cheap f32 pre-filter in front of the 13-axis f64 SAT: the two triangle
+// AABBs (expanded by `tol`) must overlap for the triangles to possibly touch.
+tri_aabb_reject :: #force_inline proc(
+	a0, a1, a2, b0, b1, b2: [3]f32,
+	tol: f32,
+) -> bool {
+	a_min := [3]f32{min(a0[0], min(a1[0], a2[0])), min(a0[1], min(a1[1], a2[1])), min(a0[2], min(a1[2], a2[2]))}
+	a_max := [3]f32{max(a0[0], max(a1[0], a2[0])), max(a0[1], max(a1[1], a2[1])), max(a0[2], max(a1[2], a2[2]))}
+	b_min := [3]f32{min(b0[0], min(b1[0], b2[0])), min(b0[1], min(b1[1], b2[1])), min(b0[2], min(b1[2], b2[2]))}
+	b_max := [3]f32{max(b0[0], max(b1[0], b2[0])), max(b0[1], max(b1[1], b2[1])), max(b0[2], max(b1[2], b2[2]))}
+	return aabb_overlap(a_min, a_max, b_min, b_max, tol)
+}
+
+// child_ok validates a descent target before it is pushed: a child must be strictly deeper than its
+// parent in the flat node arena (BVH build appends children after the parent) and inside the used
+// range. This also stops corrupt trees whose interior node has left_first == 0 from re-pushing the
+// root and looping forever.
+child_ok :: #force_inline proc(child, parent, nodes_used_count: u32) -> bool {
+	return child > parent && child < nodes_used_count
 }
 
 // model_extent measures the largest world-space AABB side of both BVH roots (plus the applied
@@ -247,28 +309,57 @@ bvh_interference :: proc(
 	allocator := context.allocator,
 ) -> Interference_Result {
 	r := Interference_Result{allocator = allocator}
+	// L1: nil-pointer guard (a nil caller operand must be an empty query, never a crash).
+	if bvh_a == nil || bvh_b == nil || mesh_a == nil || mesh_b == nil {
+		return r
+	}
 	if len(bvh_a.nodes) == 0 || len(bvh_b.nodes) == 0 || len(bvh_a.tri_indices) == 0 || len(bvh_b.tri_indices) == 0 || max_pairs <= 0 {
 		return r
 	}
 
-	// Pre-size the hit buffer: cap 16 forced ~6 reallocs per leaf pair in the hot loop.
-	cap_target := min(max_pairs, 1024)
-	if cap_target < 1 {
-		cap_target = 1
+	// H4: a non-finite offset or tolerance would make every AABB/SAT comparison NaN (always false),
+	// silently reporting no separation and therefore false-positive clashes. Reject the query.
+	if !is_finite_f32(tol) || !is_finite_f32(offset_b[0]) || !is_finite_f32(offset_b[1]) || !is_finite_f32(offset_b[2]) {
+		return r
 	}
-	pairs := make([dynamic]Tri_Pair, 0, cap_target, allocator)
+	// L3: negative clearance tolerance has no meaning; clamp instead of shrinking AABBs.
+	tol_clear := tol if tol > 0.0 else f32(0.0)
+
+	// L2: the hit buffer is allocated lazily on the first clash (most queries have zero pairs),
+	// with a modest initial capacity so the hot loop still avoids per-hit reallocation.
+	pairs: [dynamic]Tri_Pair
+	pairs_live := false
 
 	// SAT epsilon: scale-aware (f32 ULP at ~1000 mm is ~1e-4, so a fixed 1e-6 is unreliable),
 	// kept strictly separate from the AABB clearance tolerance `tol`.
 	tri_eps := max(f32(1e-6), 1e-8 * model_extent(bvh_a, bvh_b, offset_b))
+	if !is_finite_f32(tri_eps) {
+		tri_eps = f32(1e-6) // H4: a poisoned root AABB must not turn the SAT tolerance into NaN
+	}
 
 	a_count := u32(len(mesh_a.idx)) / 3
 	b_count := u32(len(mesh_b.idx)) / 3
 	a_tri_len := u32(len(bvh_a.tri_indices))
 	b_tri_len := u32(len(bvh_b.tri_indices))
 
-	// Growable DFS stack so deep traversals can never silently drop children.
-	stack := make([dynamic][2]u32, 0, 64, context.temp_allocator)
+	// M4: traverse only the *used* prefix of each node arena; len(nodes) may include zeroed tail
+	// nodes whose (0, 0, 0) AABBs would look like real hits at the origin.
+	a_nodes := bvh_a.nodes_used
+	if a_nodes == 0 || a_nodes > u32(len(bvh_a.nodes)) {
+		a_nodes = u32(len(bvh_a.nodes))
+	}
+	b_nodes := bvh_b.nodes_used
+	if b_nodes == 0 || b_nodes > u32(len(bvh_b.nodes)) {
+		b_nodes = u32(len(bvh_b.nodes))
+	}
+
+	// M1: a true self-comparison (same BVH, same mesh, zero offset) would otherwise report every
+	// triangle as clashing with itself and each ordered pair twice. Only applied for a zero offset:
+	// with a non-zero offset_b the ta == tb pair is a real geometric question, not a tautology.
+	self_compare := bvh_a == bvh_b && mesh_a == mesh_b && offset_b[0] == 0 && offset_b[1] == 0 && offset_b[2] == 0
+
+	// DFS stack pre-sized to the maximum possible depth (2 children per level + root).
+	stack := make([dynamic][2]u32, 0, 2 * BVH_MAX_DEPTH + 2, context.temp_allocator)
 	defer delete(stack)
 	append(&stack, [2]u32{0, 0})
 
@@ -277,7 +368,7 @@ bvh_interference :: proc(
 		cur := pop(&stack)
 		na := cur[0]
 		nb := cur[1]
-		if na >= u32(len(bvh_a.nodes)) || nb >= u32(len(bvh_b.nodes)) {
+		if na >= a_nodes || nb >= b_nodes {
 			continue
 		}
 
@@ -293,7 +384,7 @@ bvh_interference :: proc(
 			node_b.bmax[1] + offset_b[1],
 			node_b.bmax[2] + offset_b[2],
 		}
-		if !aabb_overlap(node_a.bmin, node_a.bmax, b_min, b_max, tol) {
+		if !aabb_overlap(node_a.bmin, node_a.bmax, b_min, b_max, tol_clear) {
 			continue
 		}
 
@@ -312,14 +403,35 @@ bvh_interference :: proc(
 				if ta >= a_count {
 					continue
 				}
-				a0, a1, a2 := mesh_tri_verts(mesh_a, ta)
+				a0, a1, a2, a_ok := mesh_tri_verts_checked(mesh_a, ta, [3]f32{0, 0, 0})
+				if !a_ok || !tri_is_finite(a0, a1, a2) {
+					continue // H4: malformed or non-finite triangle never enters SAT
+				}
 				for j := b_start; j < b_end; j += 1 {
 					tb := bvh_b.tri_indices[j]
 					if tb >= b_count {
 						continue
 					}
-					b0, b1, b2 := mesh_tri_verts(mesh_b, tb, offset_b)
+					if self_compare {
+						if tb == ta {
+							continue // M1: a triangle cannot clash with itself
+						}
+						if tb < ta {
+							continue // M1: symmetric pair already covered as (ta, tb)
+						}
+					}
+					b0, b1, b2, b_ok := mesh_tri_verts_checked(mesh_b, tb, offset_b)
+					if !b_ok || !tri_is_finite(b0, b1, b2) {
+						continue // H4
+					}
+					if !tri_aabb_reject(a0, a1, a2, b0, b1, b2, tol_clear) {
+						continue // L6: cheap f32 reject before the 13-axis f64 SAT
+					}
 					if tri_tri_intersect(a0, a1, a2, b0, b1, b2, tri_eps) {
+						if !pairs_live {
+							pairs = make([dynamic]Tri_Pair, 0, min(max_pairs, 64), allocator)
+							pairs_live = true
+						}
 						append(&pairs, Tri_Pair{a = ta, b = tb})
 						if len(pairs) >= max_pairs {
 							truncated = true
@@ -330,13 +442,13 @@ bvh_interference :: proc(
 			}
 		} else if a_leaf {
 			left := node_b.left_first
-			if left + 1 < u32(len(bvh_b.nodes)) {
+			if child_ok(left, nb, b_nodes) && child_ok(left + 1, nb, b_nodes) {
 				append(&stack, [2]u32{na, left})
 				append(&stack, [2]u32{na, left + 1})
 			}
 		} else if b_leaf {
 			left := node_a.left_first
-			if left + 1 < u32(len(bvh_a.nodes)) {
+			if child_ok(left, na, a_nodes) && child_ok(left + 1, na, a_nodes) {
 				append(&stack, [2]u32{left, nb})
 				append(&stack, [2]u32{left + 1, nb})
 			}
@@ -351,13 +463,13 @@ bvh_interference :: proc(
 			area_b := bx * by + by * bz + bz * bx
 			if area_a >= area_b {
 				left := node_a.left_first
-				if left + 1 < u32(len(bvh_a.nodes)) {
+				if child_ok(left, na, a_nodes) && child_ok(left + 1, na, a_nodes) {
 					append(&stack, [2]u32{left, nb})
 					append(&stack, [2]u32{left + 1, nb})
 				}
 			} else {
 				left := node_b.left_first
-				if left + 1 < u32(len(bvh_b.nodes)) {
+				if child_ok(left, nb, b_nodes) && child_ok(left + 1, nb, b_nodes) {
 					append(&stack, [2]u32{na, left})
 					append(&stack, [2]u32{na, left + 1})
 				}
@@ -365,7 +477,9 @@ bvh_interference :: proc(
 		}
 	}
 
-	r.pairs = pairs[:]
+	if pairs_live {
+		r.pairs = pairs[:]
+	}
 	r.intersects = len(r.pairs) > 0
 	r.truncated = truncated
 	return r

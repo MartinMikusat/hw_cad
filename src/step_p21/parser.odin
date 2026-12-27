@@ -14,6 +14,26 @@ MAX_LIST_DEPTH :: 64
 // Initial scratch capacity for one argument list (values only live until the list closes).
 LIST_SCRATCH_CAP :: 16
 
+// Hard ceiling for values materialized by one `parse_args` call (top level plus all nested
+// lists). A crafted entity with a multi-megabyte argument run otherwise forces a `Value`
+// array in the hundreds of megabytes; past this bound the run is reported malformed.
+MAX_ARGS_VALUES :: 1 << 20
+
+// Byte-wise `strings.has_prefix` for a fixed literal at a known position: avoids building a
+// temporary string from the whole remaining file just to test a 16-byte keyword.
+@(private = "file")
+has_literal_at :: proc(src: []byte, pos: int, lit: string) -> bool {
+	if pos < 0 || pos + len(lit) > len(src) {
+		return false
+	}
+	for i := 0; i < len(lit); i += 1 {
+		if src[pos + i] != lit[i] {
+			return false
+		}
+	}
+	return true
+}
+
 is_ws :: proc(b: byte) -> bool {
 	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
@@ -197,10 +217,29 @@ parse_u32 :: proc(src: []byte, pos: ^int) -> (u32, bool) {
 	return u32(val), true
 }
 
+// Decimal real token produced by the value lexer. `strconv.parse_f64` is the fast path;
+// Part 21 writers also emit trailing-dot forms (`0.`, `-12.`) whose digit run alone carries the
+// value, so those are recovered from the integer part instead of degrading to a silent 0.0.
+@(private = "file")
+parse_real_tok :: proc(tok: string) -> (value: f64, ok: bool) {
+	if v, good := strconv.parse_f64(tok); good {
+		return v, true
+	}
+	if len(tok) < 2 || tok[len(tok) - 1] != '.' {
+		return 0, false
+	}
+	iv, ok_int := strconv.parse_i64(tok[:len(tok) - 1])
+	if !ok_int {
+		return 0, false
+	}
+	return f64(iv), true
+}
+
 parse_header_entity :: proc(f: ^File, name: string, args_raw: string) {
 	switch name {
 	case "FILE_SCHEMA":
 		pa := parse_args(args_raw, context.temp_allocator)
+		defer parsed_args_destroy(&pa)
 		if pa.top.count >= 1 {
 			first := pa.values[pa.top.offset]
 			if first.kind == .List && first.list.count >= 1 {
@@ -213,6 +252,7 @@ parse_header_entity :: proc(f: ^File, name: string, args_raw: string) {
 		}
 	case "FILE_NAME":
 		pa := parse_args(args_raw, context.temp_allocator)
+		defer parsed_args_destroy(&pa)
 		if pa.top.count >= 1 && pa.values[pa.top.offset].kind == .String {
 			f.file_name = pa.values[pa.top.offset].str_val
 		}
@@ -259,9 +299,9 @@ parse_complex_parts :: proc(f: ^File, inner: string, base_offset: int, src: []by
 }
 
 parse :: proc(src: []byte, out: ^File, allocator := context.allocator, build_id_map := true) -> Parse_Error {
-	// Pre-estimate entity count (~80 bytes/entity) capped so a huge file cannot force a
-	// multi-hundred-megabyte up-front reservation before the first entity is read.
-	est := min(max(16, len(src) / 80), 1 << 20)
+	// Pre-estimate entity count (~80 bytes/entity) capped hard so a huge or comment-heavy file
+	// cannot force a multi-hundred-megabyte up-front reservation before the first entity is read.
+	est := min(max(16, len(src) / 80), 1 << 16)
 	f := File{
 		source        = src,
 		entities      = make([dynamic]Entity, 0, est, allocator),
@@ -284,7 +324,7 @@ parse :: proc(src: []byte, out: ^File, allocator := context.allocator, build_id_
 		p = 3
 	}
 	skip_ws_and_comments(src, &p)
-	if !strings.has_prefix(string(src[p:]), "ISO-10303-21;") {
+	if !has_literal_at(src, p, "ISO-10303-21;") {
 		return fail(&f, src, p, "missing ISO-10303-21; header")
 	}
 	p += len("ISO-10303-21;")
@@ -335,7 +375,7 @@ parse :: proc(src: []byte, out: ^File, allocator := context.allocator, build_id_
 		if p >= n {
 			break
 		}
-		if strings.has_prefix(string(src[p:]), "END-ISO-10303-21;") {
+		if has_literal_at(src, p, "END-ISO-10303-21;") {
 			saw_end = true
 			break
 		}
@@ -380,7 +420,7 @@ parse :: proc(src: []byte, out: ^File, allocator := context.allocator, build_id_
 				return fail(&f, src, p, "unexpected EOF inside DATA section (missing ENDSEC;)")
 			}
 			if src[p] != '#' {
-				if strings.has_prefix(string(src[p:]), "END-ISO-10303-21;") {
+				if has_literal_at(src, p, "END-ISO-10303-21;") {
 					return fail(&f, src, p, "found END-ISO-10303-21; inside DATA before ENDSEC; (missing ENDSEC;)")
 				}
 				tok := parse_ident(src, &p)
@@ -483,6 +523,8 @@ parse :: proc(src: []byte, out: ^File, allocator := context.allocator, build_id_
 // Parses a comma-separated value run starting at src[pos^] up to the closing ')'.
 // Values are buffered on the caller-owned `scratch` stack and only copied into `out` when the
 // list closes, so a nested list costs zero allocations instead of one temp array per level.
+// `top_level` marks the outermost run, whose input slice stops at the list's own end (the
+// caller already cut the closing ')'), so EOF there is a clean terminator rather than an error.
 // `bad^` reports that the run hit a malformed token, an unterminated string, or too much nesting.
 parse_list_into :: proc(
 	src: []byte,
@@ -490,6 +532,7 @@ parse_list_into :: proc(
 	out: ^[dynamic]Value,
 	scratch: ^[dynamic]Value,
 	depth: int,
+	top_level: bool,
 	bad: ^bool,
 ) -> Span_U32 {
 	if depth > MAX_LIST_DEPTH {
@@ -501,7 +544,10 @@ parse_list_into :: proc(
 	outer: for {
 		skip_ws_and_comments(src, pos)
 		if pos^ >= n {
-			bad^ = true // unterminated list
+			// EOF closes the outer run cleanly; inside a nested list it means a missing ')'.
+			if !top_level {
+				bad^ = true // unterminated list
+			}
 			break
 		}
 		if src[pos^] == ')' {
@@ -582,7 +628,7 @@ parse_list_into :: proc(
 		case b == '(':
 			pos^ += 1
 			val.kind = .List
-			val.list = parse_list_into(src, pos, out, scratch, depth + 1, bad)
+			val.list = parse_list_into(src, pos, out, scratch, depth + 1, false, bad)
 			if bad^ {
 				break outer
 			}
@@ -627,13 +673,26 @@ parse_list_into :: proc(
 				}
 			}
 			tok := string(src[num_start:pos^])
+			ok_num := false
 			if is_real {
 				val.kind = .Real
-				val.real_val, _ = strconv.parse_f64(tok)
+				val.real_val, ok_num = parse_real_tok(tok)
 			} else {
 				val.kind = .Int
-				val.int_val, _ = strconv.parse_i64(tok)
-				val.real_val = f64(val.int_val)
+				iv, ok_int := strconv.parse_i64(tok)
+				if ok_int {
+					val.int_val = iv
+					val.real_val = f64(iv)
+					ok_num = true
+				} else {
+					// Beyond i64: keep the magnitude as a real instead of truncating to 0.
+					val.kind = .Real
+					val.real_val, ok_num = parse_real_tok(tok)
+				}
+			}
+			if !ok_num {
+				bad^ = true // unparsable numeric token: report instead of emitting 0 / 0.0
+				break outer
 			}
 		case:
 			kw := parse_ident(src, pos)
@@ -646,7 +705,7 @@ parse_list_into :: proc(
 			skip_ws_and_comments(src, pos)
 			if pos^ < n && src[pos^] == '(' {
 				pos^ += 1
-				val.list = parse_list_into(src, pos, out, scratch, depth + 1, bad)
+				val.list = parse_list_into(src, pos, out, scratch, depth + 1, false, bad)
 				if bad^ {
 					break outer
 				}
@@ -659,9 +718,15 @@ parse_list_into :: proc(
 			}
 		}
 		append(scratch, val)
+		if len(out^) + len(scratch^) > MAX_ARGS_VALUES {
+			bad^ = true // crafted argument run: refuse to materialize more values
+			break outer
+		}
 		skip_ws_and_comments(src, pos)
 		if pos^ >= n {
-			bad^ = true
+			if !top_level {
+				bad^ = true
+			}
 			break
 		}
 		if src[pos^] == ',' {
@@ -676,6 +741,11 @@ parse_list_into :: proc(
 	}
 
 	count := len(scratch^) - mark
+	if count > 0 && len(out^) + count > MAX_ARGS_VALUES {
+		bad^ = true
+		resize(scratch, mark)
+		return Span_U32{}
+	}
 	offset := u32(len(out^))
 	if count > 0 {
 		tail := scratch^[mark:]
@@ -687,14 +757,20 @@ parse_list_into :: proc(
 
 // Lazily parse a single entity's raw argument string into a flat contiguous Parsed_Args buffer.
 parse_args :: proc(args_raw: string, allocator := context.allocator) -> Parsed_Args {
-	pa := Parsed_Args{values = make([dynamic]Value, allocator)}
+	// Pre-size from the raw length (~6 bytes per value) so the common entity needs no regrowth,
+	// but never reserve more than a few thousand slots for a single outlier record.
+	cap_hint := clamp(len(args_raw) / 6, 4, 4096)
+	pa := Parsed_Args{values = make([dynamic]Value, 0, cap_hint, allocator)}
 	if len(args_raw) == 0 {
 		return pa
 	}
-	// One reusable stack for every nesting level of this argument string.
+	// One reusable stack for every nesting level of this argument string; freed on return so
+	// repeated parse_args calls cannot accumulate temporaries.
 	scratch := make([dynamic]Value, 0, LIST_SCRATCH_CAP, context.temp_allocator)
+	defer delete(scratch)
 	p := 0
 	bad := false
-	pa.top = parse_list_into(transmute([]byte)args_raw, &p, &pa.values, &scratch, 1, &bad)
+	// The caller's slice already stops at the list's closing ')', so this run is top level.
+	pa.top = parse_list_into(transmute([]byte)args_raw, &p, &pa.values, &scratch, 1, true, &bad)
 	return pa
 }
