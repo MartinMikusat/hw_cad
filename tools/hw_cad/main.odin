@@ -26,7 +26,7 @@ print_usage :: proc() {
 	fmt.println("hw_cad — Apple Silicon-native CAD CLI (Odin)")
 	fmt.println("usage:")
 	fmt.println("  hw_cad info <file.step|file.stl|file.obj|file.3mf|file.hwcad|file.hwcb>")
-	fmt.println("  hw_cad dfm <file.stl> [--process printing|molding|cnc|sheet]")
+	fmt.println("  hw_cad dfm <file.stl|file.obj|file.3mf|file.step> [--process printing|molding|cnc|sheet] [--v2] [--resin NAME] [--tech fdm|sla|sls|mjf|pbf] [--cavities N] [--nozzle MM]")
 	fmt.println("  hw_cad batch-dfm <file.stl> [--gpu] [--svg out.svg]")
 	fmt.println("  hw_cad step-to-stl <in.step> <out.stl> [--res N]")
 	fmt.println("  hw_cad nurbs-info <file.step>")
@@ -34,7 +34,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad pmi <file.step>")
 	fmt.println("  hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--glb out.glb] [--3mf out.3mf] [--step out.step] [--svg out.svg] [--hwcb out.hwcb]")
 	fmt.println("  hw_cad export-step <in.stl> <out.step> [--name PART]")
-	fmt.println("  hw_cad export-brep <box sx sy sz | cylinder r h | sphere r | cone r h | frustum rb rt h | torus R r | rounded-plate w d h r | chamfered-plate w d h c | box-hole sx sy sz hx hy hr> <out.step> [--name PART]")
+	fmt.println("  hw_cad export-brep <box sx sy sz | cylinder r h | sphere r | cone r h | frustum rb rt h | torus R r | rounded-plate w d h r | chamfered-plate w d h c | box-hole sx sy sz hx hy hr | tube outer_r inner_r h | flange-bushing flange_r boss_r bore_r flange_h boss_h | l-bracket width leg_x leg_z t | u-channel length width height t | pocket-plate w d h px py pw pd pdepth> <out.step> [--name PART]")
 	fmt.println("  hw_cad reverse-brep <in.stl|in.obj|in.3mf> <out.step> [--name PART]")
 	fmt.println("  hw_cad export-glb <in.stl|in.obj> <out.glb> [--flat]")
 	fmt.println("  hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]")
@@ -178,13 +178,27 @@ cmd_info :: proc(path: string) -> int {
 
 cmd_dfm :: proc(args: []string) -> int {
 	if len(args) < 1 {
-		fmt.eprintln("usage: hw_cad dfm <file.stl> [--process printing|molding|cnc|sheet]")
+		fmt.eprintln("usage: hw_cad dfm <file.stl|file.obj|file.3mf|file.step> [--process printing|molding|cnc|sheet] [--v2] [--resin NAME] [--tech fdm|sla|sls|mjf|pbf] [--cavities N] [--nozzle MM]")
 		return 2
 	}
 	path := args[0]
 	proc_kind := dfm.Process.Printing
-	for i := 1; i + 1 < len(args); i += 1 {
-		if args[i] == "--process" {
+	use_v2 := false
+	resin := ""
+	tech := dfm.V2_Print_Tech.FDM
+	has_resin := false
+	has_tech := false
+	cavities := 1
+	has_cavities := false
+	nozzle_mm := 0.0
+	has_nozzle := false
+	for i := 1; i < len(args); i += 1 {
+		switch args[i] {
+		case "--process":
+			if i + 1 >= len(args) {
+				fmt.eprintln("error: --process needs a value")
+				return 2
+			}
 			switch args[i + 1] {
 			case "printing": proc_kind = .Printing
 			case "molding":  proc_kind = .Molding
@@ -195,10 +209,66 @@ cmd_dfm :: proc(args: []string) -> int {
 				return 2
 			}
 			i += 1
+		case "--v2":
+			use_v2 = true
+		case "--resin":
+			if i + 1 >= len(args) {
+				fmt.eprintln("error: --resin needs a value")
+				return 2
+			}
+			resin = args[i + 1]
+			has_resin = true
+			i += 1
+		case "--tech":
+			if i + 1 >= len(args) {
+				fmt.eprintln("error: --tech needs a value")
+				return 2
+			}
+			switch strings.to_lower(args[i + 1], context.temp_allocator) {
+			case "fdm": tech = .FDM
+			case "sla": tech = .SLA
+			case "sls": tech = .SLS
+			case "mjf": tech = .MJF
+			case "pbf": tech = .PBF
+			case:
+				fmt.eprintln("error: unknown tech (expected fdm|sla|sls|mjf|pbf):", args[i + 1])
+				return 2
+			}
+			has_tech = true
+			i += 1
+		case "--cavities":
+			if i + 1 >= len(args) {
+				fmt.eprintln("error: --cavities needs a value")
+				return 2
+			}
+			n, nok := strconv.parse_int(args[i + 1])
+			if !nok || n <= 0 {
+				fmt.eprintln("error: --cavities must be a positive integer:", args[i + 1])
+				return 2
+			}
+			cavities = n
+			has_cavities = true
+			i += 1
+		case "--nozzle":
+			if i + 1 >= len(args) {
+				fmt.eprintln("error: --nozzle needs a value")
+				return 2
+			}
+			v, vok := strconv.parse_f64(args[i + 1])
+			if !vok || math.is_nan(v) || math.is_inf(v, 0) || v <= 0 {
+				fmt.eprintln("error: --nozzle must be a positive finite number:", args[i + 1])
+				return 2
+			}
+			nozzle_mm = v
+			has_nozzle = true
+			i += 1
+		case:
+			fmt.eprintln("error: unknown dfm option:", args[i])
+			return 2
 		}
 	}
 	t0 := time.now()
-	m, msg, ok := mesh.stl_load_file(path, context.allocator, true)
+	m, msg, ok := cli_load_mesh_any(path)
 	if !ok {
 		fmt.eprintln("error:", msg)
 		return 1
@@ -206,6 +276,38 @@ cmd_dfm :: proc(args: []string) -> int {
 	defer mesh.mesh_destroy(&m)
 	b := mesh.bvh_build(&m)
 	defer mesh.bvh_destroy(&b)
+	if use_v2 {
+		thick := dfm.sample_wall_thickness_stats(&m, &b, dfm.DEFAULT_CONFIG.max_thickness_rays, context.allocator)
+		defer delete(thick.samples, context.allocator)
+		v1_rep, v1_metrics := dfm.check_v1_metrics(&m, &b, proc_kind)
+		defer dfm.destroy_v1_report(&v1_rep)
+		cfg := dfm.DEFAULT_V2_CONFIG
+		if has_resin {
+			cfg.resin = resin
+		}
+		if has_tech {
+			cfg.tech = tech
+		}
+		if has_cavities {
+			cfg.cavities = cavities
+		}
+		if has_nozzle {
+			cfg.nozzle_mm = nozzle_mm
+		}
+		rep := dfm.check_v2(&m, &b, proc_kind, thick, v1_metrics, cfg)
+		defer dfm.v2_report_destroy(&rep)
+		ms := time.duration_milliseconds(time.since(t0))
+		fmt.printf("DFM v2 [%v] %s: ok=%v process=%v clamp_tons=%.2f clamp_kn=%.1f pull_axis=(%.0f,%.0f,%.0f) undercut_mm2=%.2f cnc_setups=%d warp_diag_mm=%.2f wall_transition=%.2f elapsed=%.2f ms\n",
+			rep.process, path, rep.ok, rep.process, rep.est_clamp_tons, rep.est_clamp_kn,
+			rep.pull.best_axis[0], rep.pull.best_axis[1], rep.pull.best_axis[2],
+			rep.pull.best_undercut_area_mm2, rep.cnc_setups_needed,
+			rep.warp_diag_xy_mm, rep.wall_transition_ratio, ms)
+		for f in rep.findings {
+			fmt.printf("  [%s] %s: %s (measured=%g limit=%g)\n",
+				dfm_severity_label(f.severity), f.code, f.message, f.measured, f.limit)
+		}
+		return 0 if rep.ok else 1
+	}
 	rep := dfm.check(&m, &b, proc_kind)
 	defer dfm.report_destroy(&rep)
 	ms := time.duration_milliseconds(time.since(t0))
@@ -816,7 +918,8 @@ cmd_heal :: proc(args: []string) -> int {
 }
 
 // cli_load_mesh_any dispatches on the extension exactly like cmd_heal, so every mesh-taking
-// subcommand accepts the same `.stl` / `.obj` / `.3mf` inputs. The caller owns the returned mesh.
+// subcommand accepts the same `.stl` / `.obj` / `.3mf` / `.step` / `.stp` inputs. STEP files are
+// tessellated with the shared native reader. The caller owns the returned mesh.
 cli_load_mesh_any :: proc(path: string) -> (m: mesh.Tri_Mesh, msg: string, ok: bool) {
 	lower := strings.to_lower(path, context.temp_allocator)
 	if strings.has_suffix(lower, ".obj") {
@@ -825,7 +928,41 @@ cli_load_mesh_any :: proc(path: string) -> (m: mesh.Tri_Mesh, msg: string, ok: b
 	if strings.has_suffix(lower, ".3mf") {
 		return mesh.threemf_load_file(path, context.allocator, true)
 	}
+	if strings.has_suffix(lower, ".step") || strings.has_suffix(lower, ".stp") {
+		data, err := os.read_entire_file_from_path(path, context.allocator)
+		if err != nil {
+			return {}, fmt.tprintf("read failed: %v", err), false
+		}
+		defer delete(data)
+		f: p21.File
+		perr := p21.parse(data, &f)
+		if perr.message != "" {
+			return {}, fmt.tprintf("line %d: %s", perr.line, perr.message), false
+		}
+		defer p21.file_destroy(&f)
+		tm, _, _, used_asm, ok_m := brep.tessellate_step_assembly(&f, 10)
+		if !used_asm {
+			tm, _, ok_m = brep.tessellate_step_file(&f, 10)
+		}
+		if !ok_m {
+			return {}, "STEP produced 0 triangles", false
+		}
+		return tm, "", true
+	}
 	return mesh.stl_load_file(path, context.allocator, true)
+}
+
+// dfm_severity_label prints finding severities in uppercase for the CLI summary.
+dfm_severity_label :: proc(sev: dfm.Severity) -> string {
+	switch sev {
+	case .Info:
+		return "INFO"
+	case .Warning:
+		return "WARNING"
+	case .Error:
+		return "ERROR"
+	}
+	return "INFO"
 }
 
 // split_parse_vec3 parses an "x,y,z" f64 triple. A rejected token names the offending argument,
@@ -2832,7 +2969,7 @@ cmd_reverse_brep :: proc(args: []string) -> int {
 
 cmd_export_brep :: proc(args: []string) -> int {
 	if len(args) < 3 {
-		fmt.eprintln("usage: hw_cad export-brep <box sx sy sz | cylinder r h | sphere r | box-hole sx sy sz hx hy hr> <out.step> [--name PART]")
+		fmt.eprintln("usage: hw_cad export-brep <box sx sy sz | cylinder r h | sphere r | cone r h | frustum rb rt h | torus R r | rounded-plate w d h r | chamfered-plate w d h c | box-hole sx sy sz hx hy hr | tube outer_r inner_r h | flange-bushing flange_r boss_r bore_r flange_h boss_h | l-bracket width leg_x leg_z t | u-channel length width height t | pocket-plate w d h px py pw pd pdepth> <out.step> [--name PART]")
 		return 2
 	}
 	shape := args[0]
@@ -2965,8 +3102,95 @@ cmd_export_brep :: proc(args: []string) -> int {
 			defer brep.tbrep_destroy(&cp_solid)
 			step_txt, ok = brep.export_tbrep_solid_step(&cp_solid)
 		}
+	case "tube":
+		if len(clean) != 4 {
+			fmt.eprintln("usage: hw_cad export-brep tube <outer_r> <inner_r> <h> <out.step> [--name PART]")
+			return 2
+		}
+		outer_r, ok1 := parse_arg(clean[0])
+		inner_r, ok2 := parse_arg(clean[1])
+		h, ok3 := parse_arg(clean[2])
+		out_path = clean[3]
+		if !ok1 || !ok2 || !ok3 { fmt.eprintln("error: tube dimensions must be finite numbers"); return 2 }
+		tube_solid, tube_ok := brep.tbrep_make_tube(part_name, {0, 0, 0}, outer_r, inner_r, h)
+		if tube_ok {
+			defer brep.tbrep_destroy(&tube_solid)
+			step_txt, ok = brep.export_tbrep_solid_step(&tube_solid)
+		}
+	case "flange-bushing":
+		if len(clean) != 6 {
+			fmt.eprintln("usage: hw_cad export-brep flange-bushing <flange_r> <boss_r> <bore_r> <flange_h> <boss_h> <out.step> [--name PART]")
+			return 2
+		}
+		flange_r, ok1 := parse_arg(clean[0])
+		boss_r, ok2 := parse_arg(clean[1])
+		bore_r, ok3 := parse_arg(clean[2])
+		flange_h, ok4 := parse_arg(clean[3])
+		boss_h, ok5 := parse_arg(clean[4])
+		out_path = clean[5]
+		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 { fmt.eprintln("error: flange-bushing dimensions must be finite numbers"); return 2 }
+		fb_solid, fb_ok := brep.tbrep_make_flange_bushing(part_name, {0, 0, 0}, flange_r, boss_r, bore_r, flange_h, boss_h)
+		if fb_ok {
+			defer brep.tbrep_destroy(&fb_solid)
+			step_txt, ok = brep.export_tbrep_solid_step(&fb_solid)
+		}
+	case "l-bracket":
+		if len(clean) != 5 {
+			fmt.eprintln("usage: hw_cad export-brep l-bracket <width> <leg_x> <leg_z> <t> <out.step> [--name PART]")
+			return 2
+		}
+		lw, ok1 := parse_arg(clean[0])
+		lx, ok2 := parse_arg(clean[1])
+		lz, ok3 := parse_arg(clean[2])
+		lt, ok4 := parse_arg(clean[3])
+		out_path = clean[4]
+		if !ok1 || !ok2 || !ok3 || !ok4 { fmt.eprintln("error: l-bracket dimensions must be finite numbers"); return 2 }
+		lb_solid, lb_ok := brep.tbrep_make_l_bracket(part_name, {0, 0, 0}, lw, lx, lz, lt)
+		if lb_ok {
+			defer brep.tbrep_destroy(&lb_solid)
+			step_txt, ok = brep.export_tbrep_solid_step(&lb_solid)
+		}
+	case "u-channel":
+		if len(clean) != 5 {
+			fmt.eprintln("usage: hw_cad export-brep u-channel <length> <width> <height> <t> <out.step> [--name PART]")
+			return 2
+		}
+		ul, ok1 := parse_arg(clean[0])
+		uw, ok2 := parse_arg(clean[1])
+		uh, ok3 := parse_arg(clean[2])
+		ut, ok4 := parse_arg(clean[3])
+		out_path = clean[4]
+		if !ok1 || !ok2 || !ok3 || !ok4 { fmt.eprintln("error: u-channel dimensions must be finite numbers"); return 2 }
+		uc_solid, uc_ok := brep.tbrep_make_u_channel(part_name, {0, 0, 0}, ul, uw, uh, ut)
+		if uc_ok {
+			defer brep.tbrep_destroy(&uc_solid)
+			step_txt, ok = brep.export_tbrep_solid_step(&uc_solid)
+		}
+	case "pocket-plate":
+		if len(clean) != 9 {
+			fmt.eprintln("usage: hw_cad export-brep pocket-plate <w> <d> <h> <px> <py> <pw> <pd> <pdepth> <out.step> [--name PART]")
+			return 2
+		}
+		pw_plate, ok1 := parse_arg(clean[0])
+		pd_plate, ok2 := parse_arg(clean[1])
+		ph_plate, ok3 := parse_arg(clean[2])
+		ppx, ok4 := parse_arg(clean[3])
+		ppy, ok5 := parse_arg(clean[4])
+		ppw, ok6 := parse_arg(clean[5])
+		ppd, ok7 := parse_arg(clean[6])
+		ppdepth, ok8 := parse_arg(clean[7])
+		out_path = clean[8]
+		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 { fmt.eprintln("error: pocket-plate dimensions must be finite numbers"); return 2 }
+		pp_solid, pp_err, pp_ok := brep.tbrep_make_pocket_plate(part_name, {0, 0, 0}, {pw_plate, pd_plate, ph_plate}, {ppx, ppy}, {ppw, ppd}, ppdepth)
+		if pp_ok {
+			defer brep.tbrep_destroy(&pp_solid)
+			step_txt, ok = brep.export_tbrep_solid_step(&pp_solid)
+		} else if len(pp_err) > 0 {
+			fmt.eprintln("error:", pp_err)
+			return 1
+		}
 	case:
-		fmt.eprintln("error: unknown export-brep shape (expected box|cylinder|sphere|cone|frustum|torus|rounded-plate|chamfered-plate|box-hole):", shape)
+		fmt.eprintln("error: unknown export-brep shape (expected box|cylinder|sphere|cone|frustum|torus|rounded-plate|chamfered-plate|box-hole|tube|flange-bushing|l-bracket|u-channel|pocket-plate):", shape)
 		return 2
 	}
 	if !ok {

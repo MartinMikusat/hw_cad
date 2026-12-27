@@ -1281,6 +1281,59 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"out_step":{"type":"string","description":"Output .step file path"},`,
 		`"name":{"type":"string","description":"STEP part name (default reversed_brep)"}},`,
 		`"required":["path","out_step"]}}`,
+		`,`,
+		`{"name":"cad_dfm_v2",`,
+		`"description":"Run the DFM v2 rule engine (CNC, molding, additive, sheet) on an STL, OBJ, or 3MF mesh with shared wall-thickness sampling, returning JSON metrics, pull-axis undercut data, and actionable findings, with optional process, resin, print-technology, cavity-count, and nozzle overrides.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"path":{"type":"string","description":"Input .stl, .obj, or .3mf mesh path"},`,
+		`"process":{"type":"string","enum":["printing","molding","cnc","sheet"],"description":"Manufacturing process (default printing)"},`,
+		`"resin":{"type":"string","description":"Optional resin/material lookup key for molding clamp and wall limits (e.g. nylon_gf)"},`,
+		`"tech":{"type":"string","enum":["fdm","sla","sls","mjf","pbf"],"description":"Additive print technology (default fdm)"},`,
+		`"cavities":{"type":"integer","description":"Molding cavity count (default 1)"},`,
+		`"nozzle_mm":{"type":"number","description":"FDM nozzle diameter in mm (default 0.4)"}},`,
+		`"required":["path"]}}`,
+		`,`,
+		`{"name":"cad_optimal_pull_axis",`,
+		`"description":"Find the best cardinal mold pull axis for an STL, OBJ, or 3MF mesh by sampling undercut area along all six axis directions, returning the best axis index/vector, best undercut area, best projected area, and per-axis undercut areas.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"path":{"type":"string","description":"Input .stl, .obj, or .3mf mesh path"},`,
+		`"max_rays":{"type":"integer","description":"Maximum sampled triangle rays per axis (default 512)"}},`,
+		`"required":["path"]}}`,
+		`,`,
+		`{"name":"cad_export_mech_step",`,
+		`"description":"Export a lossless ISO 10303-21 AP242 ADVANCED_FACE STEP solid for a mechanical analytic part (tube, flange-bushing, l-bracket, u-channel, pocket-plate, or counterbore-plate), optionally writing it to disk.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"shape":{"type":"string","enum":["tube","flange-bushing","l-bracket","u-channel","pocket-plate","counterbore-plate"],"description":"Mechanical solid kind"},`,
+		`"name":{"type":"string","description":"STEP part name (default hw_cad_mech)"},`,
+		`"out_step":{"type":"string","description":"Optional output .step file path"},`,
+		`"outer_r":{"type":"number","description":"Tube outer radius in mm"},`,
+		`"inner_r":{"type":"number","description":"Tube inner radius in mm"},`,
+		`"h":{"type":"number","description":"Tube height in mm"},`,
+		`"flange_r":{"type":"number","description":"Flange-bushing flange radius in mm"},`,
+		`"boss_r":{"type":"number","description":"Flange-bushing boss radius in mm"},`,
+		`"bore_r":{"type":"number","description":"Flange-bushing bore radius in mm"},`,
+		`"flange_h":{"type":"number","description":"Flange-bushing flange height in mm"},`,
+		`"boss_h":{"type":"number","description":"Flange-bushing boss height in mm"},`,
+		`"width":{"type":"number","description":"L-bracket width or U-channel width in mm"},`,
+		`"leg_x":{"type":"number","description":"L-bracket horizontal leg length in mm"},`,
+		`"leg_z":{"type":"number","description":"L-bracket vertical leg length in mm"},`,
+		`"t":{"type":"number","description":"Bracket or channel wall thickness in mm"},`,
+		`"length":{"type":"number","description":"U-channel length in mm"},`,
+		`"height":{"type":"number","description":"U-channel height in mm"},`,
+		`"sx":{"type":"number","description":"Plate X size in mm (pocket-plate, counterbore-plate)"},`,
+		`"sy":{"type":"number","description":"Plate Y size in mm (pocket-plate, counterbore-plate)"},`,
+		`"sz":{"type":"number","description":"Plate height in mm (pocket-plate, counterbore-plate)"},`,
+		`"px":{"type":"number","description":"Pocket X origin in mm"},`,
+		`"py":{"type":"number","description":"Pocket Y origin in mm"},`,
+		`"pw":{"type":"number","description":"Pocket X size in mm"},`,
+		`"pd":{"type":"number","description":"Pocket Y size in mm"},`,
+		`"pdepth":{"type":"number","description":"Pocket depth in mm"},`,
+		`"hole_x":{"type":"number","description":"Counterbore through-hole X center in mm"},`,
+		`"hole_y":{"type":"number","description":"Counterbore through-hole Y center in mm"},`,
+		`"hole_r":{"type":"number","description":"Counterbore through-hole radius in mm"},`,
+		`"cb_r":{"type":"number","description":"Counterbore upper bore radius in mm"},`,
+		`"cb_depth":{"type":"number","description":"Counterbore upper depth in mm"}},`,
+		`"required":["shape"]}}`,
 		`]}`,
 	}
 	return strings.concatenate(parts[:], allocator)
@@ -5433,6 +5486,225 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		strings.write_string(&sb, json_quote(out_step, allocator))
 		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_dfm_v2": {
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		p_str := get_str_arg(args, "process", "printing")
+		pk := dfm.Process.Printing
+		switch p_str {
+		case "printing": pk = .Printing
+		case "molding":  pk = .Molding
+		case "cnc":      pk = .CNC
+		case "sheet":    pk = .Sheet
+		case: return wrap(fmt.tprintf("unknown process '%s' (expected printing|molding|cnc|sheet)", p_str), true, allocator)
+		}
+		cfg := dfm.DEFAULT_V2_CONFIG
+		tech_str := get_str_arg(args, "tech", "fdm")
+		switch tech_str {
+		case "fdm": cfg.tech = .FDM
+		case "sla": cfg.tech = .SLA
+		case "sls": cfg.tech = .SLS
+		case "mjf": cfg.tech = .MJF
+		case "pbf": cfg.tech = .PBF
+		case: return wrap(fmt.tprintf("unknown tech '%s' (expected fdm|sla|sls|mjf|pbf)", tech_str), true, allocator)
+		}
+		cfg.resin = get_str_arg(args, "resin", "")
+		cav_req := get_f64_arg(args, "cavities", f64(cfg.cavities))
+		if !f64_is_finite(cav_req) || cav_req != math.floor(cav_req) || cav_req < 1 || cav_req > 1_000_000 {
+			return wrap(fmt.tprintf("invalid cavities %g (must be a finite integer in 1..1000000)", cav_req), true, allocator)
+		}
+		cfg.cavities = int(cav_req)
+		nozzle_req := get_f64_arg(args, "nozzle_mm", cfg.nozzle_mm)
+		if !f64_is_finite(nozzle_req) || !(nozzle_req > 0) {
+			return wrap(fmt.tprintf("invalid nozzle_mm %g (must be finite and > 0 mm)", nozzle_req), true, allocator)
+		}
+		cfg.nozzle_mm = nozzle_req
+
+		m, load_msg, load_ok := load_mesh_any(path, context.temp_allocator, true)
+		if !load_ok { return wrap(load_msg, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		b := mesh.bvh_build(&m, context.temp_allocator)
+		defer mesh.bvh_destroy(&b)
+		thick := dfm.sample_wall_thickness_stats(&m, &b, dfm.DEFAULT_CONFIG.max_thickness_rays, context.temp_allocator)
+		defer delete(thick.samples, context.temp_allocator)
+		v1_report, v1 := dfm.check_v1_metrics(&m, &b, pk, dfm.DEFAULT_CONFIG, dfm.DEFAULT_V1_CONFIG, context.allocator)
+		defer dfm.destroy_v1_report(&v1_report)
+		v2 := dfm.check_v2(&m, &b, pk, thick, v1, cfg, context.allocator)
+		defer dfm.v2_report_destroy(&v2)
+
+		sb := strings.builder_make(allocator)
+		strings.write_byte(&sb, '{')
+		strings.write_string(&sb, `"ok":`)
+		strings.write_string(&sb, "true" if v2.ok else "false")
+		strings.write_string(&sb, `,"process":`)
+		strings.write_string(&sb, json_quote(p_str, allocator))
+		fmt.sbprintf(&sb, `,"tri_count":%d,"volume_mm3":`, v2.tri_count)
+		strings.write_string(&sb, json_f64_3(v2.volume_mm3, allocator))
+		strings.write_string(&sb, `,"wall_transition_ratio":`)
+		strings.write_string(&sb, json_f64_3(v2.wall_transition_ratio, allocator))
+		strings.write_string(&sb, `,"warp_diag_xy_mm":`)
+		strings.write_string(&sb, json_f64_3(v2.warp_diag_xy_mm, allocator))
+		strings.write_string(&sb, `,"est_clamp_tons":`)
+		strings.write_string(&sb, json_f64_3(v2.est_clamp_tons, allocator))
+		strings.write_string(&sb, `,"est_clamp_kn":`)
+		strings.write_string(&sb, json_f64_3(v2.est_clamp_kn, allocator))
+		fmt.sbprintf(&sb, `,"cnc_setups_needed":%d,"cnc_unreachable_area_mm2":`, v2.cnc_setups_needed)
+		strings.write_string(&sb, json_f64_3(v2.cnc_unreachable_area_mm2, allocator))
+		fmt.sbprintf(&sb, `,"pull_axis_index":%d,"best_undercut_area_mm2":`, v2.pull.best_axis_index)
+		strings.write_string(&sb, json_f64_3(v2.pull.best_undercut_area_mm2, allocator))
+		strings.write_string(&sb, `,"findings":[`)
+		for f, i in v2.findings {
+			if i > 0 { strings.write_byte(&sb, ',') }
+			sev := "info"
+			switch f.severity {
+			case .Info:    sev = "info"
+			case .Warning: sev = "warning"
+			case .Error:   sev = "error"
+			}
+			strings.write_byte(&sb, '{')
+			strings.write_string(&sb, `"severity":`)
+			strings.write_string(&sb, json_quote(sev, allocator))
+			strings.write_string(&sb, `,"code":`)
+			strings.write_string(&sb, json_quote(f.code, allocator))
+			strings.write_string(&sb, `,"measured":`)
+			strings.write_string(&sb, json_f64_3(f.measured, allocator))
+			strings.write_string(&sb, `,"limit":`)
+			strings.write_string(&sb, json_f64_3(f.limit, allocator))
+			strings.write_string(&sb, `,"message":`)
+			strings.write_string(&sb, json_quote(f.message, allocator))
+			strings.write_byte(&sb, '}')
+		}
+		strings.write_string(&sb, `]`)
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+	}
+
+	case "cad_optimal_pull_axis": {
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		max_rays_req := get_f64_arg(args, "max_rays", 512.0)
+		if !f64_is_finite(max_rays_req) || max_rays_req != math.floor(max_rays_req) || max_rays_req < 1 || max_rays_req > 1_000_000 {
+			return wrap(fmt.tprintf("invalid max_rays %g (must be a finite integer in 1..1000000)", max_rays_req), true, allocator)
+		}
+		m, load_msg, load_ok := load_mesh_any(path, context.temp_allocator, true)
+		if !load_ok { return wrap(load_msg, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		b := mesh.bvh_build(&m, context.temp_allocator)
+		defer mesh.bvh_destroy(&b)
+		res := dfm.dfm_optimal_pull_axis(&m, &b, int(max_rays_req))
+
+		sb := strings.builder_make(allocator)
+		strings.write_byte(&sb, '{')
+		fmt.sbprintf(&sb, `"best_axis_index":%d,"best_axis":[`, res.best_axis_index)
+		for i in 0 ..< 3 {
+			if i > 0 { strings.write_byte(&sb, ',') }
+			strings.write_string(&sb, json_f64_3(res.best_axis[i], allocator))
+		}
+		strings.write_string(&sb, `],"best_undercut_area_mm2":`)
+		strings.write_string(&sb, json_f64_3(res.best_undercut_area_mm2, allocator))
+		strings.write_string(&sb, `,"best_projected_area_mm2":`)
+		strings.write_string(&sb, json_f64_3(res.best_projected_area_mm2, allocator))
+		strings.write_string(&sb, `,"undercut_area_mm2":[`)
+		for i in 0 ..< 6 {
+			if i > 0 { strings.write_byte(&sb, ',') }
+			strings.write_string(&sb, json_f64_3(res.undercut_area_mm2[i], allocator))
+		}
+		strings.write_string(&sb, `]`)
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+	}
+
+	case "cad_export_mech_step": {
+		shape := get_str_arg(args, "shape")
+		if len(shape) == 0 { return wrap("missing required parameter 'shape'", true, allocator) }
+		part_name := get_str_arg(args, "name")
+		if len(part_name) == 0 { part_name = "hw_cad_mech" }
+		out_step := get_str_arg(args, "out_step")
+		solid: brep.TBRep_Solid
+		ok := false
+		switch shape {
+		case "tube":
+			solid, ok = brep.tbrep_make_tube(part_name, {0, 0, 0},
+				get_f64_arg(args, "outer_r", 0),
+				get_f64_arg(args, "inner_r", 0),
+				get_f64_arg(args, "h", 0),
+				32, allocator)
+		case "flange-bushing":
+			solid, ok = brep.tbrep_make_flange_bushing(part_name, {0, 0, 0},
+				get_f64_arg(args, "flange_r", 0),
+				get_f64_arg(args, "boss_r", 0),
+				get_f64_arg(args, "bore_r", 0),
+				get_f64_arg(args, "flange_h", 0),
+				get_f64_arg(args, "boss_h", 0),
+				32, allocator)
+		case "l-bracket":
+			solid, ok = brep.tbrep_make_l_bracket(part_name, {0, 0, 0},
+				get_f64_arg(args, "width", 0),
+				get_f64_arg(args, "leg_x", 0),
+				get_f64_arg(args, "leg_z", 0),
+				get_f64_arg(args, "t", 0),
+				allocator)
+		case "u-channel":
+			solid, ok = brep.tbrep_make_u_channel(part_name, {0, 0, 0},
+				get_f64_arg(args, "length", 0),
+				get_f64_arg(args, "width", 0),
+				get_f64_arg(args, "height", 0),
+				get_f64_arg(args, "t", 0),
+				allocator)
+		case "pocket-plate": {
+			make_err := ""
+			solid, make_err, ok = brep.tbrep_make_pocket_plate(part_name, {0, 0, 0},
+				{get_f64_arg(args, "sx", 0), get_f64_arg(args, "sy", 0), get_f64_arg(args, "sz", 0)},
+				{get_f64_arg(args, "px", 0), get_f64_arg(args, "py", 0)},
+				{get_f64_arg(args, "pw", 0), get_f64_arg(args, "pd", 0)},
+				get_f64_arg(args, "pdepth", 0),
+				allocator)
+			if !ok && len(make_err) > 0 {
+				return wrap(fmt.tprintf("%s: %s", shape, make_err), true, allocator)
+			}
+		}
+		case "counterbore-plate": {
+			cbores := [1]brep.TBRep_Counterbore{{
+				center = {get_f64_arg(args, "hole_x", 0), get_f64_arg(args, "hole_y", 0)},
+				hole_r = get_f64_arg(args, "hole_r", 0),
+				cb_r = get_f64_arg(args, "cb_r", 0),
+				cb_depth = get_f64_arg(args, "cb_depth", 0),
+			}}
+			make_err := ""
+			solid, make_err, ok = brep.tbrep_make_counterbore_plate(part_name, {0, 0, 0},
+				{get_f64_arg(args, "sx", 0), get_f64_arg(args, "sy", 0), get_f64_arg(args, "sz", 0)},
+				cbores[:], 32, allocator)
+			if !ok && len(make_err) > 0 {
+				return wrap(fmt.tprintf("%s: %s", shape, make_err), true, allocator)
+			}
+		}
+		case:
+			return wrap(fmt.tprintf("unknown mechanical shape '%s' (expected tube|flange-bushing|l-bracket|u-channel|pocket-plate|counterbore-plate)", shape), true, allocator)
+		}
+		if !ok {
+			return wrap(fmt.tprintf("invalid geometry parameters for mechanical shape '%s'", shape), true, allocator)
+		}
+		defer brep.tbrep_destroy(&solid)
+		step_txt, eok := brep.export_tbrep_solid_step(&solid, allocator)
+		if !eok {
+			return wrap(fmt.tprintf("AP242 ADVANCED_FACE export failed for mechanical shape '%s'", shape), true, allocator)
+		}
+		defer delete(step_txt, allocator)
+		if len(out_step) > 0 {
+			werr, wok := brep.write_analytic_step_file(out_step, step_txt)
+			if !wok { return wrap(werr, true, allocator) }
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_byte(&sb, '{')
+		strings.write_string(&sb, `"shape":`)
+		strings.write_string(&sb, json_quote(shape, allocator))
+		fmt.sbprintf(&sb, `,"bytes":%d,"advanced_face_count":%d,"out_step":`,
+			len(step_txt), strings.count(step_txt, "ADVANCED_FACE"))
+		strings.write_string(&sb, json_quote(out_step, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+	}
 	}
 
 	return wrap(fmt.tprintf("unknown tool '%s'", name), true, allocator)
