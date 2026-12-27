@@ -379,8 +379,25 @@ evaluate_document :: proc(
 			op := CSG_Op.Union
 			if feat.kind == .Boolean_Subtract { op = .Subtract }
 			if feat.kind == .Boolean_Intersect { op = .Intersect }
-			m_r, b_err := csg_boolean_mesh(&bodies[ia].mesh_data, &bodies[ib].mesh_data, op, bool_eps, allocator)
-			if b_err.kind != .None { return {}, b_err }
+			// Prefer the BVH coplanar-aware splitter (scales cleanly across multi-hole rounded
+			// plates without BSP cap fan bloat); fall back to BSP only if BVH fails or opens.
+			m_r: mesh.Tri_Mesh
+			b_err: ir.Eval_Error
+			used_bvh := false
+			if bvh_m, bvh_ok := bvh_csg_boolean(&bodies[ia].mesh_data, &bodies[ib].mesh_data, op, bool_eps, allocator); bvh_ok && bvh_m.tri_count > 0 {
+				if eval_validate_body(&bvh_m, feat.id, feat.label, true).kind == .None {
+					m_r = bvh_m
+					used_bvh = true
+				} else {
+					mesh.mesh_destroy(&bvh_m)
+				}
+			} else if bvh_ok {
+				mesh.mesh_destroy(&bvh_m)
+			}
+			if !used_bvh {
+				m_r, b_err = csg_boolean_mesh(&bodies[ia].mesh_data, &bodies[ib].mesh_data, op, bool_eps, allocator)
+				if b_err.kind != .None { return {}, b_err }
+			}
 			if m_r.tri_count <= 0 {
 				mesh.mesh_destroy(&m_r)
 				return {}, ir.Eval_Error{
@@ -486,16 +503,14 @@ evaluate_document :: proc(
 					message    = fmt.tprintf("extrude rounded plate '%s' requires w,d,h > 0 and 2*corner_r < min(w,d)", feat.label),
 				}
 			}
-			loop := reverse_build_rounded_plate_profile(p[0], p[1], p[3], RVX_PROFILE_DEFAULT_SEGS, scratch_alloc)
+			loop := reverse_build_rounded_plate_profile(p[0], p[1], p[3], 12, scratch_alloc)
 			if len(loop) < 3 {
 				return {}, ir.Eval_Error{kind = .Topology_Invalid, feature_id = feat.id, message = fmt.tprintf("failed to build rounded plate profile for '%s'", feat.label)}
 			}
-			// Shift profile from centered [-w/2..w/2]x[-d/2..d/2] to [lo_x..lo_x+w]x[lo_y..lo_y+d].
-			cx := p[4] + p[0] * 0.5
-			cy := p[5] + p[1] * 0.5
+			// Shift profile from [0..w]x[0..d] to [lo_x..lo_x+w]x[lo_y..lo_y+d].
 			for &pt in loop {
-				pt[0] += cx
-				pt[1] += cy
+				pt[0] += p[4]
+				pt[1] += p[5]
 			}
 			loops := [1][][2]f64{loop}
 			m_e, _, e_err := extrude_profile_mesh(&scratch, feat.label, loops[:], p[2], 0, doc.tolerance, allocator)
