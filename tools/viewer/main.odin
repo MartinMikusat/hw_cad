@@ -224,6 +224,9 @@ load_cad_file :: proc(path: string, app: ^App) -> bool {
 			fmt.eprintln("viewer: STL load failed:", msg)
 			return false
 		}
+		if m.tri_count <= 200_000 {
+			_ = mesh.mesh_check_watertight(&m)
+		}
 		app.mesh_data = m
 	} else if strings.has_suffix(lower, ".obj") {
 		m, msg, ok := mesh.obj_load_file(path, context.allocator, false)
@@ -231,12 +234,18 @@ load_cad_file :: proc(path: string, app: ^App) -> bool {
 			fmt.eprintln("viewer: OBJ load failed:", msg)
 			return false
 		}
+		if m.tri_count <= 200_000 {
+			_ = mesh.mesh_check_watertight(&m)
+		}
 		app.mesh_data = m
 	} else if strings.has_suffix(lower, ".3mf") {
 		m, msg, ok := mesh.threemf_load_file(path, context.allocator, false)
 		if !ok {
 			fmt.eprintln("viewer: 3MF load failed:", msg)
 			return false
+		}
+		if m.tri_count <= 200_000 {
+			_ = mesh.mesh_check_watertight(&m)
 		}
 		app.mesh_data = m
 	} else if strings.has_suffix(lower, ".step") || strings.has_suffix(lower, ".stp") {
@@ -272,6 +281,9 @@ load_cad_file :: proc(path: string, app: ^App) -> bool {
 				stats.faces_total - stats.faces_skipped, stats.faces_total,
 				stats.faces_plane, stats.faces_cyl, stats.faces_cone, stats.faces_sphere, stats.faces_torus,
 				stats.faces_bspline, stats.faces_skipped, m.tri_count)
+		}
+		if m.tri_count <= 200_000 {
+			_ = mesh.mesh_check_watertight(&m)
 		}
 		app.mesh_data = m
 	} else if strings.has_suffix(lower, ".hwcad") {
@@ -318,6 +330,9 @@ load_cad_file :: proc(path: string, app: ^App) -> bool {
 			case .Bool:
 				append(&app.hud_params, fmt.aprintf("%s: %v", param.key, param.bool_val))
 			}
+		}
+		if m.tri_count <= 200_000 {
+			_ = mesh.mesh_check_watertight(&m)
 		}
 		app.mesh_data = m
 	} else {
