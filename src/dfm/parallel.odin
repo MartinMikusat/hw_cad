@@ -12,8 +12,9 @@ import "hwcad:mesh"
 // Concurrency: each worker owns a dedicated Report slot (static stride assignment, no shared
 //              mutable state, no shared counter), so the sweep is race-free by construction.
 
-PARALLEL_MIN_TRIS   :: 2048 // Below this triangle count one direct pass beats thread spawn cost.
-MAX_PROCESS_WORKERS :: 4    // One dedicated worker per process check; fixed, no fragile OS queries.
+PARALLEL_MIN_TRIS    :: 2048 // Below this triangle count one direct pass beats thread spawn cost.
+MAX_PROCESS_WORKERS  :: 4    // One dedicated worker per process check; fixed, no fragile OS queries.
+PARALLEL_MIN_SAMPLES :: 256  // Below this ray-sample count a part is too small to pay for chunking.
 
 PROCESS_ORDER := [MAX_PROCESS_WORKERS]Process{.Printing, .Molding, .CNC, .Sheet}
 
@@ -122,6 +123,150 @@ undercut_worker :: proc(t: ^thread.Thread) {
 	ctx.count = count_z_undercuts(ctx.m, ctx.b, ctx.max_rays, ctx.ext)
 }
 
+// One disjoint slice of the fused wall-thickness + undercut wave. Each worker owns its own output
+// buffer and its own undercut counter, so no state is shared and the concatenation in chunk order
+// is a pure multiset union — sorting it downstream is bit-identical to the serial pass.
+Thickness_Chunk :: struct {
+	m:           ^mesh.Tri_Mesh,
+	b:           ^mesh.BVH,
+	out:         ^[dynamic]f32,
+	start:       int,
+	end:         int,
+	step:        int,
+	tri_n:       int,
+	eps:         f32,
+	max_dist:    f32,
+	uc_eps:      f32,
+	uc_max_dist: f32,
+	undercuts:   int,
+}
+
+// Runs one chunk inline: wall-thickness samples into `c.out` plus the ±Z undercut count, fused so
+// the two passes share a single thread launch.
+fused_chunk_run :: proc(c: ^Thickness_Chunk) {
+	if c == nil || c.out == nil {
+		return
+	}
+	sample_wall_thickness_range(c.m, c.b, c.start, c.end, c.step, c.eps, c.max_dist, c.tri_n, c.out)
+	c.undercuts = count_z_undercuts_range(c.m, c.b, c.start, c.end, c.step, c.uc_eps, c.uc_max_dist, c.tri_n)
+}
+
+fused_chunk_worker :: proc(t: ^thread.Thread) {
+	fused_chunk_run((^Thickness_Chunk)(t.data))
+}
+
+// Multi-threaded thickness + undercut wave: `workers` contiguous sample-index chunks, main thread
+// runs chunk 0 (saving one spawn), the four process checks then run inline off the shared stats
+// (measured at ~1.2% of total time, so extra threads there were pure overhead).
+check_all_fused :: proc(
+	m: ^mesh.Tri_Mesh,
+	b: ^mesh.BVH,
+	cfg: Config,
+	workers: int,
+	ext: [3]f32,
+	tri_n: int,
+	step: int,
+	n_samples: int,
+	allocator := context.allocator,
+) -> All_Reports {
+	ar := All_Reports{}
+	thick_eps, diag := part_ray_eps(mesh_extent(m))
+	max_dist := diag + 1.0
+	// The undercut pass keeps its own eps/max_dist derivation (raw bounds extent) so the fused wave
+	// reproduces the serial count_z_undercuts numbers exactly, including on poisoned bounds.
+	uc_eps, _ := part_ray_eps(ext)
+	uc_max_dist := UNBOUNDED_RAY_T
+	if !dfm_non_finite(f64(ext[2])) && ext[2] > 0 {
+		uc_max_dist = ext[2] + 2.0
+	}
+
+	w := clamp(workers, 1, MAX_PROCESS_WORKERS)
+	ctxs: [MAX_PROCESS_WORKERS]Thickness_Chunk
+	chunk_outs: [MAX_PROCESS_WORKERS][dynamic]f32
+	threads: [MAX_PROCESS_WORKERS]^thread.Thread
+	// Released on every return path, including the nil-thread inline fallbacks below.
+	defer {
+		for i := 0; i < w; i += 1 {
+			delete(chunk_outs[i])
+		}
+	}
+
+	base := n_samples / w
+	extra := n_samples % w
+	start := 0
+	for i := 0; i < w; i += 1 {
+		chunk_n := base
+		if i < extra {
+			chunk_n += 1
+		}
+		chunk_outs[i] = make([dynamic]f32, 0, max(chunk_n, 1), allocator)
+		ctxs[i] = Thickness_Chunk{
+			m           = m,
+			b           = b,
+			out         = &chunk_outs[i],
+			start       = start,
+			end         = start + chunk_n,
+			step        = step,
+			tri_n       = tri_n,
+			eps         = thick_eps,
+			max_dist    = max_dist,
+			uc_eps      = uc_eps,
+			uc_max_dist = uc_max_dist,
+		}
+		start += chunk_n
+	}
+
+	started := 0
+	for i := 1; i < w; i += 1 {
+		th := thread.create(fused_chunk_worker)
+		if th == nil {
+			// Nil thread: run this chunk inline instead of losing its samples entirely.
+			fused_chunk_run(&ctxs[i])
+			continue
+		}
+		th.data = &ctxs[i]
+		threads[started] = th
+		started += 1
+		thread.start(th)
+	}
+	// Run chunk 0 on the main thread while helpers execute chunks 1..w-1 concurrently.
+	fused_chunk_run(&ctxs[0])
+	for i := 0; i < started; i += 1 {
+		thread.join(threads[i])
+		thread.destroy(threads[i])
+	}
+
+	total := 0
+	undercut_count := 0
+	for i := 0; i < w; i += 1 {
+		total += len(chunk_outs[i])
+		undercut_count += ctxs[i].undercuts
+	}
+
+	ts := Thickness_Stats{}
+	if total > 0 {
+		samples := make([]f32, total, allocator)
+		off := 0
+		for i := 0; i < w; i += 1 {
+			n := len(chunk_outs[i])
+			if n == 0 {
+				continue
+			}
+			copy(samples[off:off + n], chunk_outs[i][:])
+			off += n
+		}
+		ts = build_thickness_stats(samples)
+	}
+	defer if len(ts.samples) > 0 { delete(ts.samples, allocator) }
+
+	for i := 0; i < MAX_PROCESS_WORKERS; i += 1 {
+		r := check_with_thickness(m, b, PROCESS_ORDER[i], ts, cfg, allocator, undercut_count)
+		report_own_messages(&r, allocator)
+		report_slot(&ar, i)^ = r
+	}
+	return ar
+}
+
 check_all :: proc(
 	m: ^mesh.Tri_Mesh,
 	b: ^mesh.BVH,
@@ -143,6 +288,17 @@ check_all :: proc(
 
 	// Dominant costs: overlap read-only ±Z undercut ray-casts with wall-thickness sampling
 	// when running multi-threaded; count_z_undercuts performs zero allocations.
+	tri_n := dfm_tri_attr_count(m)
+	step, _ := thickness_ray_plan(tri_n, cfg.max_thickness_rays)
+	n_samples := 0
+	if tri_n > 0 && step > 0 {
+		n_samples = (tri_n + step - 1) / step
+	}
+	// Big enough to amortize chunking: fuse thickness + undercut into one parallel wave.
+	if workers >= 2 && n_samples >= PARALLEL_MIN_SAMPLES {
+		return check_all_fused(m, b, cfg, workers, ext, tri_n, step, n_samples, allocator)
+	}
+
 	undercut_count := 0
 	uc_ctx := Undercut_Ctx{m = m, b = b, max_rays = cfg.max_thickness_rays, ext = ext}
 	uc_thread: ^thread.Thread

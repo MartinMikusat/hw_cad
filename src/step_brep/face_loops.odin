@@ -234,19 +234,92 @@ append_edge_curve_samples :: proc(
 				// sub-arc is shorter than one 1/32 span, so a scan misses the vertices by up to
 				// half a span and can even step backward past p_start, producing self-crossing
 				// bowtie loops that break `poly.triangulate`.
+				// Endpoint agreement tolerance: a real Euclidean distance in millimetres,
+				// chord-scaled at 5% and clamped to [1e-3, 1.0] mm. A fixed 1.0 mm bound is
+				// far too loose for sub-millimetre edges, and a squared bound of
+				// 0.25 * chord_sq would accept a parameter window that misses the vertex by
+				// half the edge length. Degenerate/closed chords (p_start == p_end) keep a
+				// tight 1e-2 mm match budget. Computed before the solves below because the
+				// clamped-endpoint fast path needs it to decide what still has to be solved.
+				chord_sq := dist3_sq(p_start, p_end)
+				is_closed_edge := chord_sq <= 1e-12
+				tol := 1e-2
+				if !is_closed_edge {
+					tol = clamp(math.sqrt(chord_sq) * 0.05, 1e-3, 1.0)
+				}
 				best_s_u := u0
 				best_e_u := u1
 				best_s_d := math.F64_MAX
 				best_e_d := math.F64_MAX
+				have_s := false
+				have_e := false
 				have_trim := false
-				res_s, err_s := nurbs.curve_closest_point(&crv, p_start, 32, 16, 1e-6)
-				if err_s == .None {
-					res_e, err_e := nurbs.curve_closest_point(&crv, p_end, 32, 16, 1e-6)
-					if err_e == .None && is_finite_pt(res_s.point) && is_finite_pt(res_e.point) {
-						best_s_u, best_s_d = res_s.u, res_s.dist
-						best_e_u, best_e_d = res_e.u, res_e.dist
-						have_trim = true
+
+				// Clamped-endpoint fast path. When a domain end carries full knot
+				// multiplicity, curve_eval(that end) *is* the end control point, so a plain
+				// control-point match proves the edge vertex sits exactly on that end at
+				// zero distance -- no curve_eval is needed to confirm it. A 32-sample x
+				// 16-iteration closest-point solve is by far the dominant cost of face-loop
+				// extraction, so every endpoint this settles is skipped outright.
+				last_ctrl := len(crv.ctrl) - 1
+				clamped_start := crv.knots[0] == crv.knots[crv.degree]
+				clamped_end := crv.knots[len(crv.ctrl)] == crv.knots[len(crv.knots) - 1]
+				if is_closed_edge {
+					// p_start == p_end, so a single endpoint match settles both parameters;
+					// the closed branch below sweeps the whole domain and only reads best_s_d.
+					if clamped_start && dist3_sq(crv.ctrl[0], p_start) <= 1e-4 {
+						best_s_d = 0
+						best_e_d = 0
+						have_s = true
+						have_e = true
 					}
+				} else {
+					// A vertex exactly at an end control point is ambiguous only when both ends
+					// coincide with it, so each end is settled independently.
+					match_s0 := clamped_start && dist3_sq(crv.ctrl[0], p_start) <= 1e-10
+					match_s1 := clamped_end && dist3_sq(crv.ctrl[last_ctrl], p_start) <= 1e-10
+					if match_s0 && !match_s1 {
+						best_s_u, best_s_d = u0, 0
+						have_s = true
+					} else if match_s1 && !match_s0 {
+						best_s_u, best_s_d = u1, 0
+						have_s = true
+					}
+					match_e0 := clamped_start && dist3_sq(crv.ctrl[0], p_end) <= 1e-10
+					match_e1 := clamped_end && dist3_sq(crv.ctrl[last_ctrl], p_end) <= 1e-10
+					// A forward window [u0, u1] needs the tail of the curve at `p_start`
+					// matched against `p_end`; the reversed window is the mirror case.
+					if have_s && !have_e {
+						if best_s_u == u0 && match_e1 && !match_e0 {
+							best_e_u, best_e_d = u1, 0
+							have_e = true
+						} else if best_s_u == u1 && match_e0 && !match_e1 {
+							best_e_u, best_e_d = u0, 0
+							have_e = true
+						}
+					}
+				}
+				have_trim = have_s && have_e
+
+				if !have_trim {
+					if !have_s {
+						res_s, err_s := nurbs.curve_closest_point(&crv, p_start, 32, 16, 1e-6)
+						// A start miss wider than `tol` can never take the windowed branch
+						// below, so it must not authorise the end scan either.
+						if err_s == .None && is_finite_pt(res_s.point) && res_s.dist < tol {
+							best_s_u, best_s_d = res_s.u, res_s.dist
+							have_s = true
+						}
+					}
+					// Only scan `p_end` once the start has actually landed on the curve.
+					if have_s {
+						res_e, err_e := nurbs.curve_closest_point(&crv, p_end, 32, 16, 1e-6)
+						if err_e == .None && is_finite_pt(res_e.point) {
+							best_e_u, best_e_d = res_e.u, res_e.dist
+							have_e = true
+						}
+					}
+					have_trim = have_s && have_e
 				}
 				if !have_trim {
 					// Ill-conditioned/non-finite curves fall back to the coarse scan; it tracks
@@ -266,17 +339,6 @@ append_edge_curve_samples :: proc(
 					}
 					best_s_d = math.sqrt(sq_s)
 					best_e_d = math.sqrt(sq_e)
-				}
-				// Endpoint agreement tolerance is a real Euclidean distance in millimetres,
-				// chord-scaled at 5% and clamped to [1e-3, 1.0] mm: a fixed 1.0 mm bound is far
-				// too loose for sub-millimetre edges, and a squared bound of 0.25 * chord_sq
-				// would accept a parameter window that misses the vertex by half the edge length.
-				// Degenerate/closed chords (p_start == p_end) keep a tight 1e-2 mm match budget.
-				chord_sq := dist3_sq(p_start, p_end)
-				is_closed_edge := chord_sq <= 1e-12
-				tol := 1e-2
-				if !is_closed_edge {
-					tol = clamp(math.sqrt(chord_sq) * 0.05, 1e-3, 1.0)
 				}
 				// Both parameters are exact vertex projections, so [best_s_u, best_e_u] is walked
 				// p_start -> p_end with no backward step. The EDGE_CURVE sense (same_sense /
@@ -456,6 +518,10 @@ fill_edge_loop :: proc(
 	out: ^[dynamic][3]f64,
 ) {
 	if f == nil || loop_ent == nil || out == nil { return }
+	// Hoisted before any parsing: a non-finite/zero scale makes every edge in this loop
+	// fail in `resolve_vertex_point` anyway, so the loop arg parse and the whole
+	// ORIENTED_EDGE walk would be pure wasted work.
+	if !is_finite_scale(scale_mm) { return }
 	lpa := p21.parse_args(loop_ent.args_raw, context.temp_allocator)
 	defer p21.parsed_args_destroy(&lpa)
 	largs := step_values_bounded(&lpa, lpa.top)

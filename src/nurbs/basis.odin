@@ -26,7 +26,7 @@ knot_eq :: proc(a, b: f64) -> bool {
 // Returns true when every knot value is finite and the vector is non-decreasing.
 // Knot vectors are tiny (len == m + 1, typically <= 20 for splines), so this stays cheap;
 // it runs once per query so NaN/inf or out-of-order knots fail loudly instead of corrupting spans.
-@(private)
+@(private="package")
 knots_sane :: proc(knots: []f64) -> bool {
 	prev := knots[0]
 	if !(abs(prev) <= math.F64_MAX) {
@@ -69,20 +69,30 @@ find_span :: proc(knots: []f64, degree: int, u: f64, left_side := false) -> (spn
 	if !knots_sane(knots) {
 		return 0, .Invalid_Knots
 	}
+	return find_span_unchecked(knots, p, u, left_side), .None
+}
+
+// Hot-path kernel of `find_span`: the caller has already validated 0 <= degree <= MAX_DEGREE,
+// a finite `u`, and a sane (finite, non-decreasing) knot vector with len >= 2*degree + 2.
+// Keeping the `knots_sane` scan out of here removes a redundant O(len(knots)) sweep from every
+// basis evaluation that already validated its knots (or just did it above).
+find_span_unchecked :: proc(knots: []f64, degree: int, u: f64, left_side := false) -> int {
+	p := degree
+	m := len(knots) - 1
 
 	if u >= knots[m - p] {
 		i_tmp := m - p - 1
 		for i_tmp > p && knot_eq(knots[i_tmp + 1], knots[i_tmp]) {
 			i_tmp -= 1
 		}
-		return i_tmp, .None
+		return i_tmp
 	}
 	if u <= knots[p] {
 		i_tmp := p
 		for i_tmp < m - p - 1 && knot_eq(knots[i_tmp + 1], knots[i_tmp]) {
 			i_tmp += 1
 		}
-		return i_tmp, .None
+		return i_tmp
 	}
 
 	low := p
@@ -116,12 +126,12 @@ find_span :: proc(knots: []f64, degree: int, u: f64, left_side := false) -> (spn
 			last_mid = mid
 		}
 	}
-	return mid, .None
+	return mid
 }
 
 // Port of SMLib N_BasisEval (Piegl & Tiller A2.2) with zero heap allocation.
 // Writes p+1 non-vanishing basis values into out_n[0..=p].
-basis_eval :: proc(knots: []f64, degree: int, u: f64, out_n: []f64) -> (spn: int, err: Basis_Error) {
+basis_eval :: proc(knots: []f64, degree: int, u: f64, out_n: []f64) -> (int, Basis_Error) {
 	p := degree
 	if p < 0 || p > MAX_DEGREE || len(out_n) <= p {
 		return 0, .Invalid_Degree
@@ -139,6 +149,7 @@ basis_eval :: proc(knots: []f64, degree: int, u: f64, out_n: []f64) -> (spn: int
 	// Clamp consistently with basis_derivs so out-of-domain parameters give the same
 	// values/derivatives instead of one path clamping and the other not.
 	u_clamped := clamp(u, knots[p], knots[m - p])
+	spn: int
 
 	ZERO_TOL :: 1e-24
 	// Only take the endpoint Kronecker shortcut when the knot vector is actually clamped
@@ -184,13 +195,14 @@ basis_eval :: proc(knots: []f64, degree: int, u: f64, out_n: []f64) -> (spn: int
 		}
 	}
 
-	spn, err = find_span(knots, p, u, false)
-	if err != .None {
-		return 0, err
-	}
+	// The knots were validated at the top of this procedure, so use the unchecked span search:
+	// the previous `find_span` call rescanned the whole knot vector a second time per evaluation.
+	spn = find_span_unchecked(knots, p, u, false)
 
-	left: [MAX_DEGREE + 2]f64
-	right: [MAX_DEGREE + 2]f64
+	// The recurrence writes every left[k]/right[k] it reads before reading it, so leave the
+	// arrays uninitialized instead of zero-filling ~300 bytes of stack on every call.
+	left: [MAX_DEGREE + 2]f64 = ---
+	right: [MAX_DEGREE + 2]f64 = ---
 	out_n[0] = 1.0
 	for k := 1; k <= p; k += 1 {
 		left[k] = u_clamped - knots[spn + 1 - k]
@@ -214,35 +226,59 @@ basis_eval :: proc(knots: []f64, degree: int, u: f64, out_n: []f64) -> (spn: int
 
 // Port of SMLib N_BasisDerivs (Piegl & Tiller A2.3) computing basis values and derivatives 0..=max_d.
 // Writes results into out_ders[k][j] (0 <= k <= max_d, 0 <= j <= p). Zero heap allocation.
+// Validates the inputs once and then delegates to the kernel; the deterministic full zero-fill
+// of `out_ders` is only paid on error paths (no caller reads the untouched tail on success).
 basis_derivs :: proc(
 	knots: []f64,
 	degree: int,
 	u: f64,
 	max_d: int,
 	out_ders: ^[MAX_DERIV + 1][MAX_DEGREE + 1]f64,
-) -> (spn: int, err: Basis_Error) {
+) -> (int, Basis_Error) {
 	p := degree
 	if out_ders == nil {
 		return 0, .Invalid_Degree
 	}
-	// Deterministic output: tail rows/columns stay zeroed even on early error returns.
-	out_ders^ = {}
 	if p < 0 || p > MAX_DEGREE {
+		out_ders^ = {}
 		return 0, .Invalid_Degree
 	}
-	if !(abs(u) <= math.F64_MAX) {
+	m := len(knots) - 1
+	if m < 2 * p + 1 || !(abs(u) <= math.F64_MAX) || !knots_sane(knots) {
+		out_ders^ = {}
 		return 0, .Invalid_Knots
 	}
-	dmax := clamp(max_d, 0, min(MAX_DERIV, p))
-	spn, err = find_span(knots, p, u, false)
+	spn, err := basis_derivs_unchecked(knots, p, u, max_d, out_ders)
 	if err != .None {
+		// Deterministic output: tail rows/columns stay zeroed even on early error returns.
+		out_ders^ = {}
 		return 0, err
 	}
+	return spn, .None
+}
+
+// Hot-path kernel of `basis_derivs`: the caller guarantees 0 <= degree <= MAX_DEGREE, a finite `u`,
+// a sane knot vector with len >= 2*degree + 2, and a non-nil `out_ders`.
+// Every entry of out_ders[0..=dmax][0..=p] is written outright, so the 408-byte `out_ders^ = {}`
+// memset (27% of all samples in the conformal-trim tessellator) is no longer on the hot path.
+basis_derivs_unchecked :: proc(
+	knots: []f64,
+	degree: int,
+	u: f64,
+	max_d: int,
+	out_ders: ^[MAX_DERIV + 1][MAX_DEGREE + 1]f64,
+) -> (int, Basis_Error) {
+	p := degree
+	dmax := clamp(max_d, 0, min(MAX_DERIV, p))
+	spn := find_span_unchecked(knots, p, u, false)
 	u_clamped := clamp(u, knots[p], knots[len(knots) - 1 - p])
 
-	ndu: [MAX_DEGREE + 1][MAX_DEGREE + 1]f64
-	left: [MAX_DEGREE + 2]f64
-	right: [MAX_DEGREE + 2]f64
+	// Every ndu[j][r], ndu[r][j], left[1..=p] and right[1..=p] entry read below is written by the
+	// j := 1..=p recurrence first, and `a[s1][j]` only reads indices written by the previous k step.
+	// Leaving them uninitialized avoids zero-filling ~2.3 KB of stack on every call.
+	ndu: [MAX_DEGREE + 1][MAX_DEGREE + 1]f64 = ---
+	left: [MAX_DEGREE + 2]f64 = ---
+	right: [MAX_DEGREE + 2]f64 = ---
 	ZERO_TOL :: 1e-24
 
 	ndu[0][0] = 1.0
@@ -267,7 +303,7 @@ basis_derivs :: proc(
 		out_ders[0][j] = ndu[j][p]
 	}
 
-	a: [2][MAX_DEGREE + 1]f64
+	a: [2][MAX_DEGREE + 1]f64 = ---
 	for r := 0; r <= p; r += 1 {
 		s1 := 0
 		s2 := 1

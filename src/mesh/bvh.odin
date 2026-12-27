@@ -356,6 +356,13 @@ ray_aabb_hit :: #force_inline proc(orig, inv_dir: [3]f32, bmin, bmax: [3]f32, ma
 	return ray_aabb_hit_slabs(ray_slabs_init(orig, inv_dir), bmin, bmax, max_t)
 }
 
+// Perf: traversal-side entry point. It hands the slab test the node *reference* so the child bounds
+// are read straight out of the flat node array (one 16B + one 8B load each) instead of being
+// materialised as separate copies at every call site. `#force_inline` keeps the identical math.
+ray_node_hit_slabs :: #force_inline proc(sl: Ray_Slabs, n: ^BVH_Node, max_t: f32) -> (f32, bool) {
+	return ray_aabb_hit_slabs(sl, n.bmin, n.bmax, max_t)
+}
+
 ray_tri_intersect :: #force_inline proc(m: ^Tri_Mesh, tri: u32, orig, dir: [3]f32, max_t: f32) -> (t, u, v: f32, ok: bool) {
 	i0 := m.idx[int(tri) * 3 + 0]
 	i1 := m.idx[int(tri) * 3 + 1]
@@ -433,16 +440,23 @@ ray_tri_intersect_z :: #force_inline proc(m: ^Tri_Mesh, tri: u32, ox, oy, oz: f3
 	return t > 1e-5 && t < max_t
 }
 
-safe_inv_dir :: #force_inline proc(dir: [3]f32) -> [3]f32 {
-	inv: [3]f32
-	for k := 0; k < 3; k += 1 {
-		if math.abs(dir[k]) > 1e-12 {
-			inv[k] = 1.0 / dir[k]
-		} else {
-			inv[k] = 1e30 if dir[k] >= 0 else -1e30
-		}
+// Perf L8: fully unrolled per-component reciprocal. The fast path is a single divide; a near-zero
+// component keeps the saturated +/-1e30 fallback (an Inf here would be multiplied by the pre-folded
+// `-orig` term and turn a zero origin component into NaN), so results are bit-identical to the old
+// indexed loop while the loop counter / array writes disappear.
+safe_inv_dir_component :: #force_inline proc(d: f32) -> f32 {
+	if math.abs(d) > 1e-12 {
+		return 1.0 / d
 	}
-	return inv
+	return 1e30 if d >= 0 else -1e30
+}
+
+safe_inv_dir :: #force_inline proc(dir: [3]f32) -> [3]f32 {
+	return [3]f32{
+		safe_inv_dir_component(dir[0]),
+		safe_inv_dir_component(dir[1]),
+		safe_inv_dir_component(dir[2]),
+	}
 }
 
 bvh_ray_nearest :: proc(b: ^BVH, m: ^Tri_Mesh, orig, dir: [3]f32, max_t: f32 = 1e30, skip_tri := max(u32)) -> Ray_Hit {
@@ -450,15 +464,23 @@ bvh_ray_nearest :: proc(b: ^BVH, m: ^Tri_Mesh, orig, dir: [3]f32, max_t: f32 = 1
 	if b.nodes_used == 0 || len(b.nodes) == 0 {
 		return Ray_Hit{t = max_t}
 	}
+	// Perf: all per-ray setup (safe inverse + pre-folded slab constants) happens exactly once, and
+	// `orig`/`dir` stay in registers for the whole traversal.
 	inv_dir := safe_inv_dir(dir)
 	slabs := ray_slabs_init(orig, inv_dir)
 	best := Ray_Hit{t = max_t}
-	if _, root_ok := ray_aabb_hit_slabs(slabs, b.nodes[0].bmin, b.nodes[0].bmax, best.t); !root_ok {
+	root := &b.nodes[0]
+	if _, root_ok := ray_aabb_hit_slabs(slabs, root.bmin, root.bmax, best.t); !root_ok {
 		return best
 	}
 
 	tri_count := u32(m.tri_count)
-	stack: [BVH_MAX_STACK]u32
+	// Perf: `= ---` leaves both stacks uninitialised, removing the 1 KB `_platform_memset` that
+	// `sample` attributed to this proc for every single ray. This is safe because a slot is always
+	// written before it can be read: `stack[sp]`/`t_stack[sp]` are stored immediately before `sp += 1`,
+	// and pops only ever read indices that were pushed.
+	stack: [BVH_MAX_STACK]u32 = ---
+	t_stack: [BVH_MAX_STACK]f32 = ---
 	node_idx: u32 = 0
 	sp := 0
 	for {
@@ -473,34 +495,53 @@ bvh_ray_nearest :: proc(b: ^BVH, m: ^Tri_Mesh, orig, dir: [3]f32, max_t: f32 = 1
 					best = Ray_Hit{hit = true, t = t, tri = tri, u = u, v = v}
 				}
 			}
-			if sp == 0 { break }
-			sp -= 1
-			node_idx = stack[sp]
-			continue
+		} else {
+			c1 := node.left_first
+			c2 := c1 + 1
+			// Perf: node references, not copies — the slab test reads the child AABB in place.
+			n1 := &b.nodes[c1]
+			n2 := &b.nodes[c2]
+			d1, ok1 := ray_node_hit_slabs(slabs, n1, best.t)
+			d2, ok2 := ray_node_hit_slabs(slabs, n2, best.t)
+			if ok1 && ok2 {
+				// Visit closer child first so best.t shrinks before the farther subtree is tested.
+				if d1 > d2 {
+					c1, c2 = c2, c1
+				}
+				// Perf: record the far child's entry distance. On pop a best.t that has already
+				// shrunk to (or below) it proves every triangle in that subtree is out of range —
+				// the strict `t < max_t` test in `ray_tri_intersect` would reject all of them — so
+				// the whole subtree is skipped without touching another node. Exact parity: the
+				// `<=` keeps entries whose entry distance ties best.t.
+				if sp < BVH_MAX_STACK {
+					stack[sp] = c2
+					t_stack[sp] = max(d1, d2)
+					sp += 1
+				}
+				node_idx = c1
+				continue
+			} else if ok1 {
+				node_idx = c1
+				continue
+			} else if ok2 {
+				node_idx = c2
+				continue
+			}
+			// Neither child overlaps: fall through to the pop.
 		}
 
-		c1 := node.left_first
-		c2 := c1 + 1
-		d1, ok1 := ray_aabb_hit_slabs(slabs, b.nodes[c1].bmin, b.nodes[c1].bmax, best.t)
-		d2, ok2 := ray_aabb_hit_slabs(slabs, b.nodes[c2].bmin, b.nodes[c2].bmax, best.t)
-		if ok1 && ok2 {
-			// Visit closer child first so best.t shrinks before testing the farther subtree.
-			if d1 > d2 {
-				c1, c2 = c2, c1
-			}
-			if sp < BVH_MAX_STACK {
-				stack[sp] = c2
-				sp += 1
-			}
-			node_idx = c1
-		} else if ok1 {
-			node_idx = c1
-		} else if ok2 {
-			node_idx = c2
-		} else {
-			if sp == 0 { break }
+		// Pop, discarding far subtrees that best.t has already closed off.
+		popped := false
+		for sp > 0 {
 			sp -= 1
-			node_idx = stack[sp]
+			if t_stack[sp] <= best.t {
+				node_idx = stack[sp]
+				popped = true
+				break
+			}
+		}
+		if !popped {
+			break
 		}
 	}
 	return best
@@ -512,12 +553,14 @@ bvh_ray_occluded :: proc(b: ^BVH, m: ^Tri_Mesh, orig, dir: [3]f32, max_t: f32 = 
 	}
 	inv_dir := safe_inv_dir(dir)
 	slabs := ray_slabs_init(orig, inv_dir)
-	if _, root_ok := ray_aabb_hit_slabs(slabs, b.nodes[0].bmin, b.nodes[0].bmax, max_t); !root_ok {
+	root := &b.nodes[0]
+	if _, root_ok := ray_aabb_hit_slabs(slabs, root.bmin, root.bmax, max_t); !root_ok {
 		return false
 	}
 
 	tri_count := u32(m.tri_count)
-	stack: [BVH_MAX_STACK]u32
+	// Perf: uninitialised stack, same rationale as `bvh_ray_nearest` (no per-ray memset).
+	stack: [BVH_MAX_STACK]u32 = ---
 	node_idx: u32 = 0
 	sp := 0
 	for {
@@ -532,31 +575,33 @@ bvh_ray_occluded :: proc(b: ^BVH, m: ^Tri_Mesh, orig, dir: [3]f32, max_t: f32 = 
 					return true
 				}
 			}
-			if sp == 0 { break }
-			sp -= 1
-			node_idx = stack[sp]
-			continue
-		}
-
-		c1 := node.left_first
-		c2 := c1 + 1
-		_, ok1 := ray_aabb_hit_slabs(slabs, b.nodes[c1].bmin, b.nodes[c1].bmax, max_t)
-		_, ok2 := ray_aabb_hit_slabs(slabs, b.nodes[c2].bmin, b.nodes[c2].bmax, max_t)
-		if ok1 && ok2 {
-			if sp < BVH_MAX_STACK {
-				stack[sp] = c2
-				sp += 1
-			}
-			node_idx = c1
-		} else if ok1 {
-			node_idx = c1
-		} else if ok2 {
-			node_idx = c2
 		} else {
-			if sp == 0 { break }
-			sp -= 1
-			node_idx = stack[sp]
+			c1 := node.left_first
+			c2 := c1 + 1
+			// Perf: node references, not copies.
+			n1 := &b.nodes[c1]
+			n2 := &b.nodes[c2]
+			_, ok1 := ray_node_hit_slabs(slabs, n1, max_t)
+			_, ok2 := ray_node_hit_slabs(slabs, n2, max_t)
+			if ok1 && ok2 {
+				if sp < BVH_MAX_STACK {
+					stack[sp] = c2
+					sp += 1
+				}
+				node_idx = c1
+				continue
+			} else if ok1 {
+				node_idx = c1
+				continue
+			} else if ok2 {
+				node_idx = c2
+				continue
+			}
+			// Neither child overlaps: fall through to the pop.
 		}
+		if sp == 0 { break }
+		sp -= 1
+		node_idx = stack[sp]
 	}
 	return false
 }
@@ -582,7 +627,10 @@ bvh_ray_occluded_z :: proc(b: ^BVH, m: ^Tri_Mesh, orig: [3]f32, dir_z: f32, max_
 	// subtrees with real overlap. This removes most push/pop churn in shadow / depth-peel queries.
 
 	tri_count := u32(m.tri_count)
-	stack: [BVH_MAX_STACK]u32
+	// Perf: `= ---` skips the per-ray stack memset. The exact specialized +/-Z AABB test is kept
+	// verbatim (`z_lo`/`z_hi` already express the `[0, max_t]` Z range for both directions), and the
+	// `skip_tri` / `tri >= tri_count` guard is the same as the general occlusion path.
+	stack: [BVH_MAX_STACK]u32 = ---
 	node_idx: u32 = 0
 	sp := 0
 	for {

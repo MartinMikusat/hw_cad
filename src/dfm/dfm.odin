@@ -215,28 +215,59 @@ part_ray_eps :: #force_inline proc(ext: [3]f32) -> (eps: f32, diag: f32) {
 	return eps, diag
 }
 
-sample_wall_thickness_stats :: proc(
-	m: ^mesh.Tri_Mesh,
-	b: ^mesh.BVH,
-	max_rays: int,
-	allocator := context.temp_allocator,
-) -> Thickness_Stats {
-	tri_n := dfm_tri_attr_count(m)
-	if tri_n == 0 || b == nil {
-		return {}
-	}
-	step := 1
-	reserve_n := tri_n
+// Shared ray-sampling plan for the thickness/undercut passes: sample index `idx` maps to triangle
+// `t = idx * step`, so a caller can split `[0, n_samples)` across threads without changing which
+// triangles get sampled. `max_rays <= 0` (or a mesh smaller than the cap) samples every triangle.
+thickness_ray_plan :: proc(tri_n, max_rays: int) -> (step: int, reserve_n: int) {
+	step = 1
+	reserve_n = max(tri_n, 0)
 	if max_rays > 0 && tri_n > max_rays {
 		step = (tri_n + max_rays - 1) / max_rays
 		reserve_n = min(tri_n, max_rays)
 	}
-	out := make([dynamic]f32, 0, max(reserve_n, 1), allocator)
-	ext := mesh_extent(m)
-	eps, diag := part_ray_eps(ext)
-	max_dist := diag + 1.0
+	return
+}
 
-	for t := 0; t < tri_n; t += step {
+// Sorts `samples` in place and derives the percentile summary from that single ordering; an empty
+// slice yields a zero value (nil samples), matching an all-rejected sampling pass.
+build_thickness_stats :: proc(samples: []f32) -> Thickness_Stats {
+	if len(samples) == 0 {
+		return {}
+	}
+	slice.sort(samples)
+	return Thickness_Stats{
+		min_mm  = samples[0],
+		p25_mm  = percentile_sorted(samples, 0.25),
+		med_mm  = percentile_sorted(samples, 0.5),
+		p75_mm  = percentile_sorted(samples, 0.75),
+		p95_mm  = percentile_sorted(samples, 0.95),
+		max_mm  = samples[len(samples) - 1],
+		samples = samples,
+	}
+}
+
+// Inward wall-thickness pass over sample indices [start_idx, end_idx) with `t = idx * step`.
+// Appends `hit.t + eps` for every opposing exit face; writes only to `out`, so disjoint index
+// ranges can run concurrently and concatenate into the same multiset a serial pass would build.
+sample_wall_thickness_range :: proc(
+	m: ^mesh.Tri_Mesh,
+	b: ^mesh.BVH,
+	start_idx: int,
+	end_idx: int,
+	step: int,
+	eps: f32,
+	max_dist: f32,
+	tri_n: int,
+	out: ^[dynamic]f32,
+) {
+	if m == nil || b == nil || out == nil || step <= 0 || tri_n <= 0 {
+		return
+	}
+	lo := clamp(start_idx, 0, tri_n)
+	hi := clamp(end_idx, 0, tri_n)
+	for idx := lo; idx < hi; idx += 1 {
+		t := idx * step
+		if t >= tri_n { break }
 		if !dfm_tri_usable(m, t) { continue }
 		dir := [3]f32{-m.nx[t], -m.ny[t], -m.nz[t]}
 		orig := [3]f32{
@@ -254,24 +285,34 @@ sample_wall_thickness_stats :: proc(
 		// rejecting perpendicular/grazing side-wall hits.
 		dot_n := m.nx[ht] * (-dir[0]) + m.ny[ht] * (-dir[1]) + m.nz[ht] * (-dir[2])
 		if dot_n < -0.1 {
-			append(&out, hit.t + eps)
+			append(out, hit.t + eps)
 		}
 	}
+}
+
+sample_wall_thickness_stats :: proc(
+	m: ^mesh.Tri_Mesh,
+	b: ^mesh.BVH,
+	max_rays: int,
+	allocator := context.temp_allocator,
+) -> Thickness_Stats {
+	tri_n := dfm_tri_attr_count(m)
+	if tri_n == 0 || b == nil {
+		return {}
+	}
+	step, reserve_n := thickness_ray_plan(tri_n, max_rays)
+	out := make([dynamic]f32, 0, max(reserve_n, 1), allocator)
+	ext := mesh_extent(m)
+	eps, diag := part_ray_eps(ext)
+	max_dist := diag + 1.0
+
+	n_samples := (tri_n + step - 1) / step
+	sample_wall_thickness_range(m, b, 0, n_samples, step, eps, max_dist, tri_n, &out)
 	if len(out) == 0 {
 		delete(out)
 		return {}
 	}
-	slice.sort(out[:])
-	s := out[:]
-	return Thickness_Stats{
-		min_mm  = s[0],
-		p25_mm  = percentile_sorted(s, 0.25),
-		med_mm  = percentile_sorted(s, 0.5),
-		p75_mm  = percentile_sorted(s, 0.75),
-		p95_mm  = percentile_sorted(s, 0.95),
-		max_mm  = s[len(s) - 1],
-		samples = s,
-	}
+	return build_thickness_stats(out[:])
 }
 
 sample_wall_thickness :: proc(
@@ -284,24 +325,27 @@ sample_wall_thickness :: proc(
 	return ts.min_mm, ts.med_mm, ts.p95_mm, ts.max_mm, ts.samples
 }
 
-count_z_undercuts :: proc(m: ^mesh.Tri_Mesh, b: ^mesh.BVH, max_rays: int, ext: [3]f32) -> int {
-	tri_n := dfm_tri_attr_count(m)
-	if tri_n == 0 || b == nil {
+// ±Z occlusion pass over sample indices [start_idx, end_idx) with `t = idx * step`. The counter is
+// purely local, so disjoint ranges can be summed in any order with bit-exact parity.
+count_z_undercuts_range :: proc(
+	m: ^mesh.Tri_Mesh,
+	b: ^mesh.BVH,
+	start_idx: int,
+	end_idx: int,
+	step: int,
+	eps: f32,
+	max_dist: f32,
+	tri_n: int,
+) -> int {
+	if m == nil || b == nil || step <= 0 || tri_n <= 0 {
 		return 0
 	}
-	eps, _ := part_ray_eps(ext)
-	// Bounds may arrive unsanitized (callers build `ext` themselves); a NaN/zero height would
-	// collapse max_dist and silently hide every undercut.
-	max_dist := UNBOUNDED_RAY_T
-	if !dfm_non_finite(f64(ext[2])) && ext[2] > 0 {
-		max_dist = ext[2] + 2.0
-	}
-	step := 1
-	if max_rays > 0 && tri_n > max_rays {
-		step = (tri_n + max_rays - 1) / max_rays
-	}
 	undercut := 0
-	for t := 0; t < tri_n; t += step {
+	lo := clamp(start_idx, 0, tri_n)
+	hi := clamp(end_idx, 0, tri_n)
+	for idx := lo; idx < hi; idx += 1 {
+		t := idx * step
+		if t >= tri_n { break }
 		if !dfm_tri_usable(m, t) { continue }
 		n := [3]f32{m.nx[t], m.ny[t], m.nz[t]}
 		orig := [3]f32{m.cx[t] + n[0] * eps, m.cy[t] + n[1] * eps, m.cz[t] + n[2] * eps}
@@ -316,6 +360,23 @@ count_z_undercuts :: proc(m: ^mesh.Tri_Mesh, b: ^mesh.BVH, max_rays: int, ext: [
 		}
 	}
 	return undercut
+}
+
+count_z_undercuts :: proc(m: ^mesh.Tri_Mesh, b: ^mesh.BVH, max_rays: int, ext: [3]f32) -> int {
+	tri_n := dfm_tri_attr_count(m)
+	if tri_n == 0 || b == nil {
+		return 0
+	}
+	eps, _ := part_ray_eps(ext)
+	// Bounds may arrive unsanitized (callers build `ext` themselves); a NaN/zero height would
+	// collapse max_dist and silently hide every undercut.
+	max_dist := UNBOUNDED_RAY_T
+	if !dfm_non_finite(f64(ext[2])) && ext[2] > 0 {
+		max_dist = ext[2] + 2.0
+	}
+	step, _ := thickness_ray_plan(tri_n, max_rays)
+	n_samples := (tri_n + step - 1) / step
+	return count_z_undercuts_range(m, b, 0, n_samples, step, eps, max_dist, tri_n)
 }
 
 check :: proc(

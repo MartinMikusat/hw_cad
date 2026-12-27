@@ -62,7 +62,8 @@ curve_eval :: proc(c: ^Curve, u: f64) -> ([3]f64, Basis_Error) {
 	if len(c.ctrl) <= c.degree || len(c.knots) != len(c.ctrl) + c.degree + 1 {
 		return {}, .Invalid_Knots
 	}
-	n_buf: [MAX_DEGREE + 1]f64
+	// basis_eval writes out_n[0..=degree] outright, so no stack zero-fill is needed here.
+	n_buf: [MAX_DEGREE + 1]f64 = ---
 	spn, err := basis_eval(c.knots, c.degree, u, n_buf[:c.degree + 1])
 	if err != .None {
 		return {}, err
@@ -94,7 +95,9 @@ curve_eval_derivs :: proc(c: ^Curve, u: f64) -> (p, d1, d2: [3]f64, err: Basis_E
 	if len(c.ctrl) <= c.degree || len(c.knots) != len(c.ctrl) + c.degree + 1 {
 		return {}, {}, {}, .Invalid_Knots
 	}
-	ders: [MAX_DERIV + 1][MAX_DEGREE + 1]f64
+	// basis_derivs fully writes [0..=2][0..=degree] (including zeroing the rows above `degree`),
+	// so the 408-byte stack zero-fill is redundant.
+	ders: [MAX_DERIV + 1][MAX_DEGREE + 1]f64 = ---
 	spn: int
 	spn, err = basis_derivs(c.knots, c.degree, u, 2, &ders)
 	if err != .None {
@@ -132,6 +135,9 @@ curve_eval_derivs :: proc(c: ^Curve, u: f64) -> (p, d1, d2: [3]f64, err: Basis_E
 	return p, d1, d2, .None
 }
 
+// Evaluates the surface at (u, v): position, both first partials, and the unit normal.
+// Does the one-time topology/knot sanity checks, then delegates to the hot kernel so callers that
+// already validated the patch (e.g. a tessellator looping over samples) can skip them entirely.
 surface_eval_sample :: proc(s: ^Surface, u, v: f64) -> (Surface_Sample, Basis_Error) {
 	if s == nil || s.deg_u < 0 || s.deg_u > MAX_DEGREE || s.deg_v < 0 || s.deg_v > MAX_DEGREE {
 		return {}, .Invalid_Degree
@@ -140,11 +146,26 @@ surface_eval_sample :: proc(s: ^Surface, u, v: f64) -> (Surface_Sample, Basis_Er
 	   len(s.knots_u) != s.nu + s.deg_u + 1 || len(s.knots_v) != s.nv + s.deg_v + 1 {
 		return {}, .Invalid_Knots
 	}
-	du_tab: [MAX_DERIV + 1][MAX_DEGREE + 1]f64
-	dv_tab: [MAX_DERIV + 1][MAX_DEGREE + 1]f64
-	su, err_u := basis_derivs(s.knots_u, s.deg_u, u, 1, &du_tab)
+	// Reject NaN/inf parameters and malformed knot vectors here instead of in the kernel.
+	if !(abs(u) <= math.F64_MAX) || !(abs(v) <= math.F64_MAX) {
+		return {}, .Invalid_Knots
+	}
+	if !knots_sane(s.knots_u) || !knots_sane(s.knots_v) {
+		return {}, .Invalid_Knots
+	}
+	return surface_eval_sample_unchecked(s, u, v)
+}
+
+// Hot-path kernel of `surface_eval_sample`: the caller guarantees a non-nil, structurally valid
+// `Surface` with sane knot vectors and finite (u, v). Skips the redundant nil/length/`knots_sane`
+// checks and the full `basis_derivs` validation, since both partials are evaluated with the
+// unchecked kernel.
+surface_eval_sample_unchecked :: proc(s: ^Surface, u, v: f64) -> (Surface_Sample, Basis_Error) {
+	du_tab: [MAX_DERIV + 1][MAX_DEGREE + 1]f64 = ---
+	dv_tab: [MAX_DERIV + 1][MAX_DEGREE + 1]f64 = ---
+	su, err_u := basis_derivs_unchecked(s.knots_u, s.deg_u, u, 1, &du_tab)
 	if err_u != .None { return {}, err_u }
-	sv, err_v := basis_derivs(s.knots_v, s.deg_v, v, 1, &dv_tab)
+	sv, err_v := basis_derivs_unchecked(s.knots_v, s.deg_v, v, 1, &dv_tab)
 	if err_v != .None { return {}, err_v }
 
 	a00, a10, a01: [3]f64

@@ -37,6 +37,24 @@ conformal_trim_loop_bbox :: struct {
 	lo, hi: poly.Point64,
 }
 
+// Adjacent clipped triangles in one clipped cell share most of their corners,
+// so a tiny fixed-size per-cell cache removes the repeated surface evaluations
+// with zero heap traffic. The linear scan stays cheaper than hashing at this cap.
+CELL_VERT_CACHE_CAP :: 64
+
+conformal_trim_cached_vert :: struct {
+	pt:       poly.Point64,
+	pos_f32:  [3]f32,
+	pos_f64:  [3]f64,
+	norm:     [3]f64,
+	has_norm: bool,
+}
+
+conformal_trim_vert_cache :: struct {
+	verts: [CELL_VERT_CACHE_CAP]conformal_trim_cached_vert,
+	count: int,
+}
+
 // The box axes and the segment normal are the three separating axes.
 // If no edge touches the closed cell, all four corners share one location.
 conformal_trim_cell :: proc(
@@ -115,26 +133,69 @@ conformal_trim_emit_grid_tri :: proc(grid: ^conformal_trim_grid, i0, i1, i2: int
 	return true
 }
 
-conformal_trim_emit :: proc(grid: ^conformal_trim_grid, points: [3]poly.Point64) -> bool {
+// `cache` is shared by every triangle of one clipped cell (reset per cell) and
+// holds the surface samples of the corners already evaluated in that cell.
+// The surface was validated by `nurbs.validate_tess_grid` in
+// `conformal_trim_tessellate_nurbs`, so the unchecked evaluator is safe here.
+conformal_trim_emit :: proc(
+	grid: ^conformal_trim_grid,
+	points: [3]poly.Point64,
+	cache: ^conformal_trim_vert_cache,
+) -> bool {
 	if poly.cross(points[0], points[1], points[2]) == 0 {
 		return true
 	}
 	tri: [3][3]f32
 	rounded: [3][3]f64
-	center: [2]f64
+	// Sum of the corner normals replaces the redundant centroid evaluation.
+	ref_n: [3]f64
+	has_ref := false
 	for p, i in points {
+		hit := -1
+		for c, ci in cache.verts[:cache.count] {
+			if c.pt == p {
+				hit = ci
+				break
+			}
+		}
+		if hit >= 0 {
+			cached := cache.verts[hit]
+			tri[i] = cached.pos_f32
+			rounded[i] = cached.pos_f64
+			if cached.has_norm {
+				ref_n += cached.norm
+				has_ref = true
+			}
+			continue
+		}
 		uv := grid.origin + [2]f64{f64(p.x), f64(p.y)} * grid.step
-		center += uv / 3.0
-		sample, err := nurbs.surface_eval_sample(grid.surf, uv[0], uv[1])
+		sample, err := nurbs.surface_eval_sample_unchecked(grid.surf, uv[0], uv[1])
 		if err != .None {
 			return false
 		}
-		tri[i] = f32_pt(sample.pos)
-		for x, axis in tri[i] {
+		pt := f32_pt(sample.pos)
+		for x in pt {
 			if math.is_nan(x) || math.is_inf(x, 0) {
 				return false
 			}
+		}
+		tri[i] = pt
+		for x, axis in pt {
 			rounded[i][axis] = f64(x)
+		}
+		if sample.has_norm {
+			ref_n += sample.normal
+			has_ref = true
+		}
+		if cache.count < CELL_VERT_CACHE_CAP {
+			cache.verts[cache.count] = conformal_trim_cached_vert{
+				pt       = p,
+				pos_f32  = pt,
+				pos_f64  = rounded[i],
+				norm     = sample.normal,
+				has_norm = sample.has_norm,
+			}
+			cache.count += 1
 		}
 	}
 	// Check the actual output precision, including collapse during f32 conversion.
@@ -142,12 +203,24 @@ conformal_trim_emit :: proc(grid: ^conformal_trim_grid, points: [3]poly.Point64)
 	if n[0] == 0 && n[1] == 0 && n[2] == 0 {
 		return true
 	}
-	ref, err := nurbs.surface_eval_sample(grid.surf, center[0], center[1])
-	if err != .None {
-		return false
+	// Poles and singular regions expose no corner normal; only then does the
+	// centroid sample exist to supply a reference normal.
+	if !has_ref {
+		center: [2]f64
+		for p in points {
+			center += (grid.origin + [2]f64{f64(p.x), f64(p.y)} * grid.step) / 3.0
+		}
+		ref, err := nurbs.surface_eval_sample_unchecked(grid.surf, center[0], center[1])
+		if err != .None {
+			return false
+		}
+		if ref.has_norm {
+			ref_n = ref.normal
+			has_ref = true
+		}
 	}
 	// Both CDT and the regular grid use positive UV winding at singularities.
-	reversed := ref.has_norm && step_brep.vec3_dot(n, ref.normal) < 0
+	reversed := has_ref && step_brep.vec3_dot(n, ref_n) < 0
 	if reversed == grid.same_sense {
 		tri[1], tri[2] = tri[2], tri[1]
 	}
@@ -201,6 +274,13 @@ conformal_trim_tessellate_nurbs :: proc(
 		return nil, {}, false
 	}
 	if u64(nu) * u64(nv) > CONFORMAL_TRIM_MAX_CELLS {
+		return nil, {}, false
+	}
+	// One validation up front (knots finite/monotone, degrees, control points and
+	// weights sane) makes every later `surface_eval_sample_unchecked` in this
+	// function safe: the grid cells and clipped vertices share exactly the same
+	// surface data, only their (u, v) differ.
+	if nurbs.validate_tess_grid(surf, nu, nv) != .None {
 		return nil, {}, false
 	}
 	lo, hi: [2]f64
@@ -312,7 +392,7 @@ conformal_trim_tessellate_nurbs :: proc(
 		idx := j * (g.nu + 1) + i
 		if valid[idx] { return true }
 		uv := g.origin + [2]f64{f64(gx), f64(gy)} * g.step
-		sample, err := nurbs.surface_eval_sample(g.surf, uv[0], uv[1])
+		sample, err := nurbs.surface_eval_sample_unchecked(g.surf, uv[0], uv[1])
 		if err != .None { return false }
 		pt := f32_pt(sample.pos)
 		for x in pt {
@@ -405,8 +485,9 @@ conformal_trim_tessellate_nurbs :: proc(
 					return nil, {}, false
 				}
 				emit_ok := true
+				cell_cache: conformal_trim_vert_cache
 				for face in faces {
-					if len(face) != 3 || !conformal_trim_emit(&grid, {face[0], face[1], face[2]}) {
+					if len(face) != 3 || !conformal_trim_emit(&grid, {face[0], face[1], face[2]}, &cell_cache) {
 						emit_ok = false
 						break
 					}
