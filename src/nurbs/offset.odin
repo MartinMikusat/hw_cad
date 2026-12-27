@@ -1,0 +1,293 @@
+// Inspired by NVIDIA-Omniverse/usd-brep (SMLib, v2.0.0, f5aa90d)
+// Source: source/SMLib/src/NL_CrvOffset.cpp and source/SMLib/src/NL_SrfOffset.cpp
+// SPDX-License-Identifier: Apache-2.0
+package nurbs
+
+import "core:math"
+import la "core:math/linalg"
+
+// Role: Differential geometry, arc length and signed offsets.
+// Wiring: Uses eval.odin and basis.odin. Only the planar sample slice allocates.
+
+Surface_Curvature :: struct {
+	E, F, G:   f64, // First fundamental form
+	L, M, N:   f64, // Second fundamental form with normal du x dv
+	gaussian:  f64,
+	mean:      f64,
+	k1, k2:    f64, // Descending signed principal curvatures
+	has_value: bool,
+}
+
+@(private = "file")
+offset_curve_domain :: proc(c: ^Curve) -> (lo, hi: f64, err: Basis_Error) {
+	if c == nil || c.degree < 0 || c.degree > MAX_DEGREE {
+		return 0, 0, .Invalid_Degree
+	}
+	n := len(c.ctrl)
+	if n <= c.degree || len(c.knots) != n + c.degree + 1 ||
+	   (len(c.weights) != 0 && len(c.weights) != n) {
+		return 0, 0, .Invalid_Knots
+	}
+	lo, hi = c.knots[c.degree], c.knots[n]
+	if !(lo < hi) {
+		return 0, 0, .Degenerate_Span
+	}
+	return lo, hi, .None
+}
+
+// Split uniform Gauss-Legendre panels at knots so no rule straddles a speed jump.
+curve_arc_length :: proc(c: ^Curve, u0, u1: f64, panels := 32) -> (length: f64, err: Basis_Error) {
+	lo, hi, domain_err := offset_curve_domain(c)
+	if domain_err != .None {
+		return 0, domain_err
+	}
+	if panels < 1 || !(lo <= u0 && u0 <= u1 && u1 <= hi) {
+		return 0, .Invalid_Knots
+	}
+	if u0 == u1 {
+		return 0, .None
+	}
+	nodes := [4]f64{-0.8611363115940526, -0.3399810435848563, 0.3399810435848563, 0.8611363115940526}
+	weights := [4]f64{0.3478548451374539, 0.6521451548625461, 0.6521451548625461, 0.3478548451374539}
+	a := u0
+	k := c.degree + 1
+	for i in 0..<panels {
+		end := u1 if i == panels - 1 else u0 + (u1 - u0) * (f64(i + 1) / f64(panels))
+		for a < end {
+			for k < len(c.ctrl) && c.knots[k] <= a {
+				k += 1
+			}
+			b := min(end, c.knots[k])
+			half := (b - a) * 0.5
+			sum := 0.0
+			for node, j in nodes {
+				_, d1, _, eval_err := curve_eval_derivs(c, a + half * (1 + node))
+				if eval_err != .None {
+					return 0, eval_err
+				}
+				sum += weights[j] * la.length(d1)
+			}
+			length += half * sum
+			a = b
+		}
+	}
+	return length, .None
+}
+
+// Clamp lengths outside the curve to the nearest endpoint.
+curve_param_at_length :: proc(c: ^Curve, target_len: f64, tol := 1e-8) -> (u: f64, err: Basis_Error) {
+	start, finish, domain_err := offset_curve_domain(c)
+	if domain_err != .None {
+		return 0, domain_err
+	}
+	if !(tol > 0) || math.is_nan(target_len) {
+		return 0, .Invalid_Knots
+	}
+	if target_len <= 0 {
+		return start, .None
+	}
+	total, total_err := curve_arc_length(c, start, finish)
+	if total_err != .None {
+		return 0, total_err
+	}
+	if target_len >= total {
+		return finish, .None
+	}
+	lo, hi := start, finish
+	u = lo + (hi - lo) * (target_len / total)
+	for _ in 0..<64 {
+		travel, travel_err := curve_arc_length(c, start, u)
+		if travel_err != .None {
+			return 0, travel_err
+		}
+		residual := travel - target_len
+		if math.abs(residual) <= tol {
+			return u, .None
+		}
+		if residual > 0 {
+			hi = u
+		} else {
+			lo = u
+		}
+		_, d1, _, eval_err := curve_eval_derivs(c, u)
+		if eval_err != .None {
+			return 0, eval_err
+		}
+		speed := la.length(d1)
+		next := lo + (hi - lo) * 0.5
+		if speed > 0 {
+			candidate := u - residual / speed
+			if lo < candidate && candidate < hi {
+				next = candidate
+			}
+		}
+		u = next
+	}
+	return u, .Degenerate_Span
+}
+
+curve_curvature :: proc(c: ^Curve, u: f64) -> (kappa: f64, k_vec: [3]f64, err: Basis_Error) {
+	_, d1, d2, eval_err := curve_eval_derivs(c, u)
+	if eval_err != .None {
+		return 0, {}, eval_err
+	}
+	speed_sq := la.dot(d1, d1)
+	if speed_sq <= 0 {
+		return 0, {}, .Degenerate_Span
+	}
+	k_vec = (d2 - d1 * (la.dot(d1, d2) / speed_sq)) / speed_sq
+	kappa = la.length(la.cross(d1, d2)) / (speed_sq * math.sqrt(speed_sq))
+	return kappa, k_vec, .None
+}
+
+// Includes both endpoints. The caller owns the returned slice.
+curve_offset_planar :: proc(
+	c: ^Curve,
+	plane_normal: [3]f64,
+	distance: f64,
+	samples := 64,
+	allocator := context.allocator,
+) -> (pts: [][3]f64, err: Basis_Error) {
+	lo, hi, domain_err := offset_curve_domain(c)
+	if domain_err != .None {
+		return nil, domain_err
+	}
+	if samples < 2 || !(la.dot(plane_normal, plane_normal) > 0) {
+		return nil, .Degenerate_Span
+	}
+	pts = make([][3]f64, samples, allocator)
+	for i in 0..<samples {
+		u := hi if i == samples - 1 else lo + (hi - lo) * (f64(i) / f64(samples - 1))
+		p, d1, _, eval_err := curve_eval_derivs(c, u)
+		if eval_err != .None {
+			delete(pts, allocator)
+			return nil, eval_err
+		}
+		side := la.cross(plane_normal, d1)
+		size := la.length(side)
+		if !(size > 0) {
+			delete(pts, allocator)
+			return nil, .Degenerate_Span
+		}
+		pts[i] = p + side * (distance / size)
+	}
+	return pts, .None
+}
+
+// Accumulate homogeneous partials in order 00, 10, 01, 20, 11, 02.
+// Differentiate A = w S in increasing total order (Piegl & Tiller A4.4).
+surface_eval_second_derivs :: proc(
+	s: ^Surface,
+	u, v: f64,
+) -> (p, du, dv, duu, duv, dvv: [3]f64, err: Basis_Error) {
+	if s == nil || s.deg_u < 0 || s.deg_u > MAX_DEGREE || s.deg_v < 0 || s.deg_v > MAX_DEGREE {
+		return {}, {}, {}, {}, {}, {}, .Invalid_Degree
+	}
+	if s.nu <= s.deg_u || s.nv <= s.deg_v || len(s.ctrl) != s.nu * s.nv ||
+	   len(s.knots_u) != s.nu + s.deg_u + 1 || len(s.knots_v) != s.nv + s.deg_v + 1 ||
+	   (len(s.weights) != 0 && len(s.weights) != len(s.ctrl)) {
+		return {}, {}, {}, {}, {}, {}, .Invalid_Knots
+	}
+	bu, bv: [MAX_DERIV + 1][MAX_DEGREE + 1]f64
+	su, eu := basis_derivs(s.knots_u, s.deg_u, u, 2, &bu)
+	if eu != .None {
+		return {}, {}, {}, {}, {}, {}, eu
+	}
+	sv, ev := basis_derivs(s.knots_v, s.deg_v, v, 2, &bv)
+	if ev != .None {
+		return {}, {}, {}, {}, {}, {}, ev
+	}
+	a: [6][3]f64
+	w: [6]f64
+	for i in 0..=s.deg_u {
+		row := (su - s.deg_u + i) * s.nv
+		for j in 0..=s.deg_v {
+			idx := row + sv - s.deg_v + j
+			weight := s.weights[idx] if len(s.weights) > 0 else 1.0
+			terms := [6]f64{
+				bu[0][i] * bv[0][j], bu[1][i] * bv[0][j], bu[0][i] * bv[1][j],
+				bu[2][i] * bv[0][j], bu[1][i] * bv[1][j], bu[0][i] * bv[2][j],
+			}
+			for term, k in terms {
+				factor := weight * term
+				a[k] += s.ctrl[idx] * factor
+				w[k] += factor
+			}
+		}
+	}
+	if math.abs(w[0]) < 1e-24 {
+		return {}, {}, {}, {}, {}, {}, .Degenerate_Span
+	}
+	p = a[0] / w[0]
+	du = (a[1] - p * w[1]) / w[0]
+	dv = (a[2] - p * w[2]) / w[0]
+	duu = (a[3] - du * (2 * w[1]) - p * w[3]) / w[0]
+	duv = (a[4] - dv * w[1] - du * w[2] - p * w[4]) / w[0]
+	dvv = (a[5] - dv * (2 * w[2]) - p * w[5]) / w[0]
+	return p, du, dv, duu, duv, dvv, .None
+}
+
+@(private = "file")
+offset_forms :: proc(du, dv, duu, duv, dvv: [3]f64) -> (sc: Surface_Curvature, normal: [3]f64) {
+	sc.E = la.dot(du, du)
+	sc.F = la.dot(du, dv)
+	sc.G = la.dot(dv, dv)
+	cross := la.cross(du, dv)
+	size := la.length(cross)
+	if size <= 1e-18 {
+		return sc, {}
+	}
+	normal = cross / size
+	det := sc.E * sc.G - sc.F * sc.F
+	if det <= 1e-24 {
+		return sc, normal
+	}
+	sc.L = la.dot(normal, duu)
+	sc.M = la.dot(normal, duv)
+	sc.N = la.dot(normal, dvv)
+	sc.gaussian = (sc.L * sc.N - sc.M * sc.M) / det
+	sc.mean = (sc.E * sc.N - 2 * sc.F * sc.M + sc.G * sc.L) / (2 * det)
+
+	// In an orthonormal tangent frame, avoid cancellation in H² - K at umbilics.
+	diagonal := sc.L / sc.E - sc.mean
+	off_diagonal := (sc.M - sc.F * (sc.L / sc.E)) / math.sqrt(det)
+	spread := math.sqrt(diagonal * diagonal + off_diagonal * off_diagonal)
+	sc.k1 = sc.mean + spread
+	sc.k2 = sc.mean - spread
+	sc.has_value = true
+	return sc, normal
+}
+
+surface_curvatures :: proc(s: ^Surface, u, v: f64) -> (sc: Surface_Curvature, err: Basis_Error) {
+	_, du, dv, duu, duv, dvv, eval_err := surface_eval_second_derivs(s, u, v)
+	if eval_err != .None {
+		return {}, eval_err
+	}
+	sc, _ = offset_forms(du, dv, duu, duv, dvv)
+	return sc, .None
+}
+
+surface_offset_sample :: proc(
+	s: ^Surface,
+	u, v, distance: f64,
+) -> (pos, normal: [3]f64, has_norm: bool, err: Basis_Error) {
+	p, du, dv, duu, duv, dvv, eval_err := surface_eval_second_derivs(s, u, v)
+	if eval_err != .None {
+		return {}, {}, false, eval_err
+	}
+	sc, n := offset_forms(du, dv, duu, duv, dvv)
+	if la.dot(n, n) == 0 {
+		return p, {}, false, .None
+	}
+	pos = p + n * distance
+	// The shifted tangent cross product scales by det(I - distance * W).
+	// Keep the base normal when the shape operator or shifted frame is singular.
+	if sc.has_value {
+		a := 1 - distance * sc.k1
+		b := 1 - distance * sc.k2
+		if math.abs(a) > 1e-12 && math.abs(b) > 1e-12 && a * b < 0 {
+			return pos, -n, true, .None
+		}
+	}
+	return pos, n, true, .None
+}

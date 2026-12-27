@@ -1,5 +1,6 @@
 package mcp
 
+import "core:encoding/json"
 import "core:os"
 import "core:strings"
 import "core:testing"
@@ -34,8 +35,11 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 
 	list_reply := handle_request(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
 	testing.expect(t, strings.contains(list_reply, `"tools"`), "tools/list must return a tools array")
+	parsed, perr := json.parse_string(list_reply, .JSON, true, context.temp_allocator)
+	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
+	_ = parsed
 
-	names := [8]string{
+	names := [10]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -44,6 +48,8 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_batch_dfm",
 		"cad_nurbs_info",
 		"cad_assembly_tree",
+		"cad_csg",
+		"cad_export_step",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)

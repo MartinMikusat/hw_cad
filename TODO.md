@@ -47,5 +47,8 @@
 - [x] Add pure-Odin ISO 10303-21 STEP AP242 `FACETED_BREP` writer (`src/brep/step_export.odin`) + `hw_cad export-step` / `hw_cad eval --step`, verified round-trip through `src/step_p21` (`AP242`, deduplicated `VERTEX_POINT`/`PLANE`, exact `POLY_LOOP` count).
 - [x] Add Swiss Grid Dark anti-aliased fading ground plane grid with X/Y datum axes to Metal viewer (`tools/viewer/shaders.metal`, `G`/`--no-grid`).
 - [x] Wire `Fillet` and `Chamfer` box solid builders into `src/brep/eval_doc.odin`.
+- [x] Continue `references/usd-brep` port: NURBS differential geometry, composite Gauss-Legendre arc length & inversion, curvature, exact 2nd partial derivatives, fundamental forms (Gaussian/mean/principal), and planar/Weingarten offsets (`src/nurbs/offset.odin`).
+- [x] Add Wavefront ASCII `.obj` importer (`src/mesh/obj_import.odin` — `v`, `v/vt`, `v//vn`, `v/vt/vn`, negative indices, n-gon fan triangulation, round-trip verified) and wire `.obj` into `tools/viewer` and `hw_cad info`.
+- [x] Wire `hw_cad csg` CLI and expand stdio MCP server (`src/mcp/`) to 10 JSON-validated tools (`cad_csg`, `cad_export_step`).
 - [ ] Continue `references/usd-brep` port: general trimmed NURBS surface-surface intersection & B-rep boolean parity against `acid-1` to `acid-10` / `arris` blend operand pairs, plus `extrude`/`revolve`/CSG ops in `evaluate_document`.
 - [ ] Close remaining 244/261,838 (0.09%) STEP tessellation skips (starting with `hd17-output-preloader.step` 30 cylinder faces) and add true curved-face boundary loop clipping for zero-gap rendering.

@@ -179,7 +179,9 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 	return `{"tools":[` +
 		`{"name":"cad_batch_dfm","description":"Run all four native DFM processes (printing, molding, cnc, sheet) on one STL mesh in a single shared-thickness pass and return JSON finding counts plus max severity per process.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STL file"}},"required":["path"]}},` +
 		`{"name":"cad_nurbs_info","description":"Parse a STEP file and report B-spline surface and curve counts, extraction success and failure counts, degree histogram, max degree, and rational counts.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP (.step/.stp) file"}},"required":["path"]}},` +
-		`{"name":"cad_assembly_tree","description":"Parse a STEP file and list NEXT_ASSEMBLY_USAGE_OCCURRENCE assembly occurrences with resolved product names.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP (.step/.stp) file"},"limit":{"type":"integer","description":"Max occurrences to report (default 100)"}},"required":["path"]}}` +
+		`{"name":"cad_assembly_tree","description":"Parse a STEP file and list NEXT_ASSEMBLY_USAGE_OCCURRENCE assembly occurrences with resolved product names.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP (.step/.stp) file"},"limit":{"type":"integer","description":"Max occurrences to report (default 100)"}},"required":["path"]}},` +
+		`{"name":"cad_csg","description":"Run a deterministic 3D f64 BSP CSG boolean (union, subtract, intersect) on two STL meshes and write the resulting STL.","inputSchema":{"type":"object","properties":{"op":{"type":"string","description":"union | subtract | intersect"},"path_a":{"type":"string","description":"First STL path"},"path_b":{"type":"string","description":"Second STL path"},"out":{"type":"string","description":"Output STL path"}},"required":["op","path_a","path_b","out"]}},` +
+		`{"name":"cad_export_step","description":"Export an STL mesh as an ISO 10303-21 STEP AP242 FACETED_BREP file.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL path"},"out":{"type":"string","description":"Output STEP path"},"name":{"type":"string","description":"Optional part name"}},"required":["path","out"]}},` +
 		`{"name":"cad_info","description":"Inspect a STEP (.step/.stp) or STL (.stl) file and return schema, entity/face counts, bounds, volume, and watertightness.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP or STL file"}},"required":["path"]}},` +
 		`{"name":"cad_dfm","description":"Run native DFM checks (printing, molding, cnc, sheet) on an STL mesh using SoA BVH ray-casting.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STL file"},"process":{"type":"string","description":"printing | molding | cnc | sheet"}},"required":["path"]}},` +
 		`{"name":"cad_interference","description":"Check two STL meshes for exact triangle-triangle interference using dual-BVH SAT traversal.","inputSchema":{"type":"object","properties":{"path_a":{"type":"string","description":"First STL path"},"path_b":{"type":"string","description":"Second STL path"},"dx":{"type":"number","description":"Optional X offset for mesh B (mm)"},"dy":{"type":"number","description":"Optional Y offset for mesh B (mm)"},"dz":{"type":"number","description":"Optional Z offset for mesh B (mm)"}},"required":["path_a","path_b"]}},` +
@@ -445,6 +447,47 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		}
 		strings.write_string(&sb, "]}")
 		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_csg":
+		op_s := get_str_arg(args, "op")
+		pa := get_str_arg(args, "path_a")
+		pb := get_str_arg(args, "path_b")
+		out_p := get_str_arg(args, "out")
+		if len(op_s) == 0 || len(pa) == 0 || len(pb) == 0 || len(out_p) == 0 {
+			return wrap("missing required parameter (op, path_a, path_b, out)", true, allocator)
+		}
+		op: brep.CSG_Op
+		switch op_s {
+		case "union":     op = .Union
+		case "subtract":  op = .Subtract
+		case "intersect": op = .Intersect
+		case: return wrap(fmt.tprintf("unknown csg op '%s'", op_s), true, allocator)
+		}
+		ma, msga, oka := mesh.stl_load_file(pa, context.temp_allocator, false)
+		if !oka { return wrap(msga, true, allocator) }
+		mb, msgb, okb := mesh.stl_load_file(pb, context.temp_allocator, false)
+		if !okb { return wrap(msgb, true, allocator) }
+		res, cerr := brep.csg_boolean_mesh(&ma, &mb, op, 1e-7, context.temp_allocator)
+		if cerr.kind != .None { return wrap(cerr.message, true, allocator) }
+		bin := mesh.stl_encode_binary(&res, "hw_cad csg", context.temp_allocator)
+		if werr := os.write_entire_file_from_bytes(out_p, bin); werr != nil {
+			return wrap(fmt.tprintf("write failed: %v", werr), true, allocator)
+		}
+		return wrap(fmt.tprintf("wrote %s | op=%s tris=%d wt=%v vol=%.3f mm^3", out_p, op_s, res.tri_count, res.watertight, res.volume_mm3), false, allocator)
+
+	case "cad_export_step":
+		path := get_str_arg(args, "path")
+		out_p := get_str_arg(args, "out")
+		name_p := get_str_arg(args, "name", "hw_cad_part")
+		if len(path) == 0 || len(out_p) == 0 {
+			return wrap("missing required parameter (path, out)", true, allocator)
+		}
+		m, msg, ok := mesh.stl_load_file(path, context.temp_allocator, true)
+		if !ok { return wrap(msg, true, allocator) }
+		if !brep.write_step_ap242_file(out_p, &m, name_p) {
+			return wrap("STEP AP242 export failed", true, allocator)
+		}
+		return wrap(fmt.tprintf("wrote STEP AP242 %s (%d facets)", out_p, m.tri_count), false, allocator)
 	}
 
 	return wrap(fmt.tprintf("unknown tool '%s'", name), true, allocator)

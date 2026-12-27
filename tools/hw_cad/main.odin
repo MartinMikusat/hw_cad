@@ -31,6 +31,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad asm-tree <file.step> [--limit N]")
 	fmt.println("  hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--hwcb out.hwcb] [--step out.step]")
 	fmt.println("  hw_cad export-step <in.stl> <out.step> [--name PART]")
+	fmt.println("  hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>")
 	fmt.println("  hw_cad interference <a.stl> <b.stl> [--dx N] [--dy N] [--dz N]")
 	fmt.println("  hw_cad snapshot <file.stl> <out.png> [--width N] [--height N] [--mode studio|normal|overhang] [--az DEG] [--el DEG]")
 	fmt.println("  hw_cad convert <in.hwcad|in.hwcb> <out.hwcb|out.hwcad>")
@@ -77,6 +78,20 @@ cmd_info :: proc(path: string) -> int {
 		defer mesh.mesh_destroy(&m)
 		ms := time.duration_milliseconds(time.since(t0))
 		fmt.printf("STL: %s (%.1f ms)\n", path, ms)
+		fmt.printf("  tris=%d watertight=%v vol=%.3f mm^3 area=%.3f mm^2\n",
+			m.tri_count, m.watertight, m.volume_mm3, m.surface_area_mm2)
+		fmt.printf("  bounds: [%.3f, %.3f, %.3f] .. [%.3f, %.3f, %.3f] mm\n",
+			m.bounds_min[0], m.bounds_min[1], m.bounds_min[2],
+			m.bounds_max[0], m.bounds_max[1], m.bounds_max[2])
+	case strings.has_suffix(lower, ".obj"):
+		m, msg, ok := mesh.obj_load_bytes(data, context.allocator, true)
+		if !ok {
+			fmt.eprintln("error:", msg)
+			return 1
+		}
+		defer mesh.mesh_destroy(&m)
+		ms := time.duration_milliseconds(time.since(t0))
+		fmt.printf("OBJ: %s (%.1f ms)\n", path, ms)
 		fmt.printf("  tris=%d watertight=%v vol=%.3f mm^3 area=%.3f mm^2\n",
 			m.tri_count, m.watertight, m.volume_mm3, m.surface_area_mm2)
 		fmt.printf("  bounds: [%.3f, %.3f, %.3f] .. [%.3f, %.3f, %.3f] mm\n",
@@ -474,6 +489,38 @@ cmd_asm_tree :: proc(args: []string) -> int {
 	return 0
 }
 
+cmd_csg :: proc(args: []string) -> int {
+	if len(args) < 4 { fmt.eprintln("usage: hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>"); return 2 }
+	op: brep.CSG_Op
+	switch args[0] {
+	case "union":     op = .Union
+	case "subtract":  op = .Subtract
+	case "intersect": op = .Intersect
+	case: fmt.eprintln("error: unknown csg op:", args[0]); return 2
+	}
+	t0 := time.now()
+	ma, msga, oka := mesh.stl_load_file(args[1], context.allocator, false)
+	if !oka { fmt.eprintln("error:", msga); return 1 }
+	defer mesh.mesh_destroy(&ma)
+	mb, msgb, okb := mesh.stl_load_file(args[2], context.allocator, false)
+	if !okb { fmt.eprintln("error:", msgb); return 1 }
+	defer mesh.mesh_destroy(&mb)
+
+	res, err := brep.csg_boolean_mesh(&ma, &mb, op)
+	if err.kind != .None { fmt.eprintln("error:", err.message); return 1 }
+	defer mesh.mesh_destroy(&res)
+	bin := mesh.stl_encode_binary(&res)
+	defer delete(bin)
+	if werr := os.write_entire_file_from_bytes(args[3], bin); werr != nil {
+		fmt.eprintln("error: write failed:", werr)
+		return 1
+	}
+	ms := time.duration_milliseconds(time.since(t0))
+	fmt.printf("csg %s -> %s: tris=%d wt=%v vol=%.3f mm^3 (%.1f ms)\n",
+		args[0], args[3], res.tri_count, res.watertight, res.volume_mm3, ms)
+	return 0
+}
+
 cmd_export_step :: proc(args: []string) -> int {
 	if len(args) < 2 { fmt.eprintln("usage: hw_cad export-step <in.stl> <out.step> [--name PART]"); return 2 }
 	part_name := "hw_cad_part"
@@ -563,6 +610,8 @@ main :: proc() {
 		code = cmd_eval(os.args[2:])
 	case "export-step":
 		code = cmd_export_step(os.args[2:])
+	case "csg":
+		code = cmd_csg(os.args[2:])
 	case "interference":
 		code = cmd_interference(os.args[2:])
 	case "mcp":
