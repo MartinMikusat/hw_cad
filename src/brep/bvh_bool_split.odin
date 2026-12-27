@@ -22,14 +22,14 @@ import "hwcad:mesh"
 // Working polygon = one convex fragment. A triangle clipped by k planes keeps at most 3 + k
 // vertices; a crossing facet set is a handful of planes, so this cap is generous, and hitting it
 // degrades to "stop splitting" (never to corruption).
-BVSP_MAX_VERTS :: 24
+BVSP_MAX_VERTS :: 48
 // Upper bound on simultaneously live fragments of one crossing triangle. A triangle grazed by
 // many facets cannot exceed this in practice; overflow freezes further splitting.
-BVSP_MAX_POLYS :: 256
+BVSP_MAX_POLYS :: 4096
 // Inserted T-junction vertices per triangle edge.
-BVSP_MAX_EDGE_SPLITS :: 8
+BVSP_MAX_EDGE_SPLITS :: 32
 // Emitted polygon (3 corners + up to BVSP_MAX_EDGE_SPLITS inserted vertices per edge).
-BVSP_MAX_POLY_IDX :: 32
+BVSP_MAX_POLY_IDX :: 104
 // Welding grid, matched to mesh.mesh_check_watertight's default quant_inv so the emitted mesh is
 // manifold under exactly the same notion of "the same point".
 BVSP_WELD_SCALE :: 1000.0
@@ -358,9 +358,90 @@ bvs_split_poly :: proc(
 	return true
 }
 
+// Exact 2-probe classification along the triangle's outward unit normal. Disambiguates coplanar
+// faces without heuristics:
+//   (!in_out && !in_in): strictly outside
+//   ( in_out &&  in_in): strictly inside
+//   (!in_out &&  in_in): coplanar same normal (keep A on Union/Intersect; drop both on Subtract)
+//   ( in_out && !in_in): coplanar opposite normal (drop both on Union/Intersect; keep A on Subtract)
+@(private = "file")
+bvs_keep_face :: proc(
+	bvh_other: ^mesh.BVH,
+	other: ^mesh.Tri_Mesh,
+	centroid, unit_normal: [3]f64,
+	op: CSG_Op,
+	is_b: bool,
+	probe: f64,
+) -> (keep, flip: bool) {
+	p_out := bvs_add(centroid, bvs_scale(unit_normal, probe))
+	p_in  := bvs_sub(centroid, bvs_scale(unit_normal, probe))
+	in_out := point_in_mesh_bvh(bvh_other, other, p_out)
+	in_in  := point_in_mesh_bvh(bvh_other, other, p_in)
+	if !in_out && !in_in {
+		switch op {
+		case .Union:     return true, false
+		case .Subtract:  return !is_b, false
+		case .Intersect: return false, false
+		}
+	} else if in_out && in_in {
+		switch op {
+		case .Union:     return false, false
+		case .Subtract:  return is_b, is_b
+		case .Intersect: return true, false
+		}
+	} else if !in_out && in_in {
+		// Coplanar, same outward normal.
+		switch op {
+		case .Union:     return !is_b, false
+		case .Subtract:  return false, false
+		case .Intersect: return !is_b, false
+		}
+	} else {
+		// Coplanar, opposite outward normal (touching seam).
+		switch op {
+		case .Union:     return false, false
+		case .Subtract:  return !is_b, false
+		case .Intersect: return false, false
+		}
+	}
+	return false, false
+}
+
+@(private = "file")
+bvs_aabb_overlap :: proc(a_lo, a_hi, b_lo, b_hi: [3]f64, pad: f64) -> bool {
+	return a_lo[0] <= b_hi[0] + pad && a_hi[0] >= b_lo[0] - pad &&
+	       a_lo[1] <= b_hi[1] + pad && a_hi[1] >= b_lo[1] - pad &&
+	       a_lo[2] <= b_hi[2] + pad && a_hi[2] >= b_lo[2] - pad
+}
+
+@(private = "file")
+bvs_tri_aabb :: proc(v: [3][3]f64) -> (lo, hi: [3]f64) {
+	lo = v[0]
+	hi = v[0]
+	for k in 1 ..< 3 {
+		for c in 0 ..< 3 {
+			lo[c] = min(lo[c], v[k][c])
+			hi[c] = max(hi[c], v[k][c])
+		}
+	}
+	return lo, hi
+}
+
+@(private = "file")
+bvs_poly_aabb :: proc(p: ^BVSP_Poly) -> (lo, hi: [3]f64) {
+	lo = p.v[0]
+	hi = p.v[0]
+	for i in 1 ..< p.n {
+		for c in 0 ..< 3 {
+			lo[c] = min(lo[c], p.v[i][c])
+			hi[c] = max(hi[c], p.v[i][c])
+		}
+	}
+	return lo, hi
+}
+
 // Splits and classifies every crossing triangle of `m` against the actual facets of `other` that
-// hit it. `keep_inside` keeps only fragments whose centroid is inside `other` (Intersect /
-// Subtract's B side); `flip` reverses the winding (Subtract's B side).
+// hit it using exact 2-probe coplanar classification and partner AABB pruning.
 @(private = "file")
 bvs_split_crossing_side :: proc(
 	m: ^mesh.Tri_Mesh,
@@ -368,9 +449,9 @@ bvs_split_crossing_side :: proc(
 	bvh_other: ^mesh.BVH,
 	adj: BVSP_Adj,
 	crossing: []int,
-	keep_inside: bool,
-	flip: bool,
-	eps, weld, min_dbl_area: f64,
+	op: CSG_Op,
+	is_b: bool,
+	eps, weld, min_dbl_area, probe: f64,
 	out_tris: ^[dynamic][3][3]f64,
 	allocator := context.allocator,
 ) {
@@ -388,6 +469,7 @@ bvs_split_crossing_side :: proc(
 	}
 	cur := &buf_cur
 	nxt := &buf_nxt
+	aabb_pad := max(eps * 16.0, probe)
 
 	for t in crossing {
 		if t < 0 || t >= len(adj.start) - 1 {
@@ -400,6 +482,10 @@ bvs_split_crossing_side :: proc(
 		}
 
 		v := bvs_tri_verts(m, t)
+		src_plane, has_src_plane := bvs_tri_plane(v)
+		if !has_src_plane {
+			continue
+		}
 		seed: BVSP_Poly
 		seed.n = 3
 		seed.v[0] = v[0]
@@ -415,14 +501,23 @@ bvs_split_crossing_side :: proc(
 			if len(cur^) == 0 || len(cur^) >= BVSP_MAX_POLYS {
 				break
 			}
-			plane, has_plane := bvs_tri_plane(bvs_tri_verts(other, p))
+			pv := bvs_tri_verts(other, p)
+			plane, has_plane := bvs_tri_plane(pv)
 			if !has_plane {
 				continue
 			}
+			p_lo, p_hi := bvs_tri_aabb(pv)
 			clear(nxt)
 			for &frag in cur^ {
+				f_lo, f_hi := bvs_poly_aabb(&frag)
+				if !bvs_aabb_overlap(f_lo, f_hi, p_lo, p_hi, aabb_pad) {
+					append(nxt, frag)
+					continue
+				}
 				front, back: BVSP_Poly
 				if !bvs_split_poly(&frag, plane, eps, weld, &front, &back) {
+					// Preserve fragment on vertex-cap overflow instead of punching a hole.
+					append(nxt, frag)
 					continue
 				}
 				bvs_close_poly(&front, weld)
@@ -438,8 +533,8 @@ bvs_split_crossing_side :: proc(
 			clear(nxt)
 		}
 
-		// Every remaining fragment is convex and crosses no facet of `other`, so a single exact
-		// centroid parity test decides it.
+		// Every remaining fragment is convex and crosses no facet of `other`, so a 2-probe
+		// parity test along the parent outward normal resolves interior, exterior, and coplanar.
 		for &frag in cur^ {
 			if frag.n < 3 {
 				continue
@@ -449,8 +544,8 @@ bvs_split_crossing_side :: proc(
 				centroid = bvs_add(centroid, frag.v[i])
 			}
 			centroid = bvs_scale(centroid, 1.0 / f64(frag.n))
-			inside := point_in_mesh_bvh(bvh_other, other, centroid)
-			if inside != keep_inside {
+			keep, flip := bvs_keep_face(bvh_other, other, centroid, src_plane.n, op, is_b, probe)
+			if !keep {
 				continue
 			}
 			for k in 1 ..< frag.n - 1 {
@@ -548,9 +643,11 @@ bvs_collect_edge_splits :: proc(
 
 	lo := bvs_qpt(u, BVSP_WELD_SCALE)
 	hi := bvs_qpt(v, BVSP_WELD_SCALE)
-	// Componentwise-ordered box corners keep the lexicographic binary search valid.
-	box_lo := BVSP_QP{x = min(lo.x, hi.x), y = min(lo.y, hi.y), z = min(lo.z, hi.z)}
-	box_hi := BVSP_QP{x = max(lo.x, hi.x), y = max(lo.y, hi.y), z = max(lo.z, hi.z)}
+	// Componentwise-ordered box corners padded by +/-2 grid cells so a welded vertex rounded
+	// slightly past the edge's axis-aligned plane stays inside the search window.
+	pad_q := max(i32(2), bvs_qi(tol * BVSP_WELD_SCALE) + 1)
+	box_lo := BVSP_QP{x = min(lo.x, hi.x) - pad_q, y = min(lo.y, hi.y) - pad_q, z = min(lo.z, hi.z) - pad_q}
+	box_hi := BVSP_QP{x = max(lo.x, hi.x) + pad_q, y = max(lo.y, hi.y) + pad_q, z = max(lo.z, hi.z) + pad_q}
 	tol2 := tol * tol
 
 	i := bvs_lower_bound(cells, box_lo)
@@ -626,6 +723,12 @@ bvs_emit_mesh :: proc(tris: [][3][3]f64, tol: f64, allocator := context.allocato
 	}
 	slice.sort_by(cells, bvs_cell_less)
 
+	// Deduplicate identical welded triangles (canonical sorted vertex triple) so pinched needle
+	// slivers cannot emit duplicate non-manifold faces.
+	Tri_Key :: struct { a, b, c: int }
+	seen_tris := make(map[Tri_Key]struct{}, len(welded), allocator)
+	defer delete(seen_tris)
+
 	edge: [3]BVSP_Edge_Splits
 	poly: [BVSP_MAX_POLY_IDX]int
 	for tri in welded {
@@ -654,20 +757,70 @@ bvs_emit_mesh :: proc(tris: [][3][3]f64, tol: f64, allocator := context.allocato
 				pn += 1
 			}
 		}
-		// The inserted vertices lie on the edges, so the boundary is still convex and a fan from
-		// vertex 0 stays exact.
-		for k in 1 ..< pn - 1 {
-			i0 := poly[0]
-			i1 := poly[k]
-			i2 := poly[k + 1]
-			if i0 == i1 || i1 == i2 || i0 == i2 {
-				continue
+		// Exact non-collinear triangulation of a triangle with split boundary edges:
+		//   - 0 split edges: emit the triangle directly.
+		//   - 1 split edge: fan from the opposite corner (every triangle has full altitude).
+		//   - 2 or 3 split edges: fan from the interior centroid (zero collinear edge triples,
+		//     every boundary sub-edge covered exactly once).
+		split_edges := 0
+		single_e := -1
+		for e in 0 ..< 3 {
+			if edge[e].n > 0 {
+				split_edges += 1
+				single_e = e
 			}
-			append(&out_tris, [3][3]f32{
+		}
+
+		emit_checked :: proc(
+			out_tris: ^[dynamic][3][3]f32,
+			seen_tris: ^map[Tri_Key]struct{},
+			pos: [][3]f64,
+			i0, i1, i2: int,
+		) {
+			if i0 == i1 || i1 == i2 || i0 == i2 {
+				return
+			}
+			ka, kb, kc := i0, i1, i2
+			if ka > kb { ka, kb = kb, ka }
+			if kb > kc { kb, kc = kc, kb }
+			if ka > kb { ka, kb = kb, ka }
+			tk := Tri_Key{a = ka, b = kb, c = kc}
+			if tk in seen_tris^ {
+				return
+			}
+			seen_tris^[tk] = {}
+			append(out_tris, [3][3]f32{
 				bvs_to_f32(pos[i0]),
 				bvs_to_f32(pos[i1]),
 				bvs_to_f32(pos[i2]),
 			})
+		}
+
+		if split_edges == 0 {
+			emit_checked(&out_tris, &seen_tris, pos[:], tri[0], tri[1], tri[2])
+		} else if split_edges == 1 {
+			// Anchor at the corner opposite the sole split edge `single_e`: the boundary chain
+			// runs opp -> a -> s0 -> ... -> b -> opp, so every fan triangle is non-collinear.
+			opp := tri[(single_e + 2) % 3]
+			ea := tri[single_e]
+			eb := tri[(single_e + 1) % 3]
+			prev := ea
+			for s in 0 ..< edge[single_e].n {
+				cur_v := edge[single_e].i[s]
+				emit_checked(&out_tris, &seen_tris, pos[:], opp, prev, cur_v)
+				prev = cur_v
+			}
+			emit_checked(&out_tris, &seen_tris, pos[:], opp, prev, eb)
+		} else {
+			// Centroid fan: strictly inside the triangle, preserving outward winding.
+			cid := len(pos)
+			c_pt := bvs_scale(bvs_add(bvs_add(pos[tri[0]], pos[tri[1]]), pos[tri[2]]), 1.0 / 3.0)
+			append(&pos, c_pt)
+			for k in 0 ..< pn {
+				i1 := poly[k]
+				i2 := poly[(k + 1) % pn]
+				emit_checked(&out_tris, &seen_tris, pos[:], cid, i1, i2)
+			}
 		}
 	}
 	return mesh.mesh_from_triangles(out_tris[:], allocator, true)
@@ -708,8 +861,13 @@ bvh_csg_boolean :: proc(
 	extent := bvs_extent(a, b)
 	plane_eps := max(eps, extent * 1e-15)
 	weld := extent * 1e-12
-	t_junction_tol := extent * 1e-7
+	// T-junction detection must cover at least one weld-grid diagonal so vertices snapped by
+	// BVSP_WELD_SCALE still register on neighbour edges.
+	t_junction_tol := max(extent * 1e-6, 0.75 / BVSP_WELD_SCALE)
 	min_dbl_area := extent * extent * 1e-12
+	// Must stay well above mesh.bvh_ray_nearest's 1e-5 self-intersection floor even at oblique
+	// ray angles (dir component ~0.3 -> t >= probe / 0.3), while remaining tiny vs part size.
+	probe := max(extent * 1e-4, 1e-4)
 
 	// 1. Exact crossing segments (dual-BVH broad phase).
 	hits := extract_boolean_intersection_segments(a, &bvh_a, b, &bvh_b, 1e-9, allocator)
@@ -732,34 +890,45 @@ bvh_csg_boolean :: proc(
 	out_tris := make([dynamic][3][3]f64, 0, a.tri_count + b.tri_count, allocator)
 	defer delete(out_tris)
 
-	// 2b. Whole triangles of A: Union/Subtract keep those outside B, Intersect those inside it.
-	keep_a := a_outside
-	if op == .Intersect {
-		keep_a = a_inside
+	// 2b. Whole non-crossing triangles classified with exact 2-probe coplanar disambiguation.
+	a_non := [2][]int{a_inside, a_outside}
+	for grp in a_non {
+		for tri in grp {
+			v := bvs_tri_verts(a, tri)
+			plane, ok_p := bvs_tri_plane(v)
+			if !ok_p {
+				continue
+			}
+			c := bvs_scale(bvs_add(bvs_add(v[0], v[1]), v[2]), 1.0 / 3.0)
+			keep, flip := bvs_keep_face(&bvh_b, b, c, plane.n, op, false, probe)
+			if !keep {
+				continue
+			}
+			if flip {
+				append(&out_tris, [3][3]f64{v[0], v[2], v[1]})
+			} else {
+				append(&out_tris, v)
+			}
+		}
 	}
-	for tri in keep_a {
-		append(&out_tris, bvs_tri_verts(a, tri))
-	}
-
-	// Whole triangles of B: Union keeps those outside A, Subtract/Intersect those inside it
-	// (Subtract also flips their winding so B's cavity becomes a hole boundary).
-	keep_b := b_outside
-	flip_b := false
-	switch op {
-	case .Union:
-		keep_b = b_outside
-	case .Subtract:
-		keep_b = b_inside
-		flip_b = true
-	case .Intersect:
-		keep_b = b_inside
-	}
-	for tri in keep_b {
-		v := bvs_tri_verts(b, tri)
-		if flip_b {
-			append(&out_tris, [3][3]f64{v[0], v[2], v[1]})
-		} else {
-			append(&out_tris, v)
+	b_non := [2][]int{b_inside, b_outside}
+	for grp in b_non {
+		for tri in grp {
+			v := bvs_tri_verts(b, tri)
+			plane, ok_p := bvs_tri_plane(v)
+			if !ok_p {
+				continue
+			}
+			c := bvs_scale(bvs_add(bvs_add(v[0], v[1]), v[2]), 1.0 / 3.0)
+			keep, flip := bvs_keep_face(&bvh_a, a, c, plane.n, op, true, probe)
+			if !keep {
+				continue
+			}
+			if flip {
+				append(&out_tris, [3][3]f64{v[0], v[2], v[1]})
+			} else {
+				append(&out_tris, v)
+			}
 		}
 	}
 
@@ -775,11 +944,12 @@ bvh_csg_boolean :: proc(
 		&bvh_b,
 		adj_a,
 		a_crossing,
-		op == .Intersect,
+		op,
 		false,
 		plane_eps,
 		weld,
 		min_dbl_area,
+		probe,
 		&out_tris,
 		allocator,
 	)
@@ -790,11 +960,12 @@ bvh_csg_boolean :: proc(
 		&bvh_a,
 		adj_b,
 		b_crossing,
-		op != .Union,
-		op == .Subtract,
+		op,
+		true,
 		plane_eps,
 		weld,
 		min_dbl_area,
+		probe,
 		&out_tris,
 		allocator,
 	)
