@@ -552,11 +552,7 @@ voxel_to_mesh :: proc(vg: ^Voxel_Grid, include_supports := false, allocator := c
 			}
 		}
 	}
-	// Perf: every emitted face of an exposed-voxel shell closes a manifold, so the
-	// ~100 MB edge hash map mesh_check_watertight builds is redundant here.
-	out := mesh_from_triangles(tris[:], allocator, false)
-	if out.tri_count > 0 {
-		out.watertight = true
-	}
-	return out
+	// Diagonal corner/edge-touching solid voxel cells create count=4 non-manifold edges, so always
+	// measure real watertightness instead of assuming closure.
+	return mesh_from_triangles(tris[:], allocator, true)
 }

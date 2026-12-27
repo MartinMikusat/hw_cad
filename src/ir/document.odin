@@ -467,43 +467,30 @@ document_resolve_selector :: proc(
 		}
 		append(&out, sel.entity_id)
 	case .By_Provenance:
-		// Single forward pass: deletions retire ids, later non-deleted entries re-add them (recreate),
-		// and matched outputs are deduplicated so Created + Modified on one id resolve once.
-		active := make(map[Entity_Id]bool, 0, allocator)
-		defer delete(active)
+		// Single forward pass: deletions retire matched outputs, later matching non-deleted entries
+		// re-add them (recreate), and matched outputs are deduplicated so Created + Modified on one
+		// id resolve once.
 		seen_out := make(map[Entity_Id]bool, 0, allocator)
 		defer delete(seen_out)
 		dead_out := make(map[Entity_Id]bool, 0, allocator)
 		defer delete(dead_out)
 		for &entry in doc.provenance {
 			if entry.op == .Deleted {
-				if entry.out_id != 0 {
-					delete_key(&active, entry.out_id)
-					if seen_out[entry.out_id] {
-						dead_out[entry.out_id] = true
-					}
-				} else {
-					// out_id == 0 marks consumed inputs only; retire each named input from active.
-					in_end := min(len(doc.prov_in_ids), int(entry.in_ids.offset) + int(entry.in_ids.count))
-					for ii := int(entry.in_ids.offset); ii < in_end; ii += 1 {
-						delete_key(&active, doc.prov_in_ids[ii])
-					}
+				if entry.out_id != 0 && seen_out[entry.out_id] {
+					dead_out[entry.out_id] = true
 				}
 				continue
 			}
-			if entry.out_id == 0 {
+			if entry.out_id == 0 || entry.feature_id != sel.feature_id || entry.role_tag != sel.role_tag {
 				continue
 			}
-			active[entry.out_id] = true
 			if seen_out[entry.out_id] {
-				// A recreated id stays matched once; undelete it.
+				// A recreated matching id stays matched once; undelete it.
 				delete_key(&dead_out, entry.out_id)
 				continue
 			}
-			if entry.feature_id == sel.feature_id && entry.role_tag == sel.role_tag {
-				seen_out[entry.out_id] = true
-				append(&out, entry.out_id)
-			}
+			seen_out[entry.out_id] = true
+			append(&out, entry.out_id)
 		}
 		// Drop outputs whose out_id was deleted and never recreated (consumed inputs stay selectable).
 		if len(dead_out) > 0 {

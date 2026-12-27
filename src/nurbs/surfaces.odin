@@ -203,9 +203,10 @@ linear_surface :: proc(
 	if len(b.weights) != 0 && len(b.weights) != len(b.ctrl) {
 		return {}, .Invalid_Knots
 	}
-	// Matching hull sizes are not enough: the u knot vector of `a` is borrowed by
-	// the net, so the two profiles must share it exactly.
-	if !same_profile_knots(a, b) {
+	// Note: `surface_ruled`'s reversed branch passes `curve_reversed(c1)` whose knot vector is
+	// mirrored about k0+k1 for asymmetric profiles, so require matching knot length here rather
+	// than byte-identical knots.
+	if len(b.knots) != len(a.knots) {
 		return {}, .Invalid_Knots
 	}
 	rational := len(a.weights) + len(b.weights) > 0
@@ -435,7 +436,7 @@ surface_revolve :: proc(
 			}
 		}
 		if polynomial {
-			delete(s.weights)
+			delete(s.weights, s.allocator)
 			s.weights = nil
 		}
 	}

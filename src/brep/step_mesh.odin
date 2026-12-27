@@ -775,7 +775,9 @@ tessellate_curved_analytic_face :: proc(
 				}
 				return len(out) > grid_before
 			}
-			if (u0_max - u0_min) > 1e-3 && u_rel_max > u_rel_min + 1e-3 {
+			// `math.remainder(..., 2*PI)` folds sweeps wider than PI onto the opposite side of
+			// `u_ref`, so keep the lune grid strictly for sectors with unwrapped span <= PI.
+			if (u0_max - u0_min) > 1e-3 && (u0_max - u0_min) <= math.PI + 1e-6 && u_rel_max > u_rel_min + 1e-3 {
 				nu := clamp(int(math.ceil((u_rel_max - u_rel_min) / (2.0 * math.PI) * f64(max(grid_res, 12) * 2))), 6, 48)
 				nv := clamp(int(math.ceil((v0_max - v0_min) / math.PI * f64(max(grid_res, 10)))), 6, 24)
 				// P11: node-cached grid (one eval per vertex instead of four per quad); the node

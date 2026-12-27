@@ -732,23 +732,20 @@ ray_node_hit_slabs :: #force_inline proc(sl: Ray_Slabs, n: ^BVH_Node, max_t: f32
 ray_tri_intersect :: #force_inline proc(
 	mvx, mvy, mvz: []f32,
 	midx: []u32,
+	vcount: u32,
 	tri: u32,
 	orig, dir: [3]f32,
 	dir_mag: f32,
 	max_t: f32,
 ) -> (t, u, v: f32, ok: bool) {
-	// Perf: scalar edge / vertex components instead of `[3]f32` temporaries. v0, e1, e2, h, s and q are
-	// each read exactly once per component in the arithmetic below, so the packed vectors were pure
-	// register pressure and extra stores — never a source of aliasing or extra vertex loads (i1/i2 are
-	// still fetched once, from the already-cached v0 base point).
+	// Perf: scalar edge / vertex components instead of `[3]f32` temporaries. Callers clamp
+	// `tri_count` to `len(midx) / 3` and return early when `vcount == 0`, so `base + 2` is already
+	// in range; out-of-range vertex references clamp to 0 exactly like `bvh_build` does.
 	base := int(tri) * 3
-	vcount := min(len(mvx), min(len(mvy), len(mvz)))
-	if vcount == 0 || base + 2 >= len(midx) {
-		return 0, 0, 0, false
-	}
-	i0 := int(midx[base + 0]) if int(midx[base + 0]) < vcount else 0
-	i1 := int(midx[base + 1]) if int(midx[base + 1]) < vcount else 0
-	i2 := int(midx[base + 2]) if int(midx[base + 2]) < vcount else 0
+	ri0, ri1, ri2 := midx[base + 0], midx[base + 1], midx[base + 2]
+	i0 := ri0 if ri0 < vcount else 0
+	i1 := ri1 if ri1 < vcount else 0
+	i2 := ri2 if ri2 < vcount else 0
 	x0, y0, z0 := mvx[i0], mvy[i0], mvz[i0]
 	e1x, e1y, e1z := mvx[i1] - x0, mvy[i1] - y0, mvz[i1] - z0
 	e2x, e2y, e2z := mvx[i2] - x0, mvy[i2] - y0, mvz[i2] - z0
@@ -801,19 +798,17 @@ ray_tri_intersect :: #force_inline proc(
 ray_tri_intersect_z :: #force_inline proc(
 	mvx, mvy, mvz: []f32,
 	midx: []u32,
+	vcount: u32,
 	tri: u32,
 	ox, oy, oz: f32,
 	dir_z: f32,
 	max_t: f32,
 ) -> bool {
 	base := int(tri) * 3
-	vcount := min(len(mvx), min(len(mvy), len(mvz)))
-	if vcount == 0 || base + 2 >= len(midx) {
-		return false
-	}
-	i0 := int(midx[base + 0]) if int(midx[base + 0]) < vcount else 0
-	i1 := int(midx[base + 1]) if int(midx[base + 1]) < vcount else 0
-	i2 := int(midx[base + 2]) if int(midx[base + 2]) < vcount else 0
+	ri0, ri1, ri2 := midx[base + 0], midx[base + 1], midx[base + 2]
+	i0 := ri0 if ri0 < vcount else 0
+	i1 := ri1 if ri1 < vcount else 0
+	i2 := ri2 if ri2 < vcount else 0
 	x0, y0, z0 := mvx[i0], mvy[i0], mvz[i0]
 	e1x, e1y := mvx[i1] - x0, mvy[i1] - y0
 	e2x, e2y := mvx[i2] - x0, mvy[i2] - y0
@@ -880,12 +875,16 @@ bvh_ray_nearest :: proc(b: ^BVH, m: ^Tri_Mesh, orig, dir: [3]f32, max_t: f32 = 1
 		return best
 	}
 
-	tri_count := u32(m.tri_count)
+	mvx, mvy, mvz := m.vx, m.vy, m.vz
+	midx := m.idx
+	vcount := u32(min(len(mvx), min(len(mvy), len(mvz))))
+	if vcount == 0 || len(midx) < 3 {
+		return best
+	}
+	tri_count := u32(min(m.tri_count, len(midx) / 3))
 	// Perf: `dir_mag` (the |dx| + |dy| + |dz| factor of the relative determinant guard) and the four
 	// mesh slices are hoisted once per ray instead of being recomputed/reloaded for every triangle test.
 	dir_mag := math.abs(dir[0]) + math.abs(dir[1]) + math.abs(dir[2])
-	mvx, mvy, mvz := m.vx, m.vy, m.vz
-	midx := m.idx
 	// Perf: `= ---` leaves both stacks uninitialised, removing the 1 KB `_platform_memset` that
 	// `sample` attributed to this proc for every single ray. This is safe because a slot is always
 	// written before it can be read: `stack[sp]`/`t_stack[sp]` are stored immediately before `sp += 1`,
@@ -903,7 +902,7 @@ bvh_ray_nearest :: proc(b: ^BVH, m: ^Tri_Mesh, orig, dir: [3]f32, max_t: f32 = 1
 			for i := start; i < end; i += 1 {
 				tri := tris[i]
 				if tri == skip_tri || tri >= tri_count { continue } // M7: bounds-checked
-				if t, u, v, ok := ray_tri_intersect(mvx, mvy, mvz, midx, tri, orig, dir, dir_mag, best.t); ok {
+				if t, u, v, ok := ray_tri_intersect(mvx, mvy, mvz, midx, vcount, tri, orig, dir, dir_mag, best.t); ok {
 					best = Ray_Hit{hit = true, t = t, tri = tri, u = u, v = v}
 				}
 			}
@@ -968,15 +967,19 @@ bvh_ray_occluded :: proc(b: ^BVH, m: ^Tri_Mesh, orig, dir: [3]f32, max_t: f32 = 
 		return false
 	}
 
-	tri_count := u32(m.tri_count)
+	mvx, mvy, mvz := m.vx, m.vy, m.vz
+	midx := m.idx
+	vcount := u32(min(len(mvx), min(len(mvy), len(mvz))))
+	if vcount == 0 || len(midx) < 3 {
+		return false
+	}
+	tri_count := u32(min(m.tri_count, len(midx) / 3))
 	// Perf: hoist both slice headers out of `b` exactly like `bvh_ray_nearest` does, so the node and
 	// triangle steps index locals instead of reloading the pair of slice headers every iteration.
 	nodes := b.nodes
 	tris := b.tri_indices
 	// Perf: `dir_mag` and the mesh slices are hoisted once per ray, not once per triangle test.
 	dir_mag := math.abs(dir[0]) + math.abs(dir[1]) + math.abs(dir[2])
-	mvx, mvy, mvz := m.vx, m.vy, m.vz
-	midx := m.idx
 	// Perf: uninitialised stack, same rationale as `bvh_ray_nearest` (no per-ray memset).
 	stack: [BVH_TRAV_STACK]u32 = ---
 	node_idx: u32 = 0
@@ -989,7 +992,7 @@ bvh_ray_occluded :: proc(b: ^BVH, m: ^Tri_Mesh, orig, dir: [3]f32, max_t: f32 = 
 			for i := start; i < end; i += 1 {
 				tri := tris[i]
 				if tri == skip_tri || tri >= tri_count { continue }
-				if _, _, _, ok := ray_tri_intersect(mvx, mvy, mvz, midx, tri, orig, dir, dir_mag, max_t); ok {
+				if _, _, _, ok := ray_tri_intersect(mvx, mvy, mvz, midx, vcount, tri, orig, dir, dir_mag, max_t); ok {
 					return true
 				}
 			}
@@ -1046,11 +1049,14 @@ bvh_ray_occluded_z :: proc(b: ^BVH, m: ^Tri_Mesh, orig: [3]f32, dir_z: f32, max_
 	z_lo := oz if dir_z >= 0 else oz - max_t
 	z_hi := oz + max_t if dir_z >= 0 else oz
 
-	tri_count := u32(m.tri_count)
-	tris := b.tri_indices
-	// Perf: the four mesh slices are hoisted once per ray instead of once per triangle test.
 	mvx, mvy, mvz := m.vx, m.vy, m.vz
 	midx := m.idx
+	vcount := u32(min(len(mvx), min(len(mvy), len(mvz))))
+	if vcount == 0 || len(midx) < 3 {
+		return false
+	}
+	tri_count := u32(min(m.tri_count, len(midx) / 3))
+	tris := b.tri_indices
 	// Perf: `= ---` skips the per-ray stack memset. The exact specialized +/-Z AABB test is kept
 	// verbatim (`z_lo`/`z_hi` already express the `[0, max_t]` Z range for both directions), and the
 	// `skip_tri` / `tri >= tri_count` guard is the same as the general occlusion path.
@@ -1074,7 +1080,7 @@ bvh_ray_occluded_z :: proc(b: ^BVH, m: ^Tri_Mesh, orig: [3]f32, dir_z: f32, max_
 			for i := start; i < end; i += 1 {
 				tri := tris[i]
 				if tri == skip_tri || tri >= tri_count { continue }
-				if ray_tri_intersect_z(mvx, mvy, mvz, midx, tri, ox, oy, oz, dir_z, max_t) {
+				if ray_tri_intersect_z(mvx, mvy, mvz, midx, vcount, tri, ox, oy, oz, dir_z, max_t) {
 					return true
 				}
 			}

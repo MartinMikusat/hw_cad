@@ -277,10 +277,16 @@ gordon_skin :: proc(
 			}
 			for i in 0 ..< s.nu {
 				k := i*s.nv + j
-				w := s.weights[i*s.nv] / w_ref
-				// A weight ratio that is not separable across the network cannot
-				// be harmonized into one common denominator.
-				if !gordon_scalar_finite(w) || abs(s.weights[k]/scale - w) > GORDON_WEIGHT_REL * w {
+				w_raw := s.weights[i*s.nv]
+				// Compare row-0 relative ratios on the same unscaled basis before applying the
+				// projective peak normalization, so valid separable nets with peak != weights[0]
+				// or per-section projective scaling pass.
+				if !gordon_scalar_finite(w_raw) || abs(s.weights[k]/scale - w_raw) > GORDON_WEIGHT_REL * w_raw {
+					surface_destroy(&s)
+					return {}, .Invalid_Knots
+				}
+				w := w_raw / w_ref
+				if !gordon_scalar_finite(w) {
 					surface_destroy(&s)
 					return {}, .Invalid_Knots
 				}

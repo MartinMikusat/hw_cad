@@ -149,15 +149,16 @@ read_f64 :: proc(r: ^Reader) -> (f64, bool) {
 	return transmute(f64)v, ok
 }
 
-// M4: decoded text must be well-formed UTF-8 and free of NUL / CR / LF bytes. NUL would silently
-// truncate C-string consumers; CR and LF would smuggle line breaks into logs and text round-trips.
+// M4: decoded text must be well-formed UTF-8 and free of NUL / CR bytes. NUL would silently
+// truncate C-string consumers; CR would smuggle line breaks into logs. LF is preserved so
+// escaped `\n` labels round-trip losslessly between hwcad_text and hwcb.
 decode_string_ok :: proc(s: string) -> bool {
 	if !utf8.valid_string(s) { return false }
 	// Byte loop (not `for c in s`): `utf8.valid_string` already guaranteed ASCII bytes are single
 	// characters, but indexing keeps the check independent of decoding cost on hostile input.
 	for i in 0..<len(s) {
 		c := s[i]
-		if c == 0 || c == '\r' || c == '\n' { return false }
+		if c == 0 || c == '\r' { return false }
 	}
 	return true
 }

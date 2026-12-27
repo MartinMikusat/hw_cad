@@ -463,9 +463,9 @@ parse_complex_parts :: proc(f: ^File, inner: string, base_offset: int, src: []by
 
 parse :: proc(src: []byte, out: ^File, allocator := context.allocator, build_id_map := true) -> Parse_Error {
 	// Pre-estimate entity count (~80 source bytes/entity, ~56 B per Entity in memory) clamped to
-	// [16, 1 << 22]: a 200 MB file reserves once instead of regrowing and copying the entity
-	// array several times, while a small or comment-heavy file never over-reserves.
-	est := min(max(len(src) / 80, 16), 1 << 22)
+	// [16, 1 << 20]: avoids repeated regrowth on large files without over-reserving on comment- or
+	// string-heavy inputs.
+	est := min(max(len(src) / 80, 16), 1 << 20)
 	f := File{
 		source        = src,
 		entities      = make([dynamic]Entity, 0, est, allocator),
