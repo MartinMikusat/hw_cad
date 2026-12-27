@@ -122,7 +122,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [34]string{
+	names := [36]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -157,6 +157,8 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_fastener",
 		"cad_orient",
 		"cad_deviation",
+		"cad_sheet_bend",
+		"cad_sheet_bracket",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -1122,4 +1124,88 @@ test_mcp_orient_and_deviation_tools :: proc(t: ^testing.T) {
 	}, context.temp_allocator))
 	testing.expect(t, strings.contains(miss_dev, `"id":177`), "a missing mesh must preserve the id")
 	testing.expect(t, strings.contains(miss_dev, `"isError":true`), "a missing mesh must produce a tool error")
+}
+
+// cad_sheet_bend must report the analytic 90 degree bend allowance, outside setback, and bend
+// deduction, and must reject a bend angle that reaches 180 degrees.
+@(test)
+test_mcp_sheet_bend_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	reply := handle_request(`{"jsonrpc":"2.0","id":181,"method":"tools/call","params":{"name":"cad_sheet_bend","arguments":{"thickness_mm":2,"inner_radius_mm":2,"bend_angle_deg":90,"k_factor":0.40}}}`)
+	testing.expect(t, strings.contains(reply, `"id":181`), "cad_sheet_bend must preserve the id")
+	testing.expect(t, strings.contains(reply, `"isError":false`), reply)
+
+	payload := tool_text_json(t, reply)
+	// t=2, R=2, K=0.40 => OSSB = (R+t)tan(45) = 4 mm and BA = (pi/2)(R + K t) = 1.4 pi mm.
+	want_ba := 0.5 * math.PI * (2.0 + 0.40 * 2.0)
+	want_ossb := 4.0
+	testing.expectf(t, math.abs(tool_num(payload, "outside_setback_mm") - want_ossb) < 1e-3,
+		"the outside setback must be 4.000 mm (got %.4f)", tool_num(payload, "outside_setback_mm"))
+	testing.expectf(t, math.abs(tool_num(payload, "bend_allowance_mm") - want_ba) < 1e-3,
+		"the bend allowance must be %.4f mm (got %.4f)", want_ba, tool_num(payload, "bend_allowance_mm"))
+	testing.expectf(t, math.abs(tool_num(payload, "bend_deduction_mm") - (2.0 * want_ossb - want_ba)) < 1e-3,
+		"the bend deduction must be %.4f mm (got %.4f)",
+		2.0 * want_ossb - want_ba, tool_num(payload, "bend_deduction_mm"))
+	testing.expectf(t, math.abs(tool_num(payload, "k_factor") - 0.40) < 1e-6,
+		"cad_sheet_bend must echo the K-factor (got %.4f)", tool_num(payload, "k_factor"))
+
+	bad := handle_request(`{"jsonrpc":"2.0","id":182,"method":"tools/call","params":{"name":"cad_sheet_bend","arguments":{"thickness_mm":2,"inner_radius_mm":2,"bend_angle_deg":180}}}`)
+	testing.expect(t, strings.contains(bad, `"id":182`), "an invalid bend must preserve the id")
+	testing.expect(t, strings.contains(bad, `"isError":true`), "a 180 degree bend angle must be rejected")
+}
+
+// cad_sheet_bracket must build a watertight L-bracket, write the STL plus a flat-pattern DXF whose
+// cut outline and bend line are both present, and reject legs shorter than the outside radius.
+@(test)
+test_mcp_sheet_bracket_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	bracket_stl := "mcp_sheet_bracket_tmp.stl"
+	bracket_dxf := "mcp_sheet_bracket_tmp.dxf"
+	defer os.remove(bracket_stl)
+	defer os.remove(bracket_dxf)
+
+	reply := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":183,"method":"tools/call","params":{"name":"cad_sheet_bracket","arguments":{"width_mm":50,"leg_a_mm":30,"leg_b_mm":40,"thickness_mm":2,"inner_radius_mm":2,"out_stl":"`,
+		bracket_stl,
+		`","out_dxf":"`,
+		bracket_dxf,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(reply, `"id":183`), "cad_sheet_bracket must preserve the id")
+	testing.expect(t, strings.contains(reply, `"isError":false`), reply)
+
+	payload := tool_text_json(t, reply)
+	testing.expect(t, tool_bool(payload, "watertight"), "the L-bracket mesh must be watertight")
+	testing.expect(t, tool_num(payload, "tris") > 0, "cad_sheet_bracket must report a triangle count")
+	testing.expect(t, tool_num(payload, "volume_mm3") > 0, "the L-bracket must enclose a positive volume")
+
+	// flat = 30 + 40 - (2 * OSSB - BA) for the single 90 degree bend.
+	want_flat := 70.0 - (2.0 * 4.0 - 0.5 * math.PI * (2.0 + 0.40 * 2.0))
+	testing.expectf(t, math.abs(tool_num(payload, "flat_len_mm") - want_flat) < 1e-2,
+		"the flat-pattern length must be %.3f mm (got %.3f)", want_flat, tool_num(payload, "flat_len_mm"))
+	testing.expectf(t, math.abs(tool_num(payload, "flat_width_mm") - 50.0) < 1e-6,
+		"the flat-pattern width must equal the bracket width 50 mm (got %.3f)", tool_num(payload, "flat_width_mm"))
+	testing.expect_value(t, tool_str(payload, "out_stl"), bracket_stl)
+	testing.expect_value(t, tool_str(payload, "out_dxf"), bracket_dxf)
+	testing.expect(t, os.exists(bracket_stl), "cad_sheet_bracket must write the STL")
+	testing.expect(t, os.exists(bracket_dxf), "cad_sheet_bracket must write the flat-pattern DXF")
+
+	dxf_bytes, dxf_err := os.read_entire_file_from_path(bracket_dxf, context.temp_allocator)
+	if dxf_err != nil {
+		testing.expectf(t, false, "the flat-pattern DXF must be readable: %v", dxf_err)
+		return
+	}
+	dxf_text := string(dxf_bytes)
+	testing.expect(t, strings.contains(dxf_text, "CUT"), "the flat-pattern DXF must carry the CUT outline")
+	testing.expect(t, strings.contains(dxf_text, "BEND"), "the flat-pattern DXF must carry the BEND line")
+
+	bad := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":184,"method":"tools/call","params":{"name":"cad_sheet_bracket","arguments":{"width_mm":50,"leg_a_mm":30,"leg_b_mm":1,"thickness_mm":2,"inner_radius_mm":2,"out_stl":"`,
+		bracket_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(bad, `"id":184`), "an invalid bracket must preserve the id")
+	testing.expect(t, strings.contains(bad, `"isError":true`), "a leg shorter than the outside radius must be rejected")
 }

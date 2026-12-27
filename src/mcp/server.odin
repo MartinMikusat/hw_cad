@@ -88,6 +88,9 @@ DEVIATION_DEFAULT_SAMPLES :: 2048
 DEVIATION_MIN_SAMPLES     :: 16
 DEVIATION_MAX_SAMPLES     :: 16384
 
+// Default neutral-axis K-factor shared by the sheet-metal tools; the kernel accepts (0, 1].
+SHEET_DEFAULT_K :: 0.40
+
 Tool_Def :: struct {
 	name:        string `json:"name"`,
 	description: string `json:"description"`,
@@ -438,7 +441,9 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`{"name":"cad_spring","description":"Generate a watertight helical compression spring as binary STL (circular wire swept along the exact helix with flat end caps) and report triangle count and volume.","inputSchema":{"type":"object","properties":{"mean_r":{"type":"number","description":"Coil mean-line radius in mm (> wire_r)"},"wire_r":{"type":"number","description":"Wire cross-section radius in mm (> 0)"},"pitch":{"type":"number","description":"Axial pitch in mm (> 2 * wire_r)"},"turns":{"type":"number","description":"Active coil count (> 0)"},"segs":{"type":"integer","description":"Helix segments per turn, clamped to 12..256 (default 32)"},"wire_segs":{"type":"integer","description":"Wire cross-section segments, clamped to 8..128 (default 16)"},"out_path":{"type":"string","description":"Output binary STL path"}},"required":["mean_r","wire_r","pitch","turns","out_path"]}},` +
 		`{"name":"cad_fastener","description":"Generate a watertight ISO 4032 hex nut, ISO 7089 flat washer, or ISO 4017 hex head prism as binary STL and report triangle count and volume.","inputSchema":{"type":"object","properties":{"size":{"type":"string","description":"ISO metric size: M3, M4, M5, M6, M8, M10, M12, or M16"},"kind":{"type":"string","description":"nut | washer | head"},"out_path":{"type":"string","description":"Output binary STL path"}},"required":["size","kind","out_path"]}},` +
 		`{"name":"cad_orient","description":"Compute the PCA oriented bounding box of an STL, OBJ, or 3MF mesh and score its six canonical FDM build orientations, reporting bed contact area, overhang area, support height, score, and the best up axis.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},"overhang_deg":{"type":"number","description":"Overhang threshold in degrees off vertical, clamped to 5..85 (default 45)"}},"required":["path"]}},` +
-		`{"name":"cad_deviation","description":"Measure the sampled symmetric Hausdorff deviation between two meshes through dual-BVH nearest-point queries and report max, per-direction max, RMS, and mean distance in mm.","inputSchema":{"type":"object","properties":{"path_a":{"type":"string","description":"First .stl, .obj, or .3mf path"},"path_b":{"type":"string","description":"Second .stl, .obj, or .3mf path"},"samples":{"type":"integer","description":"Samples per direction, clamped to 16..16384 (default 2048)"}},"required":["path_a","path_b"]}}` +
+		`{"name":"cad_deviation","description":"Measure the sampled symmetric Hausdorff deviation between two meshes through dual-BVH nearest-point queries and report max, per-direction max, RMS, and mean distance in mm.","inputSchema":{"type":"object","properties":{"path_a":{"type":"string","description":"First .stl, .obj, or .3mf path"},"path_b":{"type":"string","description":"Second .stl, .obj, or .3mf path"},"samples":{"type":"integer","description":"Samples per direction, clamped to 16..16384 (default 2048)"}},"required":["path_a","path_b"]}},` +
+		`{"name":"cad_sheet_bend","description":"Compute the analytic sheet-metal bend allowance, outside setback, and bend deduction of one bend from thickness, inner radius, bend angle, and K-factor.","inputSchema":{"type":"object","properties":{"thickness_mm":{"type":"number","description":"Sheet thickness in mm (> 0)"},"inner_radius_mm":{"type":"number","description":"Inner bend radius in mm (> 0)"},"bend_angle_deg":{"type":"number","description":"Bend angle in degrees, strictly between 0 and 180"},"k_factor":{"type":"number","description":"Neutral-axis K-factor in (0, 1] (default 0.40)"}},"required":["thickness_mm","inner_radius_mm","bend_angle_deg"]}},` +
+		`{"name":"cad_sheet_bracket","description":"Generate a watertight 90 degree sheet-metal L-bracket solid as binary STL, optionally write its flat-pattern CUT/BEND DXF, and report triangle count, volume, and flat-pattern size.","inputSchema":{"type":"object","properties":{"width_mm":{"type":"number","description":"Bracket width in mm (> 0)"},"leg_a_mm":{"type":"number","description":"First leg length in mm (> outside radius)"},"leg_b_mm":{"type":"number","description":"Second leg length in mm (> outside radius)"},"thickness_mm":{"type":"number","description":"Sheet thickness in mm (> 0)"},"inner_radius_mm":{"type":"number","description":"Inner bend radius in mm (> 0)"},"k_factor":{"type":"number","description":"Neutral-axis K-factor in (0, 1] (default 0.40)"},"out_stl":{"type":"string","description":"Output binary STL path"},"out_dxf":{"type":"string","description":"Optional flat-pattern DXF output path"}},"required":["width_mm","leg_a_mm","leg_b_mm","thickness_mm","inner_radius_mm","out_stl"]}}` +
 	`]}`
 }
 
@@ -1741,6 +1746,130 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		strings.write_string(&sb, json_f64_3(stats.bed_area_mm2, allocator))
 		strings.write_string(&sb, `,"gpu_ms":`)
 		strings.write_string(&sb, json_f64_3(stats.gpu_ms, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_sheet_bend":
+		thickness := get_f64_arg(args, "thickness_mm", 0.0)
+		radius := get_f64_arg(args, "inner_radius_mm", 0.0)
+		angle := get_f64_arg(args, "bend_angle_deg", 0.0)
+		k := get_f64_arg(args, "k_factor", SHEET_DEFAULT_K)
+		// Every dimension is validated in f64 space before it can reach the bend kernel.
+		if !f64_is_finite(thickness) || !(thickness > 0) {
+			return wrap(fmt.tprintf("invalid thickness_mm %g (must be finite and > 0 mm)", thickness), true, allocator)
+		}
+		if !f64_is_finite(radius) || !(radius > 0) {
+			return wrap(fmt.tprintf("invalid inner_radius_mm %g (must be finite and > 0 mm)", radius), true, allocator)
+		}
+		if !f64_is_finite(angle) || !(angle > 0 && angle < 180) {
+			return wrap(fmt.tprintf("invalid bend_angle_deg %g (must be finite and strictly between 0 and 180 degrees)", angle), true, allocator)
+		}
+		if !f64_is_finite(k) || !(k > 0 && k <= 1) {
+			return wrap(fmt.tprintf("invalid k_factor %g (must be finite and in (0, 1])", k), true, allocator)
+		}
+		bend, bend_ok := brep.sheet_bend_calc(brep.Sheet_Bend_Spec{
+			thickness_mm = thickness,
+			inner_radius_mm = radius,
+			k_factor = k,
+			bend_angle_deg = angle,
+		})
+		if !bend_ok {
+			return wrap(fmt.tprintf(
+				"bend calculation failed for t=%g mm, r=%g mm, angle=%g deg, k=%g", thickness, radius, angle, k), true, allocator)
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"bend_allowance_mm":`)
+		strings.write_string(&sb, json_f64_3(bend.bend_allowance_mm, allocator))
+		strings.write_string(&sb, `,"outside_setback_mm":`)
+		strings.write_string(&sb, json_f64_3(bend.outside_setback_mm, allocator))
+		strings.write_string(&sb, `,"bend_deduction_mm":`)
+		strings.write_string(&sb, json_f64_3(bend.bend_deduction_mm, allocator))
+		strings.write_string(&sb, `,"k_factor":`)
+		strings.write_string(&sb, json_f64_3(k, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_sheet_bracket":
+		out_stl := get_str_arg(args, "out_stl")
+		if len(out_stl) == 0 { return wrap("missing required parameter 'out_stl'", true, allocator) }
+		width := get_f64_arg(args, "width_mm", 0.0)
+		leg_a := get_f64_arg(args, "leg_a_mm", 0.0)
+		leg_b := get_f64_arg(args, "leg_b_mm", 0.0)
+		thickness := get_f64_arg(args, "thickness_mm", 0.0)
+		radius := get_f64_arg(args, "inner_radius_mm", 0.0)
+		k := get_f64_arg(args, "k_factor", SHEET_DEFAULT_K)
+		if !f64_is_finite(width) || !(width > 0) {
+			return wrap(fmt.tprintf("invalid width_mm %g (must be finite and > 0 mm)", width), true, allocator)
+		}
+		if !f64_is_finite(leg_a) || !(leg_a > 0) {
+			return wrap(fmt.tprintf("invalid leg_a_mm %g (must be finite and > 0 mm)", leg_a), true, allocator)
+		}
+		if !f64_is_finite(leg_b) || !(leg_b > 0) {
+			return wrap(fmt.tprintf("invalid leg_b_mm %g (must be finite and > 0 mm)", leg_b), true, allocator)
+		}
+		if !f64_is_finite(thickness) || !(thickness > 0) {
+			return wrap(fmt.tprintf("invalid thickness_mm %g (must be finite and > 0 mm)", thickness), true, allocator)
+		}
+		if !f64_is_finite(radius) || !(radius > 0) {
+			return wrap(fmt.tprintf("invalid inner_radius_mm %g (must be finite and > 0 mm)", radius), true, allocator)
+		}
+		if !f64_is_finite(k) || !(k > 0 && k <= 1) {
+			return wrap(fmt.tprintf("invalid k_factor %g (must be finite and in (0, 1])", k), true, allocator)
+		}
+		spec := brep.Sheet_Bend_Spec{
+			thickness_mm = thickness,
+			inner_radius_mm = radius,
+			k_factor = k,
+			bend_angle_deg = 90,
+		}
+		doc: ir.Document
+		ir.document_init(&doc, "mcp_sheet_bracket", ir.DEFAULT_TOLERANCE, context.temp_allocator)
+		defer ir.document_destroy(&doc)
+		// The kernel rejects legs that do not clear the outside radius and a bad K-factor.
+		m, flat_len_mm, flat_width_mm, _, berr := brep.make_sheet_l_bracket_mesh(
+			&doc, "sheet_bracket", width, leg_a, leg_b, thickness, radius,
+			k_factor = k, allocator = context.temp_allocator,
+		)
+		if berr.kind != .None { return wrap(berr.message, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		bin := mesh.stl_encode_binary(&m, "hw_cad sheet bracket", context.temp_allocator)
+		if werr := os.write_entire_file_from_bytes(out_stl, bin); werr != nil {
+			return wrap(fmt.tprintf("write failed for '%s': %v", out_stl, werr), true, allocator)
+		}
+		out_dxf := get_str_arg(args, "out_dxf")
+		wrote_dxf := false
+		if len(out_dxf) > 0 {
+			bend, bend_ok := brep.sheet_bend_calc(spec)
+			if !bend_ok {
+				return wrap(fmt.tprintf(
+					"bend calculation failed for t=%g mm, r=%g mm, k=%g", thickness, radius, k), true, allocator)
+			}
+			// The bend line sits on the neutral axis of the flat pattern, measured along the first leg.
+			bend_line_x := leg_a - bend.outside_setback_mm + bend.bend_allowance_mm * 0.5
+			dxf, dxf_ok := brep.export_sheet_flat_dxf(flat_len_mm, flat_width_mm, []f64{bend_line_x}, context.temp_allocator)
+			if !dxf_ok {
+				return wrap(fmt.tprintf(
+					"flat-pattern DXF export failed (bend line x=%.4f mm outside 0..%.4f mm)", bend_line_x, flat_len_mm), true, allocator)
+			}
+			if werr := os.write_entire_file_from_string(out_dxf, dxf); werr != nil {
+				return wrap(fmt.tprintf("write failed for '%s': %v", out_dxf, werr), true, allocator)
+			}
+			wrote_dxf = true
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"tris":`)
+		fmt.sbprintf(&sb, `%d,"watertight":%v,"volume_mm3":`, m.tri_count, m.watertight)
+		strings.write_string(&sb, json_f64_3(f64(m.volume_mm3), allocator))
+		strings.write_string(&sb, `,"flat_len_mm":`)
+		strings.write_string(&sb, json_f64_3(flat_len_mm, allocator))
+		strings.write_string(&sb, `,"flat_width_mm":`)
+		strings.write_string(&sb, json_f64_3(flat_width_mm, allocator))
+		strings.write_string(&sb, `,"out_stl":`)
+		strings.write_string(&sb, json_quote(out_stl, allocator))
+		if wrote_dxf {
+			strings.write_string(&sb, `,"out_dxf":`)
+			strings.write_string(&sb, json_quote(out_dxf, allocator))
+		}
 		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
 	}
