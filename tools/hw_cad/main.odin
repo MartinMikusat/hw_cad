@@ -20,7 +20,7 @@ import "hwcad:step_brep"
 import p21 "hwcad:step_p21"
 
 // Role: Unified native hw_cad CLI (zero Python).
-// Wiring: Dispatches info, dfm, batch-dfm, step-to-stl, nurbs-info, asm-tree, eval, interference, snapshot, convert, primitive, bolt-plate, grid-plate, heal, split, reverse, solve-sketch, extrude-sketch, revolve-sketch, diff, and mcp.
+// Wiring: Dispatches info, dfm, batch-dfm, step-to-stl, nurbs-info, asm-tree, eval, interference, snapshot, convert, primitive, bolt-plate, grid-plate, heal, split, reverse, solve-sketch, extrude-sketch, gcode-sketch, revolve-sketch, diff, and mcp.
 
 print_usage :: proc() {
 	fmt.println("hw_cad — Apple Silicon-native CAD CLI (Odin)")
@@ -43,6 +43,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad print-est <in.stl|in.obj|in.3mf> [--layer-height MM] [--infill R] [--perimeters N] [--gcode out.gcode]")
 	fmt.println("  hw_cad dxf-extrude <in.dxf> <height_mm> <out.stl>")
 	fmt.println("  hw_cad extrude-sketch <spec.txt> <height_mm> <out.stl|out.obj|out.step> [--tol E] [--chord MM]")
+	fmt.println("  hw_cad gcode-sketch <spec.txt> <out.nc> [--depth MM] [--step MM] [--feed-xy F] [--feed-z F] [--rpm R] [--safe-z Z] [--tol E]")
 	fmt.println("  hw_cad revolve-sketch <spec.txt> <out.stl|out.obj|out.step> [--angle DEG] [--segs N] [--tol E]")
 	fmt.println("  hw_cad bom <file.step> [--csv | --md]")
 	fmt.println("  hw_cad deviation <a.stl|obj|3mf> <b.stl|obj|3mf> [--samples N]")
@@ -1753,6 +1754,131 @@ cmd_extrude_sketch :: proc(args: []string) -> int {
 	return 0
 }
 
+// Endpoint weld distance (mm) of the `gcode-sketch` contour walk. Deliberately fixed (not a flag):
+// the G-code emitter machines the contour as-is, so a coarse weld would silently move cutting moves.
+GCODE_SKETCH_WELD_TOL :: 1e-4
+
+// cmd_gcode_sketch is the end-to-end 2D -> machine pipeline: parse a line-oriented parametric
+// constraint sketch, solve it, extract its outer closed CCW contour plus every inner hole contour
+// (circular and polygonal) and post-process that perforated section straight into a 2.5D CNC
+// program (GRBL / LinuxCNC / Haas compatible ISO RS-274).
+// Wiring: os.read_entire_file_from_path -> sketch2d.parse_sketch_spec -> sketch2d.solver_solve ->
+// sketch2d.extract_multi_loop -> brep.write_contour_gcode.
+cmd_gcode_sketch :: proc(args: []string) -> int {
+	if len(args) < 2 {
+		fmt.eprintln("usage: hw_cad gcode-sketch <spec.txt> <out.nc> [--depth MM] [--step MM] [--feed-xy F] [--feed-z F] [--rpm R] [--safe-z Z] [--tol E]")
+		return 2
+	}
+	spec_path := args[0]
+	out_path := args[1]
+
+	// Machine options start from the post-processor defaults so every flag is optional.
+	opts := brep.DEFAULT_GCODE_OPTIONS
+	solver_opts := sketch2d.DEFAULT_SOLVER_OPTIONS
+	for i := 2; i < len(args); i += 1 {
+		flag := args[i]
+		if i + 1 >= len(args) {
+			fmt.eprintln("error:", flag, "needs a value")
+			return 2
+		}
+		value := args[i + 1]
+		switch flag {
+		case "--depth":
+			if !plate_set_f64(value, "--depth", &opts.cut_depth_mm) { return 2 }
+		case "--step":
+			if !plate_set_f64(value, "--step", &opts.step_down_mm) { return 2 }
+		case "--feed-xy":
+			if !plate_set_f64(value, "--feed-xy", &opts.feed_xy_mmpm) { return 2 }
+		case "--feed-z":
+			if !plate_set_f64(value, "--feed-z", &opts.feed_z_mmpm) { return 2 }
+		case "--safe-z":
+			if !plate_set_f64(value, "--safe-z", &opts.safe_z_mm) { return 2 }
+		case "--rpm":
+			if !plate_set_int(value, "--rpm", &opts.spindle_rpm) { return 2 }
+		case "--tol":
+			if !plate_set_f64(value, "--tol", &solver_opts.tol) { return 2 }
+		case:
+			fmt.eprintln("error: unknown gcode-sketch option:", flag)
+			return 2
+		}
+		i += 1
+	}
+	// `!(x > 0)` lets +Inf through, so non-finite values are rejected explicitly; the remaining
+	// machine limits (feed, depth, step, safe plane) are named by the emitter's own validation.
+	if !(solver_opts.tol > 0) || math.is_nan(solver_opts.tol) || math.is_inf(solver_opts.tol, 0) {
+		fmt.eprintln("error: --tol must be a finite number > 0")
+		return 2
+	}
+
+	raw, rerr := os.read_entire_file_from_path(spec_path, context.allocator)
+	if rerr != nil {
+		fmt.eprintln("error: read failed:", spec_path, rerr)
+		return 1
+	}
+	defer delete(raw)
+
+	sys: sketch2d.Solver_System
+	sketch2d.solver_init(&sys)
+	defer sketch2d.solver_destroy(&sys)
+
+	perr, pok := sketch2d.parse_sketch_spec(string(raw), &sys)
+	if !pok {
+		fmt.eprintf("error line %d: %s\n", perr.line, perr.message)
+		// The parse error message is owned by the parser's allocator, unlike the solver's literals.
+		if len(perr.message) > 0 { delete(perr.message) }
+		return 1
+	}
+
+	res := sketch2d.solver_solve(&sys, solver_opts)
+	// res.err_msg is a solver-owned static literal (never allocator memory), so it is not freed.
+	switch res.status {
+	case .Solved:
+	case .Underconstrained:
+		fmt.eprintf("note: sketch is underconstrained — %d DOF remain\n", res.dof)
+	case .Overconstrained:
+		fmt.eprintln("error: sketch is overconstrained — constraints exceed the free variables")
+		return 1
+	case .Inconsistent, .Invalid_Input:
+		fmt.eprintln("error: sketch cannot be solved:", res.err_msg)
+		return 1
+	}
+
+	// `extract_multi_loop` keeps the largest closed ring as the CCW outer contour and emits every
+	// smaller inner ring plus every constrained circle as a CW hole, so one `.sketch` file becomes a
+	// perforated pocket program instead of a single outline.
+	section, lerr, lok := sketch2d.extract_multi_loop(&sys, GCODE_SKETCH_WELD_TOL)
+	if !lok {
+		fmt.eprintln("error:", lerr)
+		// `lerr` is caller-owned: free it on the failure path only.
+		if len(lerr) > 0 { delete(lerr) }
+		return 1
+	}
+	defer sketch2d.multi_loop_destroy(&section)
+	if len(section.outer) < 3 || !(section.net_area > 0) {
+		fmt.eprintln("error: extracted section is not a closed CCW outer contour with positive net area; simplify the sketch")
+		return 1
+	}
+
+	// Loop 0 is the CCW outer contour, loops 1..n are the holes: the emitter cuts every loop at the
+	// same Z passes, so the section outline and each hole become separate contour cycles.
+	loops := make([][][2]f64, 1 + len(section.holes), context.temp_allocator)
+	loops[0] = section.outer
+	for hole, i in section.holes {
+		loops[i + 1] = hole
+	}
+
+	gerr, gok := brep.write_contour_gcode(out_path, loops, opts)
+	if !gok {
+		// `gerr` is a post-processor static literal, never allocator memory.
+		fmt.eprintln("error:", gerr)
+		return 1
+	}
+
+	fmt.printf("gcode-sketch: %s -> %s (dof=%d loops=%d depth=%.2f mm step=%.2f mm rpm=%d)\n",
+		spec_path, out_path, res.dof, len(loops), opts.cut_depth_mm, opts.step_down_mm, opts.spindle_rpm)
+	return 0
+}
+
 // Default sweep of a `revolve-sketch` run: a full closed lathe body.
 REVOLVE_SKETCH_DEFAULT_ANGLE_DEG :: 360.0
 
@@ -2535,6 +2661,8 @@ main :: proc() {
 		code = cmd_dxf_extrude(os.args[2:])
 	case "extrude-sketch":
 		code = cmd_extrude_sketch(os.args[2:])
+	case "gcode-sketch":
+		code = cmd_gcode_sketch(os.args[2:])
 	case "revolve-sketch":
 		code = cmd_revolve_sketch(os.args[2:])
 	case "bom":

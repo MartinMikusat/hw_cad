@@ -1202,6 +1202,20 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"stock_pad_mm":{"type":"number","description":"Padding around bounding box in mm (default 0.0)"},`,
 		`"emit_params":{"type":"boolean","description":"Emit top-level param declarations (default true)"}},`,
 		`"required":["path"]}}`,
+		`,`,
+		`{"name":"cad_sketch_gcode",`,
+		`"description":"Solve a 2D parametric constraint sketch authored in the spec DSL (same syntax as cad_solve_sketch_spec), weld the solved lines and circles into closed CCW contour loops, and post-process them straight into a ready-to-mill 2.5D CNC program (mm, absolute, XY plane, GRBL/LinuxCNC/Haas compatible) with one step-down Z pass per slice and a spindle-stop footer, returning solved status, DOF, loop count, program size and pass count plus a G-code preview, and optionally writing the .nc program.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"spec":{"type":"string","description":"Inline DSL text, one directive per line ('#' starts a comment); mutually exclusive with 'path'"},`,
+		`"path":{"type":"string","description":"Path to a .txt or .sketch DSL file; mutually exclusive with 'spec'"},`,
+		`"out_nc":{"type":"string","description":"Optional output G-code path (must end in .nc, .gcode, or .ngc and may not overwrite 'path')"},`,
+		`"cut_depth_mm":{"type":"number","description":"Total cut depth below Z=0 in mm (default 3.0, must be finite and > 0)"},`,
+		`"step_down_mm":{"type":"number","description":"Maximum depth removed per Z pass in mm (default 1.0, must be finite and > 0)"},`,
+		`"feed_xy_mmpm":{"type":"number","description":"Contour cutting feed rate in mm/min (default 800, must be finite and > 0)"},`,
+		`"feed_z_mmpm":{"type":"number","description":"Plunge feed rate in mm/min (default 250, must be finite and > 0)"},`,
+		`"spindle_rpm":{"type":"integer","description":"Spindle speed for M3 S<rpm> (default 12000, must be > 0)"},`,
+		`"safe_z_mm":{"type":"number","description":"Clearance rapid plane above the part in mm (default 5.0, must be finite and > 0)"}},`,
+		`"anyOf":[{"required":["spec"]},{"required":["path"]}]}}`,
 		`]}`,
 	}
 	return strings.concatenate(parts[:], allocator)
@@ -4832,6 +4846,161 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		strings.write_string(&sb, body)
 		strings.write_string(&sb, `,"out_svg":`)
 		strings.write_string(&sb, json_quote(out_svg, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_sketch_gcode":
+		// The DSL front end and the multi-loop welder are shared with `cad_extrude_sketch`: the same
+		// constrained spec that extrudes into a perforated plate also becomes the toolpath, so solved
+		// lines and circles go straight to a 2.5D CNC program with no mesh file on the way.
+		spec_text := get_str_arg(args, "spec")
+		spec_path := get_str_arg(args, "path")
+		if len(spec_text) == 0 && len(spec_path) == 0 {
+			return wrap(
+				"missing required parameter 'spec' (inline DSL text) or 'path' (DSL file)",
+				true, allocator,
+			)
+		}
+		if len(spec_text) > 0 && len(spec_path) > 0 {
+			return wrap(
+				"'spec' and 'path' are mutually exclusive: send inline DSL text or a file path, not both",
+				true, allocator,
+			)
+		}
+		out_nc := get_str_arg(args, "out_nc")
+		if len(out_nc) > 0 {
+			lower_nc := strings.to_lower(out_nc, context.temp_allocator)
+			nc_ext := strings.has_suffix(lower_nc, ".nc") || strings.has_suffix(lower_nc, ".gcode") || strings.has_suffix(lower_nc, ".ngc")
+			if !nc_ext {
+				return wrap(fmt.tprintf(
+					"out_nc must end in .nc, .gcode, or .ngc, got '%s'", out_nc), true, allocator)
+			}
+			// Overwriting the DSL source with the program would destroy the input it came from.
+			if len(spec_path) > 0 && tool_same_path(spec_path, out_nc) {
+				return wrap(tool_overwrite_msg("path", spec_path, "out_nc", allocator), true, allocator)
+			}
+		}
+		// Every machining scalar is validated in f64 space before it reaches the post-processor, so a
+		// NaN, zero, or negative value is a named error instead of a program the machine would reject.
+		opts := brep.DEFAULT_GCODE_OPTIONS
+		opts.cut_depth_mm = get_f64_arg(args, "cut_depth_mm", opts.cut_depth_mm)
+		if !f64_is_finite(opts.cut_depth_mm) || !(opts.cut_depth_mm > 0) {
+			return wrap(fmt.tprintf(
+				"invalid cut_depth_mm %g (must be finite and > 0 mm)", opts.cut_depth_mm), true, allocator)
+		}
+		opts.step_down_mm = get_f64_arg(args, "step_down_mm", opts.step_down_mm)
+		if !f64_is_finite(opts.step_down_mm) || !(opts.step_down_mm > 0) {
+			return wrap(fmt.tprintf(
+				"invalid step_down_mm %g (must be finite and > 0 mm)", opts.step_down_mm), true, allocator)
+		}
+		opts.feed_xy_mmpm = get_f64_arg(args, "feed_xy_mmpm", opts.feed_xy_mmpm)
+		if !f64_is_finite(opts.feed_xy_mmpm) || !(opts.feed_xy_mmpm > 0) {
+			return wrap(fmt.tprintf(
+				"invalid feed_xy_mmpm %g (must be finite and > 0 mm/min)", opts.feed_xy_mmpm), true, allocator)
+		}
+		opts.feed_z_mmpm = get_f64_arg(args, "feed_z_mmpm", opts.feed_z_mmpm)
+		if !f64_is_finite(opts.feed_z_mmpm) || !(opts.feed_z_mmpm > 0) {
+			return wrap(fmt.tprintf(
+				"invalid feed_z_mmpm %g (must be finite and > 0 mm/min)", opts.feed_z_mmpm), true, allocator)
+		}
+		opts.safe_z_mm = get_f64_arg(args, "safe_z_mm", opts.safe_z_mm)
+		if !f64_is_finite(opts.safe_z_mm) || !(opts.safe_z_mm > 0) {
+			return wrap(fmt.tprintf(
+				"invalid safe_z_mm %g (must be finite and > 0 mm)", opts.safe_z_mm), true, allocator)
+		}
+		// The spindle speed is bounded in f64 before narrowing, so no cast can wrap on a hostile value.
+		spindle_req := get_f64_arg(args, "spindle_rpm", f64(opts.spindle_rpm))
+		if !f64_is_finite(spindle_req) || !(spindle_req > 0) || spindle_req > 1.0e9 {
+			return wrap(fmt.tprintf(
+				"invalid spindle_rpm %g (must be finite, > 0, and <= 1e9)", spindle_req), true, allocator)
+		}
+		opts.spindle_rpm = int(spindle_req)
+
+		text := spec_text
+		if len(spec_path) > 0 {
+			data, rmsg := tool_file_read(spec_path, context.temp_allocator)
+			if len(rmsg) > 0 { return wrap(rmsg, true, allocator) }
+			text = string(data)
+		}
+
+		sys: sketch2d.Solver_System
+		sketch2d.solver_init(&sys, context.temp_allocator)
+		defer sketch2d.solver_destroy(&sys)
+
+		perr, parsed := sketch2d.parse_sketch_spec(text, &sys, context.temp_allocator)
+		if !parsed {
+			if perr.line > 0 {
+				return wrap(fmt.tprintf("line %d: %s", perr.line, perr.message), true, allocator)
+			}
+			return wrap(perr.message, true, allocator)
+		}
+		if budget_msg := sketch_spec_budget_msg(&sys); len(budget_msg) > 0 {
+			return wrap(budget_msg, true, allocator)
+		}
+
+		sopts := sketch2d.DEFAULT_SOLVER_OPTIONS
+		sopts.tol = SPEC_SOLVE_DEFAULT_TOL
+		res := sketch2d.solver_solve(&sys, sopts, context.temp_allocator)
+		if res.status == .Invalid_Input {
+			return wrap(fmt.tprintf("sketch is invalid: %s", res.err_msg), true, allocator)
+		}
+
+		// The contour contract is one CCW outer ring plus zero or more hole rings: a closed, weldable
+		// graph. A branching or open sketch is reported instead of being cut as garbage geometry.
+		ml, mmsg, mlok := sketch2d.extract_multi_loop(&sys, 1e-6, 32, context.temp_allocator)
+		if !mlok { return wrap(mmsg, true, allocator) }
+		defer sketch2d.multi_loop_destroy(&ml, context.temp_allocator)
+		if len(ml.outer) < 3 {
+			return wrap(fmt.tprintf(
+				"solved sketch yielded a %d-point outer contour with %d hole(s); a closed outer contour of >= 3 points is required to cut",
+				len(ml.outer), ml.hole_count), true, allocator)
+		}
+		// The post-processor cuts the outer contour first and then every hole ring inside the same
+		// step-down sequence, so one sketch yields one complete program.
+		loops := make([][][2]f64, 1 + ml.hole_count, context.temp_allocator)
+		defer delete(loops)
+		loops[0] = ml.outer
+		for hole, hi in ml.holes {
+			loops[1 + hi] = hole
+		}
+
+		gcode, gerr, gok := brep.emit_contour_gcode(loops[:], opts, allocator)
+		if !gok {
+			return wrap(fmt.tprintf(
+				"G-code emission failed for the %d-loop sketch: %s", len(loops), gerr), true, allocator)
+		}
+		defer delete(gcode, allocator)
+
+		// Nothing is written until the program exists, so a bad option set can never truncate an
+		// existing `.nc` file.
+		if len(out_nc) > 0 {
+			if werr := os.write_entire_file_from_string(out_nc, gcode); werr != nil {
+				return wrap(fmt.tprintf("write failed for '%s': %v", out_nc, werr), true, allocator)
+			}
+		}
+
+		// Depth and step-down are validated positive above, so the pass count the emitter used is exact.
+		passes := 1
+		if ratio := opts.cut_depth_mm / opts.step_down_mm; f64_is_finite(ratio) && ratio > 0 {
+			passes = max(1, int(math.ceil(ratio)))
+		}
+		// A short program is its own best preview; a long one is trimmed to its header so the reply
+		// stays readable on a typical plate with many contour points.
+		preview := gcode
+		if len(preview) > 4000 {
+			preview = preview[:600]
+		}
+
+		sb := strings.builder_make(allocator)
+		strings.write_byte(&sb, '{')
+		strings.write_string(&sb, `"status":`)
+		strings.write_string(&sb, json_quote(mcp_sketch_status_name(res.status), allocator))
+		fmt.sbprintf(&sb, `,"dof":%d,"loop_count":%d,"bytes":%d,"passes":%d`,
+			res.dof, len(loops), len(gcode), passes)
+		strings.write_string(&sb, `,"out_nc":`)
+		strings.write_string(&sb, json_quote(out_nc, allocator))
+		strings.write_string(&sb, `,"gcode_preview":`)
+		strings.write_string(&sb, json_quote(preview, allocator))
 		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
 	}

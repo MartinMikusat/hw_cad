@@ -137,7 +137,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [59]string{
+	names := [60]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -197,6 +197,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_extrude_sketch",
 		"cad_revolve_sketch",
 		"cad_mesh_diff",
+		"cad_sketch_gcode",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -2342,5 +2343,33 @@ test_mcp_mesh_diff_tool :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(diff, `"isError":false`), diff)
 	dobj := tool_text_json(t, diff)
 	testing.expectf(t, math.abs(tool_num(dobj, "vol_delta_pct") - 20.0) < 0.5, "expected +20%% vol delta, got %g", tool_num(dobj, "vol_delta_pct"))
+}
+
+@(test)
+test_mcp_sketch_gcode_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	out_nc := fmt.tprintf("/tmp/hwcad_mcp_gc_%d.nc", os.get_pid())
+	defer _ = os.remove(out_nc)
+
+	dsl := "point p0 0 0 fixed\\npoint p1 40 0\\npoint p2 40 20\\npoint p3 0 20\\nline e0 p0 p1\\nline e1 p1 p2\\nline e2 p2 p3\\nline e3 p3 p0\\nhorizontal e0\\nvertical e1\\nhorizontal e2\\nvertical e3\\ndistance p0 p1 40\\ndistance p1 p2 20\\npoint cb 20 10 fixed\\ncircle bore cb 4 fixed_r"
+	req := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":278,"method":"tools/call","params":{{"name":"cad_sketch_gcode","arguments":{{"spec":"%s","cut_depth_mm":3,"step_down_mm":1,"spindle_rpm":14000,"out_nc":"%s"}}}}}}`,
+		dsl, out_nc,
+	)
+	resp := handle_request(req)
+	testing.expect(t, strings.contains(resp, `"id":278`), "cad_sketch_gcode id")
+	testing.expect(t, strings.contains(resp, `"isError":false`), resp)
+	obj := tool_text_json(t, resp)
+	testing.expect_value(t, tool_str(obj, "status"), "solved")
+	testing.expect(t, int(tool_num(obj, "loop_count")) == 2, "outer + 1 circle hole = 2 loops")
+	testing.expect(t, int(tool_num(obj, "passes")) == 3, "3 mm / 1 mm = 3 passes")
+	testing.expect(t, os.exists(out_nc), "out_nc must exist")
+	raw, rerr := os.read_entire_file_from_path(out_nc, context.temp_allocator)
+	testing.expect(t, rerr == nil, "read out_nc")
+	txt := string(raw)
+	testing.expect(t, strings.contains(txt, "G21 G90 G17 G94"), "metric header")
+	testing.expect(t, strings.contains(txt, "Z-3.000"), "final Z pass")
+	testing.expect(t, strings.contains(txt, "M30"), "program end")
 }
 
