@@ -137,7 +137,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [71]string{
+	names := [72]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -209,11 +209,52 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_tbrep_euler_check",
 		"cad_dfm_matrix",
 		"cad_dfm_v2_scorecard_svg",
+		"cad_brep_dfm",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
 	}
 	testing.expect_value(t, strings.count(list_reply, `"name":"cad_`), len(names))
+}
+
+// cad_brep_dfm analyzes an exported hex-standoff STEP analytically: 6 zero-draft hex walls,
+// 1 exact cylindrical bore, and clean tool errors for missing or non-STEP paths.
+@(test)
+test_mcp_brep_dfm_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	tmp := fmt.tprintf("/tmp/hwcad_mcp_brep_dfm_%d.step", os.get_pid())
+	defer _ = os.remove(tmp)
+
+	export_req := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":280,"method":"tools/call","params":{{"name":"cad_export_mech_step","arguments":{{"shape":"hex-standoff","across_flats":10,"bore_r":2.5,"h":15,"out_step":"%s"}}}}}}`,
+		tmp,
+	)
+	export_reply := handle_request(export_req)
+	testing.expect(t, strings.contains(export_reply, `"isError":false`), export_reply)
+	testing.expect(t, os.exists(tmp), "hex-standoff STEP must be written")
+
+	dfm_req := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":281,"method":"tools/call","params":{{"name":"cad_brep_dfm","arguments":{{"path":"%s"}}}}}}`,
+		tmp,
+	)
+	dfm_reply := handle_request(dfm_req)
+	testing.expect(t, strings.contains(dfm_reply, `"id":281`), "cad_brep_dfm must preserve the id")
+	testing.expect(t, strings.contains(dfm_reply, `"isError":false`), dfm_reply)
+	obj := tool_text_json(t, dfm_reply)
+	testing.expect(t, tool_bool(obj, "ok"), "brep DFM report must be ok")
+	testing.expect_value(t, int(tool_num(obj, "hole_count")), 1)
+	testing.expect_value(t, int(tool_num(obj, "zero_draft_planes")), 6)
+
+	missing_req := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":282,"method":"tools/call","params":{{"name":"cad_brep_dfm","arguments":{{"path":"/tmp/hwcad_mcp_brep_dfm_missing_%d.step"}}}}}}`,
+		os.get_pid(),
+	)
+	missing_reply := handle_request(missing_req)
+	testing.expect(t, strings.contains(missing_reply, `"isError":true`), missing_reply)
+
+	bad_ext_reply := handle_request(`{"jsonrpc":"2.0","id":283,"method":"tools/call","params":{"name":"cad_brep_dfm","arguments":{"path":"not_a_step.stl"}}}`)
+	testing.expect(t, strings.contains(bad_ext_reply, `"isError":true`), bad_ext_reply)
 }
 
 // A missing STL must surface as a tool-level error while keeping the JSON-RPC id intact.

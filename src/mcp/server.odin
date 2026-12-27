@@ -1441,6 +1441,13 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"cavities":{"type":"integer","description":"Molding cavity count (default 1)"},`,
 		`"nozzle_mm":{"type":"number","description":"FDM nozzle diameter in mm (default 0.4)"}},`,
 		`"required":["path"]}}`,
+		`,`,
+		`{"name":"cad_brep_dfm",`,
+		`"description":"Exact zero-tessellation-error analytic STEP B-rep DFM check: walks ADVANCED_FACE entities to count planes, cylinders, cones, spheres, tori, and B-spline ratio, measure exact hole diameters and fillet radii, and report zero/low draft plane counts and cone semi-angle draft without meshing chord error.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"path":{"type":"string","description":"Input .step or .stp STEP file path"},`,
+		`"pull_axis":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Optional mold pull axis [x,y,z] with non-zero length (default [0,0,1])"}},`,
+		`"required":["path"]}}`,
 		`]}`,
 	}
 	return strings.concatenate(parts[:], allocator)
@@ -6345,6 +6352,69 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		strings.write_string(&sb, `,"message":`)
 		strings.write_string(&sb, json_quote(summary.message, allocator))
 		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+	}
+
+	case "cad_brep_dfm": {
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		lower := strings.to_lower(path, context.temp_allocator)
+		if !strings.has_suffix(lower, ".step") && !strings.has_suffix(lower, ".stp") {
+			return wrap("cad_brep_dfm expects a .step or .stp file", true, allocator)
+		}
+		pull := [3]f64{0, 0, 1}
+		if pv, has_pull := args["pull_axis"]; has_pull {
+			arr, arr_ok := pv.(json.Array)
+			if !arr_ok || len(arr) != 3 {
+				return wrap("pull_axis must be an array of 3 finite numbers with non-zero length", true, allocator)
+			}
+			for i in 0 ..< 3 {
+				v, v_ok := mcp_num_value(arr[i])
+				if !v_ok || !f64_is_finite(v) {
+					return wrap("pull_axis must be an array of 3 finite numbers with non-zero length", true, allocator)
+				}
+				pull[i] = v
+			}
+			if pull[0] * pull[0] + pull[1] * pull[1] + pull[2] * pull[2] <= 1e-24 {
+				return wrap("pull_axis must be an array of 3 finite numbers with non-zero length", true, allocator)
+			}
+		}
+		raw, rmsg := tool_file_read(path, allocator)
+		if len(rmsg) > 0 { return wrap(rmsg, true, allocator) }
+		defer delete(raw, allocator)
+		f: p21.File
+		perr := p21.parse(raw, &f, allocator)
+		defer p21.file_destroy(&f)
+		if perr.message != "" {
+			return wrap(fmt.tprintf("STEP parse error line %d: %s", perr.line, perr.message), true, allocator)
+		}
+		rep := brep.analyze_step_brep_dfm(&f, pull, allocator)
+		defer brep.brep_dfm_report_destroy(&rep)
+		sb := strings.builder_make(allocator)
+		strings.write_byte(&sb, '{')
+		strings.write_string(&sb, `"path":`)
+		strings.write_string(&sb, json_quote(path, allocator))
+		strings.write_string(&sb, `,"ok":`)
+		strings.write_string(&sb, "true" if rep.ok else "false")
+		fmt.sbprintf(&sb, `,"pull_axis":[%.4f,%.4f,%.4f]`, pull[0], pull[1], pull[2])
+		fmt.sbprintf(&sb, `,"faces_total":%d,"faces_plane":%d,"faces_cyl":%d,"faces_cone":%d,"faces_sphere":%d,"faces_torus":%d,"faces_bspline":%d,"bspline_ratio":%.4f`,
+			rep.faces_total, rep.faces_plane, rep.faces_cyl, rep.faces_cone, rep.faces_sphere, rep.faces_torus, rep.faces_bspline, rep.bspline_ratio)
+		fmt.sbprintf(&sb, `,"hole_count":%d,"min_hole_diam_mm":%.4f,"max_hole_diam_mm":%.4f,"min_fillet_r_mm":%.4f`,
+			rep.hole_count, rep.min_hole_diam_mm, rep.max_hole_diam_mm, rep.min_fillet_r_mm)
+		fmt.sbprintf(&sb, `,"zero_draft_planes":%d,"low_draft_planes":%d,"min_cone_draft_deg":%.4f,"findings":[`,
+			rep.zero_draft_planes, rep.low_draft_planes, rep.min_cone_draft_deg)
+		for fn, i in rep.findings {
+			if i > 0 { strings.write_byte(&sb, ',') }
+			strings.write_byte(&sb, '{')
+			strings.write_string(&sb, `"is_error":`)
+			strings.write_string(&sb, "true" if fn.is_error else "false")
+			strings.write_string(&sb, `,"code":`)
+			strings.write_string(&sb, json_quote(fn.code, allocator))
+			fmt.sbprintf(&sb, `,"measured":%.4f,"limit":%.4f,"message":`, fn.measured, fn.limit)
+			strings.write_string(&sb, json_quote(fn.message, allocator))
+			strings.write_byte(&sb, '}')
+		}
+		strings.write_string(&sb, `]}`)
 		return wrap(strings.to_string(sb), false, allocator)
 	}
 	}
