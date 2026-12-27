@@ -1,6 +1,7 @@
 package brep
 
 import "core:math"
+import "core:slice"
 import "hwcad:mesh"
 import "hwcad:nurbs"
 import "hwcad:step_brep"
@@ -186,6 +187,21 @@ rep_contains_item :: proc(f: ^p21.File, rep_id, item_id: u32) -> bool {
 		if item.kind == .Ref && item.ref_id == item_id {
 			return true
 		}
+	}
+	return false
+}
+
+// Representation entity types whose `items` list may hold geometry directly
+// (shells, breps, surface models) without an intermediate relationship link.
+rep_is_geometry_rep :: proc(type_name: string) -> bool {
+	switch type_name {
+	case "SHAPE_REPRESENTATION",
+	     "ADVANCED_BREP_SHAPE_REPRESENTATION",
+	     "MANIFOLD_SURFACE_SHAPE_REPRESENTATION",
+	     "FACETED_BREP_SHAPE_REPRESENTATION",
+	     "GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION",
+	     "GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION":
+		return true
 	}
 	return false
 }
@@ -384,22 +400,26 @@ tessellate_step_assembly :: proc(
 		}
 		face_ids := make([dynamic]u32, context.temp_allocator)
 		// Inspect items directly on rep_id AND any linked ADVANCED_BREP_SHAPE_REPRESENTATION.
+		// rep_id itself is always scanned: Fusion/Onshape exports put geometry items straight on a
+		// plain SHAPE_REPRESENTATION without any SHAPE_REPRESENTATION_RELATIONSHIP link.
 		cand_reps := make([dynamic]u32, context.temp_allocator)
 		append(&cand_reps, rep_id)
 		if links, has := rep_to_brep[rep_id]; has {
 			for lid in links {
-				append(&cand_reps, lid)
+				dup := false
+				for c in cand_reps {
+					if c == lid {
+						dup = true
+						break
+					}
+				}
+				if !dup { append(&cand_reps, lid) }
 			}
 		}
 		for cid in cand_reps {
 			cent, ok_c := p21.file_find_entity(f, cid)
 			if !ok_c || cent.is_complex { continue }
-			if cent.type_name != "ADVANCED_BREP_SHAPE_REPRESENTATION" &&
-			   cent.type_name != "MANIFOLD_SURFACE_SHAPE_REPRESENTATION" &&
-			   cent.type_name != "FACETED_BREP_SHAPE_REPRESENTATION" &&
-			   cent.type_name != "GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION" {
-				continue
-			}
+			if !rep_is_geometry_rep(cent.type_name) { continue }
 			pa := p21.parse_args(cent.args_raw, context.temp_allocator)
 			args := pa.values[pa.top.offset:pa.top.offset + pa.top.count]
 			if len(args) >= 2 && args[1].kind == .List {
@@ -426,6 +446,10 @@ tessellate_step_assembly :: proc(
 
 	world_tris := make([dynamic][3][3]f32, context.temp_allocator)
 	max_instances := 10_000
+	max_depth := 16
+	// Fixed path-local stack of active representations (depth <= max_depth).
+	// Guards against looped CDSR graphs, which would otherwise blow up to 2^16 fan-out.
+	path_stack: [17]u32
 
 	walk :: proc(
 		f: ^p21.File,
@@ -441,8 +465,15 @@ tessellate_step_assembly :: proc(
 		stats: ^STEP_Tess_Stats,
 		instances: ^int,
 		max_instances: int,
+		max_depth: int,
+		path: ^[17]u32,
 	) {
-		if depth > 16 || instances^ >= max_instances { return }
+		if depth > max_depth || instances^ >= max_instances { return }
+		// Cycle check: this representation is already active on the current path.
+		for i := 0; i < depth; i += 1 {
+			if path[i] == rep_id { return }
+		}
+		path[depth] = rep_id
 		local := get_rep_tris(f, rep_id, sum, grid_res, rep_to_brep, rep_cache, stats)
 		if len(local) > 0 {
 			instances^ += 1
@@ -456,14 +487,21 @@ tessellate_step_assembly :: proc(
 		}
 		if edges, has := children[rep_id]; has {
 			for e in edges {
-				walk(f, e.child_rep, mat4_mul(xf, e.xf), depth + 1, sum, grid_res, children, rep_to_brep, rep_cache, world_tris, stats, instances, max_instances)
+				walk(f, e.child_rep, mat4_mul(xf, e.xf), depth + 1, sum, grid_res, children, rep_to_brep, rep_cache, world_tris, stats, instances, max_instances, max_depth, path)
 			}
 		}
 	}
 
+	// Deterministic root traversal: map iteration order is not stable.
+	roots := make([dynamic]u32, 0, 16, context.temp_allocator)
 	for p_rep in all_parents {
 		if is_child[p_rep] { continue }
-		walk(f, p_rep, mat4_identity(), 0, &sum, grid_res, &children, &rep_to_brep, &rep_cache, &world_tris, &stats, &instances, max_instances)
+		append(&roots, p_rep)
+	}
+	slice.sort(roots[:])
+
+	for p_rep in roots {
+		walk(f, p_rep, mat4_identity(), 0, &sum, grid_res, &children, &rep_to_brep, &rep_cache, &world_tris, &stats, &instances, max_instances, max_depth, &path_stack)
 	}
 
 	if len(world_tris) == 0 {

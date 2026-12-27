@@ -4,6 +4,7 @@ import "core:bufio"
 import "core:encoding/json"
 import "core:fmt"
 import "core:io"
+import "core:math"
 import "core:os"
 import "core:strings"
 import "hwcad:brep"
@@ -21,6 +22,19 @@ import p21 "hwcad:step_p21"
 SERVER_NAME    :: "hw_cad"
 SERVER_VERSION :: "0.1.0"
 PROTOCOL_VER   :: "2024-11-05"
+
+// Refuse to slurp files larger than this (guards the stdio loop against giant/hostile inputs).
+MAX_TOOL_FILE_BYTES :: 512 * 1024 * 1024
+
+// Primitive dimensions are clamped into this millimetre window so tessellation stays bounded.
+PRIMITIVE_MIN_MM :: 1e-3
+PRIMITIVE_MAX_MM :: 1e4
+
+// Snapshot pixel bounds, applied to f64 inputs BEFORE any int conversion.
+SNAPSHOT_MIN_PX    :: 64
+SNAPSHOT_MAX_PX    :: 2048
+SNAPSHOT_DEFAULT_W :: 640
+SNAPSHOT_DEFAULT_H :: 480
 
 Tool_Def :: struct {
 	name:        string `json:"name"`,
@@ -49,25 +63,106 @@ Tool_Result :: struct {
 	isError: bool           `json:"isError"`,
 }
 
+// Escapes a message into a JSON string literal; marshal failures degrade to `""` instead of broken JSON.
+json_str_or_empty :: proc(s: string, allocator := context.temp_allocator) -> string {
+	b, err := json.marshal(s, allocator = allocator)
+	if err != nil {
+		return `""`
+	}
+	return string(b)
+}
+
+// Never emits malformed JSON: a bad message becomes `""` and an empty id becomes `null`.
 make_error_json :: proc(id_raw: string, code: int, msg: string, allocator := context.temp_allocator) -> string {
-	esc, _ := json.marshal(msg, allocator = allocator)
-	return fmt.aprintf("{{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{{\"code\":%d,\"message\":%s}}}}", id_raw, code, string(esc), allocator = allocator)
+	id := id_raw if len(id_raw) > 0 else "null"
+	return fmt.aprintf("{{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{{\"code\":%d,\"message\":%s}}}}", id, code, json_str_or_empty(msg, allocator), allocator = allocator)
 }
 
+// Never emits malformed JSON: an empty id becomes `null`, a missing result becomes `null`.
 make_result_json :: proc(id_raw: string, result_json: string, allocator := context.temp_allocator) -> string {
-	return fmt.aprintf("{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}}", id_raw, result_json, allocator = allocator)
+	id := id_raw if len(id_raw) > 0 else "null"
+	res := result_json if len(result_json) > 0 else "null"
+	return fmt.aprintf("{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}}", id, res, allocator = allocator)
 }
 
+// True only when `v` is a JSON scalar that may be echoed verbatim as a request id.
+id_is_scalar :: proc(v: json.Value) -> bool {
+	if _, ok := v.(json.String); ok { return true }
+	if _, ok := v.(json.Integer); ok { return true }
+	if _, ok := v.(json.Float); ok { return true }
+	if _, ok := v.(json.Null); ok { return true }
+	return false
+}
+
+// Raw JSON for a request id; non-scalar or unrepresentable ids yield `null`.
 extract_raw_id :: proc(obj: json.Object, allocator := context.temp_allocator) -> string {
 	id_val, has_id := obj["id"]
 	if !has_id {
 		return "null"
 	}
-	b, err := json.marshal(id_val, allocator = allocator)
-	if err != nil {
-		return "null"
+	if id, ok := id_val.(json.String); ok {
+		return json_str_or_empty(id, allocator)
 	}
-	return string(b)
+	if i, ok := id_val.(json.Integer); ok {
+		return fmt.aprintf("%d", i, allocator = allocator)
+	}
+	if f, ok := id_val.(json.Float); ok {
+		if !f64_is_finite(f) { return "null" }
+		b, m_err := json.marshal(f, allocator = allocator)
+		if m_err != nil { return "null" }
+		return string(b)
+	}
+	return "null"
+}
+
+// True only for representable f64 values (never NaN or ±Inf).
+f64_is_finite :: proc(v: f64) -> bool {
+	return !math.is_nan(v) && !math.is_inf(v)
+}
+
+// Formats a float for hand-built JSON, emitting `null` for NaN/Inf so responses stay valid JSON.
+json_f64_3 :: proc(v: f64, allocator := context.temp_allocator) -> string {
+	if !f64_is_finite(v) { return "null" }
+	return fmt.aprintf("%.3f", v, allocator = allocator)
+}
+
+// Clamps a requested primitive dimension into the supported mm window; 0 marks invalid input.
+primitive_dim_mm :: proc(v: f64) -> f64 {
+	if !f64_is_finite(v) || v <= 0 { return 0 }
+	return clamp(v, PRIMITIVE_MIN_MM, PRIMITIVE_MAX_MM)
+}
+
+// Chordal tolerance scaled to model size keeps triangle counts bounded for large primitives.
+primitive_chord_mm :: proc(a: f64, b: f64, c: f64) -> f64 {
+	return clamp(max(a, max(b, c)) / 400.0, 0.01, 0.5)
+}
+
+// Rejects paths that are missing, not regular files (e.g. /dev/zero), or beyond MAX_TOOL_FILE_BYTES.
+tool_file_check :: proc(path: string, allocator := context.temp_allocator) -> string {
+	fi, serr := os.stat(path, allocator)
+	if serr != nil {
+		return fmt.tprintf("stat failed for '%s': %v", path, serr)
+	}
+	defer os.file_info_delete(fi, allocator)
+	if fi.type != .Regular {
+		return fmt.tprintf("'%s' is not a regular file (%v)", path, fi.type)
+	}
+	if fi.size > i64(MAX_TOOL_FILE_BYTES) {
+		return fmt.tprintf("'%s' is too large (%d bytes, limit %d bytes)", path, fi.size, MAX_TOOL_FILE_BYTES)
+	}
+	return ""
+}
+
+// Stat-guards a path, then slurps it; `msg` is non-empty on failure.
+tool_file_read :: proc(path: string, allocator := context.temp_allocator) -> (data: []byte, msg: string) {
+	if guard := tool_file_check(path); len(guard) > 0 {
+		return nil, guard
+	}
+	d, rerr := os.read_entire_file_from_path(path, allocator)
+	if rerr != nil {
+		return nil, fmt.tprintf("read failed for '%s': %v", path, rerr)
+	}
+	return d, ""
 }
 
 get_str_arg :: proc(args: json.Object, key: string, default_val := "") -> string {
@@ -201,8 +296,8 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 	case "cad_info":
 		path := get_str_arg(args, "path")
 		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
-		data, err := os.read_entire_file_from_path(path, context.temp_allocator)
-		if err != nil { return wrap(fmt.tprintf("read failed for '%s': %v", path, err), true, allocator) }
+		data, rmsg := tool_file_read(path, context.temp_allocator)
+		if len(rmsg) > 0 { return wrap(rmsg, true, allocator) }
 		lower := strings.to_lower(path, context.temp_allocator)
 		if strings.has_suffix(lower, ".step") || strings.has_suffix(lower, ".stp") {
 			f: p21.File
@@ -233,6 +328,7 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 	case "cad_dfm":
 		path := get_str_arg(args, "path")
 		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		if guard := tool_file_check(path); len(guard) > 0 { return wrap(guard, true, allocator) }
 		p_str := get_str_arg(args, "process", "printing")
 		pk := dfm.Process.Printing
 		switch p_str {
@@ -246,6 +342,7 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if !ok { return wrap(msg, true, allocator) }
 		b := mesh.bvh_build(&m, context.temp_allocator)
 		rep := dfm.check(&m, &b, pk, dfm.DEFAULT_CONFIG, context.temp_allocator)
+		defer dfm.report_destroy(&rep)
 		sb := strings.builder_make(allocator)
 		fmt.sbprintf(&sb, "DFM [%v] ok=%v tris=%d wt=%v thick_mm=[min=%.2f med=%.2f p95=%.2f max=%.2f] overhang_tris=%d zero_draft=%d undercuts=%d findings=%d",
 			rep.process, rep.ok, rep.tri_count, rep.watertight,
@@ -260,6 +357,8 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		pa := get_str_arg(args, "path_a")
 		pb := get_str_arg(args, "path_b")
 		if len(pa) == 0 || len(pb) == 0 { return wrap("missing path_a or path_b", true, allocator) }
+		if guard := tool_file_check(pa); len(guard) > 0 { return wrap(guard, true, allocator) }
+		if guard := tool_file_check(pb); len(guard) > 0 { return wrap(guard, true, allocator) }
 		ma, ma_msg, oka := mesh.stl_load_file(pa, context.temp_allocator, false)
 		if !oka { return wrap(ma_msg, true, allocator) }
 		mb, mb_msg, okb := mesh.stl_load_file(pb, context.temp_allocator, false)
@@ -274,11 +373,15 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		in_p := get_str_arg(args, "path")
 		out_p := get_str_arg(args, "out")
 		if len(in_p) == 0 || len(out_p) == 0 { return wrap("missing path or out", true, allocator) }
+		if guard := tool_file_check(in_p); len(guard) > 0 { return wrap(guard, true, allocator) }
 		cfg := render.DEFAULT_SNAPSHOT
-		w := int(get_f64_arg(args, "width", 640))
-		h := int(get_f64_arg(args, "height", 480))
-		cfg.width = clamp(w, 64, 2048)
-		cfg.height = clamp(h, 64, 2048)
+		// Clamp in f64 space first: NaN/huge inputs must never saturate an int conversion.
+		w_req := get_f64_arg(args, "width", f64(SNAPSHOT_DEFAULT_W))
+		h_req := get_f64_arg(args, "height", f64(SNAPSHOT_DEFAULT_H))
+		if !f64_is_finite(w_req) { w_req = f64(SNAPSHOT_DEFAULT_W) }
+		if !f64_is_finite(h_req) { h_req = f64(SNAPSHOT_DEFAULT_H) }
+		cfg.width = int(clamp(w_req, SNAPSHOT_MIN_PX, SNAPSHOT_MAX_PX))
+		cfg.height = int(clamp(h_req, SNAPSHOT_MIN_PX, SNAPSHOT_MAX_PX))
 		switch get_str_arg(args, "mode", "studio") {
 		case "studio":   cfg.mode = .Studio
 		case "normal":   cfg.mode = .Normal
@@ -294,10 +397,20 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 	case "cad_primitive":
 		kind := get_str_arg(args, "kind")
 		out_p := get_str_arg(args, "out")
-		a := get_f64_arg(args, "a")
-		b := get_f64_arg(args, "b")
-		c := get_f64_arg(args, "c")
 		if len(kind) == 0 || len(out_p) == 0 { return wrap("missing kind or out", true, allocator) }
+		// Dimensions are sanitised first: non-finite/non-positive values are rejected, the rest are
+		// clamped into the supported mm window so tessellation can never explode.
+		a := primitive_dim_mm(get_f64_arg(args, "a"))
+		b := primitive_dim_mm(get_f64_arg(args, "b"))
+		c := primitive_dim_mm(get_f64_arg(args, "c"))
+		needs_b := kind == "box" || kind == "cylinder" || kind == "torus"
+		needs_c := kind == "box"
+		if a <= 0 || (needs_b && b <= 0) || (needs_c && c <= 0) {
+			return wrap(fmt.tprintf(
+				"invalid %s dimensions: a=%g b=%g c=%g (each must be finite and > 0, clamped to [%g, %g] mm)",
+				kind, a, b, c, f64(PRIMITIVE_MIN_MM), f64(PRIMITIVE_MAX_MM),
+			), true, allocator)
+		}
 		doc: ir.Document
 		ir.document_init(&doc, "mcp_prim", ir.DEFAULT_TOLERANCE, context.temp_allocator)
 		s: brep.Solid
@@ -311,7 +424,8 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		}
 		if err.kind != .None { return wrap(err.message, true, allocator) }
 		mp := brep.solid_analytic_mass_props(&s)
-		m := brep.solid_tessellate(&s, 0.05, context.temp_allocator)
+		chord := primitive_chord_mm(a, b, c)
+		m := brep.solid_tessellate(&s, chord, context.temp_allocator)
 		bin := mesh.stl_encode_binary(&m, "hw_cad mcp", context.temp_allocator)
 		if werr := os.write_entire_file_from_bytes(out_p, bin); werr != nil {
 			return wrap(fmt.tprintf("write failed: %v", werr), true, allocator)
@@ -321,6 +435,7 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 	case "cad_batch_dfm":
 		path := get_str_arg(args, "path")
 		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		if guard := tool_file_check(path); len(guard) > 0 { return wrap(guard, true, allocator) }
 		m, load_msg, ok := mesh.stl_load_file(path, context.temp_allocator, true)
 		if !ok { return wrap(load_msg, true, allocator) }
 		b := mesh.bvh_build(&m, context.temp_allocator)
@@ -336,14 +451,16 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			if r > worst_all { worst_all = r }
 		}
 		sb := strings.builder_make(allocator)
-		fmt.sbprintf(&sb, `{"path":%s,"tri_count":%d,"watertight":%v,"volume_mm3":%.3f,"finding_count":%d,"max_severity":%s,"processes":{`,
-			json_quote(path, allocator), m.tri_count, m.watertight, m.volume_mm3, finding_total, json_quote(dfm_worst_name(worst_all), allocator))
+		fmt.sbprintf(&sb, `{"path":%s,"tri_count":%d,"watertight":%v,"volume_mm3":%s,"finding_count":%d,"max_severity":%s,"processes":{`,
+			json_quote(path, allocator), m.tri_count, m.watertight, json_f64_3(f64(m.volume_mm3), allocator), finding_total, json_quote(dfm_worst_name(worst_all), allocator))
 		for rep, i in reps {
 			if i > 0 { strings.write_byte(&sb, ',') }
-			fmt.sbprintf(&sb, `%s:{"ok":%v,"finding_count":%d,"max_severity":%s,"thickness_min_mm":%.3f,"thickness_med_mm":%.3f,"thickness_p95_mm":%.3f,"overhang_tris":%d,"zero_draft_tris":%d,"undercut_tris":%d}`,
+			fmt.sbprintf(&sb, `%s:{"ok":%v,"finding_count":%d,"max_severity":%s,"thickness_min_mm":%s,"thickness_med_mm":%s,"thickness_p95_mm":%s,"overhang_tris":%d,"zero_draft_tris":%d,"undercut_tris":%d}`,
 				json_quote(names[i], allocator), rep.ok, len(rep.findings),
 				json_quote(dfm_worst_name(dfm_report_worst_rank(rep)), allocator),
-				rep.thickness_min_mm, rep.thickness_med_mm, rep.thickness_p95_mm,
+				json_f64_3(f64(rep.thickness_min_mm), allocator),
+				json_f64_3(f64(rep.thickness_med_mm), allocator),
+				json_f64_3(f64(rep.thickness_p95_mm), allocator),
 				rep.overhang_tris, rep.zero_draft_tris, rep.undercut_tris)
 		}
 		strings.write_string(&sb, "}}")
@@ -356,14 +473,15 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if !strings.has_suffix(lower, ".step") && !strings.has_suffix(lower, ".stp") {
 			return wrap("cad_nurbs_info expects a .step or .stp file", true, allocator)
 		}
-		data, rerr := os.read_entire_file_from_path(path, context.temp_allocator)
-		if rerr != nil { return wrap(fmt.tprintf("read failed for '%s': %v", path, rerr), true, allocator) }
+		data, rmsg := tool_file_read(path, context.temp_allocator)
+		if len(rmsg) > 0 { return wrap(rmsg, true, allocator) }
 		f: p21.File
 		perr := p21.parse(data, &f, context.temp_allocator)
 		if perr.message != "" {
 			return wrap(fmt.tprintf("STEP parse error line %d: %s", perr.line, perr.message), true, allocator)
 		}
-		scale := step_brep.summarize(&f).length_scale_mm
+		// Only the unit scale is needed here, so skip the full document summary pass.
+		scale, _ := step_brep.detect_unit_scales(&f)
 		crv_total, crv_ok, crv_fail, crv_rational: int
 		srf_total, srf_ok, srf_fail, srf_rational: int
 		max_degree: int
@@ -422,14 +540,15 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		}
 		limit := int(get_f64_arg(args, "limit", 100))
 		if limit < 0 { limit = 0 }
-		data, rerr := os.read_entire_file_from_path(path, context.temp_allocator)
-		if rerr != nil { return wrap(fmt.tprintf("read failed for '%s': %v", path, rerr), true, allocator) }
+		data, rmsg := tool_file_read(path, context.temp_allocator)
+		if len(rmsg) > 0 { return wrap(rmsg, true, allocator) }
 		f: p21.File
 		perr := p21.parse(data, &f, context.temp_allocator)
 		if perr.message != "" {
 			return wrap(fmt.tprintf("STEP parse error line %d: %s", perr.line, perr.message), true, allocator)
 		}
-		scale := step_brep.summarize(&f).length_scale_mm
+		// Only the unit scale is needed here, so skip the full document summary pass.
+		scale, _ := step_brep.detect_unit_scales(&f)
 		instances := step_brep.extract_assembly_transforms(&f, scale, context.temp_allocator)
 		defer delete(instances, context.temp_allocator)
 		total := len(instances)
@@ -503,7 +622,21 @@ handle_request :: proc(line: string, allocator := context.temp_allocator) -> str
 	if !is_obj {
 		return make_error_json("null", -32600, "invalid request", allocator)
 	}
-	_, has_id := obj["id"]
+	// JSON-RPC 2.0: when a version is declared it must be exactly "2.0".
+	if ver_v, has_ver := obj["jsonrpc"]; has_ver {
+		ver, ver_is_str := ver_v.(json.String)
+		if !ver_is_str || ver != "2.0" {
+			return make_error_json("null", -32600, `invalid request: "jsonrpc" must be "2.0"`, allocator)
+		}
+	}
+	id_v, has_id := obj["id"]
+	if has_id && !id_is_scalar(id_v) {
+		return make_error_json("null", -32600, "invalid request: id must be a string, number, or null", allocator)
+	}
+	// Notifications carry no id and must never be answered (a reply would desync the client).
+	if !has_id {
+		return ""
+	}
 	id_raw := extract_raw_id(obj, allocator)
 	method := get_str_arg(obj, "method")
 
@@ -537,11 +670,11 @@ handle_request :: proc(line: string, allocator := context.temp_allocator) -> str
 			}
 		}
 		tr := exec_tool(tname, args_obj, allocator)
-		tr_bytes, _ := json.marshal(tr, allocator = allocator)
+		tr_bytes, m_err := json.marshal(tr, allocator = allocator)
+		if m_err != nil {
+			return make_error_json(id_raw, -32603, "internal error: failed to marshal tool result", allocator)
+		}
 		return make_result_json(id_raw, string(tr_bytes), allocator)
-	}
-	if !has_id {
-		return ""
 	}
 	return make_error_json(id_raw, -32601, fmt.tprintf("method not found: %s", method), allocator)
 }
@@ -552,21 +685,28 @@ serve_stdio :: proc() {
 	bufio.reader_init_with_buf(&r, os.to_stream(os.stdin), buf[:])
 	out_stream := os.to_stream(os.stdout)
 	for {
-		line, err := bufio.reader_read_string(&r, '\n', context.temp_allocator)
-		if err != nil && len(line) == 0 {
-			break
-		}
+		line, rerr := bufio.reader_read_string(&r, '\n', context.temp_allocator)
 		trimmed := strings.trim_space(line)
 		if len(trimmed) > 0 {
 			reply := handle_request(trimmed, context.temp_allocator)
 			if len(reply) > 0 {
-				io.write_string(out_stream, reply)
-				io.write_byte(out_stream, '\n')
-				io.flush(out_stream)
+				// A failed write/flush means the client hung up (EPIPE): never emit a half line.
+				_, werr := io.write_string(out_stream, reply)
+				if werr == .None { werr = io.write_byte(out_stream, '\n') }
+				if werr == .None { werr = io.flush(out_stream) }
+				if werr != .None {
+					fmt.eprintln(fmt.tprintf("mcp: stdout write failed (%v); stopping server", werr))
+					free_all(context.temp_allocator)
+					break
+				}
 			}
 		}
 		free_all(context.temp_allocator)
-		if err != nil {
+		if rerr != nil {
+			// EOF ends the session quietly; any other read error (e.g. an oversized line) is logged.
+			if rerr != io.Error.EOF && len(line) > 0 {
+				fmt.eprintln(fmt.tprintf("mcp: request dropped after %d bytes: %v", len(line), rerr))
+			}
 			break
 		}
 	}

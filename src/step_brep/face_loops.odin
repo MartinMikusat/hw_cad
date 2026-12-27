@@ -150,7 +150,8 @@ append_edge_curve_samples :: proc(
 
 	// True travel direction matches edge_orient XOR !same_sense.
 	ccw := (same_sense == edge_orient)
-	is_closed := dist3_sq(p_start, p_end) < 1e-8
+	close_tol := max(1e-4, max(r1, r2) * 1e-6)
+	is_closed := dist3_sq(p_start, p_end) < close_tol * close_tol
 	delta: f64
 	if is_closed {
 		delta = (2.0 * math.PI) if ccw else (-2.0 * math.PI)

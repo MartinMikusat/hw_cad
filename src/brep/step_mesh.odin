@@ -335,13 +335,16 @@ tessellate_step_file :: proc(
 	grid_res := 10,
 	allocator := context.allocator,
 ) -> (m: mesh.Tri_Mesh, stats: STEP_Tess_Stats, ok: bool) {
-	sum := step_brep.summarize(f)
-	tris := make([dynamic][3][3]f32, context.temp_allocator)
+	length_scale_mm, angle_scale_rad := step_brep.detect_unit_scales(f)
+	tris := make([dynamic][3][3]f32, allocator)
+	defer delete(tris)
 
 	for &ent in f.entities {
 		if ent.type_name != "ADVANCED_FACE" { continue }
+		// Keep per-face temp parsing/triangulation bounded across huge 60k-face STEP files.
+		free_all(context.temp_allocator)
 		stats.faces_total += 1
-		rf, ok_rf := step_brep.extract_face_loops_3d(f, &ent, sum.length_scale_mm, max(grid_res, 8), context.temp_allocator)
+		rf, ok_rf := step_brep.extract_face_loops_3d(f, &ent, length_scale_mm, max(grid_res, 8), context.temp_allocator)
 		if !ok_rf {
 			stats.faces_skipped += 1
 			continue
@@ -353,7 +356,7 @@ tessellate_step_file :: proc(
 		}
 
 		// Try analytic surface first.
-		if asum, ok_a := step_brep.extract_analytic_surface(f, surf_ent, sum.length_scale_mm, sum.angle_scale_rad); ok_a {
+		if asum, ok_a := step_brep.extract_analytic_surface(f, surf_ent, length_scale_mm, angle_scale_rad); ok_a {
 			drew := false
 			switch asum.kind {
 			case .Plane:
@@ -379,7 +382,7 @@ tessellate_step_file :: proc(
 		}
 
 		// Try B-spline surface.
-		if bsurf, _, ok_b := step_brep.extract_bspline_surface(f, surf_ent, sum.length_scale_mm, context.temp_allocator); ok_b {
+		if bsurf, _, ok_b := step_brep.extract_bspline_surface(f, surf_ent, length_scale_mm, context.temp_allocator); ok_b {
 			tb, terr := nurbs.surface_tessellate_grid(&bsurf, max(grid_res, 8), max(grid_res, 8), context.temp_allocator)
 			if terr == .None && len(tb.tris) > 0 {
 				for tri in tb.tris {

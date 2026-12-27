@@ -2,6 +2,7 @@ package dfm
 
 import "core:fmt"
 import "core:math"
+import "core:slice"
 import "core:strings"
 import "hwcad:mesh"
 
@@ -68,6 +69,8 @@ V1_OPPOSING_NORMAL_DOT :: -0.9 // opposing planar face normal threshold for thic
 V1_MAX_THICKNESS_SAMPLES :: 4096 // cap on inward thickness rays for sheet nominal thickness
 V1_MIN_EXTENT_MM :: 1e-3 // denominator floor for bbox aspect / depth ratios
 V1_MIN_TRI_AREA :: 1e-6 // ignore degenerate triangles during thickness sampling
+V1_MIN_ASPECT_EXTENT_MM :: 1e-2 // below this min extent the bbox aspect ratio is meaningless
+V1_THICKNESS_SELF_HITS :: 4.0 // multiples of eps below which a ray hit counts as self/grazing
 
 V1_QPt :: struct {
 	x, y, z: i32,
@@ -105,22 +108,10 @@ v1_sample_less :: proc(a, b: V1_Thickness_Sample) -> bool {
 	return a.thick < b.thick
 }
 
-// In-place quicksort over thickness samples (avoids relying on slice.sort_by availability).
-v1_sort_samples :: proc(s: []V1_Thickness_Sample) {
-	if len(s) < 2 { return }
-	pivot := s[len(s) / 2].thick
-	i, j := 0, len(s) - 1
-	for i <= j {
-		for i <= j && v1_sample_less(s[i], V1_Thickness_Sample{thick = pivot}) { i += 1 }
-		for i <= j && v1_sample_less(V1_Thickness_Sample{thick = pivot}, s[j]) { j -= 1 }
-		if i <= j {
-			s[i], s[j] = s[j], s[i]
-			i += 1
-			j -= 1
-		}
-	}
-	if j > 0 { v1_sort_samples(s[:j + 1]) }
-	if i < len(s) { v1_sort_samples(s[i:]) }
+// Non-finite guard (NaN or +-Inf) used by the thickness sampler so a poisoned mesh or a
+// degenerate ray can never feed NaN distances into the percentile math.
+v1_non_finite :: #force_inline proc(x: f64) -> bool {
+	return math.is_nan(x) || math.is_inf(x, 0)
 }
 
 // Clone a formatted message into the report allocator.
@@ -152,14 +143,17 @@ v1_add_finding :: proc(
 }
 
 // Estimate sheet nominal thickness with area-weighted inward ray samples against opposing
-// planar faces. Returns (nominal, samples, min, max). Samples are appended to `out`.
+// planar faces. Returns (nominal, min, max, p95) area-weighted percentiles. Samples are
+// appended to `out` in ascending thickness order.
+// Sub-micron / grazing hits and degenerate (sub-`V1_MIN_TRI_AREA`) faces are rejected so a
+// self- or neighbour-hit can never collapse the distribution down to ~eps.
 v1_sample_sheet_thickness :: proc(
 	m: ^mesh.Tri_Mesh,
 	b: ^mesh.BVH,
 	out: ^[dynamic]V1_Thickness_Sample,
-) -> (nominal: f64, min_mm: f64, max_mm: f64) {
+) -> (nominal: f64, min_mm: f64, max_mm: f64, p95_mm: f64) {
 	if b == nil || m.tri_count == 0 {
-		return 0, 0, 0
+		return 0, 0, 0, 0
 	}
 	step := 1
 	if m.tri_count > V1_MAX_THICKNESS_SAMPLES {
@@ -171,9 +165,17 @@ v1_sample_sheet_thickness :: proc(
 		m.bounds_max[2] - m.bounds_min[2],
 	}
 	eps, diag := part_ray_eps(ext)
+	eps_f := f64(eps)
+	if v1_non_finite(eps_f) || v1_non_finite(f64(diag)) || eps_f <= 0 {
+		return 0, 0, 0, 0
+	}
 	max_dist := diag + 1.0
+	min_hit := V1_THICKNESS_SELF_HITS * eps_f
 	for t := 0; t < m.tri_count; t += step {
-		if m.tri_area[t] < V1_MIN_TRI_AREA { continue }
+		area_t := f64(m.tri_area[t])
+		if v1_non_finite(area_t) || area_t < V1_MIN_TRI_AREA { continue }
+		nz_t := f64(m.nz[t])
+		if v1_non_finite(nz_t) { continue }
 		dir := [3]f32{-m.nx[t], -m.ny[t], -m.nz[t]}
 		orig := [3]f32{
 			m.cx[t] + dir[0] * eps,
@@ -182,35 +184,52 @@ v1_sample_sheet_thickness :: proc(
 		}
 		hit := mesh.bvh_ray_nearest(b, m, orig, dir, max_dist, u32(t))
 		if !hit.hit { continue }
+		if int(hit.tri) >= m.tri_count { continue }
+		hit_t := f64(hit.t)
+		if v1_non_finite(hit_t) { continue }
+		// Reject self / grazing neighbour hits: they measure the ray epsilon, not a wall.
+		if hit_t <= min_hit { continue }
+		hit_area := f64(m.tri_area[hit.tri])
+		if v1_non_finite(hit_area) || hit_area < V1_MIN_TRI_AREA { continue }
 		// Require the hit face to be nearly parallel and opposing (same normal magnitude
 		// as the ray direction, opposite to the originating triangle normal).
 		dot_n := f64(m.nx[hit.tri]) * f64(m.nx[t]) + f64(m.ny[hit.tri]) * f64(m.ny[t]) + f64(m.nz[hit.tri]) * f64(m.nz[t])
+		if v1_non_finite(dot_n) { continue }
 		if dot_n > V1_OPPOSING_NORMAL_DOT { continue }
-		append(out, V1_Thickness_Sample{thick = f64(hit.t) + f64(eps), area = f64(m.tri_area[t])})
+		append(out, V1_Thickness_Sample{thick = hit_t + eps_f, area = area_t})
 	}
 	if len(out) == 0 {
-		return 0, 0, 0
+		return 0, 0, 0, 0
 	}
-	v1_sort_samples(out[:])
+	slice.sort_by(out[:], v1_sample_less)
 	min_mm = out[0].thick
 	max_mm = out[len(out) - 1].thick
 	total_w: f64 = 0
 	for s in out {
 		total_w += s.area
 	}
-	if total_w <= 0 {
-		return 0, min_mm, max_mm
+	if v1_non_finite(total_w) || total_w <= 0 {
+		return 0, min_mm, max_mm, max_mm
 	}
-	half := total_w * 0.5
+	half_w := total_w * 0.5
+	p95_w := total_w * 0.95
 	cum: f64 = 0
+	have_nominal := false
 	for s in out {
 		cum += s.area
-		if cum >= half {
+		if !have_nominal && cum >= half_w {
 			nominal = s.thick
+			have_nominal = true
+		}
+		if cum >= p95_w {
+			p95_mm = s.thick
 			break
 		}
 	}
-	return nominal, min_mm, max_mm
+	if p95_mm <= 0 {
+		p95_mm = max_mm
+	}
+	return nominal, min_mm, max_mm, p95_mm
 }
 
 // check_v1_metrics runs the v1 geometry checks for a single process.
@@ -263,7 +282,9 @@ check_v1_metrics :: proc(
 		edge_step = (m.tri_count + V1_MAX_EDGE_TRIS - 1) / V1_MAX_EDGE_TRIS
 	}
 	scan_tris := min(m.tri_count, V1_MAX_EDGE_TRIS)
-	edge_map := make(map[V1_Edge]V1_Edge_Ref, max(scan_tris * 2, 16), allocator)
+	// Every scanned triangle contributes at most 3 distinct edges; pre-size so the map does
+	// not rehash while the half-edge scan runs.
+	edge_map := make(map[V1_Edge]V1_Edge_Ref, max(scan_tris * 3 + 16, 16), allocator)
 	defer delete(edge_map)
 
 	max_sharp_concave_deg := 0.0
@@ -277,8 +298,8 @@ check_v1_metrics :: proc(
 			v1_quantize(m.vx[i2], m.vy[i2], m.vz[i2], V1_QUANT_INV),
 		}
 		pairs := [3][2]V1_QPt{{p[0], p[1]}, {p[1], p[2]}, {p[2], p[0]}}
-		for pair in pairs {
-			u, w := pair[0], pair[1]
+		for k in 0 ..< 3 {
+			u, w := pairs[k][0], pairs[k][1]
 			if u == w { continue }
 			forward := v1_qpt_less(u, w)
 			e := V1_Edge{a = u, b = w} if forward else V1_Edge{a = w, b = u}
@@ -324,16 +345,20 @@ check_v1_metrics :: proc(
 	}
 
 	// --- Sheet nominal thickness via area-weighted opposing planar face rays ---
-	samples := make([dynamic]V1_Thickness_Sample, 0, min(m.tri_count, V1_MAX_THICKNESS_SAMPLES), allocator)
-	defer delete(samples)
-	nominal, t_min, t_max := v1_sample_sheet_thickness(m, b, &samples)
-	metrics.sheet_nominal_thickness_mm = nominal
-	if len(samples) > 0 {
-		report.thickness_samples = len(samples)
-		report.thickness_min_mm = f32(t_min)
-		report.thickness_med_mm = f32(nominal)
-		report.thickness_p95_mm = f32(t_max)
-		report.thickness_max_mm = f32(t_max)
+	// The ray + sort pass only informs Sheet/CNC findings and metrics; Printing and Molding
+	// never read the thickness distribution, so skip the expensive scan for them.
+	if process == .Sheet || process == .CNC {
+		samples := make([dynamic]V1_Thickness_Sample, 0, min(m.tri_count, V1_MAX_THICKNESS_SAMPLES), allocator)
+		defer delete(samples)
+		nominal, t_min, t_max, t_p95 := v1_sample_sheet_thickness(m, b, &samples)
+		metrics.sheet_nominal_thickness_mm = nominal
+		if len(samples) > 0 {
+			report.thickness_samples = len(samples)
+			report.thickness_min_mm = f32(t_min)
+			report.thickness_med_mm = f32(nominal)
+			report.thickness_p95_mm = f32(t_p95)
+			report.thickness_max_mm = f32(t_max)
+		}
 	}
 
 	// --- Planar area ratio, bed contact area, overhang area ratio ---
@@ -407,7 +432,9 @@ check_v1_metrics :: proc(
 		}
 
 	case .Molding:
-		if metrics.bbox_aspect_ratio > v1.molding_max_aspect_ratio {
+		// A flat / near-degenerate part has no meaningful aspect ratio (max_ext / 1e-3 would
+		// report 100_000x), so only warn when the minimum extent is physically resolvable.
+		if min_ext >= V1_MIN_ASPECT_EXTENT_MM && metrics.bbox_aspect_ratio > v1.molding_max_aspect_ratio {
 			v1_add_finding(&findings, allocator, .Warning, "molding.aspect_ratio",
 				metrics.bbox_aspect_ratio, v1.molding_max_aspect_ratio,
 				"part aspect ratio %.2f exceeds %.2f (extent %.1f mm / min extent %.1f mm); shorten the thin deep feature or split the part to improve moldability",
@@ -437,15 +464,18 @@ check_v1_metrics :: proc(
 
 // destroy_v1_report frees the cloned finding messages owned by a report returned from
 // check_v1_metrics and then releases the findings slice via report_destroy.
+// Safe on zero-value / already-destroyed reports: the report is cleared even when it holds
+// no allocator, so a double call cannot free stale pointers.
 destroy_v1_report :: proc(r: ^Report) {
-	if r.allocator.procedure == nil {
-		return
-	}
-	a := r.allocator
-	for f in r.findings {
-		if len(f.message) > 0 {
-			delete(f.message, a)
+	if r == nil { return }
+	if r.allocator.procedure != nil {
+		a := r.allocator
+		for f in r.findings {
+			if len(f.message) > 0 {
+				delete(f.message, a)
+			}
 		}
+		report_destroy(r)
 	}
-	report_destroy(r)
+	r^ = {}
 }

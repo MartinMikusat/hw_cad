@@ -108,7 +108,9 @@ intersect_plane_cylinder :: proc(
 	if r <= 0 || ssi_length(n) == 0 || ssi_length(axis) == 0 {return}
 	h := ssi_dot(plane.origin - cyl.origin, n)
 	c := ssi_dot(axis, n)
-	if abs(c) <= eps {
+	// Near-grazing: treat a nearly parallel plane as the line section so that
+	// r_major = r/abs(c) can never blow up to an unusable ellipse.
+	if abs(c) <= 1e-6 {
 		if abs(h) > r + eps {return}
 		center = cyl.origin + n*h
 		kind = .One_Line
@@ -216,7 +218,8 @@ intersect_cylinder_cylinder_perp :: proc(
 	offset := ssi_dot(delta, z)
 	r, big := small.radius, large.radius
 	if abs(offset) > r + big {return nil, false}
-	if abs(offset) == r + big {
+	// Tolerance-based tangency: a gap within rounding noise is a single point.
+	if abs(offset) - (r + big) > -1e-9*max(r, big) {
 		pts_a = make([][3]f64, 1, allocator)
 		pts_a[0] = base + z*clamp(offset, -r, r)
 		return pts_a, true
@@ -258,8 +261,14 @@ ssi_domain :: proc(s: ^Surface) -> (lo, hi: [2]f64, ok: bool) {
 	return lo, hi, lo[0] < hi[0] && lo[1] < hi[1]
 }
 
+// Clamp into the domain. A non-finite component (NaN from a singular step) is
+// replaced by the lower bound so callers never propagate NaN parameters.
 ssi_clamp :: proc(uv, lo, hi: [2]f64) -> [2]f64 {
-	return {clamp(uv[0], lo[0], hi[0]), clamp(uv[1], lo[1], hi[1])}
+	res := [2]f64{clamp(uv[0], lo[0], hi[0]), clamp(uv[1], lo[1], hi[1])}
+	for k in 0..<2 {
+		if !(res[k] == res[k]) {res[k] = lo[k]}
+	}
+	return res
 }
 
 SSI_Node :: struct {
@@ -268,7 +277,7 @@ SSI_Node :: struct {
 	h: f64,
 }
 
-ssi_crossing :: proc(s: ^Surface, plane: SSI_Plane, a, b: SSI_Node, lo, hi: [2]f64) -> ([3]f64, bool) {
+ssi_crossing :: proc(s: ^Surface, plane: SSI_Plane, a, b: SSI_Node, lo, hi: [2]f64, tol: f64) -> ([3]f64, bool) {
 	if a.h == 0 {return a.pos, true}
 	if b.h == 0 {return b.pos, true}
 	uv := a.uv + (b.uv - a.uv)*(a.h/(a.h - b.h))
@@ -276,11 +285,13 @@ ssi_crossing :: proc(s: ^Surface, plane: SSI_Plane, a, b: SSI_Node, lo, hi: [2]f
 		q, err := surface_eval_sample(s, uv[0], uv[1])
 		if err != .None {return {}, false}
 		h := ssi_dot(q.pos - plane.origin, plane.normal)
-		if abs(h) <= 1e-12 || i == 3 {return q.pos, abs(h) < 1e-7}
+		if abs(h) <= tol*1e-5 || i == 3 {return q.pos, abs(h) <= tol}
 		g := [2]f64{ssi_dot(q.du, plane.normal), ssi_dot(q.dv, plane.normal)}
 		len2 := g[0]*g[0] + g[1]*g[1]
 		if len2 == 0 {return {}, false}
-		uv = ssi_clamp(uv - g*(h/len2), lo, hi)
+		next := ssi_clamp(uv - g*(h/len2), lo, hi)
+		if next[0] == uv[0] && next[1] == uv[1] {return q.pos, abs(h) <= tol}
+		uv = next
 	}
 	return {}, false
 }
@@ -294,6 +305,7 @@ intersect_surface_plane :: proc(
 	stride := v_samples + 1
 	grid := make([]SSI_Node, (u_samples + 1)*stride, allocator)
 	defer delete(grid, allocator)
+	scale := 0.0
 	for i in 0..=u_samples {
 		u := tess_parameter(lo[0], hi[0], i, u_samples)
 		for j in 0..=v_samples {
@@ -302,9 +314,13 @@ intersect_surface_plane :: proc(
 			if err != .None {return nil, false}
 			h := ssi_dot(q.pos - plane.origin, n)
 			if abs(h) <= 1e-12 {h = 0}
+			for k in 0..<3 {scale = max(scale, abs(q.pos[k]))}
 			grid[i*stride + j] = {{u, v}, q.pos, h}
 		}
 	}
+	// Scale-aware acceptance for the Newton refinement of edge crossings.
+	tol_cross := 1e-7 + 1e-9*scale
+	pt := SSI_Plane{plane.origin, n}
 	out := make([dynamic][2][3]f64, 0, u_samples + v_samples, allocator)
 	defer delete(out)
 	for i in 0..<u_samples {
@@ -315,6 +331,9 @@ intersect_surface_plane :: proc(
 			p: [4][3]f64
 			count := 0
 			aligned := false
+			// A cell that cannot resolve one crossing keeps the crossings it did
+			// resolve instead of discarding the whole section.
+			failed := false
 			for a, edge in q {
 				b := q[(edge + 1)%4]
 				if a.h == 0 && b.h == 0 {
@@ -327,17 +346,22 @@ intersect_surface_plane :: proc(
 					continue
 				}
 				if (a.h < 0) == (b.h < 0) {continue}
-				point, good := ssi_crossing(s, {plane.origin, n}, a, b, lo, hi)
-				if !good {return nil, false}
-				p[count] = point
-				count += 1
+				point, good := ssi_crossing(s, pt, a, b, lo, hi, tol_cross)
+				if !good {
+					failed = true
+					break
+				}
+				if count < 4 {
+					p[count] = point
+					count += 1
+				}
 			}
-			if aligned {continue}
+			if aligned || (failed && count < 2) {continue}
 			// Bilinear asymptotic decider for alternating corner signs.
-			if count == 4 && q[0].h*q[2].h < q[1].h*q[3].h {
+			if !failed && count == 4 && q[0].h*q[2].h < q[1].h*q[3].h {
 				p[1], p[3] = p[3], p[1]
 			}
-			for e := 0; e < count; e += 2 {
+			for e := 0; e + 1 < count; e += 2 {
 				if p[e] != p[e + 1] {append(&out, [2][3]f64{p[e], p[e + 1]})}
 			}
 		}
@@ -401,9 +425,16 @@ intersect_curve_plane :: proc(
 // === Section: Tangent predictor and Newton corrector (ssi_march) ===
 
 // Convert a tangent displacement to parameter increments using the dual basis.
-ssi_uv_delta :: proc(q: Surface_Sample, d: [3]f64) -> [2]f64 {
+// Returns ok=false when the patch degenerates (zero or non-finite Jacobian area)
+// so callers never divide by a singular frame.
+ssi_uv_delta :: proc(q: Surface_Sample, d: [3]f64) -> ([2]f64, bool) {
 	area := ssi_dot(ssi_cross(q.du, q.dv), q.normal)
-	return {ssi_dot(ssi_cross(d, q.dv), q.normal)/area, ssi_dot(ssi_cross(q.du, d), q.normal)/area}
+	if !(area == area) {return {}, false}
+	if abs(area) <= 1e-18*ssi_length(q.du)*ssi_length(q.dv) {return {}, false}
+	du := ssi_dot(ssi_cross(d, q.dv), q.normal)/area
+	dv := ssi_dot(ssi_cross(q.du, d), q.normal)/area
+	if !(du == du) || !(dv == dv) {return {}, false}
+	return {du, dv}, true
 }
 
 ssi_march_surfaces :: proc(
@@ -434,18 +465,28 @@ ssi_march_surfaces :: proc(
 			if e1 != .None || e2 != .None || !a.has_norm || !b.has_norm {break}
 			tangent = ssi_cross(a.normal, b.normal)
 			den := ssi_dot(tangent, tangent)
-			if den <= 1e-20 {break}
-			gap := b.pos - a.pos
-			if ssi_length(gap) <= tol {
+			if !(den > 1e-20) {break}
+			gap := ssi_length(b.pos - a.pos)
+			if !(gap == gap) {break}
+			if gap <= tol {
 				converged = true
 				break
 			}
 			// Intersect the two tangent planes at the point nearest their midpoint.
-			mid := gap*0.5
+			mid := (b.pos - a.pos)*0.5
 			shift := (ssi_cross(tangent, a.normal)*ssi_dot(mid, b.normal) -
 			          ssi_cross(b.normal, tangent)*ssi_dot(mid, a.normal))/den
-			u = ssi_clamp(u + ssi_uv_delta(a, mid + shift), l1, h1)
-			v = ssi_clamp(v + ssi_uv_delta(b, shift - mid), l2, h2)
+			du, ok1 := ssi_uv_delta(a, mid + shift)
+			dv, ok2 := ssi_uv_delta(b, shift - mid)
+			if !ok1 || !ok2 {break}
+			// A Newton delta that has gone to noise while the residual is already
+			// near tolerance means the corrector has stalled on the intersection.
+			if gap <= 64*tol && abs(du[0]) + abs(du[1]) + abs(dv[0]) + abs(dv[1]) <= 1e-14 {
+				converged = true
+				break
+			}
+			u = ssi_clamp(u + du, l1, h1)
+			v = ssi_clamp(v + dv, l2, h2)
 		}
 		if !converged {break}
 		p := (a.pos + b.pos)*0.5
@@ -459,7 +500,9 @@ ssi_march_surfaces :: proc(
 		}
 		ps[count], us[count], vs[count] = p, u, v
 		count += 1
-		du, dv := ssi_uv_delta(a, dir), ssi_uv_delta(b, dir)
+		du, ok1 := ssi_uv_delta(a, dir)
+		dv, ok2 := ssi_uv_delta(b, dir)
+		if !ok1 || !ok2 {break}
 		// Stop both predictors at the first parameter boundary.
 		step := step_mm
 		for k in 0..<2 {
@@ -468,7 +511,8 @@ ssi_march_surfaces :: proc(
 			if dv[k] > 0 {step = min(step, (h2[k] - v[k])/dv[k])}
 			if dv[k] < 0 {step = min(step, (l2[k] - v[k])/dv[k])}
 		}
-		if step <= tol {break}
+		// NaN-safe: a non-finite or tiny step cannot advance the march.
+		if !(step > tol) {break}
 		u = ssi_clamp(u + du*step, l1, h1)
 		v = ssi_clamp(v + dv*step, l2, h2)
 	}
