@@ -46,10 +46,14 @@ glb_hex_digit :: proc(v: u8) -> u8 {
 	return u8('a') + (v - 10)
 }
 
+// Hard cap on encoded GLB container size (matches STL/OBJ loader caps) so untrusted
+// meshes cannot trigger a multi-GB allocation abort inside make().
+GLB_MAX_BYTES :: i64(512 << 20)
+
 // True when v is neither NaN nor +-Inf (guards every float that reaches JSON or BIN).
 @(private = "file")
-glb_is_finite :: proc(v: f32) -> bool {
-	return !math.is_nan(f64(v)) && !math.is_inf(f64(v), 0)
+glb_is_finite :: #force_inline proc(v: f32) -> bool {
+	return (transmute(u32)v & 0x7F800000) != 0x7F800000
 }
 
 // Pass through a finite normal re-normalized to unit length (the glTF 2.0 spec requires unit
@@ -231,15 +235,13 @@ glb_encode :: proc(
 	if i64(corners) > i64(max(u32)) / i64(GLB_BYTES_PER_CORNER) - i64(GLB_ALIGN) {
 		return nil
 	}
-	// Reject out-of-range indices up front (the SoA arrays may disagree in length, so index
-	// against the shortest one): the binary writer must never bounds-panic on vx/vy/vz.
+	// Reject out-of-range indices and non-finite positions in a single pass, accumulating
+	// the exact POSITION accessor min/max from referenced finite vertices only.
 	nverts := min(len(m.vx), min(len(m.vy), len(m.vz)))
-	for c := 0; c < corners; c += 1 {
-		if int(m.idx[c]) >= nverts {
-			return nil
-		}
+	i0 := int(m.idx[0])
+	if i0 >= nverts {
+		return nil
 	}
-
 	// baseColorFactor must stay a finite [0, 1] quadruple: NaN/Inf would emit an invalid
 	// JSON literal, so fall back to the exporter default per offending component.
 	color := base_color
@@ -256,14 +258,17 @@ glb_encode :: proc(
 	nrm_len := pos_len
 	idx_len := corners * 4
 	bin_len := pos_len + nrm_len + idx_len
+	if i64(bin_len) > GLB_MAX_BYTES {
+		return nil
+	}
 
-	// Pass 1: validate every referenced position and accumulate the exact POSITION accessor
-	// min/max from referenced finite vertices only, as glTF 2.0 requires. BIN payloads are
-	// written later, straight into the final container, so no intermediate copy is allocated.
-	bmin := [3]f32{m.vx[int(m.idx[0])], m.vy[int(m.idx[0])], m.vz[int(m.idx[0])]}
+	bmin := [3]f32{m.vx[i0], m.vy[i0], m.vz[i0]}
 	bmax := bmin
 	for c := 0; c < corners; c += 1 {
 		vi := int(m.idx[c])
+		if vi >= nverts {
+			return nil
+		}
 		x := m.vx[vi]
 		y := m.vy[vi]
 		z := m.vz[vi]
@@ -280,9 +285,10 @@ glb_encode :: proc(
 	}
 
 	// Minimal glTF 2.0 JSON document (single mesh/scene/node/material/primitive).
-	// The document reserves its exact upper bound up front: 1 KiB of fixed text plus both
-	// escaped name slots (6 bytes per input byte each) so the builder never re-grows.
-	json_cap := 1024 + 12 * len(name)
+	// Fixed text peaks around 1,048 bytes with 10-digit counts and full %.9g floats, so
+	// reserve 1,536 bytes plus both escaped name slots (capped against absurdly large names).
+	name_budget := min(len(name), 64 << 10)
+	json_cap := 1536 + 12 * name_budget
 	sb := strings.builder_make_len_cap(0, json_cap, allocator)
 	defer strings.builder_destroy(&sb)
 
@@ -353,8 +359,8 @@ glb_encode :: proc(
 	bin_total := bin_len + bin_pad
 
 	total := GLB_HEADER_BYTES + GLB_CHUNK_HEADER_BYTES + json_total + GLB_CHUNK_HEADER_BYTES + bin_total
-	// The header stores the file length as u32; refuse anything that would wrap.
-	if total <= 0 || i64(total) > i64(max(u32)) {
+	// The header stores the file length as u32; also enforce GLB_MAX_BYTES before allocating.
+	if total <= 0 || i64(total) > i64(max(u32)) || i64(total) > GLB_MAX_BYTES {
 		return nil
 	}
 	out := make([]byte, total, allocator)
@@ -409,7 +415,6 @@ glb_encode :: proc(
 			b := [3]f32{m.vx[int(m.idx[t * 3 + 1])], m.vy[int(m.idx[t * 3 + 1])], m.vz[int(m.idx[t * 3 + 1])]}
 			c := [3]f32{m.vx[int(m.idx[t * 3 + 2])], m.vy[int(m.idx[t * 3 + 2])], m.vz[int(m.idx[t * 3 + 2])]}
 			n := glb_face_normal(a, b, c)
-			n = glb_safe_normal(n[0], n[1], n[2])
 			for k := 0; k < 3; k += 1 {
 				off := bin_base + pos_len + (t * 3 + k) * 12
 				glb_put_f32(out, off + 0, n[0])
@@ -446,5 +451,15 @@ glb_write_file :: proc(
 		return false
 	}
 	defer delete(buf)
-	return os.write_entire_file_from_bytes(path, buf) == nil
+	tmp_path := strings.concatenate({path, ".tmp"}, context.temp_allocator)
+	defer delete(tmp_path, context.temp_allocator)
+	if os.write_entire_file_from_bytes(tmp_path, buf) != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	if os.rename(tmp_path, path) != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	return true
 }

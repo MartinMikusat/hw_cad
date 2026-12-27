@@ -12,11 +12,43 @@ import "core:strings"
 //         skipped. Faces are fan-triangulated and emitted through mesh_from_triangles so the
 //         resulting mesh owns a single explicit allocator and no hidden globals.
 
-// Split one whitespace-delimited token off the front of s.
-// Returns the token (empty when only whitespace remains) and the unconsumed tail.
+// Split one whitespace-delimited token off the front of s using the byte separator table
+// (avoids per-byte UTF-8 rune decoding and keeps trim/tokenize predicates identical).
+@(private = "file")
+obj_import_trim_left :: proc(s: string) -> string {
+	i := 0
+	for i < len(s) && obj_import_is_separator(s[i]) {
+		i += 1
+	}
+	return s[i:]
+}
+
+@(private = "file")
+obj_import_trim :: proc(s: string) -> string {
+	lo := 0
+	for lo < len(s) && obj_import_is_separator(s[lo]) {
+		lo += 1
+	}
+	hi := len(s)
+	for hi > lo && obj_import_is_separator(s[hi - 1]) {
+		hi -= 1
+	}
+	return s[lo:hi]
+}
+
+// Cap echoed tokens in error messages so a hostile multi-MB token cannot clone itself
+// into context.temp_allocator during fmt.tprintf.
+@(private = "file")
+obj_import_snippet :: proc(tok: string) -> string {
+	if len(tok) <= 32 {
+		return tok
+	}
+	return tok[:32]
+}
+
 @(private = "file")
 obj_import_next_token :: proc(s: string) -> (tok: string, rest: string) {
-	t := strings.trim_left_space(s)
+	t := obj_import_trim_left(s)
 	i := 0
 	for i < len(t) && !obj_import_is_separator(t[i]) {
 		i += 1
@@ -79,19 +111,24 @@ OBJ_IMPORT_MAX_VERTICES :: 32 << 20
 OBJ_IMPORT_MAX_TRIANGLES :: 32 << 20
 OBJ_IMPORT_MAX_FACE_CORNERS :: 1 << 20
 
+// Hard cap on initial speculative reservations so a huge non-OBJ blob cannot pre-commit
+// hundreds of MiB before the first real record is parsed.
+OBJ_IMPORT_MAX_INITIAL_RESERVE :: 16384
+
 // Cheap up-front capacity hint derived from the byte count: a textual OBJ `v` line is at least
 // ~8 bytes and a triangulated corner at least ~2 bytes, but real exporters use ~24-32 bytes per
 // record, so these divisors deliberately under-hint to keep the speculative allocation modest.
 // The result is clamped both ways so a tiny file still gets usable slack and a huge-but-sparse
-// payload cannot demand a gigantic allocation before the first real record is seen.
+// or non-OBJ payload cannot demand a gigantic allocation before the first real record is seen.
 @(private = "file")
 obj_import_reserve_hint :: proc(byte_count: int, per_item: int, cap_limit: int) -> int {
 	hint := byte_count / per_item
 	if hint < 64 {
 		hint = 64
 	}
-	if hint > cap_limit {
-		hint = cap_limit
+	limit := min(cap_limit, OBJ_IMPORT_MAX_INITIAL_RESERVE)
+	if hint > limit {
+		hint = limit
 	}
 	return hint
 }
@@ -164,7 +201,7 @@ obj_load_bytes :: proc(
 		// CRLF files arrive with a trailing '\r' on every logical line.
 		line = strings.trim_right(line, "\r")
 
-		txt := strings.trim_space(line)
+		txt := obj_import_trim(line)
 		if len(txt) == 0 || txt[0] == '#' {
 			continue
 		}
@@ -174,7 +211,7 @@ obj_load_bytes :: proc(
 			sp += 1
 		}
 		keyword := txt[:sp]
-		args := strings.trim_space(txt[sp:])
+		args := obj_import_trim_left(txt[sp:])
 
 		switch keyword {
 		case "v":
@@ -192,7 +229,7 @@ obj_load_bytes :: proc(
 					return {}, fmt.tprintf(
 						"obj_load_bytes: line %d: malformed `v` coordinate %q",
 						line_no,
-						tok,
+						obj_import_snippet(tok),
 					), false
 				}
 				// `nan`/`inf` parse successfully but poison every later bounds/volume/boolean op.
@@ -202,7 +239,7 @@ obj_load_bytes :: proc(
 					return {}, fmt.tprintf(
 						"obj_load_bytes: line %d: non-finite or out-of-range `v` coordinate %q (NaN/Inf cannot be modeled; fix the exporter or filter the vertex)",
 						line_no,
-						tok,
+						obj_import_snippet(tok),
 					), false
 				}
 				coord[have] = val
@@ -243,7 +280,7 @@ obj_load_bytes :: proc(
 					return {}, fmt.tprintf(
 						"obj_load_bytes: line %d: malformed face vertex reference %q",
 						line_no,
-						tok,
+						obj_import_snippet(tok),
 					), false
 				}
 				n := len(verts)
