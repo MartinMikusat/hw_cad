@@ -137,7 +137,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [57]string{
+	names := [58]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -195,6 +195,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_split_plane",
 		"cad_reverse_hwcad",
 		"cad_extrude_sketch",
+		"cad_revolve_sketch",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -2268,5 +2269,32 @@ test_mcp_extrude_sketch_tool :: proc(t: ^testing.T) {
 	testing.expectf(t, math.abs(vol - 60.0) < 1e-3, "expected extruded vol 60.0, got %g", vol)
 	testing.expect(t, os.exists(out_stl), "out_stl must exist")
 	testing.expect(t, os.exists(out_svg), "out_svg must exist")
+}
+
+@(test)
+test_mcp_revolve_sketch_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	dir := fmt.tprintf("/tmp/hwcad_mcp_revsk_%d", os.get_pid())
+	_ = os.make_directory(dir)
+	defer _ = os.remove_all(dir)
+	out_stl := fmt.tprintf("%s/bushing.stl", dir)
+
+	dsl := "point p0 3 0 fixed\\npoint p1 7 0\\npoint p2 7 10\\npoint p3 3 10\\nline e0 p0 p1\\nline e1 p1 p2\\nline e2 p2 p3\\nline e3 p3 p0\\nhorizontal e0\\nvertical e1\\nhorizontal e2\\nvertical e3\\ndistance p0 p1 4\\ndistance p1 p2 10"
+	req := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":275,"method":"tools/call","params":{{"name":"cad_revolve_sketch","arguments":{{"spec":"%s","angle_deg":360,"segs":64,"out_stl":"%s"}}}}}}`,
+		dsl, out_stl,
+	)
+	resp := handle_request(req)
+	testing.expect(t, strings.contains(resp, `"id":275`), "cad_revolve_sketch id")
+	testing.expect(t, strings.contains(resp, `"isError":false`), resp)
+	obj := tool_text_json(t, resp)
+	testing.expect_value(t, tool_str(obj, "status"), "solved")
+	want := math.PI * (49.0 - 9.0) * 10.0
+	pappus := tool_num(obj, "pappus_volume_mm3")
+	testing.expectf(t, math.abs(pappus - want) < 1e-2, "expected pappus %g, got %g", want, pappus)
+	vol := math.abs(tool_num(obj, "volume_mm3"))
+	testing.expectf(t, math.abs(vol/want - 1.0) < 0.02, "expected mesh vol ~%g, got %g", want, vol)
+	testing.expect(t, os.exists(out_stl), "out_stl must exist")
 }
 

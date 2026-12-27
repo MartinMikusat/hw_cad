@@ -417,7 +417,10 @@ extract_multi_loop :: proc(
 	success := false
 	defer {
 		if !success {
-			multi_loop_destroy(&res, allocator)
+			// Guard against `return {}, ...` overwriting the named return `res` before defer runs.
+			if outer != nil {
+				delete(outer, allocator)
+			}
 		}
 	}
 

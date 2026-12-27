@@ -20,7 +20,7 @@ import "hwcad:step_brep"
 import p21 "hwcad:step_p21"
 
 // Role: Unified native hw_cad CLI (zero Python).
-// Wiring: Dispatches info, dfm, batch-dfm, step-to-stl, nurbs-info, asm-tree, eval, interference, snapshot, convert, primitive, bolt-plate, grid-plate, heal, split, reverse, solve-sketch, and mcp.
+// Wiring: Dispatches info, dfm, batch-dfm, step-to-stl, nurbs-info, asm-tree, eval, interference, snapshot, convert, primitive, bolt-plate, grid-plate, heal, split, reverse, solve-sketch, extrude-sketch, revolve-sketch, and mcp.
 
 print_usage :: proc() {
 	fmt.println("hw_cad — Apple Silicon-native CAD CLI (Odin)")
@@ -43,6 +43,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad print-est <in.stl|in.obj|in.3mf> [--layer-height MM] [--infill R] [--perimeters N] [--gcode out.gcode]")
 	fmt.println("  hw_cad dxf-extrude <in.dxf> <height_mm> <out.stl>")
 	fmt.println("  hw_cad extrude-sketch <spec.txt> <height_mm> <out.stl|out.obj|out.step> [--tol E] [--chord MM]")
+	fmt.println("  hw_cad revolve-sketch <spec.txt> <out.stl|out.obj|out.step> [--angle DEG] [--segs N] [--tol E]")
 	fmt.println("  hw_cad bom <file.step> [--csv | --md]")
 	fmt.println("  hw_cad deviation <a.stl|obj|3mf> <b.stl|obj|3mf> [--samples N]")
 	fmt.println("  hw_cad gyroid <size_mm> <cell_mm> <wall_mm> <out.stl> [--res N]")
@@ -1550,12 +1551,13 @@ cmd_dxf_extrude :: proc(args: []string) -> int {
 EXTRUDE_SKETCH_DEFAULT_CHORD_MM :: 0.05
 
 // cmd_extrude_sketch is the end-to-end 2D -> 3D pipeline: parse a line-oriented
-// parametric constraint sketch, solve it, extract its single closed CCW contour and
-// extrude that profile into a watertight solid written as STL, OBJ or STEP AP242.
+// parametric constraint sketch, solve it, extract its outer closed CCW contour plus
+// every inner hole contour and extrude that perforated section into a watertight
+// solid written as STL, OBJ or STEP AP242.
 // The chordal tolerance also sets the endpoint weld distance of the contour walk, so
 // a coarse `--chord` intentionally merges near-coincident sketch vertices.
 // Wiring: os.read_entire_file_from_path -> sketch2d.parse_sketch_spec ->
-// sketch2d.solver_solve -> sketch2d.extract_closed_loop -> brep.extrude_profile_mesh ->
+// sketch2d.solver_solve -> sketch2d.extract_multi_loop -> brep.extrude_profile_mesh ->
 // mesh.stl_encode_binary | mesh.obj_write_file | brep.write_step_ap242_file.
 cmd_extrude_sketch :: proc(args: []string) -> int {
 	if len(args) < 3 {
@@ -1646,21 +1648,31 @@ cmd_extrude_sketch :: proc(args: []string) -> int {
 		return 1
 	}
 
-	profile, lerr, lok := sketch2d.extract_closed_loop(&sys, chord_mm)
+	// `extract_multi_loop` keeps the largest closed ring as the CCW outer contour and
+	// emits every smaller inner ring plus every constrained circle as a CW hole, so a
+	// single `.sketch` file extrudes straight into a perforated plate. A plain
+	// single-loop sketch yields `hole_count == 0` and extrudes exactly as before.
+	section, lerr, lok := sketch2d.extract_multi_loop(&sys, chord_mm)
 	if !lok {
 		fmt.eprintln("error:", lerr)
 		// `lerr` is caller-owned: free it on the failure path only.
 		if len(lerr) > 0 { delete(lerr) }
 		return 1
 	}
-	defer sketch2d.loop_extract_destroy(&profile)
-	if !profile.is_closed || len(profile.pts) < 3 || !(profile.signed_area > 0) {
-		fmt.eprintln("error: extracted profile is not a closed CCW loop with positive area; simplify the sketch")
+	defer sketch2d.multi_loop_destroy(&section)
+	if len(section.outer) < 3 || !(section.net_area > 0) {
+		fmt.eprintln("error: extracted section is not a closed CCW outer contour with positive net area; simplify the sketch")
 		return 1
 	}
 
-	loops := make([][][2]f64, 1, context.temp_allocator)
-	loops[0] = profile.pts
+	// Loop 0 is the CCW outer contour, loops 1..n are the CW holes: `extrude_profile_mesh`
+	// resolves the section with an even-odd union, so winding plus containment define the
+	// perforation instead of any particular loop order.
+	loops := make([][][2]f64, 1 + len(section.holes), context.temp_allocator)
+	loops[0] = section.outer
+	for hole, i in section.holes {
+		loops[i + 1] = hole
+	}
 
 	doc: ir.Document
 	ir.document_init(&doc, "extrude_sketch")
@@ -1693,10 +1705,191 @@ cmd_extrude_sketch :: proc(args: []string) -> int {
 		}
 	}
 
-	fmt.printf("extrude-sketch: %s -> %s (dof=%d profile_area=%.3f mm^2 h=%.3f mm tris=%d wt=%v vol=%.3f mm^3)\n",
-		spec_path, out_path, res.dof, profile.signed_area, h_mm, m.tri_count, m.watertight, m.volume_mm3)
+	fmt.printf("extrude-sketch: %s -> %s (dof=%d holes=%d profile_area=%.3f mm^2 h=%.3f mm tris=%d wt=%v vol=%.3f mm^3)\n",
+		spec_path, out_path, res.dof, section.hole_count, section.net_area, h_mm, m.tri_count, m.watertight, m.volume_mm3)
 	if !m.watertight {
 		fmt.eprintln("note: extruded mesh is not watertight; check the sketch profile for self-intersections")
+	}
+	return 0
+}
+
+// Default sweep of a `revolve-sketch` run: a full closed lathe body.
+REVOLVE_SKETCH_DEFAULT_ANGLE_DEG :: 360.0
+
+// Endpoint weld distance (mm) of the contour walk. It is deliberately independent of
+// the tessellation chord so `--segs` cannot silently merge sketch vertices.
+REVOLVE_SKETCH_WELD_TOL :: 1e-4
+
+// cmd_revolve_sketch is the end-to-end 2D -> lathe pipeline: parse a line-oriented
+// parametric constraint sketch, solve it, extract its single closed CCW contour,
+// project that contour onto the (radius, axial) revolve frame (`prepare_revolve_profile`
+// validates it and reports the exact Pappus volume) and sweep it into a watertight
+// solid written as STL, OBJ or STEP AP242.
+// Wiring: os.read_entire_file_from_path -> sketch2d.parse_sketch_spec ->
+// sketch2d.solver_solve -> sketch2d.extract_closed_loop -> sketch2d.prepare_revolve_profile ->
+// brep.revolve_profile_mesh -> mesh.stl_encode_binary | mesh.obj_write_file |
+// brep.write_step_ap242_file.
+cmd_revolve_sketch :: proc(args: []string) -> int {
+	if len(args) < 2 {
+		fmt.eprintln("usage: hw_cad revolve-sketch <spec.txt> <out.stl|out.obj|out.step> [--angle DEG] [--segs N] [--tol E]")
+		return 2
+	}
+	spec_path := args[0]
+	out_path := args[1]
+	opts := sketch2d.DEFAULT_SOLVER_OPTIONS
+	angle_deg := REVOLVE_SKETCH_DEFAULT_ANGLE_DEG
+	// `segs == 0` keeps the default chordal tessellation; a positive value asks for an
+	// exact facet count per full turn.
+	segs := 0
+	for i := 2; i < len(args); i += 1 {
+		switch args[i] {
+		case "--angle":
+			if i + 1 >= len(args) {
+				fmt.eprintln("error: --angle needs a sweep in degrees, e.g. --angle 270")
+				return 2
+			}
+			if !plate_set_f64(args[i + 1], "--angle", &angle_deg) { return 2 }
+			i += 1
+		case "--segs":
+			if i + 1 >= len(args) {
+				fmt.eprintln("error: --segs needs a facet count per full turn, e.g. --segs 96")
+				return 2
+			}
+			if !plate_set_int(args[i + 1], "--segs", &segs) { return 2 }
+			i += 1
+		case "--tol":
+			if i + 1 >= len(args) {
+				fmt.eprintln("error: --tol needs a residual tolerance, e.g. --tol 1e-8")
+				return 2
+			}
+			if !plate_set_f64(args[i + 1], "--tol", &opts.tol) { return 2 }
+			i += 1
+		case:
+			fmt.eprintln("error: unknown revolve-sketch option:", args[i])
+			return 2
+		}
+	}
+	if !(opts.tol > 0) {
+		fmt.eprintln("error: --tol must be > 0")
+		return 2
+	}
+	if math.is_nan(angle_deg) || math.is_inf(angle_deg, 0) || !(angle_deg > 0) || angle_deg > 360 {
+		fmt.eprintln("error: --angle must be a finite sweep in (0, 360] degrees, got", angle_deg)
+		return 2
+	}
+	if segs != 0 && (segs < 3 || segs > 4096) {
+		fmt.eprintln("error: --segs must be between 3 and 4096 facets, got", segs)
+		return 2
+	}
+
+	// Pick the writer from the lowercased suffix so `OUT.STL` behaves like `out.stl`.
+	lower := strings.to_lower(out_path, context.temp_allocator)
+	as_stl := strings.has_suffix(lower, ".stl")
+	as_obj := strings.has_suffix(lower, ".obj")
+	as_step := strings.has_suffix(lower, ".step")
+	if !as_stl && !as_obj && !as_step {
+		fmt.eprintln("error: output path must end in .stl, .obj or .step:", out_path)
+		return 2
+	}
+
+	raw, rerr := os.read_entire_file_from_path(spec_path, context.allocator)
+	if rerr != nil {
+		fmt.eprintln("error: read failed:", spec_path, rerr)
+		return 1
+	}
+	defer delete(raw)
+
+	sys: sketch2d.Solver_System
+	sketch2d.solver_init(&sys)
+	defer sketch2d.solver_destroy(&sys)
+
+	perr, pok := sketch2d.parse_sketch_spec(string(raw), &sys)
+	if !pok {
+		fmt.eprintf("error line %d: %s\n", perr.line, perr.message)
+		if len(perr.message) > 0 { delete(perr.message) }
+		return 1
+	}
+
+	res := sketch2d.solver_solve(&sys, opts)
+	switch res.status {
+	case .Solved:
+	case .Underconstrained:
+		fmt.eprintf("note: sketch is underconstrained — %d DOF remain\n", res.dof)
+	case .Overconstrained:
+		fmt.eprintln("error: sketch is overconstrained — constraints exceed the free variables")
+		return 1
+	case .Inconsistent, .Invalid_Input:
+		fmt.eprintln("error: sketch cannot be solved:", res.err_msg)
+		return 1
+	}
+
+	loop, lerr, lok := sketch2d.extract_closed_loop(&sys, REVOLVE_SKETCH_WELD_TOL)
+	if !lok {
+		fmt.eprintln("error:", lerr)
+		if len(lerr) > 0 { delete(lerr) }
+		return 1
+	}
+	defer sketch2d.loop_extract_destroy(&loop)
+
+	// The sketch lives in (radius, axial) coordinates: axis origin {0, 0}, axis dir {0, 1},
+	// so `r = x` and `z = y`. A contour straddling the axis is rejected by name here.
+	prof, perr_msg, profok := sketch2d.prepare_revolve_profile(&loop, {0, 0}, {0, 1})
+	if !profok {
+		fmt.eprintln("error:", perr_msg)
+		if len(perr_msg) > 0 { delete(perr_msg) }
+		return 1
+	}
+	defer sketch2d.revolve_profile_destroy(&prof)
+
+	tol := ir.DEFAULT_TOLERANCE
+	if segs != 0 {
+		// `--segs` names the facet count of the largest ring: invert the sagitta relation
+		// chord = r*(1 - cos(pi/segs)) so the chord-driven tessellator emits about `segs`
+		// steps per full turn on `max_r`.
+		if prof.max_r > 0 {
+			tol.chordal_mm = prof.max_r * (1.0 - math.cos(math.PI / f64(segs)))
+		}
+		if math.is_nan(tol.chordal_mm) || math.is_inf(tol.chordal_mm, 0) || !(tol.chordal_mm > 0) {
+			fmt.eprintln("error: --segs produced a degenerate chord for this profile; pass a larger facet count or drop --segs")
+			return 2
+		}
+	}
+
+	doc: ir.Document
+	ir.document_init(&doc, "revolve_sketch")
+	defer ir.document_destroy(&doc)
+
+	m, _, eerr := brep.revolve_profile_mesh(&doc, "revolve_part", prof.pts_rz, angle_deg, tol)
+	if eerr.kind != .None {
+		fmt.eprintln("error:", eerr.message)
+		return 1
+	}
+	defer mesh.mesh_destroy(&m)
+
+	switch {
+	case as_stl:
+		bin := mesh.stl_encode_binary(&m)
+		defer delete(bin)
+		if werr := os.write_entire_file_from_bytes(out_path, bin); werr != nil {
+			fmt.eprintln("error: STL write failed:", out_path, werr)
+			return 1
+		}
+	case as_obj:
+		if !mesh.obj_write_file(out_path, &m) {
+			fmt.eprintln("error: OBJ write failed:", out_path)
+			return 1
+		}
+	case as_step:
+		if !brep.write_step_ap242_file(out_path, &m, "revolve_part") {
+			fmt.eprintln("error: STEP write failed:", out_path)
+			return 1
+		}
+	}
+
+	fmt.printf("revolve-sketch: %s -> %s (dof=%d pappus_vol=%.3f mm^3 angle=%.1f deg tris=%d wt=%v vol=%.3f mm^3)\n",
+		spec_path, out_path, res.dof, prof.pappus_volume, angle_deg, m.tri_count, m.watertight, m.volume_mm3)
+	if !m.watertight {
+		fmt.eprintln("note: revolved mesh is not watertight; check the sketch profile for axis crossings or self-intersections")
 	}
 	return 0
 }
@@ -2197,6 +2390,8 @@ main :: proc() {
 		code = cmd_dxf_extrude(os.args[2:])
 	case "extrude-sketch":
 		code = cmd_extrude_sketch(os.args[2:])
+	case "revolve-sketch":
+		code = cmd_revolve_sketch(os.args[2:])
 	case "bom":
 		code = cmd_bom(os.args[2:])
 	case "deviation":

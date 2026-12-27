@@ -1064,7 +1064,7 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"eps":{"type":"number","description":"Plane distance tolerance in mm (default 1e-7)"}},`,
 		`"required":["path","origin","normal"]}},`,
 		`{"name":"cad_extrude_sketch",`,
-		`"description":"Solve a 2D parametric constraint sketch authored in the spec DSL (same syntax as cad_solve_sketch_spec), weld the solved lines into one closed CCW contour, and extrude it into a single watertight solid in exact f64, returning solved status, DOF, residual, profile area and perimeter, triangle count, watertightness and volume, optionally writing the solid as binary STL and the solved sketch as a Swiss-Grid Dark SVG sheet.",`,
+		`"description":"Solve a 2D parametric constraint sketch authored in the spec DSL (same syntax as cad_solve_sketch_spec), weld the solved lines into closed CCW contours, and extrude them into a single watertight solid in exact f64 — inner line loops and circles become through-holes, so one sketch yields a perforated plate — returning solved status, DOF, residual, net profile area, profile perimeter, hole count, triangle count, watertightness and volume, optionally writing the solid as binary STL and the solved sketch as a Swiss-Grid Dark SVG sheet.",`,
 		`"inputSchema":{"type":"object","properties":{`,
 		`"spec":{"type":"string","description":"Inline DSL text, one directive per line ('#' starts a comment); mutually exclusive with 'path'"},`,
 		`"path":{"type":"string","description":"Path to a .txt or .sketch DSL file; mutually exclusive with 'spec'"},`,
@@ -1073,6 +1073,17 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"out_svg":{"type":"string","description":"Optional output SVG path of the solved 2D sketch (must end in .svg and may not overwrite 'path')"},`,
 		`"tol":{"type":"number","description":"Residual-norm convergence tolerance (default 1e-8, must be finite and > 0)"}},`,
 		`"required":["height_mm"],"anyOf":[{"required":["spec"]},{"required":["path"]}]}}`,
+		`,`,
+		`{"name":"cad_revolve_sketch",`,
+		`"description":"Solve a 2D parametric constraint sketch authored in the spec DSL (same syntax as cad_solve_sketch_spec), weld the solved lines into one closed CCW contour, project it onto the +Y revolve axis and sweep it by angle_deg into a watertight solid in exact f64, returning solved status, DOF, residual, radial span, axial height, exact Pappus centroid volume, triangle count, watertightness and swept volume, optionally writing the solid as binary STL.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"spec":{"type":"string","description":"Inline DSL text, one directive per line ('#' starts a comment); mutually exclusive with 'path'"},`,
+		`"path":{"type":"string","description":"Path to a .txt or .sketch DSL file; mutually exclusive with 'spec'"},`,
+		`"angle_deg":{"type":"number","description":"Sweep angle in degrees, inside (0, 360] (default 360)"},`,
+		`"segs":{"type":"integer","description":"Facets per full turn, clamped to 8..256 (default 48)"},`,
+		`"out_stl":{"type":"string","description":"Optional output binary STL path (must end in .stl and may not overwrite 'path')"},`,
+		`"tol":{"type":"number","description":"Residual-norm convergence tolerance (default 1e-8, must be finite and > 0)"}},`,
+		`"anyOf":[{"required":["spec"]},{"required":["path"]}]}}`,
 		`,`,
 		`{"name":"cad_reverse_hwcad",`,
 		`"description":"Reverse-engineer a raw STL, OBJ, or 3MF mesh into editable parametric .hwcad text using topological plane/cylinder feature recognition (bounding stock box minus recognized cylindrical holes), optionally writing the .hwcad file.",`,
@@ -4304,19 +4315,39 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			return wrap(fmt.tprintf("sketch is invalid: %s", res.err_msg), true, allocator)
 		}
 
-		// The extrusion contract is one CCW ring in mm: the extractor welds coincident endpoints,
-		// walks the ring and reports an actionable error when the lines do not close.
-		lp, lmsg, lok := sketch2d.extract_closed_loop(&sys, 1e-6, context.temp_allocator)
-		if !lok { return wrap(lmsg, true, allocator) }
-		defer sketch2d.loop_extract_destroy(&lp, context.temp_allocator)
-		if !lp.is_closed || len(lp.pts) < 3 || len(lp.pts) > brep.FEATURES_MAX_LOOP_VERTS {
+		// The extrusion contract is one CCW outer ring in mm plus zero or more CW hole rings: the
+		// multi-loop extractor welds coincident endpoints, walks *every* closed ring, picks the
+		// largest as the outer contour and turns the inner line loops and circles into holes, so a
+		// single constrained sketch extrudes straight into a perforated plate instead of failing as
+		// a branching graph.
+		ml, mmsg, mlok := sketch2d.extract_multi_loop(&sys, 1e-6, 32, context.temp_allocator)
+		if !mlok { return wrap(mmsg, true, allocator) }
+		defer sketch2d.multi_loop_destroy(&ml, context.temp_allocator)
+		if len(ml.outer) < 3 || len(ml.outer) > brep.FEATURES_MAX_LOOP_VERTS {
 			return wrap(fmt.tprintf(
-				"solved sketch yielded %d contour point(s) (closed=%v); a single closed ring of 3..%d points is required",
-				len(lp.pts), lp.is_closed, brep.FEATURES_MAX_LOOP_VERTS), true, allocator)
+				"solved sketch yielded a %d-point outer contour with %d hole(s); a closed outer ring of 3..%d points is required",
+				len(ml.outer), ml.hole_count, brep.FEATURES_MAX_LOOP_VERTS), true, allocator)
 		}
-		loops := make([][][2]f64, 1, context.temp_allocator)
+		loops := make([][][2]f64, 1 + ml.hole_count, context.temp_allocator)
 		defer delete(loops, context.temp_allocator)
-		loops[0] = lp.pts
+		loops[0] = ml.outer
+		for hole, hi in ml.holes {
+			loops[1 + hi] = hole
+		}
+		// Perimeter is reported for the whole section (outer contour plus every hole ring) so the
+		// number keeps its old meaning for a single-loop sketch and stays additive for perforated ones.
+		perimeter_mm := 0.0
+		for loop in loops {
+			n := len(loop)
+			if n < 2 { continue }
+			for i in 0 ..< n {
+				p := loop[i]
+				q := loop[(i + 1) % n]
+				dx := q[0] - p[0]
+				dy := q[1] - p[1]
+				perimeter_mm += math.sqrt(dx * dx + dy * dy)
+			}
+		}
 
 		doc: ir.Document
 		ir.document_init(&doc, "mcp_extrude_sketch", ir.DEFAULT_TOLERANCE, context.temp_allocator)
@@ -4327,8 +4358,8 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		// A self-intersecting profile caps into a non-manifold shell: report it instead of shipping it.
 		if !m.watertight {
 			return wrap(fmt.tprintf(
-				"sketch extrusion of %d contour point(s) is not watertight (%d tris); the solved profile self-intersects or is degenerate",
-				len(lp.pts), m.tri_count), true, allocator)
+				"sketch extrusion of a %d-point outer contour with %d hole(s) is not watertight (%d tris); the solved profile self-intersects or is degenerate",
+				len(ml.outer), ml.hole_count, m.tri_count), true, allocator)
 		}
 
 		// The sheet is rendered from the *solved* configuration, so the drawing is the answer. The
@@ -4386,9 +4417,10 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		fmt.sbprintf(&sb, `,"dof":%d,"residual":`, res.dof)
 		strings.write_string(&sb, json_f64_6(res.residual_norm, allocator))
 		strings.write_string(&sb, `,"profile_area_mm2":`)
-		strings.write_string(&sb, json_f64_3(lp.signed_area, allocator))
+		strings.write_string(&sb, json_f64_3(ml.net_area, allocator))
 		strings.write_string(&sb, `,"perimeter_mm":`)
-		strings.write_string(&sb, json_f64_3(lp.perimeter, allocator))
+		strings.write_string(&sb, json_f64_3(perimeter_mm, allocator))
+		fmt.sbprintf(&sb, `,"hole_count":%d`, ml.hole_count)
 		strings.write_string(&sb, `,"height_mm":`)
 		strings.write_string(&sb, json_f64_3(height_mm, allocator))
 		fmt.sbprintf(&sb, `,"tri_count":%d,"watertight":%v,"volume_mm3":`, m.tri_count, m.watertight)
@@ -4397,6 +4429,137 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		strings.write_string(&sb, json_quote(out_stl, allocator))
 		strings.write_string(&sb, `,"out_svg":`)
 		strings.write_string(&sb, json_quote(out_svg, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_revolve_sketch":
+		// Axisymmetric counterpart to `cad_extrude_sketch`: the same spec DSL, but the solved ring is
+		// projected onto the +Y revolve axis and swept, so bushes, pulleys, bowls and nozzles come
+		// straight out of a constrained 2D section with no intermediate mesh file.
+		spec_text := get_str_arg(args, "spec")
+		spec_path := get_str_arg(args, "path")
+		if len(spec_text) == 0 && len(spec_path) == 0 {
+			return wrap(
+				"missing required parameter 'spec' (inline DSL text) or 'path' (DSL file)",
+				true, allocator,
+			)
+		}
+		if len(spec_text) > 0 && len(spec_path) > 0 {
+			return wrap(
+				"'spec' and 'path' are mutually exclusive: send inline DSL text or a file path, not both",
+				true, allocator,
+			)
+		}
+		angle_deg := get_f64_arg(args, "angle_deg", 360.0)
+		if !f64_is_finite(angle_deg) || !(angle_deg > 0) || angle_deg > 360.0 {
+			return wrap(fmt.tprintf("invalid angle_deg %g (must be finite and inside (0, 360])", angle_deg), true, allocator)
+		}
+		segs_req := get_f64_arg(args, "segs", 48.0)
+		if !f64_is_finite(segs_req) {
+			return wrap(fmt.tprintf("invalid segs %g (must be finite)", segs_req), true, allocator)
+		}
+		segs := int(clamp(segs_req, 8.0, 256.0))
+		out_stl := get_str_arg(args, "out_stl")
+		if len(out_stl) > 0 {
+			if !strings.has_suffix(strings.to_lower(out_stl, context.temp_allocator), ".stl") {
+				return wrap(fmt.tprintf("out_stl must end in .stl, got '%s'", out_stl), true, allocator)
+			}
+			// Overwriting the DSL source with the solid would destroy the input the answer came from.
+			if len(spec_path) > 0 && tool_same_path(spec_path, out_stl) {
+				return wrap(tool_overwrite_msg("path", spec_path, "out_stl", allocator), true, allocator)
+			}
+		}
+		tol := get_f64_arg(args, "tol", SPEC_SOLVE_DEFAULT_TOL)
+		if !f64_is_finite(tol) || !(tol > 0) {
+			return wrap(fmt.tprintf("invalid tol %g (must be finite and > 0)", tol), true, allocator)
+		}
+
+		text := spec_text
+		if len(spec_path) > 0 {
+			data, rmsg := tool_file_read(spec_path, context.temp_allocator)
+			if len(rmsg) > 0 { return wrap(rmsg, true, allocator) }
+			text = string(data)
+		}
+
+		sys: sketch2d.Solver_System
+		sketch2d.solver_init(&sys, context.temp_allocator)
+		defer sketch2d.solver_destroy(&sys)
+
+		perr, parsed := sketch2d.parse_sketch_spec(text, &sys, context.temp_allocator)
+		if !parsed {
+			if perr.line > 0 {
+				return wrap(fmt.tprintf("line %d: %s", perr.line, perr.message), true, allocator)
+			}
+			return wrap(perr.message, true, allocator)
+		}
+
+		opts := sketch2d.DEFAULT_SOLVER_OPTIONS
+		opts.tol = tol
+		res := sketch2d.solver_solve(&sys, opts, context.temp_allocator)
+		if res.status == .Invalid_Input {
+			return wrap(fmt.tprintf("sketch is invalid: %s", res.err_msg), true, allocator)
+		}
+
+		// The revolve contract is one closed ring: the extractor welds coincident endpoints, walks the
+		// ring and reports an actionable error when the lines do not close.
+		lp, lmsg, lok := sketch2d.extract_closed_loop(&sys, 1e-6, context.temp_allocator)
+		if !lok { return wrap(lmsg, true, allocator) }
+		defer sketch2d.loop_extract_destroy(&lp, context.temp_allocator)
+
+		// Projecting onto the +Y axis rejects axis-crossing sections and mirrors a purely negative-side
+		// profile onto r >= 0, so both drafting conventions around the axis work.
+		prof, pmsg, pok := sketch2d.prepare_revolve_profile(&lp, [2]f64{0, 0}, [2]f64{0, 1}, 1e-6, context.temp_allocator)
+		if !pok { return wrap(pmsg, true, allocator) }
+		defer sketch2d.revolve_profile_destroy(&prof, context.temp_allocator)
+
+		// `segs` is a facet count per full turn while the kernel takes a sagitta: convert with the
+		// inscribed-polygon relation chord = r * (1 - cos(pi / segs)) so the request is honoured.
+		rtol := ir.DEFAULT_TOLERANCE
+		if prof.max_r > 0 {
+			sag := prof.max_r * (1.0 - math.cos(math.PI / f64(segs)))
+			if sag > 0 && f64_is_finite(sag) {
+				rtol.chordal_mm = sag
+			}
+		}
+
+		doc: ir.Document
+		ir.document_init(&doc, "mcp_revolve_sketch", ir.DEFAULT_TOLERANCE, context.temp_allocator)
+		defer ir.document_destroy(&doc)
+		m, _, rerr := brep.revolve_profile_mesh(&doc, "sketch_revolve", prof.pts_rz, angle_deg, rtol, context.temp_allocator)
+		if rerr.kind != .None { return wrap(rerr.message, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		// A self-intersecting or axis-crossing section sweeps into a non-manifold shell: report it.
+		if !m.watertight {
+			return wrap(fmt.tprintf(
+				"sketch revolution of a %d-point profile at %g deg is not watertight (%d tris); the solved profile self-intersects, touches the axis wrongly, or is degenerate",
+				len(prof.pts_rz), angle_deg, m.tri_count), true, allocator)
+		}
+
+		if len(out_stl) > 0 {
+			bin := mesh.stl_encode_binary(&m, "hw_cad revolve sketch", context.temp_allocator)
+			if werr := os.write_entire_file_from_bytes(out_stl, bin); werr != nil {
+				return wrap(fmt.tprintf("write failed for '%s': %v", out_stl, werr), true, allocator)
+			}
+		}
+
+		sb := strings.builder_make(allocator)
+		strings.write_byte(&sb, '{')
+		strings.write_string(&sb, `"status":`)
+		strings.write_string(&sb, json_quote(mcp_sketch_status_name(res.status), allocator))
+		fmt.sbprintf(&sb, `,"dof":%d,"residual":`, res.dof)
+		strings.write_string(&sb, json_f64_6(res.residual_norm, allocator))
+		strings.write_string(&sb, `,"min_r_mm":`)
+		strings.write_string(&sb, json_f64_3(prof.min_r, allocator))
+		strings.write_string(&sb, `,"max_r_mm":`)
+		strings.write_string(&sb, json_f64_3(prof.max_r, allocator))
+		strings.write_string(&sb, `,"axial_height_mm":`)
+		strings.write_string(&sb, json_f64_3(prof.axial_height, allocator))
+		strings.write_string(&sb, `,"pappus_volume_mm3":`)
+		strings.write_string(&sb, json_f64_3(prof.pappus_volume, allocator))
+		fmt.sbprintf(&sb, `,"tri_count":%d,"watertight":%v,"volume_mm3":`, m.tri_count, m.watertight)
+		strings.write_string(&sb, json_f64_3(f64(m.volume_mm3), allocator))
+		strings.write_string(&sb, `,"out_stl":`)
+		strings.write_string(&sb, json_quote(out_stl, allocator))
 		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
 	}
