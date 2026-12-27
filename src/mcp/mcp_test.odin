@@ -40,7 +40,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [18]string{
+	names := [21]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -59,10 +59,14 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_slice",
 		"cad_export_3mf",
 		"cad_export_glb",
+		"cad_voxelize",
+		"cad_thread",
+		"cad_eval",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
 	}
+	testing.expect_value(t, strings.count(list_reply, `"name":"cad_`), len(names))
 }
 
 // A missing STL must surface as a tool-level error while keeping the JSON-RPC id intact.
@@ -151,4 +155,120 @@ test_mcp_pmi_tool :: proc(t: ^testing.T) {
 	} else {
 		testing.expect(t, strings.contains(pmi_reply, `"isError":true`), pmi_reply)
 	}
+}
+
+// cad_thread must emit a watertight ISO 68-1 shaft and reject impossible parameters.
+@(test)
+test_mcp_thread_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	reply := handle_request(`{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"cad_thread","arguments":{"major_d_mm":8,"pitch_mm":1.25,"length_mm":12}}}`)
+	testing.expect(t, strings.contains(reply, `"id":41`), "cad_thread must preserve the id")
+	testing.expect(t, strings.contains(reply, `"isError":false`), reply)
+	parsed, perr := json.parse_string(reply, .JSON, true, context.temp_allocator)
+	testing.expectf(t, perr == .None, "cad_thread must emit valid JSON (err=%v): %s", perr, reply)
+	_ = parsed
+	testing.expect(t, strings.contains(reply, `watertight\":true`), "M8 shaft must be watertight")
+	testing.expect(t, strings.contains(reply, `segs_per_turn\":32`), "cad_thread must default to 32 segments per turn")
+	testing.expect(t, strings.contains(reply, `\"tris\":`), "cad_thread must report a triangle count")
+	testing.expect(t, strings.contains(reply, `volume_mm3`), "cad_thread must report a volume")
+	testing.expect(t, strings.contains(reply, `major_d_mm`), "cad_thread must echo the requested diameter")
+
+	bad := handle_request(`{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"cad_thread","arguments":{"major_d_mm":8,"pitch_mm":-1.25,"length_mm":12}}}`)
+	testing.expect(t, strings.contains(bad, `"id":42`), "invalid thread must preserve the id")
+	testing.expect(t, strings.contains(bad, `"isError":true`), "non-positive pitch must be rejected")
+}
+
+// cad_eval must parse and evaluate inline .hwcad text, merge live bodies, and export on request.
+@(test)
+test_mcp_eval_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	// Inline .hwcad source: a 20x20x10 block with a 4 mm radius through hole (boolean subtract).
+	eval_reply := handle_request(`{"jsonrpc":"2.0","id":61,"method":"tools/call","params":{"name":"cad_eval","arguments":{"source":"doc \"eval_box\"\nfeature \"block\" box p=20,20,10,0,0,0 sketch=0\nfeature \"hole\" cylinder p=4,14,10,10,-2,0 sketch=0\nfeature \"drilled\" boolean_subtract deps=block,hole\n"}}}`)
+	testing.expect(t, strings.contains(eval_reply, `"id":61`), "cad_eval must preserve the id")
+	testing.expect(t, strings.contains(eval_reply, `"isError":false`), eval_reply)
+	parsed, perr := json.parse_string(eval_reply, .JSON, true, context.temp_allocator)
+	testing.expectf(t, perr == .None, "cad_eval must emit valid JSON (err=%v): %s", perr, eval_reply)
+	_ = parsed
+	testing.expect(t, strings.contains(eval_reply, `name\":\"eval_box\"`), "cad_eval must report the document name")
+	testing.expect(t, strings.contains(eval_reply, `bodies\":1`), "the boolean subtract must leave exactly one live body")
+	testing.expect(t, strings.contains(eval_reply, `tris\":`), "cad_eval must report a triangle count")
+	testing.expect(t, strings.contains(eval_reply, `total_vol_mm3`), "cad_eval must report the merged volume")
+
+	out_stl := "mcp_eval_tmp.stl"
+	defer os.remove(out_stl)
+	exported := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":62,"method":"tools/call","params":{"name":"cad_eval","arguments":{"source":"doc \"cube\"\nfeature \"body\" box p=10,10,10,0,0,0 sketch=0\n","out_stl":"`,
+		out_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(exported, `"isError":false`), exported)
+	testing.expect(t, strings.contains(exported, `out_stl`), "cad_eval must echo the requested STL path")
+	testing.expect(t, os.exists(out_stl), "cad_eval must write out_stl when asked")
+
+	empty := handle_request(`{"jsonrpc":"2.0","id":63,"method":"tools/call","params":{"name":"cad_eval","arguments":{}}}`)
+	testing.expect(t, strings.contains(empty, `"id":63`), "missing input must preserve the id")
+	testing.expect(t, strings.contains(empty, `"isError":true`), "cad_eval must require source or path")
+
+	bad_src := handle_request(`{"jsonrpc":"2.0","id":64,"method":"tools/call","params":{"name":"cad_eval","arguments":{"source":"feature \"x\" widget p=1"}}}`)
+	testing.expect(t, strings.contains(bad_src, `"id":64`), "bad source must preserve the id")
+	testing.expect(t, strings.contains(bad_src, `"isError":true`), "an unknown .hwcad feature kind must be rejected")
+}
+
+// cad_voxelize must fail cleanly on a missing mesh and voxelize a generated box on a temp STL.
+@(test)
+test_mcp_voxelize_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	miss := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":71,"method":"tools/call","params":{"name":"cad_voxelize","arguments":{"path":"`,
+		MISSING_STL,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(miss, `"id":71`), "missing STL must preserve the id")
+	testing.expect(t, strings.contains(miss, `"isError":true`), "missing STL must produce a tool error")
+
+	// The voxel input is generated by cad_primitive so the test needs no binary fixture checked in.
+	box_stl := "mcp_voxelize_tmp_box.stl"
+	grid_stl := "mcp_voxelize_tmp_grid.stl"
+	defer os.remove(box_stl)
+	defer os.remove(grid_stl)
+	prim := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":72,"method":"tools/call","params":{"name":"cad_primitive","arguments":{"kind":"box","out":"`,
+		box_stl,
+		`","a":10,"b":8,"c":6}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(prim, `"isError":false`), prim)
+	if !os.exists(box_stl) {
+		testing.expect(t, false, "cad_primitive must write the voxel test STL")
+		return
+	}
+
+	vox := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":73,"method":"tools/call","params":{"name":"cad_voxelize","arguments":{"path":"`,
+		box_stl,
+		`","pitch_mm":1.5,"max_dim":32,"include_supports":true,"out_path":"`,
+		grid_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(vox, `"id":73`), "cad_voxelize must preserve the id")
+	testing.expect(t, strings.contains(vox, `"isError":false`), vox)
+	parsed, perr := json.parse_string(vox, .JSON, true, context.temp_allocator)
+	testing.expectf(t, perr == .None, "cad_voxelize must emit valid JSON (err=%v): %s", perr, vox)
+	_ = parsed
+	vox_keys := [6]string{"nx", "ny", "nz", "solid_count", "solid_vol_mm3", "support_count"}
+	for key in vox_keys {
+		testing.expectf(t, strings.contains(vox, key), "cad_voxelize must report %s", key)
+	}
+	testing.expect(t, strings.contains(vox, `pitch_mm`), "cad_voxelize must report the effective pitch")
+	testing.expect(t, os.exists(grid_stl), "cad_voxelize must write out_path when asked")
+
+	bad_pitch := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":74,"method":"tools/call","params":{"name":"cad_voxelize","arguments":{"path":"`,
+		box_stl,
+		`","pitch_mm":0}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(bad_pitch, `"id":74`), "bad pitch must preserve the id")
+	testing.expect(t, strings.contains(bad_pitch, `"isError":true`), "a non-positive pitch must be rejected")
 }

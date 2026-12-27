@@ -77,5 +77,7 @@
 - [x] Re-swept 609 real STEP files after pole-lune sphere fix: **606/609 OK (0 err)**, **261,543/261,838 faces (99.89%, 295 skipped)**, **16.26M tris**.
 - [x] Add BVH-accelerated 3D solid voxelizer, vertical-drop FDM support-volume estimator, and watertight exposed-face voxel mesher (`src/mesh/voxelize.odin`) + `hw_cad voxelize` CLI.
 - [x] Add ISO 68-1 metric screw thread / bolt shaft solid builder (`M3`–`M16` presets, smooth run-out caps, provenance, `src/brep/thread.odin`) + `hw_cad thread` CLI.
+- [x] Continue `references/usd-brep` port: trimmed NURBS face UV point-in-face classifier (outer/hole/island nesting, periodic U/V wrap, tolerance band) and compacted trimmed grid tessellator (`src/nurbs/trim.odin`).
+- [x] Expand stdio MCP server (`src/mcp/`) to 21 JSON-validated native tools (added `cad_voxelize`, `cad_thread`, `cad_eval`).
 - [ ] Continue `references/usd-brep` port: general trimmed NURBS surface-surface intersection & B-rep boolean parity against `acid-1` to `acid-10` / `arris` blend operand pairs.
 - [ ] Close remaining 244/261,838 (0.09%) STEP tessellation skips (starting with `hd17-output-preloader.step` 30 cylinder faces) and add true curved-face boundary loop clipping for zero-gap rendering.

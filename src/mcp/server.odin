@@ -9,6 +9,7 @@ import "core:os"
 import "core:strings"
 import "hwcad:brep"
 import "hwcad:dfm"
+import "hwcad:hwcad_text"
 import "hwcad:ir"
 import "hwcad:mesh"
 import "hwcad:nurbs"
@@ -36,6 +37,22 @@ SNAPSHOT_MIN_PX    :: 64
 SNAPSHOT_MAX_PX    :: 2048
 SNAPSHOT_DEFAULT_W :: 640
 SNAPSHOT_DEFAULT_H :: 480
+
+// Voxel pitch and grid extents are clamped in f64 space so a hostile request cannot
+// allocate an unbounded grid (voxelize_solid_bvh honours max_dim as its hard cap).
+VOXEL_MIN_PITCH_MM    :: 1e-3
+VOXEL_MAX_PITCH_MM    :: 1e4
+VOXEL_DEFAULT_PITCH   :: 1.0
+VOXEL_MIN_DIM         :: 4
+VOXEL_MAX_DIM         :: 256
+VOXEL_DEFAULT_MAX_DIM :: 64
+
+// Thread tessellation bounds: 12 segments/turn is the helix resolution floor.
+THREAD_MIN_SEGS              :: 12
+THREAD_MAX_SEGS              :: 128
+THREAD_DEFAULT_SEGS_PER_TURN :: 32
+// Axial row budget keeps a pathological length/pitch ratio from allocating a huge mesh.
+THREAD_MAX_ROWS              :: 20000
 
 Tool_Def :: struct {
 	name:        string `json:"name"`,
@@ -188,6 +205,23 @@ get_f64_arg :: proc(args: json.Object, key: string, default_val := 0.0) -> f64 {
 	return default_val
 }
 
+// Tolerant boolean reader: accepts JSON booleans, 0/1 integers, and "true"/"1" strings.
+get_bool_arg :: proc(args: json.Object, key: string, default_val := false) -> bool {
+	v, ok := args[key]
+	if !ok { return default_val }
+	#partial switch x in v {
+	case json.Boolean:
+		return x
+	case json.Integer:
+		return x != 0
+	case json.Float:
+		return x != 0
+	case json.String:
+		return x == "true" || x == "1"
+	}
+	return default_val
+}
+
 // Escapes a string into a JSON string literal (quotes included) for hand-built JSON payloads.
 json_quote :: proc(s: string, allocator := context.temp_allocator) -> string {
 	b, err := json.marshal(s, allocator = allocator)
@@ -314,7 +348,10 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`{"name":"cad_pmi","description":"Extract STEP AP203/AP214/AP242 GD&T, datum, and dimensional PMI: counts plus the tightest tolerance and sample entries scaled to mm.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP (.step/.stp) file"}},"required":["path"]}},` +
 		`{"name":"cad_slice","description":"Slice an STL mesh with a Z plane, report loop count and section area, and optionally write the section as an ASCII DXF.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL path"},"z_mm":{"type":"number","description":"Slice plane height in mm (default: mid-Z of the mesh bounds)"},"dxf_out":{"type":"string","description":"Optional output DXF path"}},"required":["path"]}},` +
 		`{"name":"cad_export_3mf","description":"Export an STL mesh as a 3MF archive (OPC package with 3D model part).","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL path"},"out":{"type":"string","description":"Output 3MF path"},"name":{"type":"string","description":"Optional part name"}},"required":["path","out"]}},` +
-		`{"name":"cad_export_glb","description":"Export an STL mesh as a glTF 2.0 binary GLB with optional smooth (crease-angle) normals.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL path"},"out":{"type":"string","description":"Output GLB path"},"smooth":{"type":"boolean","description":"Smooth normals with a 45 degree crease angle (default true)"}},"required":["path","out"]}}` +
+		`{"name":"cad_export_glb","description":"Export an STL mesh as a glTF 2.0 binary GLB with optional smooth (crease-angle) normals.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL path"},"out":{"type":"string","description":"Output GLB path"},"smooth":{"type":"boolean","description":"Smooth normals with a 45 degree crease angle (default true)"}},"required":["path","out"]}},` +
+	`{"name":"cad_voxelize","description":"Voxelize a solid STL or OBJ mesh through its BVH, optionally estimate vertical FDM support volume, and optionally write the voxel surface as STL.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL or OBJ path"},"pitch_mm":{"type":"number","description":"Voxel pitch in mm (default 1.0, must be > 0)"},"max_dim":{"type":"integer","description":"Max cells per axis, clamped to 4..256 (default 64)"},"include_supports":{"type":"boolean","description":"Also mark and export vertical FDM support cells (default false)"},"out_path":{"type":"string","description":"Optional output voxel-surface STL path"}},"required":["path"]}},` +
+	`{"name":"cad_thread","description":"Generate a watertight ISO 68-1 metric threaded shaft solid (helical thread, flat crest/root) and report triangle count and volume.","inputSchema":{"type":"object","properties":{"major_d_mm":{"type":"number","description":"Thread major diameter in mm (> 0)"},"pitch_mm":{"type":"number","description":"Thread pitch in mm (> 0 and < half the major diameter)"},"length_mm":{"type":"number","description":"Shaft length in mm (>= one full pitch)"},"segs_per_turn":{"type":"integer","description":"Helix segments per turn, clamped to 12..128 (default 32)"},"out_path":{"type":"string","description":"Optional output STL path"}},"required":["major_d_mm","pitch_mm","length_mm"]}},` +
+	`{"name":"cad_eval","description":"Parse inline .hwcad text or a .hwcad file, evaluate the parametric document, merge the live bodies, and optionally export the merged mesh as STL, GLB, or 3MF.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .hwcad document text"},"path":{"type":"string","description":"Path to a .hwcad file"},"out_stl":{"type":"string","description":"Optional output STL path"},"out_glb":{"type":"string","description":"Optional output GLB path"},"out_3mf":{"type":"string","description":"Optional output 3MF path"}},"required":[]}}` +
 	`]}`
 }
 
@@ -839,6 +876,189 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		strings.write_string(&sb, `{"out":`)
 		strings.write_string(&sb, json_quote(out_p, allocator))
 		fmt.sbprintf(&sb, `,"tris":%d,"smooth":%v,"crease_deg":%.1f}`, m.tri_count, smooth, 45.0)
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_voxelize":
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		lower := strings.to_lower(path, context.temp_allocator)
+		is_obj := strings.has_suffix(lower, ".obj")
+		if !is_obj && !strings.has_suffix(lower, ".stl") {
+			return wrap("cad_voxelize expects a .stl or .obj file", true, allocator)
+		}
+		if guard := tool_file_check(path); len(guard) > 0 { return wrap(guard, true, allocator) }
+		// Pitch is validated in f64 space before narrowing to f32: NaN/Inf/<=0 must never reach the sampler.
+		pitch_req := get_f64_arg(args, "pitch_mm", f64(VOXEL_DEFAULT_PITCH))
+		if !f64_is_finite(pitch_req) || !(pitch_req > 0) {
+			return wrap(fmt.tprintf("invalid pitch_mm %g (must be finite and > 0 mm)", pitch_req), true, allocator)
+		}
+		pitch := f32(clamp(pitch_req, f64(VOXEL_MIN_PITCH_MM), f64(VOXEL_MAX_PITCH_MM)))
+		maxd_req := get_f64_arg(args, "max_dim", f64(VOXEL_DEFAULT_MAX_DIM))
+		if !f64_is_finite(maxd_req) { maxd_req = f64(VOXEL_DEFAULT_MAX_DIM) }
+		max_dim := int(clamp(maxd_req, f64(VOXEL_MIN_DIM), f64(VOXEL_MAX_DIM)))
+		include_supports := get_bool_arg(args, "include_supports", false)
+
+		vm: mesh.Tri_Mesh
+		if is_obj {
+			om, omsg, ook := mesh.obj_load_file(path, context.temp_allocator, true)
+			if !ook { return wrap(omsg, true, allocator) }
+			vm = om
+		} else {
+			sm, smsg, sok := mesh.stl_load_file(path, context.temp_allocator, true)
+			if !sok { return wrap(smsg, true, allocator) }
+			vm = sm
+		}
+		defer mesh.mesh_destroy(&vm)
+		b := mesh.bvh_build(&vm, context.temp_allocator)
+		defer mesh.bvh_destroy(&b)
+		vg, vok := mesh.voxelize_solid_bvh(&vm, &b, pitch, max_dim, context.temp_allocator)
+		if !vok {
+			return wrap(fmt.tprintf("voxelization failed for '%s' (pitch=%g mm, max_dim=%d)", path, f64(pitch), max_dim), true, allocator)
+		}
+		defer mesh.voxel_grid_destroy(&vg)
+		support_vol := 0.0
+		if include_supports {
+			support_vol = mesh.voxel_mark_fdm_supports(&vg)
+		}
+		res_pitch := f64(vg.pitch_mm)
+		solid_vol := f64(vg.solid_count) * res_pitch * res_pitch * res_pitch
+		out_p := get_str_arg(args, "out_path")
+		out_tris := 0
+		out_watertight := false
+		if len(out_p) > 0 {
+			grid := mesh.voxel_to_mesh(&vg, include_supports, context.temp_allocator)
+			defer mesh.mesh_destroy(&grid)
+			out_tris = grid.tri_count
+			out_watertight = grid.watertight
+			bin := mesh.stl_encode_binary(&grid, "hw_cad voxel", context.temp_allocator)
+			if werr := os.write_entire_file_from_bytes(out_p, bin); werr != nil {
+				return wrap(fmt.tprintf("write failed for '%s': %v", out_p, werr), true, allocator)
+			}
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"path":`)
+		strings.write_string(&sb, json_quote(path, allocator))
+		fmt.sbprintf(&sb, `,"nx":%d,"ny":%d,"nz":%d,"pitch_mm":%s,"max_dim":%d,"include_supports":%v,"solid_count":%d,"solid_vol_mm3":%s,"support_count":%d,"support_vol_mm3":%s`,
+			vg.nx, vg.ny, vg.nz, json_f64_3(res_pitch, allocator), max_dim, include_supports,
+			vg.solid_count, json_f64_3(solid_vol, allocator), vg.support_count, json_f64_3(support_vol, allocator))
+		if len(out_p) > 0 {
+			strings.write_string(&sb, `,"out_path":`)
+			strings.write_string(&sb, json_quote(out_p, allocator))
+			fmt.sbprintf(&sb, `,"out_tris":%d,"out_watertight":%v`, out_tris, out_watertight)
+		}
+		strings.write_string(&sb, "}")
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_thread":
+		major_d := get_f64_arg(args, "major_d_mm")
+		pitch_mm := get_f64_arg(args, "pitch_mm")
+		length_mm := get_f64_arg(args, "length_mm")
+		if !f64_is_finite(major_d) || !(major_d > 0) {
+			return wrap(fmt.tprintf("invalid major_d_mm %g (must be finite and > 0 mm)", major_d), true, allocator)
+		}
+		if !f64_is_finite(pitch_mm) || !(pitch_mm > 0) {
+			return wrap(fmt.tprintf("invalid pitch_mm %g (must be finite and > 0 mm)", pitch_mm), true, allocator)
+		}
+		if !f64_is_finite(length_mm) || !(length_mm > 0) {
+			return wrap(fmt.tprintf("invalid length_mm %g (must be finite and > 0 mm)", length_mm), true, allocator)
+		}
+		segs_req := get_f64_arg(args, "segs_per_turn", f64(THREAD_DEFAULT_SEGS_PER_TURN))
+		if !f64_is_finite(segs_req) { segs_req = f64(THREAD_DEFAULT_SEGS_PER_TURN) }
+		segs := int(clamp(segs_req, f64(THREAD_MIN_SEGS), f64(THREAD_MAX_SEGS)))
+		row_steps := length_mm * f64(brep.THREAD_ROWS_PER_PITCH) / pitch_mm
+		if !(row_steps <= f64(THREAD_MAX_ROWS)) {
+			return wrap(fmt.tprintf(
+				"thread is too dense to tessellate: length/pitch needs %g axial rows (limit %d), raise pitch_mm or shorten length_mm",
+				row_steps, THREAD_MAX_ROWS), true, allocator)
+		}
+		doc: ir.Document
+		ir.document_init(&doc, "mcp_thread", ir.DEFAULT_TOLERANCE, context.temp_allocator)
+		defer ir.document_destroy(&doc)
+		tm, _, terr := brep.make_threaded_shaft_mesh(&doc, "threaded_shaft", major_d, pitch_mm, length_mm, segs, context.temp_allocator)
+		if terr.kind != .None { return wrap(terr.message, true, allocator) }
+		defer mesh.mesh_destroy(&tm)
+		out_p := get_str_arg(args, "out_path")
+		if len(out_p) > 0 {
+			bin := mesh.stl_encode_binary(&tm, "hw_cad thread", context.temp_allocator)
+			if werr := os.write_entire_file_from_bytes(out_p, bin); werr != nil {
+				return wrap(fmt.tprintf("write failed for '%s': %v", out_p, werr), true, allocator)
+			}
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"major_d_mm":`)
+		strings.write_string(&sb, json_f64_3(major_d, allocator))
+		strings.write_string(&sb, `,"pitch_mm":`)
+		strings.write_string(&sb, json_f64_3(pitch_mm, allocator))
+		strings.write_string(&sb, `,"length_mm":`)
+		strings.write_string(&sb, json_f64_3(length_mm, allocator))
+		fmt.sbprintf(&sb, `,"segs_per_turn":%d,"tris":%d,"watertight":%v,"volume_mm3":%s`,
+			segs, tm.tri_count, tm.watertight, json_f64_3(f64(tm.volume_mm3), allocator))
+		if len(out_p) > 0 {
+			strings.write_string(&sb, `,"out_path":`)
+			strings.write_string(&sb, json_quote(out_p, allocator))
+		}
+		strings.write_string(&sb, "}")
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_eval":
+		source := get_str_arg(args, "source")
+		path := get_str_arg(args, "path")
+		if len(source) == 0 && len(path) == 0 {
+			return wrap("cad_eval requires at least one of 'source' (inline .hwcad text) or 'path' (a .hwcad file)", true, allocator)
+		}
+		src := source
+		if len(src) == 0 {
+			data, rmsg := tool_file_read(path, context.temp_allocator)
+			if len(rmsg) > 0 { return wrap(rmsg, true, allocator) }
+			src = string(data)
+		}
+		if len(strings.trim_space(src)) == 0 {
+			return wrap("cad_eval received an empty .hwcad document", true, allocator)
+		}
+		doc: ir.Document
+		perr := hwcad_text.parse(src, &doc, context.temp_allocator)
+		if perr.kind != .None {
+			return wrap(fmt.tprintf("hwcad parse error: %s", perr.message), true, allocator)
+		}
+		defer ir.document_destroy(&doc)
+		res, eerr := brep.evaluate_document(&doc, context.temp_allocator)
+		if eerr.kind != .None {
+			return wrap(fmt.tprintf("hwcad eval error: %s", eerr.message), true, allocator)
+		}
+		defer brep.eval_result_destroy(&res)
+		merged := brep.eval_result_merge_mesh(&res, context.temp_allocator)
+		defer mesh.mesh_destroy(&merged)
+		out_stl := get_str_arg(args, "out_stl")
+		out_glb := get_str_arg(args, "out_glb")
+		out_3mf := get_str_arg(args, "out_3mf")
+		if len(out_stl) > 0 {
+			bin := mesh.stl_encode_binary(&merged, "hw_cad eval", context.temp_allocator)
+			if werr := os.write_entire_file_from_bytes(out_stl, bin); werr != nil {
+				return wrap(fmt.tprintf("STL write failed for '%s': %v", out_stl, werr), true, allocator)
+			}
+		}
+		if len(out_glb) > 0 {
+			if !mesh.glb_write_file(out_glb, &merged, doc.name) {
+				return wrap(fmt.tprintf("GLB export failed: '%s'", out_glb), true, allocator)
+			}
+		}
+		if len(out_3mf) > 0 {
+			if !mesh.threemf_write_file(out_3mf, &merged, doc.name) {
+				return wrap(fmt.tprintf("3MF export failed: '%s'", out_3mf), true, allocator)
+			}
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"name":`)
+		strings.write_string(&sb, json_quote(doc.name, allocator))
+		fmt.sbprintf(&sb, `,"bodies":%d,"tris":%d,"total_vol_mm3":%s,"watertight":%v`,
+			len(res.bodies), merged.tri_count, json_f64_3(res.total_vol, allocator), merged.watertight)
+		strings.write_string(&sb, `,"out_stl":`)
+		strings.write_string(&sb, json_quote(out_stl, allocator))
+		strings.write_string(&sb, `,"out_glb":`)
+		strings.write_string(&sb, json_quote(out_glb, allocator))
+		strings.write_string(&sb, `,"out_3mf":`)
+		strings.write_string(&sb, json_quote(out_3mf, allocator))
+		strings.write_string(&sb, "}")
 		return wrap(strings.to_string(sb), false, allocator)
 	}
 
