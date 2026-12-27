@@ -59,27 +59,34 @@ export_analytic_frustum_step :: proc(
 		return "", false
 	}
 
-	// CONICAL_SURFACE takes its radius at the frame origin, so the frame always sits on the wide end:
-	// a frustum whose narrow end is the bottom is the same solid read upside down, and flipping the
-	// origin there keeps the reference radius positive instead of degenerating to the apex.
+	// ISO 10303-21 requires CONICAL_SURFACE semi_angle > 0, so orient the cone placement from
+	// the narrow end toward the wide end regardless of which side sits at z = base_center.z.
 	base := base_center
+	top := [3]f64{base_center[0], base_center[1], base_center[2] + height}
 	r_lo := r_bottom
 	r_hi := r_top
+	axis_up := TBCX_STEP_AXIS
 	if !(r_bottom > TBCX_STEP_EPS) {
-		base = [3]f64{base_center[0], base_center[1], base_center[2] + height}
+		base = top
+		top = base_center
 		r_lo = r_top
 		r_hi = 0
+		axis_up = [3]f64{0, 0, -1}
 	}
-	top := [3]f64{base[0], base[1], base[2] + height}
 	if !tbcx_step_finite3(base) || !tbcx_step_finite3(top) || !(r_lo > TBCX_STEP_EPS) {
 		return "", false
 	}
 
-	part := tbcx_step_part_name(name)
-	semi_angle := math.atan2(r_hi - r_lo, height)
-	if !tbcx_step_finite(semi_angle) {
+	// Cone surface frame: placed at the narrow end with positive semi_angle opening toward the wide end.
+	cone_origin := top if r_hi < r_lo else base
+	cone_axis := [3]f64{-axis_up[0], -axis_up[1], -axis_up[2]} if r_hi < r_lo else axis_up
+	cone_r := min(r_lo, r_hi)
+	semi_angle := math.atan2(math.abs(r_hi - r_lo), height)
+	if !tbcx_step_finite(semi_angle) || !(semi_angle > 0) || !(semi_angle < math.PI * 0.5) {
 		return "", false
 	}
+
+	part := tbcx_step_part_name(name)
 
 	sb := strings.builder_make_len_cap(0, TBCX_STEP_BYTES, allocator)
 	next_id := u32(0)
@@ -125,14 +132,14 @@ export_analytic_frustum_step :: proc(
 		oe_seam_down := tbcx_step_oriented_edge(&sb, &next_id, edge_seam, false)
 		lateral_edges := [4]u32{oe_bottom_fwd, oe_seam_up, oe_top_rev, oe_seam_down}
 		lateral_loop := tbcx_step_edge_loop(&sb, &next_id, lateral_edges[:])
-		lateral_surface := tbcx_step_conical_surface(&sb, &next_id, base, TBCX_STEP_AXIS, TBCX_STEP_REF, r_lo, semi_angle)
+		lateral_surface := tbcx_step_conical_surface(&sb, &next_id, cone_origin, cone_axis, TBCX_STEP_REF, cone_r, semi_angle)
 		lateral_bounds := [1]u32{tbcx_step_face_bound(&sb, &next_id, lateral_loop, true, true)}
 		face_ids[face_count] = tbcx_step_advanced_face(&sb, &next_id, lateral_surface, lateral_bounds[:], true)
 		face_count += 1
 
 		// Bottom cap: same rim EDGE_CURVE, traversed the other way, so the bottom circle is used exactly
-		// twice across the shell. The outward normal is -Z.
-		neg_axis := [3]f64{-TBCX_STEP_AXIS[0], -TBCX_STEP_AXIS[1], -TBCX_STEP_AXIS[2]}
+		// twice across the shell.
+		neg_axis := [3]f64{-axis_up[0], -axis_up[1], -axis_up[2]}
 		oe_bottom_rev := tbcx_step_oriented_edge(&sb, &next_id, edge_bottom, false)
 		bottom_edges := [1]u32{oe_bottom_rev}
 		bottom_loop := tbcx_step_edge_loop(&sb, &next_id, bottom_edges[:])
@@ -141,11 +148,11 @@ export_analytic_frustum_step :: proc(
 		face_ids[face_count] = tbcx_step_advanced_face(&sb, &next_id, bottom_surface, bottom_bounds[:], true)
 		face_count += 1
 
-		// Top cap: the top rim forward, outward normal +Z.
+		// Top cap: the top rim forward.
 		oe_top_fwd := tbcx_step_oriented_edge(&sb, &next_id, edge_top, true)
 		top_edges := [1]u32{oe_top_fwd}
 		top_loop := tbcx_step_edge_loop(&sb, &next_id, top_edges[:])
-		top_surface := tbcx_step_plane_surface(&sb, &next_id, top, TBCX_STEP_AXIS, TBCX_STEP_REF)
+		top_surface := tbcx_step_plane_surface(&sb, &next_id, top, axis_up, TBCX_STEP_REF)
 		top_bounds := [1]u32{tbcx_step_face_bound(&sb, &next_id, top_loop, true, true)}
 		face_ids[face_count] = tbcx_step_advanced_face(&sb, &next_id, top_surface, top_bounds[:], true)
 		face_count += 1
@@ -162,12 +169,12 @@ export_analytic_frustum_step :: proc(
 		oe_seam_down := tbcx_step_oriented_edge(&sb, &next_id, edge_seam, false)
 		lateral_edges := [3]u32{oe_bottom_fwd, oe_seam_up, oe_seam_down}
 		lateral_loop := tbcx_step_edge_loop(&sb, &next_id, lateral_edges[:])
-		lateral_surface := tbcx_step_conical_surface(&sb, &next_id, base, TBCX_STEP_AXIS, TBCX_STEP_REF, r_lo, semi_angle)
+		lateral_surface := tbcx_step_conical_surface(&sb, &next_id, cone_origin, cone_axis, TBCX_STEP_REF, cone_r, semi_angle)
 		lateral_bounds := [1]u32{tbcx_step_face_bound(&sb, &next_id, lateral_loop, true, true)}
 		face_ids[face_count] = tbcx_step_advanced_face(&sb, &next_id, lateral_surface, lateral_bounds[:], true)
 		face_count += 1
 
-		neg_axis := [3]f64{-TBCX_STEP_AXIS[0], -TBCX_STEP_AXIS[1], -TBCX_STEP_AXIS[2]}
+		neg_axis := [3]f64{-axis_up[0], -axis_up[1], -axis_up[2]}
 		oe_bottom_rev := tbcx_step_oriented_edge(&sb, &next_id, edge_bottom, false)
 		bottom_edges := [1]u32{oe_bottom_rev}
 		bottom_loop := tbcx_step_edge_loop(&sb, &next_id, bottom_edges[:])
