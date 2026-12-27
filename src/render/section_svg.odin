@@ -227,9 +227,10 @@ section_svg_loop_has_region :: proc(loop: [][2]f64) -> bool {
 
 // Writes a finite f64 formatted to 2 decimal places (`%.2f`) using integer centi-unit
 // arithmetic, avoiding fmt.sbprintf overhead in the per-vertex SVG path hot loop.
-// Falls back to fmt.sbprintf for huge magnitudes (>= 1e14) or non-finite values.
+// Falls back to fmt.sbprintf for huge magnitudes (>= 9e13, keeping v*100 inside
+// f64's exact 2^53 integer range) or non-finite values.
 section_svg_write_fixed2 :: proc(sb: ^strings.Builder, v: f64) {
-	if !section_svg_finite(v) || abs(v) >= 1e14 {
+	if !section_svg_finite(v) || abs(v) >= 9e13 {
 		fmt.sbprintf(sb, "%.2f", v)
 		return
 	}
@@ -268,23 +269,25 @@ section_svg_write_fixed2 :: proc(sb: ^strings.Builder, v: f64) {
 
 // Every closed loop becomes one subpath; with `fill-rule="evenodd"` the inner
 // loops stay hollow, so holes are never hatched regardless of winding.
-section_svg_loop_path :: proc(db: ^strings.Builder, loops: [][][2]f64, place: Section_SVG_View) {
-	for loop in loops {
-		if len(loop) < 3 {
-			continue
-		}
-		// Degenerate (zero-area) loops add nothing but bytes, so skip them here
-		// exactly as the bounds pass does.
-		if !section_svg_loop_has_region(loop) {
+// Returns false if any projected vertex overflows to non-finite.
+section_svg_loop_path :: proc(db: ^strings.Builder, loops: [][][2]f64, kept_mask: []bool, place: Section_SVG_View) -> bool {
+	for loop, li in loops {
+		if !kept_mask[li] {
 			continue
 		}
 		first := section_svg_project(place, loop[0])
+		if !section_svg_finite(first[0]) || !section_svg_finite(first[1]) {
+			return false
+		}
 		strings.write_byte(db, 'M')
 		section_svg_write_fixed2(db, first[0])
 		strings.write_byte(db, ' ')
 		section_svg_write_fixed2(db, first[1])
 		for k in 1..<len(loop) {
 			p := section_svg_project(place, loop[k])
+			if !section_svg_finite(p[0]) || !section_svg_finite(p[1]) {
+				return false
+			}
 			strings.write_byte(db, 'L')
 			section_svg_write_fixed2(db, p[0])
 			strings.write_byte(db, ' ')
@@ -292,6 +295,7 @@ section_svg_loop_path :: proc(db: ^strings.Builder, loops: [][][2]f64, place: Se
 		}
 		strings.write_byte(db, 'Z')
 	}
+	return true
 }
 
 // The caller owns the returned string (`delete(svg)`).
@@ -300,16 +304,18 @@ render_section_svg :: proc(
 	opts := DEFAULT_SECTION_SVG_OPTIONS,
 	allocator := context.allocator,
 ) -> (svg: string, ok: bool) {
-	if len(loops) == 0 || opts.width_px <= 0 || opts.height_px <= 0 {
+	if allocator.procedure == nil || len(loops) == 0 || opts.width_px <= 0 || opts.height_px <= 0 {
 		return "", false
 	}
 	// Tight bounds over the loops that can actually contribute. A single
 	// non-finite vertex makes the slice unusable, so reject the whole sheet
 	// instead of silently dropping an edge.
+	kept_mask := make([]bool, len(loops), context.temp_allocator)
+	defer delete(kept_mask, context.temp_allocator)
 	kept, verts := 0, 0
 	bx0, by0 := math.inf_f64(1), math.inf_f64(1)
 	bx1, by1 := math.inf_f64(-1), math.inf_f64(-1)
-	for loop in loops {
+	for loop, li in loops {
 		if len(loop) < 3 {
 			continue
 		}
@@ -325,6 +331,7 @@ render_section_svg :: proc(
 		if !section_svg_loop_has_region(loop) {
 			continue
 		}
+		kept_mask[li] = true
 		for p in loop {
 			bx0 = min(bx0, p[0])
 			by0 = min(by0, p[1])
@@ -498,7 +505,10 @@ render_section_svg :: proc(
 	}
 	db := strings.builder_make_len_cap(0, db_cap, allocator)
 	defer strings.builder_destroy(&db)
-	section_svg_loop_path(&db, loops, place)
+	if !section_svg_loop_path(&db, loops, kept_mask, place) {
+		strings.builder_destroy(&sb)
+		return "", false
+	}
 	path_data := strings.to_string(db)
 	fmt.sbprintf(
 		&sb,

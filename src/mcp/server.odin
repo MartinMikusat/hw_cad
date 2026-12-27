@@ -1363,7 +1363,7 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"inputSchema":{"type":"object","properties":{`,
 		`"shape":{"type":"string","enum":["box","cylinder","tube","flange-bushing","l-bracket","u-channel","pocket-plate","chamfered-plate","rounded-plate","tslot-plate","stair-block","dovetail-plate","rib-plate"],"description":"Solid kind to build and check"},`,
 		`"name":{"type":"string","description":"Solid name (default hw_cad_euler)"},`,
-		`"grid_res":{"type":"integer","description":"Tessellation grid resolution for the half-edge bridge (default 16)"},`,
+		`"grid_res":{"type":"integer","description":"Tessellation grid resolution for the half-edge bridge (default 32)"},`,
 		`"sx":{"type":"number","description":"Box or plate X size in mm"},`,
 		`"sy":{"type":"number","description":"Box or plate Y size in mm"},`,
 		`"sz":{"type":"number","description":"Box or plate Z size in mm"},`,
@@ -5594,6 +5594,11 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		case: return wrap(fmt.tprintf("unknown tech '%s' (expected fdm|sla|sls|mjf|pbf)", tech_str), true, allocator)
 		}
 		cfg.resin = get_str_arg(args, "resin", "")
+		if len(cfg.resin) > 0 {
+			if _, ok_r := dfm.dfm_lookup_resin(cfg.resin); !ok_r {
+				return wrap(fmt.tprintf("unknown resin '%s' (expected abs|pom|pmma|lcp|nylon|nylon_gf|pc|pbt|petg|pe|hdpe|ldpe|pp|ps|pps|tpu|pu|lft or alias)", cfg.resin), true, allocator)
+			}
+		}
 		cav_req := get_f64_arg(args, "cavities", f64(cfg.cavities))
 		if !f64_is_finite(cav_req) || cav_req != math.floor(cav_req) || cav_req < 1 || cav_req > 1_000_000 {
 			return wrap(fmt.tprintf("invalid cavities %g (must be a finite integer in 1..1000000)", cav_req), true, allocator)
@@ -5678,6 +5683,11 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		case: return wrap(fmt.tprintf("unknown tech '%s' (expected fdm|sla|sls|mjf|pbf)", tech_str), true, allocator)
 		}
 		cfg.resin = get_str_arg(args, "resin", "")
+		if len(cfg.resin) > 0 {
+			if _, ok_r := dfm.dfm_lookup_resin(cfg.resin); !ok_r {
+				return wrap(fmt.tprintf("unknown resin '%s' (expected abs|pom|pmma|lcp|nylon|nylon_gf|pc|pbt|petg|pe|hdpe|ldpe|pp|ps|pps|tpu|pu|lft or alias)", cfg.resin), true, allocator)
+			}
+		}
 		cav_req := get_f64_arg(args, "cavities", f64(cfg.cavities))
 		if !f64_is_finite(cav_req) || cav_req != math.floor(cav_req) || cav_req < 1 || cav_req > 1_000_000 {
 			return wrap(fmt.tprintf("invalid cavities %g (must be a finite integer in 1..1000000)", cav_req), true, allocator)
@@ -5915,7 +5925,7 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		strings.write_string(&sb, `"shape":`)
 		strings.write_string(&sb, json_quote(shape, allocator))
 		fmt.sbprintf(&sb, `,"bytes":%d,"advanced_face_count":%d,"out_step":`,
-			len(step_txt), strings.count(step_txt, "ADVANCED_FACE"))
+			len(step_txt), len(solid.faces))
 		strings.write_string(&sb, json_quote(out_step, allocator))
 		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
