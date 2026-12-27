@@ -42,6 +42,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad simplify <in.stl|in.obj|in.3mf> <out.stl> [--target N] [--cell MM]")
 	fmt.println("  hw_cad print-est <in.stl|in.obj|in.3mf> [--layer-height MM] [--infill R] [--perimeters N] [--gcode out.gcode]")
 	fmt.println("  hw_cad dxf-extrude <in.dxf> <height_mm> <out.stl>")
+	fmt.println("  hw_cad extrude-sketch <spec.txt> <height_mm> <out.stl|out.obj|out.step> [--tol E] [--chord MM]")
 	fmt.println("  hw_cad bom <file.step> [--csv | --md]")
 	fmt.println("  hw_cad deviation <a.stl|obj|3mf> <b.stl|obj|3mf> [--samples N]")
 	fmt.println("  hw_cad gyroid <size_mm> <cell_mm> <wall_mm> <out.stl> [--res N]")
@@ -1545,6 +1546,161 @@ cmd_dxf_extrude :: proc(args: []string) -> int {
 	return 0
 }
 
+// Default chordal tolerance (mm) of the extruded solid's tessellation.
+EXTRUDE_SKETCH_DEFAULT_CHORD_MM :: 0.05
+
+// cmd_extrude_sketch is the end-to-end 2D -> 3D pipeline: parse a line-oriented
+// parametric constraint sketch, solve it, extract its single closed CCW contour and
+// extrude that profile into a watertight solid written as STL, OBJ or STEP AP242.
+// The chordal tolerance also sets the endpoint weld distance of the contour walk, so
+// a coarse `--chord` intentionally merges near-coincident sketch vertices.
+// Wiring: os.read_entire_file_from_path -> sketch2d.parse_sketch_spec ->
+// sketch2d.solver_solve -> sketch2d.extract_closed_loop -> brep.extrude_profile_mesh ->
+// mesh.stl_encode_binary | mesh.obj_write_file | brep.write_step_ap242_file.
+cmd_extrude_sketch :: proc(args: []string) -> int {
+	if len(args) < 3 {
+		fmt.eprintln("usage: hw_cad extrude-sketch <spec.txt> <height_mm> <out.stl|out.obj|out.step> [--tol E] [--chord MM]")
+		return 2
+	}
+	spec_path := args[0]
+	out_path := args[2]
+	h_mm, hok := strconv.parse_f64(args[1])
+	if !hok || math.is_nan(h_mm) || math.is_inf(h_mm, 0) || !(h_mm > 0) {
+		fmt.eprintln("error: height_mm must be a finite number > 0, got", args[1])
+		return 2
+	}
+	opts := sketch2d.DEFAULT_SOLVER_OPTIONS
+	chord_mm := EXTRUDE_SKETCH_DEFAULT_CHORD_MM
+	for i := 3; i < len(args); i += 1 {
+		switch args[i] {
+		case "--tol":
+			if i + 1 >= len(args) {
+				fmt.eprintln("error: --tol needs a residual tolerance, e.g. --tol 1e-8")
+				return 2
+			}
+			if !plate_set_f64(args[i + 1], "--tol", &opts.tol) { return 2 }
+			i += 1
+		case "--chord":
+			if i + 1 >= len(args) {
+				fmt.eprintln("error: --chord needs a chordal tolerance in mm, e.g. --chord 0.05")
+				return 2
+			}
+			if !plate_set_f64(args[i + 1], "--chord", &chord_mm) { return 2 }
+			i += 1
+		case:
+			fmt.eprintln("error: unknown extrude-sketch option:", args[i])
+			return 2
+		}
+	}
+	if !(opts.tol > 0) {
+		fmt.eprintln("error: --tol must be > 0")
+		return 2
+	}
+	if !(chord_mm > 0) || math.is_nan(chord_mm) || math.is_inf(chord_mm, 0) {
+		fmt.eprintln("error: --chord must be a finite number > 0")
+		return 2
+	}
+
+	// Pick the writer from the lowercased suffix so `OUT.STL` behaves like `out.stl`.
+	lower := strings.to_lower(out_path, context.temp_allocator)
+	as_stl := strings.has_suffix(lower, ".stl")
+	as_obj := strings.has_suffix(lower, ".obj")
+	as_step := strings.has_suffix(lower, ".step")
+	if !as_stl && !as_obj && !as_step {
+		fmt.eprintln("error: output path must end in .stl, .obj or .step:", out_path)
+		return 2
+	}
+
+	raw, rerr := os.read_entire_file_from_path(spec_path, context.allocator)
+	if rerr != nil {
+		fmt.eprintln("error: read failed:", spec_path, rerr)
+		return 1
+	}
+	defer delete(raw)
+
+	sys: sketch2d.Solver_System
+	sketch2d.solver_init(&sys)
+	defer sketch2d.solver_destroy(&sys)
+
+	perr, pok := sketch2d.parse_sketch_spec(string(raw), &sys)
+	if !pok {
+		fmt.eprintf("error line %d: %s\n", perr.line, perr.message)
+		// The parse error message is owned by the parser's allocator (`sys` may hold
+		// entities built before the failing line, which solver_destroy already frees).
+		if len(perr.message) > 0 { delete(perr.message) }
+		return 1
+	}
+
+	res := sketch2d.solver_solve(&sys, opts)
+	// res.err_msg is a solver-owned static literal (never allocator memory), so it
+	// must not be deleted here.
+	switch res.status {
+	case .Solved:
+	case .Underconstrained:
+		fmt.eprintf("note: sketch is underconstrained — %d DOF remain\n", res.dof)
+	case .Overconstrained:
+		fmt.eprintln("error: sketch is overconstrained — constraints exceed the free variables")
+		return 1
+	case .Inconsistent, .Invalid_Input:
+		fmt.eprintln("error: sketch cannot be solved:", res.err_msg)
+		return 1
+	}
+
+	profile, lerr, lok := sketch2d.extract_closed_loop(&sys, chord_mm)
+	if !lok {
+		fmt.eprintln("error:", lerr)
+		// `lerr` is caller-owned: free it on the failure path only.
+		if len(lerr) > 0 { delete(lerr) }
+		return 1
+	}
+	defer sketch2d.loop_extract_destroy(&profile)
+	if !profile.is_closed || len(profile.pts) < 3 || !(profile.signed_area > 0) {
+		fmt.eprintln("error: extracted profile is not a closed CCW loop with positive area; simplify the sketch")
+		return 1
+	}
+
+	loops := make([][][2]f64, 1, context.temp_allocator)
+	loops[0] = profile.pts
+
+	doc: ir.Document
+	ir.document_init(&doc, "extrude_sketch")
+	defer ir.document_destroy(&doc)
+
+	m, _, eerr := brep.extrude_profile_mesh(&doc, "sketch_part", loops, h_mm)
+	if eerr.kind != .None {
+		fmt.eprintln("error:", eerr.message)
+		return 1
+	}
+	defer mesh.mesh_destroy(&m)
+
+	switch {
+	case as_stl:
+		bin := mesh.stl_encode_binary(&m)
+		defer delete(bin)
+		if werr := os.write_entire_file_from_bytes(out_path, bin); werr != nil {
+			fmt.eprintln("error: STL write failed:", out_path, werr)
+			return 1
+		}
+	case as_obj:
+		if !mesh.obj_write_file(out_path, &m) {
+			fmt.eprintln("error: OBJ write failed:", out_path)
+			return 1
+		}
+	case as_step:
+		if !brep.write_step_ap242_file(out_path, &m, "sketch_part") {
+			fmt.eprintln("error: STEP write failed:", out_path)
+			return 1
+		}
+	}
+
+	fmt.printf("extrude-sketch: %s -> %s (dof=%d profile_area=%.3f mm^2 h=%.3f mm tris=%d wt=%v vol=%.3f mm^3)\n",
+		spec_path, out_path, res.dof, profile.signed_area, h_mm, m.tri_count, m.watertight, m.volume_mm3)
+	if !m.watertight {
+		fmt.eprintln("note: extruded mesh is not watertight; check the sketch profile for self-intersections")
+	}
+	return 0
+}
+
 cmd_bom :: proc(args: []string) -> int {
 	if len(args) < 1 { fmt.eprintln("usage: hw_cad bom <file.step> [--csv | --md]"); return 2 }
 	as_csv := false
@@ -2039,6 +2195,8 @@ main :: proc() {
 		code = cmd_print_est(os.args[2:])
 	case "dxf-extrude":
 		code = cmd_dxf_extrude(os.args[2:])
+	case "extrude-sketch":
+		code = cmd_extrude_sketch(os.args[2:])
 	case "bom":
 		code = cmd_bom(os.args[2:])
 	case "deviation":

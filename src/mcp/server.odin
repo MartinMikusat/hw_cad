@@ -1063,6 +1063,17 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"out_neg_stl":{"type":"string","description":"Optional negative-side output STL path (.stl)"},`,
 		`"eps":{"type":"number","description":"Plane distance tolerance in mm (default 1e-7)"}},`,
 		`"required":["path","origin","normal"]}},`,
+		`{"name":"cad_extrude_sketch",`,
+		`"description":"Solve a 2D parametric constraint sketch authored in the spec DSL (same syntax as cad_solve_sketch_spec), weld the solved lines into one closed CCW contour, and extrude it into a single watertight solid in exact f64, returning solved status, DOF, residual, profile area and perimeter, triangle count, watertightness and volume, optionally writing the solid as binary STL and the solved sketch as a Swiss-Grid Dark SVG sheet.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"spec":{"type":"string","description":"Inline DSL text, one directive per line ('#' starts a comment); mutually exclusive with 'path'"},`,
+		`"path":{"type":"string","description":"Path to a .txt or .sketch DSL file; mutually exclusive with 'spec'"},`,
+		`"height_mm":{"type":"number","description":"Extrusion height in mm along +Z (must be finite and > 0)"},`,
+		`"out_stl":{"type":"string","description":"Optional output binary STL path (must end in .stl and may not overwrite 'path')"},`,
+		`"out_svg":{"type":"string","description":"Optional output SVG path of the solved 2D sketch (must end in .svg and may not overwrite 'path')"},`,
+		`"tol":{"type":"number","description":"Residual-norm convergence tolerance (default 1e-8, must be finite and > 0)"}},`,
+		`"required":["height_mm"],"anyOf":[{"required":["spec"]},{"required":["path"]}]}}`,
+		`,`,
 		`{"name":"cad_reverse_hwcad",`,
 		`"description":"Reverse-engineer a raw STL, OBJ, or 3MF mesh into editable parametric .hwcad text using topological plane/cylinder feature recognition (bounding stock box minus recognized cylindrical holes), optionally writing the .hwcad file.",`,
 		`"inputSchema":{"type":"object","properties":{`,
@@ -4216,6 +4227,176 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		strings.write_string(&sb, json_quote(out_hwcad, allocator))
 		strings.write_string(&sb, `,"hwcad_text":`)
 		strings.write_string(&sb, json_quote(txt, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_extrude_sketch":
+		// The DSL front end is shared with `cad_solve_sketch_spec`, so the same spec a human authored
+		// solves here and then goes straight from solved lines -> welded closed ring -> f64 extrusion,
+		// with no intermediate mesh file on the way.
+		spec_text := get_str_arg(args, "spec")
+		spec_path := get_str_arg(args, "path")
+		if len(spec_text) == 0 && len(spec_path) == 0 {
+			return wrap(
+				"missing required parameter 'spec' (inline DSL text) or 'path' (DSL file)",
+				true, allocator,
+			)
+		}
+		if len(spec_text) > 0 && len(spec_path) > 0 {
+			return wrap(
+				"'spec' and 'path' are mutually exclusive: send inline DSL text or a file path, not both",
+				true, allocator,
+			)
+		}
+		// The height is validated in f64 space, then clamped so tessellation stays bounded.
+		h_req := get_f64_arg(args, "height_mm", 0.0)
+		if !f64_is_finite(h_req) || !(h_req > 0) {
+			return wrap(fmt.tprintf("invalid height_mm %g (must be finite and > 0 mm)", h_req), true, allocator)
+		}
+		height_mm := clamp(h_req, f64(PRIMITIVE_MIN_MM), f64(PRIMITIVE_MAX_MM))
+		out_stl := get_str_arg(args, "out_stl")
+		if len(out_stl) > 0 {
+			if !strings.has_suffix(strings.to_lower(out_stl, context.temp_allocator), ".stl") {
+				return wrap(fmt.tprintf("out_stl must end in .stl, got '%s'", out_stl), true, allocator)
+			}
+			// Overwriting the DSL source with the solid would destroy the input the answer came from.
+			if len(spec_path) > 0 && tool_same_path(spec_path, out_stl) {
+				return wrap(tool_overwrite_msg("path", spec_path, "out_stl", allocator), true, allocator)
+			}
+		}
+		out_svg := get_str_arg(args, "out_svg")
+		if len(out_svg) > 0 {
+			if !strings.has_suffix(strings.to_lower(out_svg, context.temp_allocator), ".svg") {
+				return wrap(fmt.tprintf("out_svg must end in .svg, got '%s'", out_svg), true, allocator)
+			}
+			if len(spec_path) > 0 && tool_same_path(spec_path, out_svg) {
+				return wrap(tool_overwrite_msg("path", spec_path, "out_svg", allocator), true, allocator)
+			}
+		}
+		tol := get_f64_arg(args, "tol", SPEC_SOLVE_DEFAULT_TOL)
+		if !f64_is_finite(tol) || !(tol > 0) {
+			return wrap(fmt.tprintf("invalid tol %g (must be finite and > 0)", tol), true, allocator)
+		}
+
+		text := spec_text
+		if len(spec_path) > 0 {
+			data, rmsg := tool_file_read(spec_path, context.temp_allocator)
+			if len(rmsg) > 0 { return wrap(rmsg, true, allocator) }
+			text = string(data)
+		}
+
+		sys: sketch2d.Solver_System
+		sketch2d.solver_init(&sys, context.temp_allocator)
+		defer sketch2d.solver_destroy(&sys)
+
+		perr, parsed := sketch2d.parse_sketch_spec(text, &sys, context.temp_allocator)
+		if !parsed {
+			if perr.line > 0 {
+				return wrap(fmt.tprintf("line %d: %s", perr.line, perr.message), true, allocator)
+			}
+			return wrap(perr.message, true, allocator)
+		}
+
+		opts := sketch2d.DEFAULT_SOLVER_OPTIONS
+		opts.tol = tol
+		res := sketch2d.solver_solve(&sys, opts, context.temp_allocator)
+		if res.status == .Invalid_Input {
+			return wrap(fmt.tprintf("sketch is invalid: %s", res.err_msg), true, allocator)
+		}
+
+		// The extrusion contract is one CCW ring in mm: the extractor welds coincident endpoints,
+		// walks the ring and reports an actionable error when the lines do not close.
+		lp, lmsg, lok := sketch2d.extract_closed_loop(&sys, 1e-6, context.temp_allocator)
+		if !lok { return wrap(lmsg, true, allocator) }
+		defer sketch2d.loop_extract_destroy(&lp, context.temp_allocator)
+		if !lp.is_closed || len(lp.pts) < 3 || len(lp.pts) > brep.FEATURES_MAX_LOOP_VERTS {
+			return wrap(fmt.tprintf(
+				"solved sketch yielded %d contour point(s) (closed=%v); a single closed ring of 3..%d points is required",
+				len(lp.pts), lp.is_closed, brep.FEATURES_MAX_LOOP_VERTS), true, allocator)
+		}
+		loops := make([][][2]f64, 1, context.temp_allocator)
+		defer delete(loops, context.temp_allocator)
+		loops[0] = lp.pts
+
+		doc: ir.Document
+		ir.document_init(&doc, "mcp_extrude_sketch", ir.DEFAULT_TOLERANCE, context.temp_allocator)
+		defer ir.document_destroy(&doc)
+		m, _, eerr := brep.extrude_profile_mesh(&doc, "sketch_extrude", loops, height_mm, 0.0, ir.DEFAULT_TOLERANCE, context.temp_allocator)
+		if eerr.kind != .None { return wrap(eerr.message, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		// A self-intersecting profile caps into a non-manifold shell: report it instead of shipping it.
+		if !m.watertight {
+			return wrap(fmt.tprintf(
+				"sketch extrusion of %d contour point(s) is not watertight (%d tris); the solved profile self-intersects or is degenerate",
+				len(lp.pts), m.tri_count), true, allocator)
+		}
+
+		// The sheet is rendered from the *solved* configuration, so the drawing is the answer. The
+		// parser keeps its declared names private, so points are labelled by their solved index.
+		if len(out_svg) > 0 {
+			labels := make([]string, len(sys.points), context.temp_allocator)
+			defer delete(labels, context.temp_allocator)
+			svg_points := make([]render.Sketch_SVG_Point, len(sys.points), context.temp_allocator)
+			defer delete(svg_points, context.temp_allocator)
+			for p, i in sys.points {
+				labels[i] = fmt.tprintf("P%d", i)
+				svg_points[i] = render.Sketch_SVG_Point{
+					x     = p.x,
+					y     = p.y,
+					fixed = p.fixed,
+					label = labels[i],
+				}
+			}
+			svg_lines := make([]render.Sketch_SVG_Line, len(sys.lines), context.temp_allocator)
+			defer delete(svg_lines, context.temp_allocator)
+			for l, i in sys.lines {
+				svg_lines[i] = render.Sketch_SVG_Line{p0 = l.p0, p1 = l.p1}
+			}
+			svg_circles := make([]render.Sketch_SVG_Circle, len(sys.circles), context.temp_allocator)
+			defer delete(svg_circles, context.temp_allocator)
+			for c, i in sys.circles {
+				svg_circles[i] = render.Sketch_SVG_Circle{center = c.center, radius = c.radius}
+			}
+			sheet := render.Sketch_SVG_Data{
+				title         = render.SKETCH_SVG_DEFAULT_TITLE,
+				status        = mcp_sketch_svg_status(res.status),
+				dof           = res.dof,
+				residual_norm = res.residual_norm,
+				iters         = res.iters,
+				points        = svg_points,
+				lines         = svg_lines,
+				circles       = svg_circles,
+			}
+			if !render.write_sketch_svg(out_svg, sheet) {
+				return wrap(fmt.tprintf("sketch SVG export failed: '%s'", out_svg), true, allocator)
+			}
+		}
+
+		if len(out_stl) > 0 {
+			bin := mesh.stl_encode_binary(&m, "hw_cad extrude sketch", context.temp_allocator)
+			if werr := os.write_entire_file_from_bytes(out_stl, bin); werr != nil {
+				return wrap(fmt.tprintf("write failed for '%s': %v", out_stl, werr), true, allocator)
+			}
+		}
+
+		sb := strings.builder_make(allocator)
+		strings.write_byte(&sb, '{')
+		strings.write_string(&sb, `"status":`)
+		strings.write_string(&sb, json_quote(mcp_sketch_status_name(res.status), allocator))
+		fmt.sbprintf(&sb, `,"dof":%d,"residual":`, res.dof)
+		strings.write_string(&sb, json_f64_6(res.residual_norm, allocator))
+		strings.write_string(&sb, `,"profile_area_mm2":`)
+		strings.write_string(&sb, json_f64_3(lp.signed_area, allocator))
+		strings.write_string(&sb, `,"perimeter_mm":`)
+		strings.write_string(&sb, json_f64_3(lp.perimeter, allocator))
+		strings.write_string(&sb, `,"height_mm":`)
+		strings.write_string(&sb, json_f64_3(height_mm, allocator))
+		fmt.sbprintf(&sb, `,"tri_count":%d,"watertight":%v,"volume_mm3":`, m.tri_count, m.watertight)
+		strings.write_string(&sb, json_f64_3(f64(m.volume_mm3), allocator))
+		strings.write_string(&sb, `,"out_stl":`)
+		strings.write_string(&sb, json_quote(out_stl, allocator))
+		strings.write_string(&sb, `,"out_svg":`)
+		strings.write_string(&sb, json_quote(out_svg, allocator))
 		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
 	}

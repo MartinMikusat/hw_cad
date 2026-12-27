@@ -137,7 +137,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [56]string{
+	names := [57]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -194,6 +194,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_solve_sketch_spec",
 		"cad_split_plane",
 		"cad_reverse_hwcad",
+		"cad_extrude_sketch",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -2238,5 +2239,34 @@ test_mcp_split_plane_and_reverse_tools :: proc(t: ^testing.T) {
 	robj := tool_text_json(t, rresp)
 	testing.expect(t, int(tool_num(robj, "holes_emitted")) >= 5, "must emit >= 5 NEMA-17 holes")
 	testing.expect(t, os.exists(out_hw), "out_hwcad must exist")
+}
+
+@(test)
+test_mcp_extrude_sketch_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	dir := fmt.tprintf("/tmp/hwcad_mcp_extrs_%d", os.get_pid())
+	_ = os.make_directory(dir)
+	defer _ = os.remove_all(dir)
+	out_stl := fmt.tprintf("%s/tri.stl", dir)
+	out_svg := fmt.tprintf("%s/tri.svg", dir)
+
+	dsl := "point p0 0 0 fixed\\npoint p1 4 0\\npoint p2 0 3\\nline l01 p0 p1\\nline l02 p0 p2\\nline l12 p1 p2\\nhorizontal l01\\nvertical l02\\ndistance p0 p1 4\\ndistance p0 p2 3"
+	req := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":274,"method":"tools/call","params":{{"name":"cad_extrude_sketch","arguments":{{"spec":"%s","height_mm":10,"out_stl":"%s","out_svg":"%s"}}}}}}`,
+		dsl, out_stl, out_svg,
+	)
+	resp := handle_request(req)
+	testing.expect(t, strings.contains(resp, `"id":274`), "cad_extrude_sketch id")
+	testing.expect(t, strings.contains(resp, `"isError":false`), resp)
+	obj := tool_text_json(t, resp)
+	testing.expect_value(t, tool_str(obj, "status"), "solved")
+	testing.expect(t, int(tool_num(obj, "dof")) == 0, "3-4-5 triangle must have DOF=0")
+	area := tool_num(obj, "profile_area_mm2")
+	testing.expectf(t, math.abs(area - 6.0) < 1e-4, "expected area 6.0, got %g", area)
+	vol := math.abs(tool_num(obj, "volume_mm3"))
+	testing.expectf(t, math.abs(vol - 60.0) < 1e-3, "expected extruded vol 60.0, got %g", vol)
+	testing.expect(t, os.exists(out_stl), "out_stl must exist")
+	testing.expect(t, os.exists(out_svg), "out_svg must exist")
 }
 
