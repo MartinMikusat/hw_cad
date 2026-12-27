@@ -1230,6 +1230,29 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"spindle_rpm":{"type":"integer","description":"Spindle speed for M3 S<rpm> (default 12000)"},`,
 		`"safe_z_mm":{"type":"number","description":"Clearance rapid plane above the part in mm (default 5.0)"}},`,
 		`"required":["path"]}}`,
+		`,`,
+		`{"name":"cad_dxf_gcode",`,
+		`"description":"Import closed 2D contours from an AutoCAD ASCII DXF file (auto-scaled via $INSUNITS to mm) and post-process them into a 2.5D CNC RS-274 program (GRBL/LinuxCNC/Haas compatible) with step-down passes, returning scale, loop count, pass count, bytes, and a G-code preview, and optionally writing the .nc file.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"path":{"type":"string","description":"Input ASCII .dxf path"},`,
+		`"out_nc":{"type":"string","description":"Optional output G-code path (.nc, .gcode, or .ngc)"},`,
+		`"arc_segs":{"type":"integer","description":"Segments per full arc/circle turn (default 32, range 4..1024)"},`,
+		`"cut_depth_mm":{"type":"number","description":"Total cut depth below Z=0 in mm (default 3.0)"},`,
+		`"step_down_mm":{"type":"number","description":"Maximum depth removed per Z pass in mm (default 1.0)"},`,
+		`"feed_xy_mmpm":{"type":"number","description":"Contour cutting feed rate in mm/min (default 800)"},`,
+		`"feed_z_mmpm":{"type":"number","description":"Plunge feed rate in mm/min (default 250)"},`,
+		`"spindle_rpm":{"type":"integer","description":"Spindle speed for M3 S<rpm> (default 12000)"},`,
+		`"safe_z_mm":{"type":"number","description":"Clearance rapid plane above the part in mm (default 5.0)"}},`,
+		`"required":["path"]}}`,
+		`,`,
+		`{"name":"cad_sketch_dxf",`,
+		`"description":"Solve a parametric 2D constraint sketch authored in the spec DSL, weld outer CCW contour and inner hole rings, and export an AutoCAD AC1015 millimeter DXF ($INSUNITS=4) with one LWPOLYLINE per loop.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"spec":{"type":"string","description":"Inline DSL text; mutually exclusive with 'path'"},`,
+		`"path":{"type":"string","description":"Path to a .txt or .sketch DSL file; mutually exclusive with 'spec'"},`,
+		`"out_dxf":{"type":"string","description":"Optional output .dxf file path"},`,
+		`"layer":{"type":"string","description":"DXF layer name (default SKETCH)"}},`,
+		`"anyOf":[{"required":["spec"]},{"required":["path"]}]}}`,
 		`]}`,
 	}
 	return strings.concatenate(parts[:], allocator)
@@ -5062,6 +5085,136 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			z_mm, len(sr.loops), sr.area_mm2, len(gcode), passes)
 		strings.write_string(&sb, json_quote(out_nc, allocator))
 		strings.write_string(&sb, `,"gcode_preview":`)
+		strings.write_string(&sb, json_quote(preview, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_dxf_gcode":
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		if guard := tool_file_check(path); len(guard) > 0 { return wrap(guard, true, allocator) }
+		out_nc := get_str_arg(args, "out_nc")
+		if len(out_nc) > 0 {
+			lower_nc := strings.to_lower(out_nc, context.temp_allocator)
+			nc_ext := strings.has_suffix(lower_nc, ".nc") || strings.has_suffix(lower_nc, ".gcode") || strings.has_suffix(lower_nc, ".ngc")
+			if !nc_ext {
+				return wrap(fmt.tprintf("out_nc must end in .nc, .gcode, or .ngc, got '%s'", out_nc), true, allocator)
+			}
+			if tool_same_path(path, out_nc) {
+				return wrap(tool_overwrite_msg("path", path, "out_nc", allocator), true, allocator)
+			}
+		}
+		opts, oerr, o_ok := mcp_parse_gcode_opts(args)
+		if !o_ok { return wrap(oerr, true, allocator) }
+		_, base := os.split_path(path)
+		opts.program_name = base
+		arc_segs := clamp(int(get_f64_arg(args, "arc_segs", 32)), 4, 1024)
+		data, rmsg := tool_file_read(path, context.temp_allocator)
+		if len(rmsg) > 0 { return wrap(rmsg, true, allocator) }
+		dres, dmsg, dok := sketch2d.dxf_parse_bytes(data, arc_segs, context.temp_allocator)
+		if !dok { return wrap(dmsg, true, allocator) }
+		defer sketch2d.dxf_import_destroy(&dres)
+		closed := make([dynamic][][2]f64, context.temp_allocator)
+		for loop, li in dres.loops {
+			if dres.is_closed[li] && len(loop) >= 3 {
+				append(&closed, loop)
+			}
+		}
+		if len(closed) == 0 {
+			return wrap(fmt.tprintf("DXF '%s' contains no closed 2D loops to mill", path), true, allocator)
+		}
+		gcode, gerr, gok := brep.emit_contour_gcode(closed[:], opts, allocator)
+		if !gok { return wrap(gerr, true, allocator) }
+		defer delete(gcode, allocator)
+		if len(out_nc) > 0 {
+			if werr := os.write_entire_file_from_string(out_nc, gcode); werr != nil {
+				return wrap(fmt.tprintf("write failed for '%s': %v", out_nc, werr), true, allocator)
+			}
+		}
+		passes := 1
+		if ratio := opts.cut_depth_mm / opts.step_down_mm; f64_is_finite(ratio) && ratio > 0 {
+			passes = max(1, int(math.ceil(ratio)))
+		}
+		preview := gcode
+		if len(preview) > 4000 { preview = preview[:600] }
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"path":`)
+		strings.write_string(&sb, json_quote(path, allocator))
+		fmt.sbprintf(&sb, `,"scale_to_mm":%g,"loop_count":%d,"bytes":%d,"passes":%d,"out_nc":`,
+			dres.stats.scale_to_mm, len(closed), len(gcode), passes)
+		strings.write_string(&sb, json_quote(out_nc, allocator))
+		strings.write_string(&sb, `,"gcode_preview":`)
+		strings.write_string(&sb, json_quote(preview, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_sketch_dxf":
+		spec_text := get_str_arg(args, "spec")
+		spec_path := get_str_arg(args, "path")
+		if len(spec_text) == 0 && len(spec_path) == 0 {
+			return wrap("missing required parameter 'spec' or 'path'", true, allocator)
+		}
+		if len(spec_text) > 0 && len(spec_path) > 0 {
+			return wrap("'spec' and 'path' are mutually exclusive", true, allocator)
+		}
+		out_dxf := get_str_arg(args, "out_dxf")
+		if len(out_dxf) > 0 && len(spec_path) > 0 && tool_same_path(spec_path, out_dxf) {
+			return wrap(tool_overwrite_msg("path", spec_path, "out_dxf", allocator), true, allocator)
+		}
+		layer := get_str_arg(args, "layer")
+		if len(layer) == 0 { layer = "SKETCH" }
+		text := spec_text
+		if len(spec_path) > 0 {
+			data, rmsg := tool_file_read(spec_path, context.temp_allocator)
+			if len(rmsg) > 0 { return wrap(rmsg, true, allocator) }
+			text = string(data)
+		}
+		sys: sketch2d.Solver_System
+		sketch2d.solver_init(&sys, context.temp_allocator)
+		defer sketch2d.solver_destroy(&sys)
+		perr, parsed := sketch2d.parse_sketch_spec(text, &sys, context.temp_allocator)
+		if !parsed {
+			if perr.line > 0 {
+				return wrap(fmt.tprintf("line %d: %s", perr.line, perr.message), true, allocator)
+			}
+			return wrap(perr.message, true, allocator)
+		}
+		if budget_msg := sketch_spec_budget_msg(&sys); len(budget_msg) > 0 {
+			return wrap(budget_msg, true, allocator)
+		}
+		sopts := sketch2d.DEFAULT_SOLVER_OPTIONS
+		sopts.tol = SPEC_SOLVE_DEFAULT_TOL
+		res := sketch2d.solver_solve(&sys, sopts, context.temp_allocator)
+		if res.status == .Invalid_Input {
+			return wrap(fmt.tprintf("sketch is invalid: %s", res.err_msg), true, allocator)
+		}
+		ml, mmsg, mlok := sketch2d.extract_multi_loop(&sys, 1e-6, 32, context.temp_allocator)
+		if !mlok { return wrap(mmsg, true, allocator) }
+		defer sketch2d.multi_loop_destroy(&ml, context.temp_allocator)
+		if len(ml.outer) < 3 {
+			return wrap("solved sketch yielded no closed outer contour", true, allocator)
+		}
+		loops := make([][][2]f64, 1 + ml.hole_count, context.temp_allocator)
+		loops[0] = ml.outer
+		for hole, hi in ml.holes {
+			loops[1 + hi] = hole
+		}
+		dxf := sketch2d.export_dxf_ascii(loops[:], layer, true, allocator)
+		defer delete(dxf, allocator)
+		if len(out_dxf) > 0 {
+			if werr := os.write_entire_file_from_string(out_dxf, dxf); werr != nil {
+				return wrap(fmt.tprintf("write failed for '%s': %v", out_dxf, werr), true, allocator)
+			}
+		}
+		preview := dxf
+		if len(preview) > 4000 { preview = preview[:600] }
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"status":`)
+		strings.write_string(&sb, json_quote(mcp_sketch_status_name(res.status), allocator))
+		fmt.sbprintf(&sb, `,"dof":%d,"loop_count":%d,"area_mm2":%.4f,"bytes":%d,"out_dxf":`,
+			res.dof, len(loops), ml.net_area, len(dxf))
+		strings.write_string(&sb, json_quote(out_dxf, allocator))
+		strings.write_string(&sb, `,"dxf_preview":`)
 		strings.write_string(&sb, json_quote(preview, allocator))
 		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)

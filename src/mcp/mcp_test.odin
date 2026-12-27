@@ -137,7 +137,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [61]string{
+	names := [63]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -199,6 +199,8 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_mesh_diff",
 		"cad_sketch_gcode",
 		"cad_slice_gcode",
+		"cad_dxf_gcode",
+		"cad_sketch_dxf",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -2421,5 +2423,43 @@ test_mcp_slice_gcode_tool :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(txt, "M3 S10000"), "spindle rpm")
 	testing.expect(t, strings.contains(txt, "Z-2.000"), "final Z pass")
 	testing.expect(t, strings.contains(txt, "M30"), "program end")
+}
+
+@(test)
+test_mcp_sketch_dxf_and_dxf_gcode_roundtrip :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	pid := os.get_pid()
+	out_dxf := fmt.tprintf("/tmp/hwcad_mcp_sd_%d.dxf", pid)
+	out_nc := fmt.tprintf("/tmp/hwcad_mcp_dg_%d.nc", pid)
+	defer _ = os.remove(out_dxf)
+	defer _ = os.remove(out_nc)
+
+	dsl := "point p0 0 0 fixed\\npoint p1 50 0\\npoint p2 50 30\\npoint p3 0 30\\nline e0 p0 p1\\nline e1 p1 p2\\nline e2 p2 p3\\nline e3 p3 p0\\nhorizontal e0\\nvertical e1\\nhorizontal e2\\nvertical e3\\ndistance p0 p1 50\\ndistance p1 p2 30\\npoint cb 25 15 fixed\\ncircle bore cb 5 fixed_r"
+	req1 := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":280,"method":"tools/call","params":{{"name":"cad_sketch_dxf","arguments":{{"spec":"%s","layer":"CUT","out_dxf":"%s"}}}}}}`,
+		dsl, out_dxf,
+	)
+	resp1 := handle_request(req1)
+	testing.expect(t, strings.contains(resp1, `"isError":false`), resp1)
+	obj1 := tool_text_json(t, resp1)
+	testing.expect_value(t, tool_str(obj1, "status"), "solved")
+	testing.expect(t, int(tool_num(obj1, "loop_count")) == 2, "outer + hole = 2 loops")
+	testing.expect(t, os.exists(out_dxf), "out_dxf must exist")
+
+	req2 := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":281,"method":"tools/call","params":{{"name":"cad_dxf_gcode","arguments":{{"path":"%s","cut_depth_mm":4,"step_down_mm":2,"spindle_rpm":12000,"out_nc":"%s"}}}}}}`,
+		out_dxf, out_nc,
+	)
+	resp2 := handle_request(req2)
+	testing.expect(t, strings.contains(resp2, `"isError":false`), resp2)
+	obj2 := tool_text_json(t, resp2)
+	testing.expect(t, int(tool_num(obj2, "loop_count")) == 2, "dxf-gcode should mill 2 closed loops")
+	testing.expect(t, int(tool_num(obj2, "passes")) == 2, "4 mm / 2 mm = 2 passes")
+	testing.expect(t, os.exists(out_nc), "out_nc must exist")
+	raw, rerr := os.read_entire_file_from_path(out_nc, context.temp_allocator)
+	testing.expect(t, rerr == nil, "read out_nc")
+	testing.expect(t, strings.contains(string(raw), "Z-4.000"), "final depth Z-4.000")
+	testing.expect(t, strings.contains(string(raw), "M30"), "program end")
 }
 

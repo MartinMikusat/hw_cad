@@ -1616,6 +1616,152 @@ cmd_dxf_extrude :: proc(args: []string) -> int {
 	return 0
 }
 
+// cmd_dxf_gcode imports closed contours from an AutoCAD ASCII DXF (auto-scaled
+// via $INSUNITS) and post-processes them into a 2.5D RS-274 CNC contour program.
+cmd_dxf_gcode :: proc(args: []string) -> int {
+	if len(args) < 2 {
+		fmt.eprintln("usage: hw_cad dxf-gcode <in.dxf> <out.nc> [--depth MM] [--step MM] [--feed-xy F] [--feed-z F] [--rpm R] [--safe-z Z] [--arc-segs N]")
+		return 2
+	}
+	in_path := args[0]
+	out_path := args[1]
+	opts := brep.DEFAULT_GCODE_OPTIONS
+	arc_segs := 32
+	for i := 2; i < len(args); i += 1 {
+		flag := args[i]
+		if i + 1 >= len(args) {
+			fmt.eprintln("error:", flag, "needs a value")
+			return 2
+		}
+		value := args[i + 1]
+		switch flag {
+		case "--depth":
+			if !plate_set_f64(value, "--depth", &opts.cut_depth_mm) { return 2 }
+		case "--step":
+			if !plate_set_f64(value, "--step", &opts.step_down_mm) { return 2 }
+		case "--feed-xy":
+			if !plate_set_f64(value, "--feed-xy", &opts.feed_xy_mmpm) { return 2 }
+		case "--feed-z":
+			if !plate_set_f64(value, "--feed-z", &opts.feed_z_mmpm) { return 2 }
+		case "--safe-z":
+			if !plate_set_f64(value, "--safe-z", &opts.safe_z_mm) { return 2 }
+		case "--rpm":
+			if !plate_set_int(value, "--rpm", &opts.spindle_rpm) { return 2 }
+		case "--arc-segs":
+			if !plate_set_int(value, "--arc-segs", &arc_segs) { return 2 }
+		case:
+			fmt.eprintln("error: unknown dxf-gcode option:", flag)
+			return 2
+		}
+		i += 1
+	}
+	if arc_segs < 4 || arc_segs > 1024 {
+		fmt.eprintln("error: --arc-segs must be in [4, 1024]")
+		return 2
+	}
+	res, msg, ok := sketch2d.dxf_load_file(in_path, arc_segs, context.allocator)
+	if !ok { fmt.eprintln("error:", msg); return 1 }
+	defer sketch2d.dxf_import_destroy(&res)
+
+	closed := make([dynamic][][2]f64, context.temp_allocator)
+	for loop, i in res.loops {
+		if res.is_closed[i] && len(loop) >= 3 {
+			append(&closed, loop)
+		}
+	}
+	if len(closed) == 0 {
+		fmt.eprintln("error: DXF contains no closed 2D loops to mill")
+		return 1
+	}
+	_, base := os.split_path(in_path)
+	opts.program_name = base
+	gcode, gerr, gok := brep.emit_contour_gcode(closed[:], opts)
+	if !gok { fmt.eprintln("error:", gerr); return 1 }
+	defer delete(gcode)
+	if werr := os.write_entire_file_from_string(out_path, gcode); werr != nil { fmt.eprintln("error:", werr); return 1 }
+	fmt.printf("dxf-gcode: %s (scale=%g, loops=%d) -> %s (%d bytes, depth=%.3f mm, step=%.3f mm)\n",
+		in_path, res.stats.scale_to_mm, len(closed), out_path, len(gcode), opts.cut_depth_mm, opts.step_down_mm)
+	return 0
+}
+
+// cmd_dxf_sketch solves a parametric 2D constraint sketch DSL file, welds outer
+// and hole contours, and exports an AutoCAD AC1015 millimeter DXF.
+cmd_dxf_sketch :: proc(args: []string) -> int {
+	if len(args) < 2 {
+		fmt.eprintln("usage: hw_cad dxf-sketch <spec.txt> <out.dxf> [--tol E] [--layer NAME]")
+		return 2
+	}
+	spec_path := args[0]
+	out_path := args[1]
+	layer := "SKETCH"
+	solver_opts := sketch2d.DEFAULT_SOLVER_OPTIONS
+	for i := 2; i < len(args); i += 1 {
+		flag := args[i]
+		if i + 1 >= len(args) {
+			fmt.eprintln("error:", flag, "needs a value")
+			return 2
+		}
+		value := args[i + 1]
+		switch flag {
+		case "--tol":
+			if !plate_set_f64(value, "--tol", &solver_opts.tol) { return 2 }
+		case "--layer":
+			layer = value
+		case:
+			fmt.eprintln("error: unknown dxf-sketch option:", flag)
+			return 2
+		}
+		i += 1
+	}
+	if !(solver_opts.tol > 0) || math.is_nan(solver_opts.tol) || math.is_inf(solver_opts.tol, 0) {
+		fmt.eprintln("error: --tol must be a finite number > 0")
+		return 2
+	}
+	raw, rerr := os.read_entire_file_from_path(spec_path, context.allocator)
+	if rerr != nil { fmt.eprintln("error: read failed:", spec_path, rerr); return 1 }
+	defer delete(raw)
+
+	sys: sketch2d.Solver_System
+	sketch2d.solver_init(&sys)
+	defer sketch2d.solver_destroy(&sys)
+	perr, pok := sketch2d.parse_sketch_spec(string(raw), &sys)
+	if !pok {
+		fmt.eprintf("error line %d: %s\n", perr.line, perr.message)
+		if len(perr.message) > 0 { delete(perr.message) }
+		return 1
+	}
+	res := sketch2d.solver_solve(&sys, solver_opts)
+	switch res.status {
+	case .Solved:
+	case .Underconstrained:
+		fmt.eprintf("note: sketch is underconstrained — %d DOF remain\n", res.dof)
+	case .Overconstrained:
+		fmt.eprintln("error: sketch is overconstrained")
+		return 1
+	case .Inconsistent:
+		fmt.eprintln("error: sketch is inconsistent (conflicting constraints)")
+		return 1
+	case .Invalid_Input:
+		fmt.eprintln("error: sketch is invalid:", res.err_msg)
+		return 1
+	}
+	ml, mmsg, mlok := sketch2d.extract_multi_loop(&sys, 1e-6, 32)
+	if !mlok { fmt.eprintln("error:", mmsg); return 1 }
+	defer sketch2d.multi_loop_destroy(&ml)
+
+	loops := make([][][2]f64, 1 + ml.hole_count, context.temp_allocator)
+	loops[0] = ml.outer
+	for hole, hi in ml.holes {
+		loops[1 + hi] = hole
+	}
+	dxf := sketch2d.export_dxf_ascii(loops[:], layer, true)
+	defer delete(dxf)
+	if werr := os.write_entire_file_from_string(out_path, dxf); werr != nil { fmt.eprintln("error:", werr); return 1 }
+	fmt.printf("dxf-sketch: %s (DOF=%d, loops=%d, area=%.3f mm^2) -> %s (%d bytes)\n",
+		spec_path, res.dof, len(loops), ml.net_area, out_path, len(dxf))
+	return 0
+}
+
 // Default chordal tolerance (mm) of the extruded solid's tessellation.
 EXTRUDE_SKETCH_DEFAULT_CHORD_MM :: 0.05
 
@@ -2692,6 +2838,10 @@ main :: proc() {
 		code = cmd_print_est(os.args[2:])
 	case "dxf-extrude":
 		code = cmd_dxf_extrude(os.args[2:])
+	case "dxf-gcode":
+		code = cmd_dxf_gcode(os.args[2:])
+	case "dxf-sketch":
+		code = cmd_dxf_sketch(os.args[2:])
 	case "extrude-sketch":
 		code = cmd_extrude_sketch(os.args[2:])
 	case "gcode-sketch":
