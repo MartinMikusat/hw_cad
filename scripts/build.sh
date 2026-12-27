@@ -23,9 +23,12 @@ hw-odin check src/dfm -no-entry-point "${FLAGS[@]}"
 hw-odin check src/step_p21 -no-entry-point "${FLAGS[@]}"
 hw-odin check src/nurbs -no-entry-point "${FLAGS[@]}"
 hw-odin check src/step_brep -no-entry-point "${FLAGS[@]}"
+hw-odin check src/brep -no-entry-point "${FLAGS[@]}"
+hw-odin check src/render -no-entry-point "${FLAGS[@]}"
 hw-odin check tools/corpus_check -vet -strict-style
 hw-odin check tools/fetch_corpus -vet -strict-style
 hw-odin check tools/dfm_bench -collection:hwcad=src -vet -strict-style
 hw-odin check tools/p21_sweep -collection:hwcad=src -vet -strict-style
+hw-odin check tools/hw_cad -collection:hwcad=src -collection:polygon=../hw_polygon -vet -strict-style
 
 echo "build check ok ($MODE)"
