@@ -2,15 +2,48 @@ package hwcb
 
 import "core:encoding/endian"
 import "core:fmt"
+import "core:math"
 import "core:strings"
+import "core:unicode/utf8"
 import ir "hwcad:ir"
 
 // Role: Flat binary snapshot codec (.hwcb) for instant cold load and zero-JSON IPC.
 // Wiring: Encodes/decodes ir.Document with magic header, version, and deterministic 64-bit checksum.
+//
+// Trust model: the header checksum is a *corruption* detector (bit rot, truncation, torn writes),
+// NOT an authentication tag or signature. It is unkeyed, so anyone able to rewrite the payload can
+// recompute it. .hwcb bytes from an untrusted source must be treated as untrusted input: decode
+// never trusts a length or count field (see MAX_HWCB_BYTES / plausible_count), rejects malformed
+// text, and rejects non-finite floats instead of letting NaN/Inf reach geometry code.
+//
+// `decode` contract (L17): `out^` must be zero-initialized or already destroyed via
+// `ir.document_destroy`; decode overwrites it with a freshly built document and does not destroy
+// whatever it held before.
 
 MAGIC :: [4]byte{'H', 'W', 'C', 'B'}
 VERSION :: u32(1)
 HEADER_SIZE :: 4 + 4 + 8 + 8 // magic(4) + version(4) + payload_len(8) + checksum(8)
+
+// Hard input cap (M8): 1 GiB snapshot. Rejected before any read/allocation so a hostile header or
+// oversized file cannot make the decoder allocate gigabytes.
+MAX_HWCB_BYTES :: 1 << 30
+
+MAX_U32 :: u32(0xFFFF_FFFF)
+
+// Minimum encoded byte size of a single entry of each decoded array (M5/L11). A decoded count must
+// satisfy `n <= remaining_payload / MIN_*_BYTES`, so a forged u32 count on a tiny payload is
+// rejected before we reserve() or iterate.
+MIN_PARAM_BYTES :: u64(4 + 1 + 8 + 8 + 1 + 4 + 16 + 8 + 8 + 4) // key-len, kind, f64, i64, bool, str-len, 4*f32, min, max, unit-len
+MIN_EXPR_BYTES :: u64(1 + 8 + 4) // kind, lit, param_id
+MIN_PT_BYTES :: u64(8 + 8) // x, y
+MIN_SEG_BYTES :: u64(4 + 1 + 8 + 8 + 32) // local_id, kind, 2 spans, 4*f64 params
+MIN_SKETCH_OP_BYTES :: u64(1 + 4 + 8 + 4) // kind, target_id, amount, other_index
+MIN_SKETCH_BYTES :: u64(4 + 96 + 8 + 1 + 8 + 8) // name-len, 12*f64 plane, anchor, closed, 2 spans
+MIN_ID_BYTES :: u64(8) // one u64 id
+MIN_FEATURE_BYTES :: u64(8 + 4 + 1 + 8 + 48 + 4 + 4 + 8) // id, label-len, kind, deps, 6*f64 params, sketch, ref-len, cache_key
+MIN_PROV_BYTES :: u64(8 + 1 + 1 + 8 + 8 + 2) // feature_id, op, kind, out_id, span, role_tag
+MIN_MATERIAL_BYTES :: u64(4 + 16 + 8 + 4) // key-len, 4*f32, density, hint-len
+MIN_NODE_BYTES :: u64(8 + 4 + 4 + 8 + 128 + 4 + 24) // id, label-len, parent, body, 16*f64, material, 3*f64 explode
 
 Writer :: struct {
 	buf: [dynamic]byte,
@@ -46,10 +79,16 @@ write_i64 :: proc(w: ^Writer, v: i64) { write_u64(w, u64(v)) }
 write_f32 :: proc(w: ^Writer, v: f32) { write_u32(w, transmute(u32)v) }
 write_f64 :: proc(w: ^Writer, v: f64) { write_u64(w, transmute(u64)v) }
 
+// L10: a length prefix is a u32, so a string longer than u32 can never be represented. Clamp to the
+// representable maximum rather than wrapping the cast and writing a bogus length (which would
+// desynchronize the stream). Strings that large are not reachable in practice.
 write_string :: proc(w: ^Writer, s: string) {
-	write_u32(w, u32(len(s)))
-	if len(s) > 0 {
-		append(&w.buf, ..transmute([]byte)s)
+	n := len(s)
+	if n > int(MAX_U32) { n = int(MAX_U32) }
+	write_u32(w, u32(n))
+	if n > 0 {
+		raw := transmute([]byte)s
+		append(&w.buf, ..raw[:n])
 	}
 }
 
@@ -110,15 +149,54 @@ read_f64 :: proc(r: ^Reader) -> (f64, bool) {
 	return transmute(f64)v, ok
 }
 
+// M4: decoded text must be well-formed UTF-8 and free of NUL / CR bytes. NUL would silently
+// truncate C-string consumers; CR would smuggle line breaks into logs and text round-trips.
+decode_string_ok :: proc(s: string) -> bool {
+	if !utf8.valid_string(s) { return false }
+	for c in s {
+		if c == 0 || c == '\r' { return false }
+	}
+	return true
+}
+
+// M5/L11: bounds a decoded element count by the bytes left in the payload, so a forged count cannot
+// drive a huge reserve()/loop from a handful of bytes.
+plausible_count :: proc(r: ^Reader, n: u32, min_entry: u64) -> bool {
+	if min_entry == 0 { return false }
+	remaining := u64(len(r.data) - r.pos)
+	return u64(n) <= remaining / min_entry
+}
+
+// H1: NaN/Inf must never reach geometry, transforms, or material density.
+is_finite_f64 :: proc(v: f64) -> bool {
+	return !math.is_nan(v) && !math.is_inf(v, 0)
+}
+
+is_finite_f32 :: proc(v: f32) -> bool {
+	// Widen first: f64 retains every f32 NaN/Inf, so one predicate covers both widths.
+	return is_finite_f64(f64(v))
+}
+
+plane_ref_finite :: proc(p: ir.Plane_Ref) -> bool {
+	for v in p.origin { if !is_finite_f64(v) { return false } }
+	for v in p.x_dir { if !is_finite_f64(v) { return false } }
+	for v in p.y_dir { if !is_finite_f64(v) { return false } }
+	for v in p.z_dir { if !is_finite_f64(v) { return false } }
+	return true
+}
+
+// Reads a length-prefixed string. Returns false on truncation *or* invalid text
+// (non-UTF-8 / embedded NUL / CR), so callers abort with a clean `fail(...)`.
 read_string :: proc(r: ^Reader, allocator := context.allocator) -> (string, bool) {
 	n, ok := read_u32(r)
 	if !ok || u64(r.pos) + u64(n) > u64(len(r.data)) { return "", false }
 	if n == 0 {
 		return "", true
 	}
-	s := strings.clone(string(r.data[r.pos:r.pos + int(n)]), allocator)
+	raw := string(r.data[r.pos:r.pos + int(n)])
+	if !decode_string_ok(raw) { return "", false }
 	r.pos += int(n)
-	return s, true
+	return strings.clone(raw, allocator), true
 }
 
 read_span :: proc(r: ^Reader) -> (ir.Span_U32, bool) {
@@ -130,10 +208,9 @@ read_span :: proc(r: ^Reader) -> (ir.Span_U32, bool) {
 // Encodes doc into a contiguous little-endian byte slice owned by allocator.
 encode :: proc(doc: ^ir.Document, allocator := context.allocator) -> []byte {
 	w := Writer{buf = make([dynamic]byte, 0, 256, allocator)}
-	// Reserve header
-	for _ in 0..<HEADER_SIZE {
-		append(&w.buf, 0)
-	}
+	// L12: reserve the header in one step; all HEADER_SIZE bytes are overwritten with
+	// magic/version/payload_len/checksum once the payload is complete.
+	resize(&w.buf, HEADER_SIZE)
 
 	write_string(&w, doc.name)
 	write_f64(&w, doc.tolerance.linear_mm)
@@ -255,7 +332,21 @@ encode :: proc(doc: ^ir.Document, allocator := context.allocator) -> []byte {
 	return w.buf[:]
 }
 
+// decode restores `out^` from a .hwcb snapshot produced by `encode`.
+//
+// L17: `out^` must be zero-initialized or already destroyed — decode assigns a freshly built
+// document over it and never destroys prior contents. The checksum only detects corruption; a
+// matching checksum is not proof of trustworthy or authenticated content.
 decode :: proc(bytes: []byte, out: ^ir.Document, allocator := context.allocator) -> ir.Eval_Error {
+	// M8: reject oversized inputs before touching the header or allocating.
+	if len(bytes) > MAX_HWCB_BYTES {
+		return ir.Eval_Error{
+			kind     = .Parse_Failed,
+			measured = f64(len(bytes)),
+			limit    = f64(MAX_HWCB_BYTES),
+			message  = fmt.tprintf("hwcb buffer of %d bytes exceeds the %d byte limit", len(bytes), MAX_HWCB_BYTES),
+		}
+	}
 	if len(bytes) < HEADER_SIZE {
 		return ir.Eval_Error{kind = .Parse_Failed, message = "hwcb buffer shorter than header"}
 	}
@@ -287,7 +378,7 @@ decode :: proc(bytes: []byte, out: ^ir.Document, allocator := context.allocator)
 
 	r := Reader{data = payload}
 	name, ok := read_string(&r, allocator)
-	if !ok { return ir.Eval_Error{kind = .Parse_Failed, message = "truncated document name"} }
+	if !ok { return ir.Eval_Error{kind = .Parse_Failed, message = "truncated or invalid document name"} }
 
 	doc: ir.Document
 	ir.document_init(&doc, name, ir.DEFAULT_TOLERANCE, allocator)
@@ -299,36 +390,53 @@ decode :: proc(bytes: []byte, out: ^ir.Document, allocator := context.allocator)
 	}
 
 	ok1, ok2, ok3, ok4: bool
-	doc.tolerance.linear_mm, ok1 = read_f64(&r)
-	doc.tolerance.angular_rad, ok2 = read_f64(&r)
-	doc.tolerance.chordal_mm, ok3 = read_f64(&r)
-	doc.tolerance.polygon_scale_inv, ok4 = read_i64(&r)
+	// M6: decode into a local and assign atomically, so a truncated/invalid block never leaves the
+	// document with a half-written tolerance config.
+	tol: ir.Tolerance_Config
+	tol.linear_mm, ok1 = read_f64(&r)
+	tol.angular_rad, ok2 = read_f64(&r)
+	tol.chordal_mm, ok3 = read_f64(&r)
+	tol.polygon_scale_inv, ok4 = read_i64(&r)
 	if !(ok1 && ok2 && ok3 && ok4) { return fail(&doc, "truncated tolerance config") }
+	if !is_finite_f64(tol.linear_mm) || !is_finite_f64(tol.angular_rad) || !is_finite_f64(tol.chordal_mm) {
+		return fail(&doc, "non-finite tolerance config")
+	}
+	doc.tolerance = tol
 
 	n_params, ok_n := read_u32(&r)
 	if !ok_n { return fail(&doc, "truncated params count") }
+	if !plausible_count(&r, n_params, MIN_PARAM_BYTES) { return fail(&doc, "implausible params count") }
+	reserve(&doc.params, int(n_params))
 	for _ in 0..<n_params {
 		append(&doc.params, ir.Param{})
 		p := &doc.params[len(doc.params) - 1]
-		p.key, ok = read_string(&r, allocator); if !ok { return fail(&doc, "truncated param key") }
+		p.key, ok = read_string(&r, allocator); if !ok { return fail(&doc, "truncated or invalid param key") }
 		kv, okk := read_u8(&r); if !okk || kv > u8(ir.Param_Kind.Color) { return fail(&doc, "invalid param kind") }
 		p.kind = ir.Param_Kind(kv)
 		p.float_val, ok1 = read_f64(&r)
 		p.int_val, ok2 = read_i64(&r)
 		p.bool_val, ok3 = read_bool(&r)
 		p.str_val, ok4 = read_string(&r, allocator)
-		if !(ok1 && ok2 && ok3 && ok4) { return fail(&doc, "truncated param value") }
+		if !(ok1 && ok2 && ok3 && ok4) { return fail(&doc, "truncated or invalid param value") }
+		if !is_finite_f64(p.float_val) { return fail(&doc, "non-finite param value") }
 		for &c in p.color_val {
 			c, ok = read_f32(&r); if !ok { return fail(&doc, "truncated param color") }
+			if !is_finite_f32(c) { return fail(&doc, "non-finite param color") }
 		}
 		p.min_val, ok1 = read_f64(&r)
 		p.max_val, ok2 = read_f64(&r)
 		p.unit, ok3 = read_string(&r, allocator)
-		if !(ok1 && ok2 && ok3) { return fail(&doc, "truncated param bounds") }
+		if !(ok1 && ok2 && ok3) { return fail(&doc, "truncated or invalid param bounds") }
+		// Bounds are optional (NaN marks "unset"); only a fully finite pair must be ordered.
+		if is_finite_f64(p.min_val) && is_finite_f64(p.max_val) && p.min_val > p.max_val {
+			return fail(&doc, "param minimum bound exceeds maximum bound")
+		}
 	}
 
 	n_expr, ok_e := read_u32(&r)
 	if !ok_e { return fail(&doc, "truncated expr count") }
+	if !plausible_count(&r, n_expr, MIN_EXPR_BYTES) { return fail(&doc, "implausible expr count") }
+	reserve(&doc.expr_ops, int(n_expr))
 	for _ in 0..<n_expr {
 		op: ir.Expr_Op
 		kv, okk := read_u8(&r); if !okk || kv > u8(ir.Expr_Op_Kind.Tan) { return fail(&doc, "invalid expr op") }
@@ -342,6 +450,8 @@ decode :: proc(bytes: []byte, out: ^ir.Document, allocator := context.allocator)
 
 	n_pts, ok_pt := read_u32(&r)
 	if !ok_pt { return fail(&doc, "truncated pts_2d count") }
+	if !plausible_count(&r, n_pts, MIN_PT_BYTES) { return fail(&doc, "implausible pts_2d count") }
+	reserve(&doc.pts_2d, int(n_pts))
 	for _ in 0..<n_pts {
 		x, okx := read_f64(&r)
 		y, oky := read_f64(&r)
@@ -351,6 +461,8 @@ decode :: proc(bytes: []byte, out: ^ir.Document, allocator := context.allocator)
 
 	n_segs, ok_sg := read_u32(&r)
 	if !ok_sg { return fail(&doc, "truncated sketch_segs count") }
+	if !plausible_count(&r, n_segs, MIN_SEG_BYTES) { return fail(&doc, "implausible sketch_segs count") }
+	reserve(&doc.sketch_segs, int(n_segs))
 	for _ in 0..<n_segs {
 		seg: ir.Sketch_Seg
 		seg.local_id, ok1 = read_u32(&r)
@@ -367,6 +479,8 @@ decode :: proc(bytes: []byte, out: ^ir.Document, allocator := context.allocator)
 
 	n_sops, ok_so := read_u32(&r)
 	if !ok_so { return fail(&doc, "truncated sketch_ops count") }
+	if !plausible_count(&r, n_sops, MIN_SKETCH_OP_BYTES) { return fail(&doc, "implausible sketch_ops count") }
+	reserve(&doc.sketch_ops, int(n_sops))
 	for _ in 0..<n_sops {
 		op: ir.Sketch_Op
 		kv, okk := read_u8(&r); if !okk || kv > u8(ir.Sketch_Op_Kind.Offset_2D) { return fail(&doc, "invalid sketch op") }
@@ -380,10 +494,12 @@ decode :: proc(bytes: []byte, out: ^ir.Document, allocator := context.allocator)
 
 	n_sk, ok_sk := read_u32(&r)
 	if !ok_sk { return fail(&doc, "truncated sketches count") }
+	if !plausible_count(&r, n_sk, MIN_SKETCH_BYTES) { return fail(&doc, "implausible sketches count") }
+	reserve(&doc.sketches, int(n_sk))
 	for _ in 0..<n_sk {
 		append(&doc.sketches, ir.Sketch{})
 		sk := &doc.sketches[len(doc.sketches) - 1]
-		sk.name, ok = read_string(&r, allocator); if !ok { return fail(&doc, "truncated sketch name") }
+		sk.name, ok = read_string(&r, allocator); if !ok { return fail(&doc, "truncated or invalid sketch name") }
 		for &v in sk.plane.origin { v, ok = read_f64(&r); if !ok { return fail(&doc, "truncated plane origin") } }
 		for &v in sk.plane.x_dir { v, ok = read_f64(&r); if !ok { return fail(&doc, "truncated plane x") } }
 		for &v in sk.plane.y_dir { v, ok = read_f64(&r); if !ok { return fail(&doc, "truncated plane y") } }
@@ -394,10 +510,13 @@ decode :: proc(bytes: []byte, out: ^ir.Document, allocator := context.allocator)
 		sk.segs, ok2 = read_span(&r)
 		sk.ops, ok3 = read_span(&r)
 		if !(ok1 && ok2 && ok3) { return fail(&doc, "truncated sketch spans") }
+		if !plane_ref_finite(sk.plane) { return fail(&doc, "non-finite sketch plane") }
 	}
 
 	n_deps, ok_d := read_u32(&r)
 	if !ok_d { return fail(&doc, "truncated feature_deps count") }
+	if !plausible_count(&r, n_deps, MIN_ID_BYTES) { return fail(&doc, "implausible feature_deps count") }
+	reserve(&doc.feature_deps, int(n_deps))
 	for _ in 0..<n_deps {
 		v, okv := read_u64(&r); if !okv { return fail(&doc, "truncated feature dep") }
 		append(&doc.feature_deps, ir.Feature_Id(v))
@@ -405,6 +524,8 @@ decode :: proc(bytes: []byte, out: ^ir.Document, allocator := context.allocator)
 
 	n_feat, ok_f := read_u32(&r)
 	if !ok_f { return fail(&doc, "truncated features count") }
+	if !plausible_count(&r, n_feat, MIN_FEATURE_BYTES) { return fail(&doc, "implausible features count") }
+	reserve(&doc.features, int(n_feat))
 	for _ in 0..<n_feat {
 		append(&doc.features, ir.Feature{})
 		f := &doc.features[len(doc.features) - 1]
@@ -420,11 +541,13 @@ decode :: proc(bytes: []byte, out: ^ir.Document, allocator := context.allocator)
 		f.sketch = ir.Sketch_Id(sk_i)
 		f.ref_path, ok3 = read_string(&r, allocator)
 		f.cache_key, ok4 = read_u64(&r)
-		if !(ok3 && ok4) { return fail(&doc, "truncated feature tail") }
+		if !(ok3 && ok4) { return fail(&doc, "truncated or invalid feature tail") }
 	}
 
 	n_pin, ok_pi := read_u32(&r)
 	if !ok_pi { return fail(&doc, "truncated prov_in_ids count") }
+	if !plausible_count(&r, n_pin, MIN_ID_BYTES) { return fail(&doc, "implausible prov_in_ids count") }
+	reserve(&doc.prov_in_ids, int(n_pin))
 	for _ in 0..<n_pin {
 		v, okv := read_u64(&r); if !okv { return fail(&doc, "truncated prov_in_id") }
 		append(&doc.prov_in_ids, ir.Entity_Id(v))
@@ -432,6 +555,8 @@ decode :: proc(bytes: []byte, out: ^ir.Document, allocator := context.allocator)
 
 	n_prov, ok_pr := read_u32(&r)
 	if !ok_pr { return fail(&doc, "truncated provenance count") }
+	if !plausible_count(&r, n_prov, MIN_PROV_BYTES) { return fail(&doc, "implausible provenance count") }
+	reserve(&doc.provenance, int(n_prov))
 	for _ in 0..<n_prov {
 		p: ir.Provenance_Entry
 		fid, okf := read_u64(&r)
@@ -454,18 +579,28 @@ decode :: proc(bytes: []byte, out: ^ir.Document, allocator := context.allocator)
 
 	n_mat, ok_m := read_u32(&r)
 	if !ok_m { return fail(&doc, "truncated materials count") }
+	if !plausible_count(&r, n_mat, MIN_MATERIAL_BYTES) { return fail(&doc, "implausible materials count") }
+	reserve(&doc.materials, int(n_mat))
 	for _ in 0..<n_mat {
 		append(&doc.materials, ir.Material_Spec{})
 		m := &doc.materials[len(doc.materials) - 1]
-		m.key, ok = read_string(&r, allocator); if !ok { return fail(&doc, "truncated material key") }
-		for &c in m.color_rgba { c, ok = read_f32(&r); if !ok { return fail(&doc, "truncated material color") } }
+		m.key, ok = read_string(&r, allocator); if !ok { return fail(&doc, "truncated or invalid material key") }
+		for &c in m.color_rgba {
+			c, ok = read_f32(&r); if !ok { return fail(&doc, "truncated material color") }
+			if !is_finite_f32(c) { return fail(&doc, "non-finite material color") }
+		}
 		m.density_kg_m3, ok1 = read_f64(&r)
 		m.process_hint, ok2 = read_string(&r, allocator)
-		if !(ok1 && ok2) { return fail(&doc, "truncated material tail") }
+		if !(ok1 && ok2) { return fail(&doc, "truncated or invalid material tail") }
+		if !is_finite_f64(m.density_kg_m3) || m.density_kg_m3 < 0 {
+			return fail(&doc, "invalid material density")
+		}
 	}
 
 	n_nodes, ok_nd := read_u32(&r)
 	if !ok_nd { return fail(&doc, "truncated nodes count") }
+	if !plausible_count(&r, n_nodes, MIN_NODE_BYTES) { return fail(&doc, "implausible nodes count") }
+	reserve(&doc.nodes, int(n_nodes))
 	for _ in 0..<n_nodes {
 		append(&doc.nodes, ir.Assembly_Node{})
 		n := &doc.nodes[len(doc.nodes) - 1]
@@ -476,10 +611,16 @@ decode :: proc(bytes: []byte, out: ^ir.Document, allocator := context.allocator)
 		bf, okb := read_u64(&r)
 		n.body_feature = ir.Feature_Id(bf)
 		if !(oki && ok1 && ok2 && okb) { return fail(&doc, "truncated node header") }
-		for &v in n.transform { v, ok = read_f64(&r); if !ok { return fail(&doc, "truncated node transform") } }
+		for &v in n.transform {
+			v, ok = read_f64(&r); if !ok { return fail(&doc, "truncated node transform") }
+			if !is_finite_f64(v) { return fail(&doc, "non-finite node transform") }
+		}
 		n.material_idx, ok3 = read_u32(&r)
 		if !ok3 { return fail(&doc, "truncated node material") }
-		for &v in n.explode_vec { v, ok = read_f64(&r); if !ok { return fail(&doc, "truncated node explode") } }
+		for &v in n.explode_vec {
+			v, ok = read_f64(&r); if !ok { return fail(&doc, "truncated node explode") }
+			if !is_finite_f64(v) { return fail(&doc, "non-finite node explode") }
+		}
 	}
 
 	if r.pos != len(payload) {

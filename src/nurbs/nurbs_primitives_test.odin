@@ -115,7 +115,9 @@ test_nurbs_primitives_invalid_and_no_leaks :: proc(t: ^testing.T) {
 	_, ellipse_err := curve_ellipse({}, x, y, 2, 0, alloc)
 	_, zero_err := curve_full_circle({}, {}, y, 1, alloc)
 	_, parallel_err := curve_full_circle({}, x, x, 1, alloc)
-	_, unit_err := curve_full_circle({}, x, y * 2, 1, alloc)
+	unit_curve, unit_err := curve_full_circle({}, x, y * 2, 1, alloc)
+	defer curve_destroy(&unit_curve)
+	testing.expect_value(t, unit_err, Error.None)
 	_, axis_err := surface_cylinder_rational({}, {}, x, 1, 2, alloc)
 	_, height_err := surface_cylinder_rational({}, y, x, 1, 0, alloc)
 	_, angle_err := surface_cone_rational({}, y, x, math.PI / 2, 2, alloc)
@@ -123,7 +125,7 @@ test_nurbs_primitives_invalid_and_no_leaks :: proc(t: ^testing.T) {
 	_, major_err := surface_torus_rational({}, y, x, -1, 1, alloc)
 	_, minor_err := surface_torus_rational({}, y, x, 2, 0, alloc)
 	invalid := [?]Error{
-		radius_err, ellipse_err, zero_err, parallel_err, unit_err, axis_err,
+		radius_err, ellipse_err, zero_err, parallel_err, axis_err,
 		height_err, angle_err, sphere_err, major_err, minor_err,
 	}
 	for failure in invalid {

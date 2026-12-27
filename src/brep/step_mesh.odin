@@ -326,6 +326,7 @@ tessellate_curved_analytic_face :: proc(
 		apex := rf.vertex_loop_pt
 		n_ring := len(ring)
 		if n_ring >= 3 {
+			emitted := 0
 			for i := 0; i < n_ring; i += 1 {
 				p0 := ring[i]
 				p1 := ring[(i + 1) % n_ring]
@@ -333,9 +334,15 @@ tessellate_curved_analytic_face :: proc(
 				vm := (uv_loops[0][i][1] + uv_loops[0][(i + 1) % n_ring][1]) * 0.5
 				_, nm := step_brep.analytic_surface_eval(s, um, vm)
 				tn := nm if rf.same_sense else [3]f64{-nm[0], -nm[1], -nm[2]}
-				append_oriented_tri(out, p0, p1, apex, tn)
+				if append_oriented_tri(out, p0, p1, apex, tn) {
+					emitted += 1
+				}
 			}
-			return true
+			// H1: every fan triangle may be rejected (degenerate / non-finite apex); only claim
+			// this surface when at least one triangle actually reached the output.
+			if emitted > 0 {
+				return true
+			}
 		}
 	}
 
@@ -351,15 +358,22 @@ tessellate_curved_analytic_face :: proc(
 			v_apex := -s.radius / sa
 			if math.abs(v_rim - v_apex) > 1e-9 && (s.radius + v_rim * sa) > 1e-9 {
 				apex, _ := step_brep.analytic_surface_eval(s, 0, v_apex)
+				emitted := 0
 				for i := 0; i < n_ring; i += 1 {
 					p0 := ring[i]
 					p1 := ring[(i + 1) % n_ring]
 					um := (uv_loops[0][i][0] + uv_loops[0][(i + 1) % n_ring][0]) * 0.5
 					_, nm := step_brep.analytic_surface_eval(s, um, v_rim)
 					tn := nm if rf.same_sense else [3]f64{-nm[0], -nm[1], -nm[2]}
-					append_oriented_tri(out, p0, p1, apex, tn)
+					if append_oriented_tri(out, p0, p1, apex, tn) {
+						emitted += 1
+					}
 				}
-				return true
+				// H1: a drill-point fan that emits nothing must fall through to the generic
+				// grid path instead of reporting a successful (empty) tessellation.
+				if emitted > 0 {
+					return true
+				}
 			}
 		}
 	}
@@ -372,17 +386,22 @@ tessellate_curved_analytic_face :: proc(
 		n_ring := len(ring)
 		if math.abs(sa) > 1e-9 && n_ring >= 3 {
 			v_apex := -s.radius / sa
-			apex, _ := step_brep.analytic_surface_eval(s, 0, v_apex)
+			apex: [3]f64 = {}
 			apex_eps := max(1e-6, (vmax - vmin) * 1e-3)
-			hits_apex := false
+			apex_idx := -1
 			emitted_fan := 0
 			for i := 0; i < n_ring; i += 1 {
 				if math.abs(uv_loops[0][i][1] - v_apex) <= apex_eps {
-					hits_apex = true
+					apex_idx = i
 					break
 				}
 			}
-			if hits_apex {
+			if apex_idx >= 0 {
+				// M5: fan from the loop vertex that actually sits on the apex. Re-evaluating the
+				// analytic apex can differ from the loop point by up to the apex tolerance and
+				// leaves a pinhole crack around the tip; the loop point is watertight by
+				// construction and saves one surface evaluation.
+				apex = ring[apex_idx]
 				for i := 0; i < n_ring; i += 1 {
 					j := (i + 1) % n_ring
 					if math.abs(uv_loops[0][i][1] - v_apex) <= apex_eps ||
@@ -398,7 +417,9 @@ tessellate_curved_analytic_face :: proc(
 						emitted_fan += 1
 					}
 				}
-				if emitted_fan > 0 {
+				// H1: require the fan to cover at least half of the available ring edges, so a
+				// near-total rejection cannot masquerade as a complete seam-slit cap.
+				if emitted_fan > 0 && emitted_fan * 2 >= n_ring - 2 {
 					return true
 				}
 			}
@@ -829,7 +850,15 @@ resolve_axis1_placement :: proc(
 	length_scale_mm: f64,
 ) -> (origin, axis: [3]f64, ok: bool) {
 	ent, found := p21.file_find_entity(f, id)
-	if !found || ent.type_name != "AXIS1_PLACEMENT" { return {}, {}, false }
+	if !found { return {}, {}, false }
+	// L8: exporters that declare a SURFACE_OF_REVOLUTION axis as AXIS2_PLACEMENT_3D (the common
+	// case for AP203/AP214 writers) used to fail here and drop the face. Accept either placement.
+	if ent.type_name == "AXIS2_PLACEMENT_3D" {
+		fr, ok_f := step_brep.resolve_axis2_placement(f, id, length_scale_mm)
+		if !ok_f { return {}, {}, false }
+		return fr.origin, fr.z_dir, true
+	}
+	if ent.type_name != "AXIS1_PLACEMENT" { return {}, {}, false }
 	pa := p21.parse_args(ent.args_raw, context.temp_allocator)
 	if pa.top.count < 3 { return {}, {}, false }
 	vals := step_brep.step_values(&pa, pa.top)
@@ -837,10 +866,17 @@ resolve_axis1_placement :: proc(
 	pt, _, ok_p := step_brep.resolve_cartesian_point_any(f, vals[1].ref_id, length_scale_mm)
 	if !ok_p { return {}, {}, false }
 	dir := [3]f64{0, 0, 1}
-	if vals[2].kind == .Ref {
+	#partial switch vals[2].kind {
+	case .Ref:
 		d, ok_d := step_brep.resolve_direction(f, vals[2].ref_id)
 		if !ok_d { return {}, {}, false }
 		dir = d
+	case .Null:
+		// `$` is the only legitimate way to omit the axis direction; keep the STEP default.
+		dir = [3]f64{0, 0, 1}
+	case:
+		// Anything else (derived / enum / complex wrapper) is malformed for an AXIS1_PLACEMENT.
+		return {}, {}, false
 	}
 	return pt, dir, true
 }
@@ -856,15 +892,60 @@ tessellate_special_step_surface :: proc(
 	depth := 0,
 ) -> (is_bspline: bool, kind: step_brep.Analytic_Surface_Kind, drew: bool) {
 	if depth > 4 { return false, .Plane, false }
-	switch surf_ent.type_name {
+	surf := surf_ent^
+	if surf_ent.is_complex {
+		// M3: a complex entity carries no type_name, so the real surface type lives in the part
+		// list (same pattern as curves.odin). Promote the special part to a plain entity view.
+		found_part := false
+		for part in f.complex_parts[surf_ent.parts.offset:surf_ent.parts.offset + surf_ent.parts.count] {
+			switch part.type_name {
+			case "OFFSET_SURFACE", "SURFACE_OF_LINEAR_EXTRUSION", "SURFACE_OF_REVOLUTION":
+				surf = p21.Entity{
+					id         = surf_ent.id,
+					type_name  = part.type_name,
+					args_raw   = part.args_raw,
+					parts      = surf_ent.parts,
+					is_complex = true,
+				}
+				found_part = true
+			}
+		}
+		if !found_part { return false, .Plane, false }
+	}
+	switch surf.type_name {
 	case "OFFSET_SURFACE":
-		pa := p21.parse_args(surf_ent.args_raw, context.temp_allocator)
+		pa := p21.parse_args(surf.args_raw, context.temp_allocator)
 		if pa.top.count < 3 { return false, .Plane, false }
 		vals := step_brep.step_values(&pa, pa.top)
 		if vals[1].kind != .Ref { return false, .Plane, false }
+		// H2: the distance is a length_measure, so it may arrive as a bare real/int or wrapped in
+		// a LENGTH_MEASURE(...) typed value. A silent fallback to 0 would tessellate the base
+		// surface and quietly drop the offset; unsupported kinds must be rejected instead.
 		dist := 0.0
-		if vals[2].kind == .Real { dist = vals[2].real_val * length_scale_mm }
-		else if vals[2].kind == .Int { dist = f64(vals[2].int_val) * length_scale_mm }
+		dist_ok := false
+		#partial switch vals[2].kind {
+		case .Real:
+			dist = vals[2].real_val * length_scale_mm
+			dist_ok = true
+		case .Int:
+			dist = f64(vals[2].int_val) * length_scale_mm
+			dist_ok = true
+		case .Typed:
+			if vals[2].list.count >= 1 {
+				inner := pa.values[vals[2].list.offset]
+				#partial switch inner.kind {
+				case .Real:
+					dist = inner.real_val * length_scale_mm
+					dist_ok = true
+				case .Int:
+					dist = f64(inner.int_val) * length_scale_mm
+					dist_ok = true
+				case:
+				}
+			}
+		case:
+		}
+		if !dist_ok || math.is_nan(dist) || math.is_inf(dist, 0) { return false, .Plane, false }
 		base_ent, ok_b := p21.file_find_entity(f, vals[1].ref_id)
 		if !ok_b { return false, .Plane, false }
 		if asum, ok_a := step_brep.extract_analytic_surface(f, base_ent, length_scale_mm, angle_scale_rad); ok_a {
@@ -894,17 +975,58 @@ tessellate_special_step_surface :: proc(
 			return tessellate_special_step_surface(f, base_ent, rf, length_scale_mm, angle_scale_rad, grid_res, out, depth + 1)
 		}
 	case "SURFACE_OF_LINEAR_EXTRUSION":
-		pa := p21.parse_args(surf_ent.args_raw, context.temp_allocator)
+		pa := p21.parse_args(surf.args_raw, context.temp_allocator)
 		if pa.top.count < 3 { return false, .Plane, false }
 		vals := step_brep.step_values(&pa, pa.top)
 		if vals[1].kind != .Ref || vals[2].kind != .Ref { return false, .Plane, false }
 		crv_ent, ok_c := p21.file_find_entity(f, vals[1].ref_id)
 		vec_ent, ok_v := p21.file_find_entity(f, vals[2].ref_id)
-		if !ok_c || !ok_v || vec_ent.type_name != "VECTOR" { return false, .Plane, false }
-		vpa := p21.parse_args(vec_ent.args_raw, context.temp_allocator)
-		if vpa.top.count < 2 { return false, .Plane, false }
+		if !ok_c || !ok_v { return false, .Plane, false }
+		// M3: a complex VECTOR keeps its arguments in the part list, not on the entity itself.
+		vec_args := vec_ent.args_raw
+		if vec_ent.is_complex {
+			found_vec := false
+			for part in f.complex_parts[vec_ent.parts.offset:vec_ent.parts.offset + vec_ent.parts.count] {
+				if part.type_name == "VECTOR" {
+					vec_args = part.args_raw
+					found_vec = true
+				}
+			}
+			if !found_vec { return false, .Plane, false }
+		} else if vec_ent.type_name != "VECTOR" {
+			return false, .Plane, false
+		}
+		vpa := p21.parse_args(vec_args, context.temp_allocator)
+		// M7: VECTOR(orientation, direction, magnitude) - the magnitude is mandatory and must be
+		// a finite length, otherwise the extrusion sweep is meaningless.
+		if vpa.top.count < 3 { return false, .Plane, false }
 		vvals := step_brep.step_values(&vpa, vpa.top)
 		if vvals[1].kind != .Ref { return false, .Plane, false }
+		mag_ok := false
+		mag := 0.0
+		#partial switch vvals[2].kind {
+		case .Real:
+			mag = vvals[2].real_val * length_scale_mm
+			mag_ok = true
+		case .Int:
+			mag = f64(vvals[2].int_val) * length_scale_mm
+			mag_ok = true
+		case .Typed:
+			if vvals[2].list.count >= 1 {
+				inner := vpa.values[vvals[2].list.offset]
+				#partial switch inner.kind {
+				case .Real:
+					mag = inner.real_val * length_scale_mm
+					mag_ok = true
+				case .Int:
+					mag = f64(inner.int_val) * length_scale_mm
+					mag_ok = true
+				case:
+				}
+			}
+		case:
+		}
+		if !mag_ok || math.is_nan(mag) || math.is_inf(mag, 0) { return false, .Plane, false }
 		dir, ok_d := step_brep.resolve_direction(f, vvals[1].ref_id)
 		if !ok_d { return false, .Plane, false }
 		crv, _, ok_crv := step_brep.extract_bspline_curve(f, crv_ent, length_scale_mm, context.temp_allocator)
@@ -920,14 +1042,20 @@ tessellate_special_step_surface :: proc(
 			}
 		}
 		if !(d_max > d_min + 1e-6) { return false, .Plane, false }
+		// M6: pad the sweep on both ends. The extent is measured from the loop samples only, so
+		// edges that bulge between samples (and the curve's own parametric overshoot) would
+		// otherwise be clamped flat by the trimmed grid.
+		pad := 1e-3 * (d_max - d_min)
+		d_lo := d_min - pad
+		d_hi := d_max + pad
 		for &cp in crv.ctrl {
-			cp += dir * d_min
+			cp += dir * d_lo
 		}
-		bsurf, serr := nurbs.surface_extrude(&crv, dir, d_max - d_min, context.temp_allocator)
+		bsurf, serr := nurbs.surface_extrude(&crv, dir, d_hi - d_lo, context.temp_allocator)
 		if serr != .None { return false, .Plane, false }
 		return true, .Plane, tessellate_bspline_face(&bsurf, rf, grid_res, out)
 	case "SURFACE_OF_REVOLUTION":
-		pa := p21.parse_args(surf_ent.args_raw, context.temp_allocator)
+		pa := p21.parse_args(surf.args_raw, context.temp_allocator)
 		if pa.top.count < 3 { return false, .Plane, false }
 		vals := step_brep.step_values(&pa, pa.top)
 		if vals[1].kind != .Ref || vals[2].kind != .Ref { return false, .Plane, false }

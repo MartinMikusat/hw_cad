@@ -75,10 +75,19 @@ section_svg_project :: proc(place: Section_SVG_View, p: [2]f64) -> [2]f64 {
 }
 
 // Escape the five XML metacharacters so a part name such as
-// `<tag>&"name"` cannot break the sheet. C0 controls and XML noncharacters
-// (*FFFE / *FFFF in any plane) are dropped instead of emitted.
-section_svg_escape :: proc(sb: ^strings.Builder, value: string) {
+// `<tag>&"name"` cannot break the sheet. C0 controls, DEL/C1 controls
+// (0x7F..0x9F) and XML noncharacters (*FFFE / *FFFF in any plane) are dropped
+// instead of emitted. The rune budget keeps a runaway title from bloating both
+// the header strip and the title block.
+SECTION_SVG_TITLE_MAX_RUNES :: 72
+
+section_svg_escape :: proc(sb: ^strings.Builder, value: string, max_runes := SECTION_SVG_TITLE_MAX_RUNES) {
+	written := 0
 	for ch in value {
+		if written >= max_runes {
+			break
+		}
+		emit := true
 		switch ch {
 		case '&':
 			strings.write_string(sb, "&amp;")
@@ -91,9 +100,14 @@ section_svg_escape :: proc(sb: ^strings.Builder, value: string) {
 		case '\'':
 			strings.write_string(sb, "&apos;")
 		case:
-			if ch >= ' ' && ch <= 0x10FFFF && (ch & 0xFFFF) < 0xFFFE {
+			if ch >= ' ' && ch <= 0x10FFFF && (ch & 0xFFFF) < 0xFFFE && !(ch >= 0x7F && ch <= 0x9F) {
 				strings.write_rune(sb, ch)
+			} else {
+				emit = false
 			}
+		}
+		if emit {
+			written += 1
 		}
 	}
 }
@@ -146,11 +160,29 @@ section_svg_dimension :: proc(
 	)
 }
 
+// Twice the signed shoelace area of a closed loop. Zero (or a non-finite sum)
+// means the loop encloses no region: it can only contribute a degenerate
+// subpath, so it is dropped before it reaches the bounds or the hatch fill.
+section_svg_loop_area2 :: proc(loop: [][2]f64) -> f64 {
+	n := len(loop)
+	sum := 0.0
+	for i in 0..<n {
+		j := (i + 1) % n
+		sum += loop[i][0] * loop[j][1] - loop[j][0] * loop[i][1]
+	}
+	return sum
+}
+
 // Every closed loop becomes one subpath; with `fill-rule="evenodd"` the inner
 // loops stay hollow, so holes are never hatched regardless of winding.
 section_svg_loop_path :: proc(db: ^strings.Builder, loops: [][][2]f64, place: Section_SVG_View) {
 	for loop in loops {
 		if len(loop) < 3 {
+			continue
+		}
+		// Degenerate (zero-area) loops add nothing but bytes, so skip them here
+		// exactly as the bounds pass does.
+		if !(abs(section_svg_loop_area2(loop)) * 0.5 > 0) {
 			continue
 		}
 		first := section_svg_project(place, loop[0])
@@ -186,6 +218,14 @@ render_section_svg :: proc(
 			if !section_svg_finite(p[0]) || !section_svg_finite(p[1]) {
 				return "", false
 			}
+		}
+		// Zero-area loops (collinear, repeated or doubled-back vertices) would
+		// only widen the bounds or emit an empty subpath, so drop them here.
+		area2 := section_svg_loop_area2(loop)
+		if !section_svg_finite(area2) || !(abs(area2) * 0.5 > 0) {
+			continue
+		}
+		for p in loop {
 			bx0 = min(bx0, p[0])
 			by0 = min(by0, p[1])
 			bx1 = max(bx1, p[0])
@@ -214,14 +254,21 @@ render_section_svg :: proc(
 
 	span_x := max(bx1 - bx0, 1e-9)
 	span_y := max(by1 - by0, 1e-9)
-	mid_x := (bx0 + bx1) * 0.5
-	mid_y := (by0 + by1) * 0.5
+	// Overflow-safe midpoint: `(a + b) * 0.5` saturates to +Inf for coordinates
+	// near f64 max, which would poison every projected vertex.
+	mid_x := bx0 + (bx1 - bx0) * 0.5
+	mid_y := by0 + (by1 - by0) * 0.5
 
 	// Sheet layout: header strip, plot field, scale-bar strip, title block.
 	plot_left := pad
 	plot_right := w - pad
 	plot_top := pad + 24.0
 	plot_bottom := h - pad - 46.0
+	// A canvas too small (or inverted by oversized padding) cannot host a
+	// readable plot field, so reject it instead of emitting a clipped sheet.
+	if plot_right - plot_left < 40.0 || plot_bottom - plot_top < 40.0 {
+		return "", false
+	}
 	avail_w := max(plot_right - plot_left, 1.0)
 	avail_h := max(plot_bottom - plot_top, 1.0)
 	// Gutters reserve room for the Y dimension (left) and X dimension (below).
@@ -234,6 +281,11 @@ render_section_svg :: proc(
 	gw, gh := span_x * scale, span_y * scale
 	cx := (plot_left + 48.0 + plot_right) * 0.5
 	cy := plot_top + (avail_h - 36.0) * 0.5
+	// Never start emitting path data from a poisoned placement: every vertex
+	// would inherit the NaN/Inf and produce an unrenderable sheet.
+	if !section_svg_finite(cx) || !section_svg_finite(cy) || !section_svg_finite(scale) {
+		return "", false
+	}
 	place := Section_SVG_View{
 		cx    = cx,
 		cy    = cy,
@@ -251,7 +303,7 @@ render_section_svg :: proc(
 		w,
 		h,
 	)
-	fmt.sbprintf(&sb, `<rect width="%.1f" height="%.1f" fill="%s"/>`, w, h, theme.bg)
+	fmt.sbprintf(&sb, `<rect width="%.1f" height="%.1f" fill="%s" stroke="none"/>`, w, h, theme.bg)
 
 	// ANSI 31: parallel 45° lines. A vertical hairline tiled and rotated is the
 	// cheapest equivalent that stays crisp at any raster density.
@@ -263,9 +315,14 @@ render_section_svg :: proc(
 		SECTION_SVG_HATCH_PITCH,
 		SECTION_SVG_HATCH_PITCH,
 	)
+	// The hairline sits in the middle of its tile so the full `stroke-width`
+	// renders; pinning it to x=0 would clip half the ink at every border.
+	hatch_mid := SECTION_SVG_HATCH_PITCH * 0.5
 	fmt.sbprintf(
 		&sb,
-		`<line x1="0" y1="0" x2="0" y2="%.2f" stroke="%s" stroke-width="1.1" stroke-linecap="square"/></pattern></defs>`,
+		`<line x1="%.2f" y1="0" x2="%.2f" y2="%.2f" stroke="%s" stroke-width="1.1" stroke-linecap="square"/></pattern></defs>`,
+		hatch_mid,
+		hatch_mid,
 		SECTION_SVG_HATCH_PITCH,
 		theme.accent,
 	)
@@ -324,22 +381,22 @@ render_section_svg :: proc(
 		n += 1
 	}
 
-	// One shared subpath set: hatched fill first (evenodd keeps holes hollow),
-	// then the same outline stroked crisply on top.
-	db := strings.builder_make_len_cap(0, 4096, allocator)
+	// One shared subpath set: `fill-rule="evenodd"` keeps holes hollow, and the
+	// same geometry carries the crisp contour stroke, so a single element does
+	// the work of the previous fill + stroke pair.
+	db_cap := verts * 24
+	if db_cap < 1024 {
+		db_cap = 1024
+	}
+	db := strings.builder_make_len_cap(0, db_cap, allocator)
 	defer strings.builder_destroy(&db)
 	section_svg_loop_path(&db, loops, place)
 	path_data := strings.to_string(db)
 	fmt.sbprintf(
 		&sb,
-		`<path d="%s" fill="url(#%s)" fill-rule="evenodd" stroke="none"/>`,
+		`<path d="%s" fill="url(#%s)" fill-rule="evenodd" stroke="%s" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round" shape-rendering="geometricPrecision"/>`,
 		path_data,
 		SECTION_SVG_HATCH_ID,
-	)
-	fmt.sbprintf(
-		&sb,
-		`<path d="%s" fill="none" stroke="%s" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round" shape-rendering="geometricPrecision"/>`,
-		path_data,
 		theme.contour,
 	)
 
@@ -447,7 +504,15 @@ render_section_svg :: proc(
 		fmt.sbprintf(&sb, `<text x="%.2f" y="%.2f" font-size="11" font-weight="700" fill="%s">Z = %.2f mm</text>`, x, ty, theme.accent, z_mm)
 		fmt.sbprintf(&sb, `<text x="%.2f" y="%.2f" font-size="8" fill="%s">HATCH: ANSI31 45&#176;</text>`, x, by, theme.muted)
 		x = pad + foot_w * cell[1] + 8.0
-		fmt.sbprintf(&sb, `<text x="%.2f" y="%.2f" font-size="11" font-weight="700" fill="%s">SCALE %.2f px/mm</text>`, x, ty, theme.text, scale)
+		// Beyond a sane px/mm range a fixed `%.2f` readout collapses to 0.00 or
+		// overruns the cell, so fall back to a shortest-form magnitude.
+		scale_text: string
+		if scale >= 1e6 || scale < 1e-3 {
+			scale_text = fmt.tprintf("SCALE %v px/mm", scale)
+		} else {
+			scale_text = fmt.tprintf("SCALE %.2f px/mm", scale)
+		}
+		fmt.sbprintf(&sb, `<text x="%.2f" y="%.2f" font-size="11" font-weight="700" fill="%s">%s</text>`, x, ty, theme.text, scale_text)
 		fmt.sbprintf(&sb, `<text x="%.2f" y="%.2f" font-size="8" fill="%s">TOL: 0.01 mm</text>`, x, by, theme.muted)
 		x = pad + foot_w * cell[2] + 8.0
 		fmt.sbprintf(&sb, `<text x="%.2f" y="%.2f" font-size="11" font-weight="700" fill="%s">%d LOOPS</text>`, x, ty, theme.text, kept)

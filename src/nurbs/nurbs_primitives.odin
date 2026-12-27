@@ -6,17 +6,65 @@ import la "core:math/linalg"
 // Role: Author exact conics and surfaces of revolution on unit parameter domains.
 // Wiring: Release owned results with curve_destroy or surface_destroy.
 
+// Angular tolerance for full-circle and arc-count detection, mirroring
+// surfaces.odin's TWO_PI_EPS so both builders agree on what a closed sweep is.
 @(private = "file")
-primitive_frame_valid :: proc(a, b: [3]f64) -> bool {
-	FRAME_TOL :: 1e-12
-	return abs(la.dot(a, a) - 1) <= FRAME_TOL &&
-	       abs(la.dot(b, b) - 1) <= FRAME_TOL &&
-	       abs(la.dot(a, b)) <= FRAME_TOL
+CONIC_TWO_PI_EPS :: 1e-12
+
+// Reject only frames whose residual after orthogonalization is numerically
+// collinear; that is the sine of the angle between the two input axes.
+@(private = "file")
+PRIMITIVE_FRAME_SIN_TOL :: 1e-8
+
+// Largest accepted tan(half_angle) for a rational cone (about 1e-6 rad short of
+// pi/2); beyond this the radius is numerically meaningless downstream.
+@(private = "file")
+CONE_MAX_TANGENT :: 1e6
+
+// Scale-first normalization keeps huge but finite axes from overflowing while
+// still producing an exactly unit-length result.
+@(private = "file")
+primitive_unit :: proc(v: [3]f64) -> (unit: [3]f64, err: Error) {
+	scale := max(abs(v[0]), abs(v[1]), abs(v[2]))
+	if !(scale > 0 && scale <= max(f64)) {
+		return {}, .Degenerate_Span
+	}
+	d := v / scale
+	size := la.length(d)
+	if !(size > 0 && size <= max(f64)) {
+		return {}, .Degenerate_Span
+	}
+	return d / size, .None
+}
+
+// Rename an approximate (a, b) frame into an orthonormal one instead of
+// rejecting slightly non-unit or slightly non-orthogonal caller input.
+// Gram–Schmidt keeps e0 exact and removes its component from b.
+@(private = "file")
+primitive_frame :: proc(a, b: [3]f64) -> (e0, e1: [3]f64, err: Error) {
+	e0 = primitive_unit(a) or_return
+	raw := primitive_unit(b) or_return
+	residual := raw - e0 * la.dot(e0, raw)
+	size := la.length(residual)
+	if !(size > PRIMITIVE_FRAME_SIN_TOL && size <= max(f64)) {
+		return {}, {}, .Degenerate_Span
+	}
+	return e0, residual / size, .None
 }
 
 @(private = "file")
 primitive_length_valid :: proc(x: f64) -> bool {
 	return x > 0 && x <= max(f64)
+}
+
+@(private = "file")
+primitive_point_valid :: proc(p: [3]f64) -> bool {
+	for x in p {
+		if !(abs(x) <= max(f64)) {
+			return false
+		}
+	}
+	return true
 }
 
 // Piegl & Tiller A7.1. Affine scaling of the circular control polygon
@@ -29,11 +77,12 @@ primitive_conic :: proc(
 ) -> (c: Curve, err: Error) {
 	angle := abs(sweep_rad)
 	if !primitive_length_valid(rx) || !primitive_length_valid(ry) ||
-	   !(angle > 0 && angle <= 2 * math.PI && abs(start_rad) <= max(f64)) ||
-	   !primitive_frame_valid(x_axis, y_axis) {
+	   !(angle > 0 && angle <= 2 * math.PI + CONIC_TWO_PI_EPS && abs(start_rad) <= max(f64)) ||
+	   !primitive_point_valid(center) {
 		return {}, .Degenerate_Span
 	}
-	segments := max(1, int(math.ceil(angle / (math.PI / 2))))
+	x_dir, y_dir := primitive_frame(x_axis, y_axis) or_return
+	segments := max(1, int(math.ceil(angle / (math.PI / 2) - CONIC_TWO_PI_EPS)))
 	n := 2 * segments + 1
 	c = Curve{
 		degree = 2,
@@ -52,8 +101,10 @@ primitive_conic :: proc(
 	half_step := sweep_rad / f64(n - 1)
 	middle := math.cos(half_step)
 	// Rotate the frame once so a large start angle cannot absorb small steps.
-	x, y := x_axis * rx, y_axis * ry
-	cs, sn := math.cos(start_rad), math.sin(start_rad)
+	// Wrapping keeps cos/sin argument reduction cheap and accurate.
+	x, y := x_dir * rx, y_dir * ry
+	phase := math.remainder(start_rad, 2 * math.PI)
+	cs, sn := math.cos(phase), math.sin(phase)
 	a, b := x * cs + y * sn, y * cs - x * sn
 	for i in 0 ..< n {
 		w := middle if i % 2 == 1 else 1.0
@@ -61,16 +112,8 @@ primitive_conic :: proc(
 		theta := f64(i) * half_step
 		c.ctrl[i] = center + (a * math.cos(theta) + b * math.sin(theta)) / w
 	}
-	if angle == 2 * math.PI {
+	if abs(angle - 2 * math.PI) <= CONIC_TWO_PI_EPS {
 		c.ctrl[n - 1] = c.ctrl[0]
-	}
-	for pt in c.ctrl {
-		for v in pt {
-			if !(abs(v) <= max(f64)) {
-				curve_destroy(&c)
-				return {}, .Degenerate_Span
-			}
-		}
 	}
 	return
 }
@@ -107,14 +150,16 @@ primitive_revolve_line :: proc(
 	base_r, top_r, height: f64,
 	allocator: type_of(context.allocator),
 ) -> (s: Surface, err: Error) {
-	if !primitive_frame_valid(axis, x_axis) || !primitive_length_valid(height) ||
-	   !primitive_length_valid(top_r) {
+	// base_r may be zero (a cone apex); top_r and height define the generator.
+	if !(base_r >= 0 && base_r <= max(f64)) || !primitive_length_valid(top_r) ||
+	   !primitive_length_valid(height) || !primitive_point_valid(origin) {
 		return {}, .Degenerate_Span
 	}
+	axis_dir, x_dir := primitive_frame(axis, x_axis) or_return
 	knots := [?]f64{0, 0, 1, 1}
-	pts := [?][3]f64{origin + x_axis * base_r, origin + axis * height + x_axis * top_r}
+	pts := [?][3]f64{origin + x_dir * base_r, origin + axis_dir * height + x_dir * top_r}
 	line := Curve{degree = 1, knots = knots[:], ctrl = pts[:]}
-	return surface_revolve(&line, origin, axis, 2 * math.PI, allocator)
+	return surface_revolve(&line, origin, axis_dir, 2 * math.PI, allocator)
 }
 
 surface_cylinder_rational :: proc(
@@ -130,10 +175,17 @@ surface_cone_rational :: proc(
 	half_angle_rad, height: f64,
 	allocator := context.allocator,
 ) -> (s: Surface, err: Error) {
-	if !(half_angle_rad > 0 && half_angle_rad < math.PI / 2) {
+	// Validate the height before tan() so a degenerate axis cut cannot leak a
+	// NaN/inf radius into the generator construction below.
+	if !(half_angle_rad > 0 && half_angle_rad < math.PI / 2) || !primitive_length_valid(height) {
 		return {}, .Degenerate_Span
 	}
 	r := height * math.tan(half_angle_rad)
+	// tan() diverges near pi/2, so bound the radius both absolutely (finite) and
+	// relative to the height to reject numerically useless near-flat cones.
+	if !(r > 0 && r <= max(f64)) || !(r / height <= CONE_MAX_TANGENT) {
+		return {}, .Degenerate_Span
+	}
 	return primitive_revolve_line(apex, axis, x_axis, 0, r, height, allocator)
 }
 
@@ -155,11 +207,14 @@ surface_torus_rational :: proc(
 	major_r, minor_r: f64,
 	allocator := context.allocator,
 ) -> (s: Surface, err: Error) {
-	if !primitive_length_valid(major_r) {
+	if !primitive_length_valid(major_r) || !primitive_point_valid(center) {
 		return {}, .Degenerate_Span
 	}
-	tube_center := center + x_axis * major_r
-	profile := curve_full_circle(tube_center, x_axis, axis, minor_r, allocator) or_return
+	// The tube circle must lie in the plane perpendicular to the axis, so build
+	// the orthonormal frame before placing the tube center.
+	axis_dir, radial := primitive_frame(axis, x_axis) or_return
+	tube_center := center + radial * major_r
+	profile := curve_full_circle(tube_center, radial, axis_dir, minor_r, allocator) or_return
 	defer curve_destroy(&profile)
-	return surface_revolve(&profile, center, axis, 2 * math.PI, allocator)
+	return surface_revolve(&profile, center, axis_dir, 2 * math.PI, allocator)
 }

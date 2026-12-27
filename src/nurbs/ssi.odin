@@ -140,16 +140,22 @@ intersect_plane_cylinder :: proc(
 
 // Solve a*t^2 + 2*b*t + c = 0. Use the root product to avoid cancellation.
 // A cone also clips roots to the forward half-space h + slope*t >= 0.
-ssi_roots :: proc(a, b, c, eps: f64, h := 0.0, slope := 0.0) -> (t0, t1: f64, hits: int) {
+// scale carries the geometric magnitude (length^2) of the coefficients so the
+// epsilons stay relative: a fixed 1e-12 misclassifies tangencies for tiny
+// radii and treats every large-radius discriminant as tangent. scale <= 1
+// reproduces the absolute behaviour.
+ssi_roots :: proc(a, b, c, eps: f64, h := 0.0, slope := 0.0, scale := 0.0) -> (t0, t1: f64, hits: int) {
 	roots: [2]f64
 	count := 1
-	if abs(a) <= eps*eps {
-		if abs(b) <= eps {return}
+	e_len := eps*math.sqrt(max(scale, 1.0))
+	e_sqr := eps*max(scale, 1.0)
+	if abs(a) <= e_len*e_len {
+		if abs(b) <= e_len {return}
 		roots[0] = -0.5*c/b
 	} else {
 		disc := b*b - a*c
-		if disc < -eps {return}
-		if disc <= eps {
+		if disc < -e_sqr {return}
+		if disc <= e_sqr {
 			roots[0] = -b/a
 		} else {
 			d := math.sqrt(disc)
@@ -160,7 +166,7 @@ ssi_roots :: proc(a, b, c, eps: f64, h := 0.0, slope := 0.0) -> (t0, t1: f64, hi
 		}
 	}
 	for root in roots[:count] {
-		if root < -eps || h + slope*root < -eps {continue}
+		if root < -e_len || h + slope*root < -e_len {continue}
 		t1 = max(0.0, root)
 		if hits == 0 {t0 = t1}
 		hits += 1
@@ -172,7 +178,8 @@ intersect_ray_sphere :: proc(origin, dir: [3]f64, sphere: SSI_Sphere, eps := 1e-
 	speed := ssi_length(dir)
 	if speed == 0 || sphere.radius <= 0 {return}
 	p := origin - sphere.center
-	t0, t1, hits = ssi_roots(1, ssi_dot(p, dir/speed), ssi_dot(p, p) - sphere.radius*sphere.radius, eps)
+	scale := max(ssi_dot(p, p), sphere.radius*sphere.radius)
+	t0, t1, hits = ssi_roots(1, ssi_dot(p, dir/speed), ssi_dot(p, p) - sphere.radius*sphere.radius, eps, 0, 0, scale)
 	return t0/speed, t1/speed, hits
 }
 
@@ -183,7 +190,8 @@ intersect_ray_cylinder :: proc(origin, dir: [3]f64, cyl: SSI_Cylinder, eps := 1e
 	d := ssi_cross(dir, axis)
 	speed := ssi_length(d)
 	if speed <= eps*ssi_length(dir) {return}
-	t0, t1, hits = ssi_roots(1, ssi_dot(p, d/speed), ssi_dot(p, p) - cyl.radius*cyl.radius, eps)
+	scale := max(ssi_dot(p, p), cyl.radius*cyl.radius)
+	t0, t1, hits = ssi_roots(1, ssi_dot(p, d/speed), ssi_dot(p, p) - cyl.radius*cyl.radius, eps, 0, 0, scale)
 	return t0/speed, t1/speed, hits
 }
 
@@ -198,7 +206,8 @@ intersect_ray_cone :: proc(origin, dir: [3]f64, cone: SSI_Cone, eps := 1e-12) ->
 	if abs(a) <= eps {a = 0}
 	b := k*k*ssi_dot(p, d) - h*slope
 	c := k*k*ssi_dot(p, p) - h*h
-	t0, t1, hits = ssi_roots(a, b, c, eps, h, slope)
+	scale := max(ssi_dot(p, p), h*h)
+	t0, t1, hits = ssi_roots(a, b, c, eps, h, slope, scale)
 	return t0/speed, t1/speed, hits
 }
 
@@ -229,17 +238,27 @@ intersect_cylinder_cylinder_perp :: proc(
 		offset = -offset
 	}
 	limit := math.acos(clamp((offset - big)/r, -1.0, 1.0))
-	pts_a = make([][3]f64, samples*2, allocator)
+	limit2 := math.acos(clamp((offset + big)/r, -1.0, 1.0))
+	out := make([dynamic][3]f64, 0, samples*2, allocator)
+	defer delete(out)
 	for i in 0..<samples {
 		angle := 2*math.PI*f64(i)/f64(samples)
-		if offset + r > big {angle = limit*(2*f64(i)/f64(samples - 1) - 1)}
+		if offset + r > big {
+			// Walk only the arc where |r*cos(theta) - offset| <= big; limit is
+			// the larger of the two (acos is decreasing) so the sweep descends.
+			angle = limit + (limit2 - limit)*(f64(i)/f64(samples - 1))
+		}
 		height := r*math.cos(angle)
-		p := base + z*height + y*(r*math.sin(angle))
 		d := abs(height - offset)
+		// Off-surface samples (float crossover past the large cylinder's radius)
+		// would place points in space, so they are dropped rather than clamped.
+		if d > big {continue}
+		p := base + z*height + y*(r*math.sin(angle))
 		span := x*math.sqrt(max(0.0, (big - d)*(big + d)))
-		pts_a[i], pts_a[samples + i] = p + span, p - span
+		append(&out, p + span)
+		append(&out, p - span)
 	}
-	return pts_a, true
+	return ssi_copy(out[:], allocator), len(out) > 0
 }
 
 // === Section: Plane sections (intersect_surface_plane) ===
@@ -253,7 +272,8 @@ ssi_copy :: proc(data: []$T, allocator := context.allocator) -> []T {
 
 ssi_domain :: proc(s: ^Surface) -> (lo, hi: [2]f64, ok: bool) {
 	if s == nil || s.deg_u < 1 || s.deg_v < 1 || s.nu <= s.deg_u || s.nv <= s.deg_v ||
-	   len(s.knots_u) != s.nu + s.deg_u + 1 || len(s.knots_v) != s.nv + s.deg_v + 1 {
+	   len(s.knots_u) != s.nu + s.deg_u + 1 || len(s.knots_v) != s.nv + s.deg_v + 1 ||
+	   len(s.ctrl) != s.nu * s.nv {
 		return {}, {}, false
 	}
 	lo = {s.knots_u[s.deg_u], s.knots_v[s.deg_v]}
@@ -301,46 +321,64 @@ intersect_surface_plane :: proc(
 ) -> (segments: [][2][3]f64, ok: bool) {
 	lo, hi, valid := ssi_domain(s)
 	n := ssi_unit(plane.normal)
-	if !valid || ssi_length(n) == 0 || u_samples < 1 || v_samples < 1 {return nil, false}
-	stride := v_samples + 1
-	grid := make([]SSI_Node, (u_samples + 1)*stride, allocator)
+	if !valid || ssi_length(n) == 0 {return nil, false}
+	// Bounded sampling: a hostile or accidental count would otherwise overflow
+	// the grid allocation (u_samples*v_samples nodes).
+	us := int(clamp(u_samples, 1, 4096))
+	vs := int(clamp(v_samples, 1, 4096))
+	stride := vs + 1
+	grid := make([]SSI_Node, (us + 1)*stride, allocator)
 	defer delete(grid, allocator)
 	scale := 0.0
-	for i in 0..=u_samples {
-		u := tess_parameter(lo[0], hi[0], i, u_samples)
-		for j in 0..=v_samples {
-			v := tess_parameter(lo[1], hi[1], j, v_samples)
+	for i in 0..=us {
+		u := tess_parameter(lo[0], hi[0], i, us)
+		for j in 0..=vs {
+			v := tess_parameter(lo[1], hi[1], j, vs)
 			q, err := surface_eval_sample(s, u, v)
 			if err != .None {return nil, false}
 			h := ssi_dot(q.pos - plane.origin, n)
-			if abs(h) <= 1e-12 {h = 0}
 			for k in 0..<3 {scale = max(scale, abs(q.pos[k]))}
 			grid[i*stride + j] = {{u, v}, q.pos, h}
 		}
 	}
+	// Second pass: the on-plane snap is only meaningful once the model scale is
+	// known, so tiny curvature noise is not snapped on a small part nor missed
+	// on a large one.
+	snap := 1e-12*max(scale, 1.0)
+	for i in 0..<len(grid) {
+		if abs(grid[i].h) <= snap {grid[i].h = 0}
+	}
 	// Scale-aware acceptance for the Newton refinement of edge crossings.
-	tol_cross := 1e-7 + 1e-9*scale
+	tol_cross := 1e-9*max(scale, 1.0)
 	pt := SSI_Plane{plane.origin, n}
-	out := make([dynamic][2][3]f64, 0, u_samples + v_samples, allocator)
+	out := make([dynamic][2][3]f64, 0, us + vs, allocator)
 	defer delete(out)
-	for i in 0..<u_samples {
-		for j in 0..<v_samples {
+	for i in 0..<us {
+		for j in 0..<vs {
 			k := i*stride + j
 			q := [4]SSI_Node{grid[k], grid[k + stride], grid[k + stride + 1], grid[k + 1]}
 			if q[0].h == 0 && q[1].h == 0 && q[2].h == 0 && q[3].h == 0 {continue}
 			p: [4][3]f64
 			count := 0
-			aligned := false
 			// A cell that cannot resolve one crossing keeps the crossings it did
 			// resolve instead of discarding the whole section.
 			failed := false
+			// Endpoints of an edge lying exactly in the plane: the cell that owns
+			// that edge emits it once, so the identical crossing pair built from
+			// its two zero nodes is suppressed rather than duplicated.
+			edge_a, edge_b: [3]f64
+			has_edge := false
 			for a, edge in q {
 				b := q[(edge + 1)%4]
 				if a.h == 0 && b.h == 0 {
-					aligned = true
+					// Skip only this aligned edge: the other three edges may
+					// still carry genuine crossings of the cell.
+					if !has_edge {
+						edge_a, edge_b, has_edge = a.pos, b.pos, true
+					}
 					// Own bottom and left edges, plus the outer top and right.
-					if edge == 0 || edge == 3 || (edge == 1 && i + 1 == u_samples) ||
-					   (edge == 2 && j + 1 == v_samples) {
+					if edge == 0 || edge == 3 || (edge == 1 && i + 1 == us) ||
+					   (edge == 2 && j + 1 == vs) {
 						if a.pos != b.pos {append(&out, [2][3]f64{a.pos, b.pos})}
 					}
 					continue
@@ -356,13 +394,16 @@ intersect_surface_plane :: proc(
 					count += 1
 				}
 			}
-			if aligned || (failed && count < 2) {continue}
+			if failed && count < 2 {continue}
 			// Bilinear asymptotic decider for alternating corner signs.
 			if !failed && count == 4 && q[0].h*q[2].h < q[1].h*q[3].h {
 				p[1], p[3] = p[3], p[1]
 			}
 			for e := 0; e + 1 < count; e += 2 {
-				if p[e] != p[e + 1] {append(&out, [2][3]f64{p[e], p[e + 1]})}
+				if p[e] == p[e + 1] {continue}
+				if has_edge && ((p[e] == edge_a && p[e + 1] == edge_b) ||
+				   (p[e] == edge_b && p[e + 1] == edge_a)) {continue}
+				append(&out, [2][3]f64{p[e], p[e + 1]})
 			}
 		}
 	}
@@ -430,11 +471,25 @@ intersect_curve_plane :: proc(
 ssi_uv_delta :: proc(q: Surface_Sample, d: [3]f64) -> ([2]f64, bool) {
 	area := ssi_dot(ssi_cross(q.du, q.dv), q.normal)
 	if !(area == area) {return {}, false}
-	if abs(area) <= 1e-18*ssi_length(q.du)*ssi_length(q.dv) {return {}, false}
+	// Relative singularity guard: the Jacobian area must be meaningful against
+	// the tangent vector lengths, otherwise the dual basis is ill-conditioned.
+	lu, lv := ssi_length(q.du), ssi_length(q.dv)
+	if !(lu*lv > 0) || abs(area) <= 1e-12*lu*lv {return {}, false}
 	du := ssi_dot(ssi_cross(d, q.dv), q.normal)/area
 	dv := ssi_dot(ssi_cross(q.du, d), q.normal)/area
 	if !(du == du) || !(dv == dv) {return {}, false}
 	return {du, dv}, true
+}
+
+// A seed must be finite and inside (or within rounding noise of) the domain:
+// silently clamping a NaN to the lower bound would trace from a bogus corner.
+ssi_seed_valid :: proc(uv, lo, hi: [2]f64) -> bool {
+	for k in 0..<2 {
+		if !(uv[k] == uv[k]) {return false}
+		slack := 1e-9*(hi[k] - lo[k])
+		if uv[k] < lo[k] - slack || uv[k] > hi[k] + slack {return false}
+	}
+	return true
 }
 
 ssi_march_surfaces :: proc(
@@ -444,6 +499,7 @@ ssi_march_surfaces :: proc(
 	l1, h1, valid1 := ssi_domain(s1)
 	l2, h2, valid2 := ssi_domain(s2)
 	if !valid1 || !valid2 || step_mm <= 0 || tol <= 0 || max_steps < 2 {return}
+	if !ssi_seed_valid(uv1_seed, l1, h1) || !ssi_seed_valid(uv2_seed, l2, h2) {return}
 	u := ssi_clamp(uv1_seed, l1, h1)
 	v := ssi_clamp(uv2_seed, l2, h2)
 	ps := make([][3]f64, max_steps, allocator)
@@ -454,6 +510,7 @@ ssi_march_surfaces :: proc(
 	defer delete(vs, allocator)
 	count := 0
 	first_dir: [3]f64
+	prev_dir: [3]f64
 	for count < max_steps {
 		a, b: Surface_Sample
 		tangent: [3]f64
@@ -465,7 +522,9 @@ ssi_march_surfaces :: proc(
 			if e1 != .None || e2 != .None || !a.has_norm || !b.has_norm {break}
 			tangent = ssi_cross(a.normal, b.normal)
 			den := ssi_dot(tangent, tangent)
-			if !(den > 1e-20) {break}
+			// Near-tangent surfaces: the intersection direction is undefined.
+			// Stop instead of stepping along a numerically flipped normal.
+			if !(den > 1e-12) {break}
 			gap := ssi_length(b.pos - a.pos)
 			if !(gap == gap) {break}
 			if gap <= tol {
@@ -485,15 +544,31 @@ ssi_march_surfaces :: proc(
 				converged = true
 				break
 			}
+			// Never take a correction larger than a quarter of the parameter span;
+			// a wild linearised step would jump onto another branch entirely.
+			for k in 0..<2 {
+				lu := 0.25*(h1[k] - l1[k])
+				lv := 0.25*(h2[k] - l2[k])
+				du[k] = clamp(du[k], -lu, lu)
+				dv[k] = clamp(dv[k], -lv, lv)
+			}
 			u = ssi_clamp(u + du, l1, h1)
 			v = ssi_clamp(v + dv, l2, h2)
 		}
 		if !converged {break}
 		p := (a.pos + b.pos)*0.5
 		dir := ssi_unit(tangent)
+		// Tangent continuity: a sign flip in the cross product would retrace the
+		// curve backwards, so align the direction with the previous step.
+		if count > 0 && ssi_dot(dir, prev_dir) < 0 {dir = -dir}
 		if count == 0 {first_dir = dir}
+		prev_dir = dir
 		if count > 0 && ssi_length(p - ps[count - 1]) <= tol {break}
-		if count >= 4 && ssi_length(p - ps[0]) < step_mm*0.6 && ssi_dot(dir, first_dir) > 0 {
+		// Closure: from two points on, a point that returns to the seed and keeps
+		// walking in the seed direction closes the loop.
+		if count >= 2 && ssi_length(p - ps[0]) < step_mm*0.6 &&
+		   ssi_dot(dir, first_dir) > 0 &&
+		   ssi_length(p - ps[count - 1]) <= step_mm*1.5 {
 			ps[count], us[count], vs[count] = ps[0], us[0], vs[0]
 			count += 1
 			break
