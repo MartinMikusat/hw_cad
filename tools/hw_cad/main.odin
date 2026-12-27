@@ -34,7 +34,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad pmi <file.step>")
 	fmt.println("  hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--glb out.glb] [--3mf out.3mf] [--step out.step] [--svg out.svg] [--hwcb out.hwcb]")
 	fmt.println("  hw_cad export-step <in.stl> <out.step> [--name PART]")
-	fmt.println("  hw_cad export-brep <box sx sy sz | cylinder r h | sphere r | cone r h | frustum rb rt h | box-hole sx sy sz hx hy hr> <out.step> [--name PART]")
+	fmt.println("  hw_cad export-brep <box sx sy sz | cylinder r h | sphere r | cone r h | frustum rb rt h | torus R r | box-hole sx sy sz hx hy hr> <out.step> [--name PART]")
 	fmt.println("  hw_cad reverse-brep <in.stl|in.obj|in.3mf> <out.step> [--name PART]")
 	fmt.println("  hw_cad export-glb <in.stl|in.obj> <out.glb> [--flat]")
 	fmt.println("  hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]")
@@ -2917,8 +2917,18 @@ cmd_export_brep :: proc(args: []string) -> int {
 		out_path = clean[3]
 		if !ok1 || !ok2 || !ok3 { fmt.eprintln("error: frustum dimensions must be finite numbers"); return 2 }
 		step_txt, ok = brep.export_analytic_frustum_step(part_name, {0, 0, 0}, rb, rt, h)
+	case "torus":
+		if len(clean) != 3 {
+			fmt.eprintln("usage: hw_cad export-brep torus <major_r> <minor_r> <out.step> [--name PART]")
+			return 2
+		}
+		mr, ok1 := parse_arg(clean[0])
+		nr, ok2 := parse_arg(clean[1])
+		out_path = clean[2]
+		if !ok1 || !ok2 { fmt.eprintln("error: torus radii must be finite numbers"); return 2 }
+		step_txt, ok = brep.export_analytic_torus_step(part_name, {0, 0, 0}, mr, nr)
 	case:
-		fmt.eprintln("error: unknown export-brep shape (expected box|cylinder|sphere|cone|frustum|box-hole):", shape)
+		fmt.eprintln("error: unknown export-brep shape (expected box|cylinder|sphere|cone|frustum|torus|box-hole):", shape)
 		return 2
 	}
 	if !ok {

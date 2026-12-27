@@ -1257,7 +1257,7 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`{"name":"cad_export_analytic_step",`,
 		`"description":"Export a lossless ISO 10303-21 AP242 ADVANCED_FACE / MANIFOLD_SOLID_BREP STEP solid (no tessellation) for an analytic box, cylinder, sphere, or box-with-through-hole, optionally writing it to disk.",`,
 		`"inputSchema":{"type":"object","properties":{`,
-		`"shape":{"type":"string","enum":["box","cylinder","sphere","cone","frustum","box-hole"],"description":"Analytic solid kind"},`,
+		`"shape":{"type":"string","enum":["box","cylinder","sphere","cone","frustum","torus","box-hole"],"description":"Analytic solid kind"},`,
 		`"name":{"type":"string","description":"STEP part name (default hw_cad_brep)"},`,
 		`"out_step":{"type":"string","description":"Optional output .step file path"},`,
 		`"sx":{"type":"number","description":"Box X size in mm"},`,
@@ -1266,6 +1266,7 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"r":{"type":"number","description":"Cylinder or sphere radius in mm"},`,
 		`"h":{"type":"number","description":"Cylinder, cone, or frustum height in mm"},`,
 		`"r_top":{"type":"number","description":"Top radius in mm (for frustum)"},`,
+		`"minor_r":{"type":"number","description":"Minor tube radius in mm (for torus; r is major radius)"},`,
 		`"hole_x":{"type":"number","description":"Through-hole X center in mm (for box-hole)"},`,
 		`"hole_y":{"type":"number","description":"Through-hole Y center in mm (for box-hole)"},`,
 		`"hole_r":{"type":"number","description":"Through-hole radius in mm (for box-hole)"}},`,
@@ -5319,8 +5320,10 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			step_txt, ok = brep.export_analytic_cone_step(part_name, {0, 0, 0}, get_f64_arg(args, "r", 0), get_f64_arg(args, "h", 0), allocator)
 		case "frustum":
 			step_txt, ok = brep.export_analytic_frustum_step(part_name, {0, 0, 0}, get_f64_arg(args, "r", 0), get_f64_arg(args, "r_top", 0), get_f64_arg(args, "h", 0), allocator)
+		case "torus":
+			step_txt, ok = brep.export_analytic_torus_step(part_name, {0, 0, 0}, get_f64_arg(args, "r", 0), get_f64_arg(args, "minor_r", 0), allocator)
 		case:
-			return wrap(fmt.tprintf("unknown analytic shape '%s' (expected box|cylinder|sphere|cone|frustum|box-hole)", shape), true, allocator)
+			return wrap(fmt.tprintf("unknown analytic shape '%s' (expected box|cylinder|sphere|cone|frustum|torus|box-hole)", shape), true, allocator)
 		}
 		if !ok {
 			return wrap(fmt.tprintf("invalid geometry parameters for analytic shape '%s'", shape), true, allocator)
