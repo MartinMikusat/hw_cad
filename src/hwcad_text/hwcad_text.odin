@@ -250,8 +250,15 @@ parse :: proc(src: string, out: ^ir.Document, allocator := context.allocator) ->
 					parts := strings.split(tok[2:], ",", context.temp_allocator)
 					for p, pi in parts {
 						if pi >= len(params) { break }
-						fv, ok := strconv.parse_f64(p); if !ok { return fail(&doc, line_no, "invalid feature param") }
-						params[pi] = fv
+						if strings.has_prefix(p, "$") {
+							pkey := p[1:]
+							pid, found := ir.document_find_param(&doc, pkey)
+							if !found { return fail(&doc, line_no, fmt.tprintf("unknown param '$%s'", pkey)) }
+							params[pi] = doc.params[int(pid)].float_val
+						} else {
+							fv, ok := strconv.parse_f64(p); if !ok { return fail(&doc, line_no, "invalid feature param") }
+							params[pi] = fv
+						}
 					}
 				} else if strings.has_prefix(tok, "sketch=") {
 					sv, ok := strconv.parse_u64(tok[7:]); if !ok { return fail(&doc, line_no, "invalid sketch index") }

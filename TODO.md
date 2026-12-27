@@ -68,5 +68,9 @@
 - [x] Add deterministic 3D mesh planar cross-section slicer (`src/brep/slice.odin` — horizontal Z, arbitrary plane, layer stack, exact Even-Odd area via `hw_polygon`) + `hw_cad slice --dxf`.
 - [x] Add semantic STEP AP242 GD&T/PMI extractor (`src/step_brep/pmi.odin` — 17 tolerance/dimension/datum kinds, verified on real `nist_ctc_05_asme1_ap242-e1.stp`) + `hw_cad pmi` CLI.
 - [x] Re-swept 609 real STEP files after torus 2-loop + spherical cap fixes: **606/609 OK (0 err)**, **261,534/261,838 faces (99.88%, 304 skipped)**, **16.20M tris in 16.3 s (~992k tris/s)**; `build.sh release` (`-o:speed`) green across all 12 packages + 8 tools.
+- [x] Continue `references/usd-brep` port: NURBS curve/surface global interpolation & endpoint-clamped least-squares fitting (`src/nurbs/fit.odin` — Piegl & Tiller A9.1, A9.4, A9.7).
+- [x] Expand stdio MCP server (`src/mcp/`) to 18 JSON-validated native tools (`cad_pmi`, `cad_slice`, `cad_export_3mf`, `cad_export_glb`).
+- [x] Fix pole-touching spherical lunes (`#404` in `split-dimple-rim-fillet/operand.step`) in `src/brep/step_mesh.odin` -> **12/12 `arris` NX fixtures, 113/113 faces (100.00%)**.
+- [x] Add `$param` substitution in `.hwcad` feature arguments (`src/hwcad_text/hwcad_text.odin`).
 - [ ] Continue `references/usd-brep` port: general trimmed NURBS surface-surface intersection & B-rep boolean parity against `acid-1` to `acid-10` / `arris` blend operand pairs.
 - [ ] Close remaining 244/261,838 (0.09%) STEP tessellation skips (starting with `hd17-output-preloader.step` 30 cylinder faces) and add true curved-face boundary loop clipping for zero-gap rendering.

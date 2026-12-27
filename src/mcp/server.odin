@@ -13,6 +13,7 @@ import "hwcad:ir"
 import "hwcad:mesh"
 import "hwcad:nurbs"
 import "hwcad:render"
+import "hwcad:sketch2d"
 import "hwcad:step_brep"
 import p21 "hwcad:step_p21"
 
@@ -224,6 +225,30 @@ dfm_report_worst_rank :: proc(rep: ^dfm.Report) -> int {
 	return worst
 }
 
+// Wire name for a STEP PMI kind (lower snake case, stable for machine clients).
+pmi_kind_name :: proc(k: step_brep.PMI_Kind) -> string {
+	switch k {
+	case .Flatness:         return "flatness"
+	case .Straightness:     return "straightness"
+	case .Circularity:      return "circularity"
+	case .Cylindricity:     return "cylindricity"
+	case .Perpendicularity: return "perpendicularity"
+	case .Parallelism:      return "parallelism"
+	case .Angularity:       return "angularity"
+	case .Position:         return "position"
+	case .Concentricity:    return "concentricity"
+	case .Symmetry:         return "symmetry"
+	case .Profile_Surface:  return "profile_surface"
+	case .Profile_Line:     return "profile_line"
+	case .Runout_Circular:  return "runout_circular"
+	case .Runout_Total:     return "runout_total"
+	case .Dimensional_Size: return "dimensional_size"
+	case .Dimensional_Location: return "dimensional_location"
+	case .Datum:            return "datum"
+	}
+	return "unknown"
+}
+
 // True when the entity is a standalone or complex-part carrier of `want`.
 p21_entity_has_type :: proc(f: ^p21.File, ent: ^p21.Entity, want: string) -> bool {
 	if !ent.is_complex {
@@ -285,7 +310,11 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`{"name":"cad_dfm","description":"Run native DFM checks (printing, molding, cnc, sheet) on an STL mesh using SoA BVH ray-casting.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STL file"},"process":{"type":"string","description":"printing | molding | cnc | sheet"}},"required":["path"]}},` +
 		`{"name":"cad_interference","description":"Check two STL meshes for exact triangle-triangle interference using dual-BVH SAT traversal.","inputSchema":{"type":"object","properties":{"path_a":{"type":"string","description":"First STL path"},"path_b":{"type":"string","description":"Second STL path"},"dx":{"type":"number","description":"Optional X offset for mesh B (mm)"},"dy":{"type":"number","description":"Optional Y offset for mesh B (mm)"},"dz":{"type":"number","description":"Optional Z offset for mesh B (mm)"}},"required":["path_a","path_b"]}},` +
 		`{"name":"cad_snapshot","description":"Render a headless BVH ray-traced PNG snapshot of an STL mesh (studio, normal, or overhang heatmap mode).","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL path"},"out":{"type":"string","description":"Output PNG path"},"width":{"type":"integer","description":"Image width (default 640)"},"height":{"type":"integer","description":"Image height (default 480)"},"mode":{"type":"string","description":"studio | normal | overhang"}},"required":["path","out"]}},` +
-		`{"name":"cad_primitive","description":"Generate a watertight analytic B-rep primitive (box, cylinder, sphere, torus) as binary STL and report exact vs mesh mass properties.","inputSchema":{"type":"object","properties":{"kind":{"type":"string","description":"box | cylinder | sphere | torus"},"out":{"type":"string","description":"Output STL path"},"a":{"type":"number","description":"sx / radius / R"},"b":{"type":"number","description":"sy / height / r"},"c":{"type":"number","description":"sz (box only)"}},"required":["kind","out","a"]}}` +
+		`{"name":"cad_primitive","description":"Generate a watertight analytic B-rep primitive (box, cylinder, sphere, torus) as binary STL and report exact vs mesh mass properties.","inputSchema":{"type":"object","properties":{"kind":{"type":"string","description":"box | cylinder | sphere | torus"},"out":{"type":"string","description":"Output STL path"},"a":{"type":"number","description":"sx / radius / R"},"b":{"type":"number","description":"sy / height / r"},"c":{"type":"number","description":"sz (box only)"}},"required":["kind","out","a"]}},` +
+		`{"name":"cad_pmi","description":"Extract STEP AP203/AP214/AP242 GD&T, datum, and dimensional PMI: counts plus the tightest tolerance and sample entries scaled to mm.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP (.step/.stp) file"}},"required":["path"]}},` +
+		`{"name":"cad_slice","description":"Slice an STL mesh with a Z plane, report loop count and section area, and optionally write the section as an ASCII DXF.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL path"},"z_mm":{"type":"number","description":"Slice plane height in mm (default: mid-Z of the mesh bounds)"},"dxf_out":{"type":"string","description":"Optional output DXF path"}},"required":["path"]}},` +
+		`{"name":"cad_export_3mf","description":"Export an STL mesh as a 3MF archive (OPC package with 3D model part).","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL path"},"out":{"type":"string","description":"Output 3MF path"},"name":{"type":"string","description":"Optional part name"}},"required":["path","out"]}},` +
+		`{"name":"cad_export_glb","description":"Export an STL mesh as a glTF 2.0 binary GLB with optional smooth (crease-angle) normals.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL path"},"out":{"type":"string","description":"Output GLB path"},"smooth":{"type":"boolean","description":"Smooth normals with a 45 degree crease angle (default true)"}},"required":["path","out"]}}` +
 	`]}`
 }
 
@@ -692,6 +721,125 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			return wrap(fmt.tprintf("write failed: %v", werr), true, allocator)
 		}
 		return wrap(fmt.tprintf("wrote gear %s | Z=%d m=%.2f w=%.2f tris=%d wt=%v vol=%.2f mm^3", out_p, teeth, mod_mm, width_mm, m.tri_count, m.watertight, m.volume_mm3), false, allocator)
+
+	case "cad_pmi":
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		data, rmsg := tool_file_read(path, context.temp_allocator)
+		if len(rmsg) > 0 { return wrap(rmsg, true, allocator) }
+		f: p21.File
+		perr := p21.parse(data, &f, context.temp_allocator)
+		if perr.message != "" {
+			return wrap(fmt.tprintf("STEP parse error line %d: %s", perr.line, perr.message), true, allocator)
+		}
+		sum := step_brep.summarize(&f)
+		ps := step_brep.extract_pmi_summary(&f, sum.length_scale_mm, context.temp_allocator)
+		reported := len(ps.entries)
+		if reported > 10 { reported = 10 }
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"path":`)
+		strings.write_string(&sb, json_quote(path, allocator))
+		fmt.sbprintf(&sb, `,"scale_mm":%g,"total":%d,"gdt":%d,"dim":%d,"datums":%d,"tightest_mm":%.4f,"entries":[`,
+			sum.length_scale_mm, len(ps.entries), ps.gdt_count, ps.dim_count, ps.datum_count, ps.tightest_mm)
+		for i := 0; i < reported; i += 1 {
+			e := ps.entries[i]
+			if i > 0 { strings.write_byte(&sb, ',') }
+			fmt.sbprintf(&sb, `{"id":%d,"kind":"%s","name":`, e.entity_id, pmi_kind_name(e.kind))
+			strings.write_string(&sb, json_quote(e.name, allocator))
+			if e.has_value {
+				fmt.sbprintf(&sb, `,"value_mm":%.4f`, e.value_mm)
+			}
+			strings.write_byte(&sb, '}')
+		}
+		strings.write_string(&sb, "]}")
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_slice":
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		if guard := tool_file_check(path); len(guard) > 0 { return wrap(guard, true, allocator) }
+		m, msg, ok := mesh.stl_load_file(path, context.temp_allocator, true)
+		if !ok { return wrap(msg, true, allocator) }
+		z_mm: f64 = 0
+		has_z := false
+		if v, exists := args["z_mm"]; exists {
+			#partial switch x in v {
+			case json.Float:
+				z_mm = x
+				has_z = true
+			case json.Integer:
+				z_mm = f64(x)
+				has_z = true
+			}
+		}
+		if !has_z { z_mm = f64(m.bounds_min[2] + m.bounds_max[2]) * 0.5 }
+		sr, sok := brep.slice_mesh_z(&m, z_mm, allocator = context.temp_allocator)
+		if !sok {
+			return wrap(fmt.tprintf("slice plane z=%.4f mm did not intersect mesh '%s'", z_mm, path), true, allocator)
+		}
+		dxf_out := get_str_arg(args, "dxf_out")
+		wrote_dxf := false
+		if len(dxf_out) > 0 {
+			dxf := sketch2d.export_dxf_ascii(sr.loops, "SLICE", true, context.temp_allocator)
+			if werr := os.write_entire_file_from_string(dxf_out, dxf); werr != nil {
+				return wrap(fmt.tprintf("write failed for '%s': %v", dxf_out, werr), true, allocator)
+			}
+			wrote_dxf = true
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"path":`)
+		strings.write_string(&sb, json_quote(path, allocator))
+		fmt.sbprintf(&sb, `,"z_mm":%.4f,"loops":%d,"area_mm2":%.4f,"dxf_written":%v,"dxf_out":`,
+			z_mm, len(sr.loops), sr.area_mm2, wrote_dxf)
+		strings.write_string(&sb, json_quote(dxf_out, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_export_3mf":
+		path := get_str_arg(args, "path")
+		out_p := get_str_arg(args, "out")
+		if len(path) == 0 || len(out_p) == 0 {
+			return wrap("missing required parameter (path, out)", true, allocator)
+		}
+		name_p := get_str_arg(args, "name", "hw_cad_part")
+		m, msg, ok := mesh.stl_load_file(path, context.temp_allocator, true)
+		if !ok { return wrap(msg, true, allocator) }
+		if !mesh.threemf_write_file(out_p, &m, name_p) {
+			return wrap(fmt.tprintf("3MF export failed: '%s' -> '%s'", path, out_p), true, allocator)
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"out":`)
+		strings.write_string(&sb, json_quote(out_p, allocator))
+		strings.write_string(&sb, `,"name":`)
+		strings.write_string(&sb, json_quote(name_p, allocator))
+		fmt.sbprintf(&sb, `,"tris":%d,"watertight":%v}`, m.tri_count, m.watertight)
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_export_glb":
+		path := get_str_arg(args, "path")
+		out_p := get_str_arg(args, "out")
+		if len(path) == 0 || len(out_p) == 0 {
+			return wrap("missing required parameter (path, out)", true, allocator)
+		}
+		smooth := true
+		if v, exists := args["smooth"]; exists {
+			#partial switch x in v {
+			case json.Boolean:
+				smooth = x
+			case json.Integer:
+				smooth = x != 0
+			}
+		}
+		m, msg, ok := mesh.stl_load_file(path, context.temp_allocator, false)
+		if !ok { return wrap(msg, true, allocator) }
+		if !mesh.glb_write_file(out_p, &m, "hw_cad_mesh", {0.72, 0.71, 0.68, 1.0}, smooth, 45.0) {
+			return wrap(fmt.tprintf("GLB export failed: '%s' -> '%s'", path, out_p), true, allocator)
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"out":`)
+		strings.write_string(&sb, json_quote(out_p, allocator))
+		fmt.sbprintf(&sb, `,"tris":%d,"smooth":%v,"crease_deg":%.1f}`, m.tri_count, smooth, 45.0)
+		return wrap(strings.to_string(sb), false, allocator)
 	}
 
 	return wrap(fmt.tprintf("unknown tool '%s'", name), true, allocator)

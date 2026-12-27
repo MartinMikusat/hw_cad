@@ -39,3 +39,27 @@ node "bracket_inst" parent=0 feature="pocket" mat=0
 	testing.expect_value(t, doc2.features[0].id, doc.features[0].id)
 	testing.expect_value(t, doc2.features[1].cache_key, doc.features[1].cache_key)
 }
+
+@(test)
+test_hwcad_text_param_substitution :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	src := `doc "param_box"
+param "w" float 45 min=10 max=100 unit="mm"
+param "h" float 12 min=1 max=50 unit="mm"
+feature "body" box p=$w,20,$h,0,0,0 sketch=0
+`
+	doc: ir.Document
+	err := parse(src, &doc)
+	testing.expect_value(t, err.kind, ir.Error_Kind.None)
+	defer ir.document_destroy(&doc)
+	testing.expect_value(t, doc.features[0].params[0], 45.0)
+	testing.expect_value(t, doc.features[0].params[1], 20.0)
+	testing.expect_value(t, doc.features[0].params[2], 12.0)
+
+	bad_src := `doc "bad"
+feature "body" box p=$missing,10,5,0,0,0 sketch=0
+`
+	bad_doc: ir.Document
+	berr := parse(bad_src, &bad_doc)
+	testing.expect(t, berr.kind != .None, "unknown $param must return typed error")
+}

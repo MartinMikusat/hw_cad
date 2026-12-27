@@ -11,6 +11,7 @@ import "core:testing"
 STEP_FIXTURE :: "references/corpus/arris/tests/fixtures/blend/bicubic-top-box-edge-fillet/bicubic-top-box.step"
 MISSING_STL  :: "references/corpus/mcp-does-not-exist.stl"
 MISSING_STEP :: "references/corpus/mcp-does-not-exist.step"
+PMI_FIXTURE  :: "references/corpus/nist-pmi/NIST-PMI-STEP-Files/nist_ctc_05_asme1_ap242-e1.stp"
 
 @(test)
 test_mcp_initialize_list_and_call :: proc(t: ^testing.T) {
@@ -39,7 +40,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [14]string{
+	names := [18]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -54,6 +55,10 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_repair",
 		"cad_drawing",
 		"cad_gear",
+		"cad_pmi",
+		"cad_slice",
+		"cad_export_3mf",
+		"cad_export_glb",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -126,4 +131,24 @@ test_mcp_nurbs_and_assembly_tools :: proc(t: ^testing.T) {
 	}, context.temp_allocator))
 	testing.expect(t, strings.contains(miss_asm, `"id":15`), "missing STEP must preserve the id")
 	testing.expect(t, strings.contains(miss_asm, `"isError":true`), "missing STEP must produce a tool error")
+}
+
+// cad_pmi must summarize real NIST AP242 GD&T when the corpus is checked out.
+@(test)
+test_mcp_pmi_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	pmi_reply := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"cad_pmi","arguments":{"path":"`,
+		PMI_FIXTURE,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(pmi_reply, `"id":21`), "cad_pmi must preserve the id")
+	if os.exists(PMI_FIXTURE) {
+		testing.expect(t, strings.contains(pmi_reply, `"isError":false`), pmi_reply)
+		testing.expect(t, strings.contains(pmi_reply, `gdt`), "cad_pmi must report a gdt count")
+		testing.expect(t, strings.contains(pmi_reply, `total`), "cad_pmi must report an entry total")
+	} else {
+		testing.expect(t, strings.contains(pmi_reply, `"isError":true`), pmi_reply)
+	}
 }

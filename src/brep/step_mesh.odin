@@ -251,12 +251,16 @@ tessellate_curved_analytic_face :: proc(
 		}
 	}
 
-	// Special case 3: Spherical cap/dimple bounded by 1 constant-latitude circle loop (no explicit pole VERTEX_LOOP).
+	// Special case 3: Spherical cap/dimple bounded by 1 constant-latitude circle loop OR a half-dome
+	// passing through a pole singularity (where atan2 jumps across pi, e.g. split-dimple-rim-fillet).
 	if len(uv_loops) == 1 && s.kind == .Sphere {
 		v0_min, v0_max := uv_loops[0][0][1], uv_loops[0][0][1]
+		u0_min, u0_max := uv_loops[0][0][0], uv_loops[0][0][0]
 		for uv in uv_loops[0] {
 			if uv[1] < v0_min { v0_min = uv[1] }
 			if uv[1] > v0_max { v0_max = uv[1] }
+			if uv[0] < u0_min { u0_min = uv[0] }
+			if uv[0] > u0_max { u0_max = uv[0] }
 		}
 		if (v0_max - v0_min) < 1e-2 {
 			v_rim := (v0_min + v0_max) * 0.5
@@ -279,6 +283,37 @@ tessellate_curved_analytic_face :: proc(
 				}
 			}
 			return true
+		}
+		// Pole-touching spherical lune/sector (e.g. v reaches +-pi/2 and u spans cleanly in [u0_min, u0_max]).
+		if (v0_min < -math.PI * 0.49 || v0_max > math.PI * 0.49) && (u0_max - u0_min) > 1e-3 && (v0_max - v0_min) > 1e-3 {
+			// Compute raw (non-unwrapped) angle range so pole jump doesn't blow up u span.
+			raw_u_min, raw_u_max := math.F64_MAX, -math.F64_MAX
+			for p in rf.loops[0].pts {
+				uv := analytic_project_uv(s, p)
+				if math.abs(uv[1]) > math.PI * 0.49 { continue }
+				if uv[0] < raw_u_min { raw_u_min = uv[0] }
+				if uv[0] > raw_u_max { raw_u_max = uv[0] }
+			}
+			if raw_u_max > raw_u_min + 1e-3 {
+				nu := clamp(int(math.ceil((raw_u_max - raw_u_min) / (2.0 * math.PI) * f64(max(grid_res, 12) * 2))), 6, 48)
+				nv := clamp(int(math.ceil((v0_max - v0_min) / math.PI * f64(max(grid_res, 10)))), 6, 24)
+				for iv := 0; iv < nv; iv += 1 {
+					va := v0_min + (v0_max - v0_min) * f64(iv) / f64(nv)
+					vb := v0_min + (v0_max - v0_min) * f64(iv + 1) / f64(nv)
+					for iu := 0; iu < nu; iu += 1 {
+						ua := raw_u_min + (raw_u_max - raw_u_min) * f64(iu) / f64(nu)
+						ub := raw_u_min + (raw_u_max - raw_u_min) * f64(iu + 1) / f64(nu)
+						p00, n00 := step_brep.analytic_surface_eval(s, ua, va)
+						p10, _ := step_brep.analytic_surface_eval(s, ub, va)
+						p11, _ := step_brep.analytic_surface_eval(s, ub, vb)
+						p01, _ := step_brep.analytic_surface_eval(s, ua, vb)
+						tn := n00 if rf.same_sense else [3]f64{-n00[0], -n00[1], -n00[2]}
+						append(out, orient_tri_to_normal(p00, p10, p11, tn))
+						append(out, orient_tri_to_normal(p00, p11, p01, tn))
+					}
+				}
+				return true
+			}
 		}
 	}
 
