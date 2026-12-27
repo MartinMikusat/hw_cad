@@ -231,7 +231,8 @@ thickness_ray_plan :: proc(tri_n, max_rays: int) -> (step: int, reserve_n: int) 
 	reserve_n = max(tri_n, 0)
 	if max_rays > 0 && tri_n > max_rays {
 		step = (tri_n + max_rays - 1) / max_rays
-		reserve_n = min(tri_n, max_rays)
+		// Return the exact count of `t = idx * step < tri_n` samples (never over-estimates).
+		reserve_n = (tri_n + step - 1) / step
 	}
 	return
 }

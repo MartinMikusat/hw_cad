@@ -264,3 +264,42 @@ test_dfmv2_guards_and_optimal_pull_axis :: proc(t: ^testing.T) {
 	testing.expect(t, dfmv2_finite(pull.best_projected_area_mm2), "projected area must be finite")
 	testing.expect(t, pull.best_projected_area_mm2 > 0, "projected area must be positive")
 }
+
+// Regression test: tri_n=2348 with max_access_rays=512 (step=5) previously stepped to
+// t=470*5=2350 and panicked with a bounds check in both dfm_optimal_pull_axis and v2_access_stats.
+@(test)
+test_dfmv2_ray_plan_stride_no_oob :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	alloc := mem.tracking_allocator(&track)
+	defer {
+		dfmv2_check_leaks(t, &track)
+		mem.tracking_allocator_destroy(&track)
+	}
+
+	step, sample_n := thickness_ray_plan(2348, 512)
+	testing.expect(t, (sample_n - 1) * step < 2348, "last sample index must stay in bounds")
+	testing.expect(t, sample_n * step >= 2348, "sample plan must cover full range")
+
+	// Build a 2348-triangle mesh (195 boxes + 8 tris) and exercise both pull-axis and CNC access.
+	tris := make([][3][3]f32, 2348, alloc)
+	defer delete(tris, alloc)
+	for i in 0 ..< 2348 {
+		z := f32(i) * 0.1
+		tris[i] = {{0, 0, z}, {10, 0, z}, {0, 10, z}}
+	}
+	m := mesh.mesh_from_triangles(tris, alloc, false)
+	defer mesh.mesh_destroy(&m)
+	b := mesh.bvh_build(&m, alloc)
+	defer mesh.bvh_destroy(&b)
+
+	pull := dfm_optimal_pull_axis(&m, &b, 512)
+	testing.expect(t, pull.best_axis_index >= 0 && pull.best_axis_index < 6, "valid pull axis index")
+	testing.expect(t, dfmv2_finite(pull.best_projected_area_mm2), "finite projected area")
+
+	cfg := DEFAULT_V2_CONFIG
+	cfg.max_access_rays = 512
+	rep := check_v2(&m, &b, .CNC, Thickness_Stats{}, V1_Metrics{}, cfg, alloc)
+	defer v2_report_destroy(&rep)
+	testing.expect(t, rep.cnc_setups_needed >= 0 && rep.cnc_setups_needed <= 6, "valid CNC setup count")
+}
