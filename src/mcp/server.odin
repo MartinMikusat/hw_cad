@@ -1445,7 +1445,7 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"required":["path"]}}`,
 		`,`,
 		`{"name":"cad_brep_dfm",`,
-		`"description":"Exact zero-tessellation-error analytic STEP B-rep DFM check: walks ADVANCED_FACE entities to count planes, cylinders, cones, spheres, tori, and B-spline ratio, measure exact hole diameters and fillet radii, and report zero/low draft plane counts and cone semi-angle draft without meshing chord error.",`,
+		`"description":"Exact zero-tessellation-error analytic STEP B-rep DFM check: walks ADVANCED_FACE entities to count planes, cylinders, cones, spheres, tori, swept (extrusion/revolution/offset) faces, and B-spline ratio, measure exact hole diameters and fillet radii, report zero/low draft plane counts and cone semi-angle draft without meshing chord error, and report the optimal cardinal pull axis among +X/+Y/+Z (best_pull_axis) with its zero-draft planar wall count (best_zero_draft_planes).",`,
 		`"inputSchema":{"type":"object","properties":{`,
 		`"path":{"type":"string","description":"Input .step or .stp STEP file path"},`,
 		`"pull_axis":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Optional mold pull axis [x,y,z] with non-zero length (default [0,0,1])"}},`,
@@ -6488,8 +6488,10 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		strings.write_string(&sb, `,"ok":`)
 		strings.write_string(&sb, "true" if rep.ok else "false")
 		fmt.sbprintf(&sb, `,"pull_axis":[%.4f,%.4f,%.4f]`, pull[0], pull[1], pull[2])
-		fmt.sbprintf(&sb, `,"faces_total":%d,"faces_plane":%d,"faces_cyl":%d,"faces_cone":%d,"faces_sphere":%d,"faces_torus":%d,"faces_bspline":%d,"bspline_ratio":%.4f`,
-			rep.faces_total, rep.faces_plane, rep.faces_cyl, rep.faces_cone, rep.faces_sphere, rep.faces_torus, rep.faces_bspline, rep.bspline_ratio)
+		fmt.sbprintf(&sb, `,"faces_total":%d,"faces_plane":%d,"faces_cyl":%d,"faces_cone":%d,"faces_sphere":%d,"faces_torus":%d,"faces_bspline":%d,"faces_swept":%d,"bspline_ratio":%.4f`,
+			rep.faces_total, rep.faces_plane, rep.faces_cyl, rep.faces_cone, rep.faces_sphere, rep.faces_torus, rep.faces_bspline, rep.faces_swept, rep.bspline_ratio)
+		fmt.sbprintf(&sb, `,"best_pull_axis":[%.4f,%.4f,%.4f],"best_zero_draft_planes":%d`,
+			rep.best_pull_axis.x, rep.best_pull_axis.y, rep.best_pull_axis.z, rep.best_zero_draft_planes)
 		fmt.sbprintf(&sb, `,"hole_count":%d,"min_hole_diam_mm":%.4f,"max_hole_diam_mm":%.4f,"min_fillet_r_mm":%.4f`,
 			rep.hole_count, rep.min_hole_diam_mm, rep.max_hole_diam_mm, rep.min_fillet_r_mm)
 		fmt.sbprintf(&sb, `,"zero_draft_planes":%d,"low_draft_planes":%d,"min_cone_draft_deg":%.4f,"findings":[`,

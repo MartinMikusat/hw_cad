@@ -14,6 +14,7 @@ import p21 "hwcad:step_p21"
 // Wiring: Walks --root directories for .step/.stp files (smallest first up to --limit),
 //         parses via step_p21, analyzes exact analytic surfaces via brep.analyze_step_brep_dfm,
 //         and summarizes timings, surface census, holes, failures, and top finding codes.
+//         --show-errors prints one ERROR line per failing file with its first error code.
 
 Step_Entry :: struct {
 	path: string,
@@ -86,10 +87,13 @@ main :: proc() {
 	limit := 0
 	max_mb := 16.0
 	top_limit := 10
+	show_errors := false
 
 	args := os.args[1:]
 	for i := 0; i < len(args); i += 1 {
 		switch args[i] {
+		case "--show-errors":
+			show_errors = true
 		case "--root":
 			if i + 1 < len(args) {
 				append(&roots, args[i + 1])
@@ -158,6 +162,7 @@ main :: proc() {
 	faces_sphere := 0
 	faces_torus := 0
 	faces_bspline := 0
+	faces_swept: i64 = 0
 	holes_total := 0
 	files_with_findings := 0
 	files_failed := 0
@@ -192,6 +197,19 @@ main :: proc() {
 
 		if !rep.ok {
 			files_failed += 1
+			if show_errors {
+				code := "-"
+				msg := ""
+				for fn in rep.findings {
+					if fn.is_error {
+						code = fn.code
+						msg = fn.message
+						break
+					}
+				}
+				fmt.printf("ERROR %s: min_hole_mm=%.4f holes=%d faces=%d code=%s msg=%s\n",
+					e.path, rep.min_hole_diam_mm, rep.hole_count, rep.faces_total, code, msg)
+			}
 		}
 		if len(rep.findings) > 0 {
 			files_with_findings += 1
@@ -203,6 +221,7 @@ main :: proc() {
 		faces_sphere += rep.faces_sphere
 		faces_torus += rep.faces_torus
 		faces_bspline += rep.faces_bspline
+		faces_swept += i64(rep.faces_swept)
 		holes_total += rep.hole_count
 		for fn in rep.findings {
 			if fn.code in rule_counts {
@@ -250,10 +269,10 @@ main :: proc() {
 		strings.write_string(&sb, "-")
 	}
 
-	fmt.printf("DFM B-rep STEP benchmark: scanned=%d skipped=%d total_ms=%.1f | parse_ms median=%.2f p95=%.2f max=%.2f | analyze_ms median=%.2f p95=%.2f max=%.2f | faces total=%d plane=%d cyl=%d cone=%d sphere=%d torus=%d bspline=%d | holes_total=%d files_with_findings=%d files_failed=%d | top_codes: %s\n",
+	fmt.printf("DFM B-rep STEP benchmark: scanned=%d skipped=%d total_ms=%.1f | parse_ms median=%.2f p95=%.2f max=%.2f | analyze_ms median=%.2f p95=%.2f max=%.2f | faces total=%d plane=%d cyl=%d cone=%d sphere=%d torus=%d bspline=%d swept=%d | holes_total=%d files_with_findings=%d files_failed=%d | top_codes: %s\n",
 		scanned, skipped, total_ms,
 		parse_med, parse_p95, parse_max,
 		analyze_med, analyze_p95, analyze_max,
-		faces_total, faces_plane, faces_cyl, faces_cone, faces_sphere, faces_torus, faces_bspline,
+		faces_total, faces_plane, faces_cyl, faces_cone, faces_sphere, faces_torus, faces_bspline, faces_swept,
 		holes_total, files_with_findings, files_failed, strings.to_string(sb))
 }
