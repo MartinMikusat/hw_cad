@@ -8,6 +8,8 @@
     { "name": "sketch2d", "path": "src/sketch2d" },
     { "name": "mesh", "path": "src/mesh" },
     { "name": "dfm", "path": "src/dfm" },
-    { "name": "step_p21", "path": "src/step_p21" }
+    { "name": "step_p21", "path": "src/step_p21" },
+    { "name": "nurbs", "path": "src/nurbs" },
+    { "name": "step_brep", "path": "src/step_brep" }
   ]
 }

@@ -21,6 +21,8 @@ hw-odin check src/sketch2d -no-entry-point "${FLAGS[@]}"
 hw-odin check src/mesh -no-entry-point "${FLAGS[@]}"
 hw-odin check src/dfm -no-entry-point "${FLAGS[@]}"
 hw-odin check src/step_p21 -no-entry-point "${FLAGS[@]}"
+hw-odin check src/nurbs -no-entry-point "${FLAGS[@]}"
+hw-odin check src/step_brep -no-entry-point "${FLAGS[@]}"
 hw-odin check tools/corpus_check -vet -strict-style
 hw-odin check tools/fetch_corpus -vet -strict-style
 hw-odin check tools/dfm_bench -collection:hwcad=src -vet -strict-style
