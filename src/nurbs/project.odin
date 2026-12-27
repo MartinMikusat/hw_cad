@@ -295,6 +295,9 @@ project_refine :: proc(
 ) -> Basis_Error {
 	d := res.p1 - res.p2
 	best := la.dot(d, d)
+	if !project_is_finite(best) {
+		return .Degenerate_Span
+	}
 	for iter in 0..=max_iters {
 		u, v := res.u1, res.u2
 		p, q, du, dv, duu, duv, dvv: [3]f64
@@ -365,11 +368,10 @@ project_refine :: proc(
 		}
 		accepted := false
 		for _ in 0..<24 {
-			// `su`/`sv` are already domain-clamped deltas above, and halving them
-			// only moves back towards the in-domain `u`/`v`, so no re-clamp is
-			// needed here.
-			x := u + su
-			y := v + sv
+			// Re-clamp after adding the delta: in IEEE-754 u + (hi - u) can land 1 ULP inside hi,
+			// which would miss project_active's exact boundary test and exit unconverged.
+			x := clamp(u + su, job.lo[0], job.hi[0])
+			y := clamp(v + sv, job.lo[1], job.hi[1])
 			if x == u && y == v {
 				break
 			}

@@ -197,20 +197,23 @@ ssi_roots :: proc(a, b, c, eps: f64, h := 0.0, slope := 0.0, scale := 0.0) -> (t
 
 intersect_ray_sphere :: proc(origin, dir: [3]f64, sphere: SSI_Sphere, eps := 1e-12) -> (t0, t1: f64, hits: int) {
 	speed := ssi_length(dir)
-	if speed == 0 || sphere.radius <= 0 {return}
+	if !ssi_finite(speed) || speed == 0 || !ssi_finite(sphere.radius) || sphere.radius <= 0 {return 0, 0, 0}
 	p := origin - sphere.center
 	t0, t1, hits = ssi_roots(1, ssi_dot(p, dir/speed), ssi_dot(p, p) - sphere.radius*sphere.radius, eps)
+	if hits == 0 {return 0, 0, 0}
 	return t0/speed, t1/speed, hits
 }
 
 intersect_ray_cylinder :: proc(origin, dir: [3]f64, cyl: SSI_Cylinder, eps := 1e-12) -> (t0, t1: f64, hits: int) {
 	axis := ssi_unit(cyl.axis)
-	if ssi_dot(axis, axis) == 0 || cyl.radius <= 0 {return}
+	if ssi_dot(axis, axis) == 0 || !ssi_finite(cyl.radius) || cyl.radius <= 0 {return 0, 0, 0}
 	p := ssi_cross(origin - cyl.origin, axis)
 	d := ssi_cross(dir, axis)
 	speed := ssi_length(d)
-	if speed <= eps*ssi_length(dir) {return}
+	dir_len := ssi_length(dir)
+	if !ssi_finite(speed) || !ssi_finite(dir_len) || speed <= eps*dir_len {return 0, 0, 0}
 	t0, t1, hits = ssi_roots(1, ssi_dot(p, d/speed), ssi_dot(p, p) - cyl.radius*cyl.radius, eps)
+	if hits == 0 {return 0, 0, 0}
 	return t0/speed, t1/speed, hits
 }
 
@@ -219,9 +222,9 @@ intersect_ray_cone :: proc(origin, dir: [3]f64, cone: SSI_Cone, eps := 1e-12) ->
 	speed := ssi_length(dir)
 	// NaN-safe half angle: NaN passes both range comparisons below, so it is
 	// rejected explicitly (as is ±Inf) before cos() turns it into a NaN cone.
-	if ssi_dot(axis, axis) == 0 || speed == 0 || !ssi_finite(cone.half_angle_rad) ||
+	if ssi_dot(axis, axis) == 0 || !ssi_finite(speed) || speed == 0 || !ssi_finite(cone.half_angle_rad) ||
 	   !(cone.half_angle_rad > 0) || cone.half_angle_rad >= math.PI/2 {
-		return
+		return 0, 0, 0
 	}
 	p, d := origin - cone.apex, dir/speed
 	h, slope := ssi_dot(p, axis), ssi_dot(d, axis)
@@ -231,6 +234,7 @@ intersect_ray_cone :: proc(origin, dir: [3]f64, cone: SSI_Cone, eps := 1e-12) ->
 	b := k*k*ssi_dot(p, d) - h*slope
 	c := k*k*ssi_dot(p, p) - h*h
 	t0, t1, hits = ssi_roots(a, b, c, eps, h, slope)
+	if hits == 0 {return 0, 0, 0}
 	return t0/speed, t1/speed, hits
 }
 
@@ -321,7 +325,7 @@ ssi_domain :: proc(s: ^Surface) -> (lo, hi: [2]f64, ok: bool) {
 ssi_clamp :: proc(uv, lo, hi: [2]f64) -> [2]f64 {
 	res := [2]f64{clamp(uv[0], lo[0], hi[0]), clamp(uv[1], lo[1], hi[1])}
 	for k in 0..<2 {
-		if !(res[k] == res[k]) {res[k] = lo[k]}
+		if !ssi_finite(uv[k]) || !ssi_finite(res[k]) {res[k] = lo[k]}
 	}
 	return res
 }
@@ -340,7 +344,7 @@ ssi_crossing :: proc(s: ^Surface, plane: SSI_Plane, a, b: SSI_Node, lo, hi: [2]f
 		q, err := surface_eval_sample_unchecked(s, uv[0], uv[1])
 		if err != .None {return {}, false}
 		h := ssi_dot(q.pos - plane.origin, plane.normal)
-		if abs(h) <= tol*1e-5 || i == 3 {return q.pos, abs(h) <= tol}
+		if abs(h) <= tol*1e-2 || i == 3 {return q.pos, abs(h) <= tol}
 		g := [2]f64{ssi_dot(q.du, plane.normal), ssi_dot(q.dv, plane.normal)}
 		len2 := g[0]*g[0] + g[1]*g[1]
 		if len2 == 0 {return {}, false}
@@ -531,14 +535,14 @@ intersect_curve_plane :: proc(
 // so callers never divide by a singular frame.
 ssi_uv_delta :: proc(q: Surface_Sample, d: [3]f64) -> ([2]f64, bool) {
 	area := ssi_dot(ssi_cross(q.du, q.dv), q.normal)
-	if !(area == area) {return {}, false}
+	if !ssi_finite(area) {return {}, false}
 	// Relative singularity guard: the Jacobian area must be meaningful against
 	// the tangent vector lengths, otherwise the dual basis is ill-conditioned.
 	lu, lv := ssi_length(q.du), ssi_length(q.dv)
-	if !(lu*lv > 0) || abs(area) <= 1e-8*lu*lv {return {}, false}
+	if !ssi_finite(lu) || !ssi_finite(lv) || !(lu*lv > 0) || abs(area) <= 1e-8*lu*lv {return {}, false}
 	du := ssi_dot(ssi_cross(d, q.dv), q.normal)/area
 	dv := ssi_dot(ssi_cross(q.du, d), q.normal)/area
-	if !(du == du) || !(dv == dv) {return {}, false}
+	if !ssi_finite(du) || !ssi_finite(dv) {return {}, false}
 	return {du, dv}, true
 }
 
@@ -561,18 +565,19 @@ ssi_march_surfaces :: proc(
 	l2, h2, valid2 := ssi_domain(s2)
 	if !valid1 || !valid2 || step_mm <= 0 || tol <= 0 || max_steps < 2 {return}
 	if !ssi_seed_valid(uv1_seed, l1, h1) || !ssi_seed_valid(uv2_seed, l2, h2) {return}
+	steps_cap := clamp(max_steps, 2, 4096)
 	u := ssi_clamp(uv1_seed, l1, h1)
 	v := ssi_clamp(uv2_seed, l2, h2)
-	ps := make([][3]f64, max_steps, allocator)
-	us := make([][2]f64, max_steps, allocator)
-	vs := make([][2]f64, max_steps, allocator)
+	ps := make([][3]f64, steps_cap, allocator)
+	us := make([][2]f64, steps_cap, allocator)
+	vs := make([][2]f64, steps_cap, allocator)
 	defer delete(ps, allocator)
 	defer delete(us, allocator)
 	defer delete(vs, allocator)
 	count := 0
 	first_dir: [3]f64
 	prev_dir: [3]f64
-	for count < max_steps {
+	for count < steps_cap {
 		a, b: Surface_Sample
 		tangent: [3]f64
 		converged := false

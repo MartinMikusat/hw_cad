@@ -845,6 +845,11 @@ dxf_emit_lwpolyline :: proc(st: ^DXF_Ent_State, b: ^DXF_Build) -> bool {
 	resize(&b.scratch, 0)
 	append(&b.scratch, st.verts[0].p)
 	for i in 0 ..< segments {
+		if b.total_points + len(b.scratch) > DXF_MAX_TOTAL_VERTICES {
+			b.budget_exceeded = true
+			resize(&b.scratch, 0)
+			return false
+		}
 		from := st.verts[i]
 		to := st.verts[(i + 1) % count]
 		if math.abs(from.bulge) > DXF_BULGE_EPS {

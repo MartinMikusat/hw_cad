@@ -111,6 +111,13 @@ offset_curve_derivs_unchecked :: proc(c: ^Curve, u: f64, max_d: int) -> (p, d1, 
 	if basis_err != .None {
 		return {}, {}, {}, basis_err
 	}
+	// basis_derivs_unchecked only writes rows 0..=min(top, degree); zero any higher rows
+	// (e.g. degree == 0 curves) so callers never read uninitialized stack memory.
+	for k := min(top, c.degree) + 1; k <= top; k += 1 {
+		for j in 0..=c.degree {
+			ders[k][j] = 0
+		}
+	}
 	a: [3][3]f64
 	wsum: [3]f64
 	rational := len(c.weights) == len(c.ctrl)
@@ -422,6 +429,17 @@ surface_eval_second_derivs_unchecked :: proc(
 	sv, ev := basis_derivs_unchecked(s.knots_v, s.deg_v, v, 2, &bv)
 	if ev != .None {
 		return {}, {}, {}, {}, {}, {}, ev
+	}
+	// Zero derivative rows beyond degree (deg_u == 0 or deg_v == 0) so higher derivatives are exact 0.
+	for k := min(2, s.deg_u) + 1; k <= 2; k += 1 {
+		for j in 0..=s.deg_u {
+			bu[k][j] = 0
+		}
+	}
+	for k := min(2, s.deg_v) + 1; k <= 2; k += 1 {
+		for j in 0..=s.deg_v {
+			bv[k][j] = 0
+		}
 	}
 	a: [6][3]f64
 	w: [6]f64
