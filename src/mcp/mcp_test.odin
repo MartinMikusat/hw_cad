@@ -2611,3 +2611,51 @@ test_mcp_hollow_sphere_and_multi_slot_roundtrip :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(bad_count, `"isError":true`), "a slot_count above 16 must be rejected")
 }
 
+// Wave 49: the bolt-circle-plate, mounting-plate, and pipe-flange primitives must reach MCP end to
+// end. The pipe flange exports as a 10-face AP242 shell (top/bottom annulus, outer and bore
+// cylinders, six bolt bores) and round-trips through cad_brep_dfm as seven exact holes; the two
+// plate variants must bridge to genus-5 half-edge meshes (4 bolt holes plus one center bore).
+@(test)
+test_mcp_flange_and_bolt_plates_roundtrip :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	flange_step := fmt.tprintf("/tmp/hwcad_mcp_pipe_flange_%d.step", os.get_pid())
+	defer os.remove(flange_step)
+
+	flange_req := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":444,"method":"tools/call","params":{{"name":"cad_export_mech_step","arguments":{{"shape":"pipe-flange","outer_r":45,"bore_r":15,"thickness":12,"bolt_count":6,"pcd_r":32,"bolt_r":4.2,"out_step":"%s"}}}}}}`,
+		flange_step,
+	)
+	flange_reply := handle_request(flange_req)
+	testing.expect(t, strings.contains(flange_reply, `"id":444`), "pipe-flange export must preserve the id")
+	testing.expect(t, strings.contains(flange_reply, `"isError":false`), flange_reply)
+	flange_payload := tool_text_json(t, flange_reply)
+	testing.expect_value(t, int(tool_num(flange_payload, "advanced_face_count")), 10)
+	testing.expect(t, os.exists(flange_step), "pipe-flange STEP must be written")
+
+	dfm_req := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":445,"method":"tools/call","params":{{"name":"cad_brep_dfm","arguments":{{"path":"%s"}}}}}}`,
+		flange_step,
+	)
+	dfm_reply := handle_request(dfm_req)
+	testing.expect(t, strings.contains(dfm_reply, `"isError":false`), dfm_reply)
+	dfm_payload := tool_text_json(t, dfm_reply)
+	testing.expect(t, tool_bool(dfm_payload, "ok"), "the pipe-flange brep DFM report must be ok")
+	testing.expect_value(t, int(tool_num(dfm_payload, "hole_count")), 7)
+
+	bolt_reply := handle_request(`{"jsonrpc":"2.0","id":446,"method":"tools/call","params":{"name":"cad_tbrep_euler_check","arguments":{"shape":"bolt-circle-plate","sx":50,"sy":50,"sz":6,"bolt_count":4,"pcd_r":15.5,"bolt_r":1.6,"center_bore_r":11.1}}}`)
+	testing.expect(t, strings.contains(bolt_reply, `"id":446`), "bolt-circle-plate check must preserve the id")
+	testing.expect(t, strings.contains(bolt_reply, `"isError":false`), bolt_reply)
+	bolt_payload := tool_text_json(t, bolt_reply)
+	testing.expect(t, tool_bool(bolt_payload, "valid"), "the bolt-circle-plate half-edge mesh must be valid")
+	testing.expect_value(t, int(tool_num(bolt_payload, "genus")), 5)
+
+	mount_reply := handle_request(`{"jsonrpc":"2.0","id":447,"method":"tools/call","params":{"name":"cad_tbrep_euler_check","arguments":{"shape":"mounting-plate","sx":80,"sy":60,"sz":8,"inset":8,"corner_r":2.5,"center_bore_r":10}}}`)
+	testing.expect(t, strings.contains(mount_reply, `"id":447`), "mounting-plate check must preserve the id")
+	testing.expect(t, strings.contains(mount_reply, `"isError":false`), mount_reply)
+	mount_payload := tool_text_json(t, mount_reply)
+	testing.expect(t, tool_bool(mount_payload, "valid"), "the mounting-plate half-edge mesh must be valid")
+	testing.expect_value(t, int(tool_num(mount_payload, "euler_chi")), -8)
+	testing.expect_value(t, int(tool_num(mount_payload, "genus")), 5)
+}
+
