@@ -87,3 +87,173 @@ test_project_intersection :: proc(t: ^testing.T) {
 	testing.expect(t, err == .None && hit.converged && hit.dist < 1e-7)
 	testing.expect(t, la.length(hit.p1 - [3]f64{0.3, 0.09, 0}) < 1e-7)
 }
+
+// Non-finite values must be produced at run time: `0.0 / 0.0` written as a
+// constant expression is a compile error in Odin.
+@(private = "file")
+project_test_nonfinite :: proc(want_inf, pad: int) -> f64 {
+	zero := f64(pad)
+	if want_inf != 0 {
+		return 1.0 / zero
+	}
+	return zero / zero
+}
+
+@(private = "file")
+project_test_check_curve_rejected :: proc(t: ^testing.T, c: ^Curve) {
+	_, closest_err := curve_closest_point(c, {0.5, 1, 0})
+	testing.expect(t, closest_err == .Invalid_Knots)
+	_, _, _, on_err := point_on_curve(c, {0.5, 0, 0})
+	testing.expect(t, on_err == .Invalid_Knots)
+	_, pair_err := curve_curve_closest_points(c, c)
+	testing.expect(t, pair_err == .Invalid_Knots)
+}
+
+@(private = "file")
+project_test_check_surface_rejected :: proc(t: ^testing.T, s: ^Surface) {
+	_, closest_err := surface_closest_point(s, {0.5, 0.5, 1}, grid_u = 4, grid_v = 4)
+	testing.expect(t, closest_err == .Invalid_Knots)
+	_, _, _, _, on_err := point_on_surface(s, {0.5, 0.5, 0})
+	testing.expect(t, on_err == .Invalid_Knots)
+}
+
+@(test)
+test_project_rejects_non_finite_queries :: proc(t: ^testing.T) {
+	nan := project_test_nonfinite(0, 0)
+	inf := project_test_nonfinite(1, 0)
+	c := Curve{degree = 1, knots = {0, 0, 1, 1}, ctrl = {{0, 0, 0}, {1, 0, 0}}}
+	s := Surface{
+		deg_u = 1, deg_v = 1, nu = 2, nv = 2,
+		knots_u = {0, 0, 1, 1},
+		knots_v = {0, 0, 1, 1},
+		ctrl = {{0, 0, 0}, {0, 1, 0}, {1, 0, 0}, {1, 1, 0}},
+	}
+	nan_target := [3]f64{nan, 0, 0}
+	inf_target := [3]f64{0, inf, 1}
+
+	// A non-finite target would poison every squared-distance comparison.
+	_, nan_curve_target := curve_closest_point(&c, nan_target)
+	_, inf_curve_target := curve_closest_point(&c, inf_target)
+	testing.expect(t, nan_curve_target == .Invalid_Knots && inf_curve_target == .Invalid_Knots)
+	_, nan_srf_target := surface_closest_point(&s, nan_target)
+	_, inf_srf_target := surface_closest_point(&s, inf_target)
+	testing.expect(t, nan_srf_target == .Invalid_Knots && inf_srf_target == .Invalid_Knots)
+
+	// tol must be finite and positive for the Newton solves.
+	_, nan_curve_tol := curve_closest_point(&c, {0.5, 1, 0}, tol = nan)
+	_, inf_curve_tol := curve_closest_point(&c, {0.5, 1, 0}, tol = inf)
+	_, zero_curve_tol := curve_closest_point(&c, {0.5, 1, 0}, tol = 0)
+	testing.expect(t, nan_curve_tol == .Invalid_Knots && inf_curve_tol == .Invalid_Knots)
+	testing.expect(t, zero_curve_tol == .Invalid_Knots)
+	_, nan_srf_tol := surface_closest_point(&s, {0.5, 0.5, 1}, tol = nan)
+	_, inf_srf_tol := surface_closest_point(&s, {0.5, 0.5, 1}, tol = inf)
+	_, zero_srf_tol := surface_closest_point(&s, {0.5, 0.5, 1}, tol = 0)
+	testing.expect(t, nan_srf_tol == .Invalid_Knots && inf_srf_tol == .Invalid_Knots)
+	testing.expect(t, zero_srf_tol == .Invalid_Knots)
+	_, nan_pair_tol := curve_curve_closest_points(&c, &c, tol = nan)
+	_, inf_pair_tol := curve_curve_closest_points(&c, &c, tol = inf)
+	testing.expect(t, nan_pair_tol == .Invalid_Knots && inf_pair_tol == .Invalid_Knots)
+
+	// Membership tests accept tol == 0 but never NaN/Inf or negative tol.
+	_, _, _, nan_on_target := point_on_curve(&c, nan_target)
+	testing.expect(t, nan_on_target == .Invalid_Knots)
+	_, _, _, nan_on_tol := point_on_curve(&c, {0.5, 0, 0}, tol = nan)
+	_, _, _, neg_on_tol := point_on_curve(&c, {0.5, 0, 0}, tol = -1)
+	testing.expect(t, nan_on_tol == .Invalid_Knots && neg_on_tol == .Invalid_Knots)
+	_, _, _, _, inf_srf_on_target := point_on_surface(&s, inf_target)
+	testing.expect(t, inf_srf_on_target == .Invalid_Knots)
+	_, _, _, _, nan_srf_on_tol := point_on_surface(&s, {0.5, 0.5, 0}, tol = nan)
+	testing.expect(t, nan_srf_on_tol == .Invalid_Knots)
+}
+
+@(test)
+test_project_rejects_non_finite_geometry :: proc(t: ^testing.T) {
+	nan := project_test_nonfinite(0, 0)
+	inf := project_test_nonfinite(1, 0)
+
+	// Baseline: the same topology with finite data still solves.
+	knots := [4]f64{0, 0, 1, 1}
+	ctrl := [2][3]f64{{0, 0, 0}, {1, 0, 0}}
+	good_w := [2]f64{1, 1}
+	good := Curve{degree = 1, knots = knots[:], ctrl = ctrl[:], weights = good_w[:]}
+	hit, good_err := curve_closest_point(&good, {0.5, 1, 0})
+	testing.expect(t, good_err == .None && hit.converged && math.abs(hit.dist - 1) < 1e-12)
+
+	// Non-finite or descending knots would stall or invert the span walk.
+	nan_knots := [4]f64{0, 0, nan, 1}
+	inf_knots := [4]f64{0, 0, 1, inf}
+	desc_knots := [4]f64{0, 1, 0.5, 1}
+	nan_knot_curve := Curve{degree = 1, knots = nan_knots[:], ctrl = ctrl[:]}
+	inf_knot_curve := Curve{degree = 1, knots = inf_knots[:], ctrl = ctrl[:]}
+	desc_knot_curve := Curve{degree = 1, knots = desc_knots[:], ctrl = ctrl[:]}
+	project_test_check_curve_rejected(t, &nan_knot_curve)
+	project_test_check_curve_rejected(t, &inf_knot_curve)
+	project_test_check_curve_rejected(t, &desc_knot_curve)
+
+	// Non-finite control points cannot define a finite domain.
+	nan_ctrl := [2][3]f64{{0, 0, 0}, {nan, 0, 0}}
+	inf_ctrl := [2][3]f64{{0, inf, 0}, {1, 0, 0}}
+	nan_ctrl_curve := Curve{degree = 1, knots = knots[:], ctrl = nan_ctrl[:]}
+	inf_ctrl_curve := Curve{degree = 1, knots = knots[:], ctrl = inf_ctrl[:]}
+	project_test_check_curve_rejected(t, &nan_ctrl_curve)
+	project_test_check_curve_rejected(t, &inf_ctrl_curve)
+
+	// w <= 0 flips the homogeneous denominator sign; non-finite w poisons it.
+	zero_w := [2]f64{1, 0}
+	neg_w := [2]f64{1, -1}
+	nan_w := [2]f64{1, nan}
+	inf_w := [2]f64{1, inf}
+	zero_w_curve := Curve{degree = 1, knots = knots[:], ctrl = ctrl[:], weights = zero_w[:]}
+	neg_w_curve := Curve{degree = 1, knots = knots[:], ctrl = ctrl[:], weights = neg_w[:]}
+	nan_w_curve := Curve{degree = 1, knots = knots[:], ctrl = ctrl[:], weights = nan_w[:]}
+	inf_w_curve := Curve{degree = 1, knots = knots[:], ctrl = ctrl[:], weights = inf_w[:]}
+	project_test_check_curve_rejected(t, &zero_w_curve)
+	project_test_check_curve_rejected(t, &neg_w_curve)
+	project_test_check_curve_rejected(t, &nan_w_curve)
+	project_test_check_curve_rejected(t, &inf_w_curve)
+
+	knots_u := [4]f64{0, 0, 1, 1}
+	knots_v := [4]f64{0, 0, 1, 1}
+	srf_ctrl := [4][3]f64{{0, 0, 0}, {0, 1, 0}, {1, 0, 0}, {1, 1, 1}}
+	srf_w := [4]f64{1, 1, 1, 1}
+	good_s := Surface{
+		deg_u = 1, deg_v = 1, nu = 2, nv = 2,
+		knots_u = knots_u[:], knots_v = knots_v[:],
+		ctrl = srf_ctrl[:], weights = srf_w[:],
+	}
+	_, good_srf_err := surface_closest_point(&good_s, {0.5, 0.5, 2})
+	testing.expect(t, good_srf_err == .None)
+
+	nan_knots_u := [4]f64{0, 0, nan, 1}
+	inf_knots_v := [4]f64{0, 0, 1, inf}
+	nan_srf_ctrl := [4][3]f64{{0, 0, 0}, {0, 1, 0}, {1, 0, 0}, {nan, 1, 1}}
+	zero_srf_w := [4]f64{1, 1, 0, 1}
+	nan_srf_w := [4]f64{1, nan, 1, 1}
+	nan_knot_srf := Surface{
+		deg_u = 1, deg_v = 1, nu = 2, nv = 2,
+		knots_u = nan_knots_u[:], knots_v = knots_v[:], ctrl = srf_ctrl[:],
+	}
+	inf_knot_srf := Surface{
+		deg_u = 1, deg_v = 1, nu = 2, nv = 2,
+		knots_u = knots_u[:], knots_v = inf_knots_v[:], ctrl = srf_ctrl[:],
+	}
+	nan_ctrl_srf := Surface{
+		deg_u = 1, deg_v = 1, nu = 2, nv = 2,
+		knots_u = knots_u[:], knots_v = knots_v[:], ctrl = nan_srf_ctrl[:],
+	}
+	zero_w_srf := Surface{
+		deg_u = 1, deg_v = 1, nu = 2, nv = 2,
+		knots_u = knots_u[:], knots_v = knots_v[:],
+		ctrl = srf_ctrl[:], weights = zero_srf_w[:],
+	}
+	nan_w_srf := Surface{
+		deg_u = 1, deg_v = 1, nu = 2, nv = 2,
+		knots_u = knots_u[:], knots_v = knots_v[:],
+		ctrl = srf_ctrl[:], weights = nan_srf_w[:],
+	}
+	project_test_check_surface_rejected(t, &nan_knot_srf)
+	project_test_check_surface_rejected(t, &inf_knot_srf)
+	project_test_check_surface_rejected(t, &nan_ctrl_srf)
+	project_test_check_surface_rejected(t, &zero_w_srf)
+	project_test_check_surface_rejected(t, &nan_w_srf)
+}

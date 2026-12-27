@@ -12,6 +12,81 @@ test_gpu_dfm_empty :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_gpu_dfm_rejects_non_finite_inputs :: proc(t: ^testing.T) {
+	box := make_plate(10, 8, 6)
+	defer mesh.mesh_destroy(&box)
+	// Build NaN/Inf at run time so the checks are not constant folded away.
+	zero: f32 = 0
+	nan := zero / zero
+	inf := 1 / zero
+	// Non-finite or out-of-range overhang angles must be rejected before dispatch.
+	for bad in ([8]f32{nan, inf, -inf, -1, 90.5, 180, 360, -0.5}) {
+		cfg := DEFAULT_CONFIG
+		cfg.overhang_max_deg = bad
+		_, ok := gpu_dfm_classify(&box, cfg)
+		testing.expectf(t, !ok, "overhang_max_deg %v must be rejected", bad)
+	}
+	when ODIN_OS == .Darwin {
+		// The closed interval [0, 90] stays accepted.
+		for good in ([3]f32{0, 45, 90}) {
+			cfg := DEFAULT_CONFIG
+			cfg.overhang_max_deg = good
+			_, ok := gpu_dfm_classify(&box, cfg)
+			testing.expectf(t, ok, "overhang_max_deg %v should be accepted", good)
+		}
+	}
+	// A non-finite bounds_min.z would poison the shader thresholds.
+	saved := box.bounds_min[2]
+	box.bounds_min[2] = nan
+	_, nan_ok := gpu_dfm_classify(&box)
+	testing.expect(t, !nan_ok, "NaN bounds_min.z must be rejected")
+	box.bounds_min[2] = inf
+	_, inf_ok := gpu_dfm_classify(&box)
+	testing.expect(t, !inf_ok, "Inf bounds_min.z must be rejected")
+	box.bounds_min[2] = saved
+}
+
+@(test)
+test_gpu_dfm_cached_repeat_parity :: proc(t: ^testing.T) {
+	box := make_plate(10, 8, 6)
+	defer mesh.mesh_destroy(&box)
+	defer gpu_dfm_release_cache()
+	// Repeated calls must reuse the cached pipeline and stay bit-identical.
+	first, first_ok := gpu_dfm_classify(&box)
+	second, second_ok := gpu_dfm_classify(&box)
+	third, third_ok := gpu_dfm_classify(&box)
+	testing.expect_value(t, second_ok, first_ok)
+	testing.expect_value(t, third_ok, first_ok)
+	when ODIN_OS == .Darwin {
+		testing.expect(t, first_ok, "Metal DFM classification failed on the first call")
+	} else {
+		testing.expect(t, !first_ok, "Metal DFM classification is Darwin only")
+	}
+	testing.expect_value(t, second.overhang_tris, first.overhang_tris)
+	testing.expect_value(t, second.zero_draft_tris, first.zero_draft_tris)
+	testing.expect_value(t, second.bed_contact_tris, first.bed_contact_tris)
+	testing.expect_value(t, third.overhang_tris, second.overhang_tris)
+	testing.expect_value(t, third.zero_draft_tris, second.zero_draft_tris)
+	testing.expect_value(t, third.bed_contact_tris, second.bed_contact_tris)
+	// Areas are reduced in a fixed grid order, so cached calls are exactly equal.
+	testing.expect(t, second.overhang_area_mm2 == first.overhang_area_mm2)
+	testing.expect(t, second.bed_area_mm2 == first.bed_area_mm2)
+	testing.expect(t, third.overhang_area_mm2 == first.overhang_area_mm2)
+	testing.expect(t, third.bed_area_mm2 == first.bed_area_mm2)
+
+	// Releasing the cache is idempotent and the next call rebuilds it transparently.
+	gpu_dfm_release_cache()
+	gpu_dfm_release_cache()
+	rebuilt, rebuilt_ok := gpu_dfm_classify(&box)
+	testing.expect_value(t, rebuilt_ok, first_ok)
+	testing.expect_value(t, rebuilt.overhang_tris, first.overhang_tris)
+	testing.expect_value(t, rebuilt.zero_draft_tris, first.zero_draft_tris)
+	testing.expect_value(t, rebuilt.bed_contact_tris, first.bed_contact_tris)
+	testing.expect(t, rebuilt.overhang_area_mm2 == first.overhang_area_mm2)
+	testing.expect(t, rebuilt.bed_area_mm2 == first.bed_area_mm2)
+}
+
+@(test)
 test_gpu_dfm_box_and_wedge :: proc(t: ^testing.T) {
 	// Repeat the pair across a full threadgroup and a partially filled one.
 	box := make_plate(10, 8, 6)

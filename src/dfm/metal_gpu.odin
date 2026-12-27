@@ -1,6 +1,7 @@
 package dfm
 
 import "core:math"
+import "core:sync"
 import NS "core:sys/darwin/Foundation"
 import MTL "vendor:darwin/Metal"
 import "hwcad:mesh"
@@ -67,6 +68,101 @@ kernel void classify_dfm(
     }
 }
 `
+
+	// Compiled-once Metal objects. A cold `newLibraryWithSource` shader compile costs
+	// ~30-100 ms, so caching device/pipeline/queue keeps repeated calls sub-millisecond.
+	@(private = "file")
+	GPU_DFM_Cache :: struct {
+		device: ^MTL.Device,
+		pso:    ^MTL.ComputePipelineState,
+		queue:  ^MTL.CommandQueue,
+	}
+
+	@(private = "file")
+	gpu_dfm_cache: GPU_DFM_Cache
+
+	// Returns the cached device/pipeline/queue, building them on first use. The returned
+	// objects remain owned by the cache: callers must never release them.
+	@(private = "file")
+	gpu_dfm_cache_ensure :: proc() -> (
+		device: ^MTL.Device,
+		pso: ^MTL.ComputePipelineState,
+		queue: ^MTL.CommandQueue,
+		ok: bool,
+	) {
+		sync.lock(&gpu_dfm_cache_mutex)
+		defer sync.unlock(&gpu_dfm_cache_mutex)
+		if gpu_dfm_cache.device != nil && gpu_dfm_cache.pso != nil && gpu_dfm_cache.queue != nil {
+			return gpu_dfm_cache.device, gpu_dfm_cache.pso, gpu_dfm_cache.queue, true
+		}
+		dev := MTL.CreateSystemDefaultDevice()
+		if dev == nil {
+			return nil, nil, nil, false
+		}
+		// The library and function only seed pipeline compilation, so they are released as
+		// soon as the pipeline state exists; only device/pso/queue are kept resident.
+		lib, _ := dev->newLibraryWithSource(NS.AT(GPU_DFM_SOURCE), nil)
+		if lib == nil {
+			dev->release()
+			return nil, nil, nil, false
+		}
+		defer lib->release()
+		fn := lib->newFunctionWithName(NS.AT("classify_dfm"))
+		if fn == nil {
+			dev->release()
+			return nil, nil, nil, false
+		}
+		defer fn->release()
+		state, _ := dev->newComputePipelineStateWithFunction(fn)
+		if state == nil {
+			dev->release()
+			return nil, nil, nil, false
+		}
+		q := dev->newCommandQueue()
+		if q == nil {
+			state->release()
+			dev->release()
+			return nil, nil, nil, false
+		}
+		gpu_dfm_cache = GPU_DFM_Cache {
+			device = dev,
+			pso    = state,
+			queue  = q,
+		}
+		return dev, state, q, true
+	}
+}
+
+// Guards the package-scope Metal cache. Declared for every platform so the `core:sync`
+// import stays used when the Metal path compiles out.
+@(private = "file")
+gpu_dfm_cache_mutex: sync.Mutex
+
+// True when `x` is neither NaN nor infinite, i.e. safe to feed into GPU thresholds.
+@(private = "file")
+gpu_dfm_finite :: proc(x: f64) -> bool {
+	return !(math.is_nan(x) || math.is_inf(x, 0))
+}
+
+// Releases the cached Metal device, pipeline state and command queue. Repeated calls are
+// safe, and it is a no-op when nothing is cached or the Metal path is unavailable.
+gpu_dfm_release_cache :: proc() {
+	when ODIN_OS == .Darwin {
+		sync.lock(&gpu_dfm_cache_mutex)
+		defer sync.unlock(&gpu_dfm_cache_mutex)
+		if gpu_dfm_cache.pso != nil {
+			gpu_dfm_cache.pso->release()
+			gpu_dfm_cache.pso = nil
+		}
+		if gpu_dfm_cache.queue != nil {
+			gpu_dfm_cache.queue->release()
+			gpu_dfm_cache.queue = nil
+		}
+		if gpu_dfm_cache.device != nil {
+			gpu_dfm_cache.device->release()
+			gpu_dfm_cache.device = nil
+		}
+	}
 }
 
 GPU_DFM_Stats :: struct {
@@ -79,6 +175,10 @@ GPU_DFM_Stats :: struct {
 }
 
 gpu_dfm_classify :: proc(m: ^mesh.Tri_Mesh, cfg := DEFAULT_CONFIG) -> (stats: GPU_DFM_Stats, ok: bool) {
+	// Reject thresholds that would produce a NaN/±Inf cosine or Z window on the GPU.
+	if !gpu_dfm_finite(f64(cfg.overhang_max_deg)) || cfg.overhang_max_deg < 0 || cfg.overhang_max_deg > 90 {
+		return {}, false
+	}
 	when ODIN_OS == .Darwin {
 		if m == nil || m.tri_count <= 0 || m.tri_count > 0xffff_ffff {
 			return {}, false
@@ -87,24 +187,16 @@ gpu_dfm_classify :: proc(m: ^mesh.Tri_Mesh, cfg := DEFAULT_CONFIG) -> (stats: GP
 		if len(m.nz) < n || len(m.cz) < n || len(m.tri_area) < n {
 			return {}, false
 		}
+		if !gpu_dfm_finite(f64(m.bounds_min[2])) {
+			return {}, false
+		}
 
 		// The command buffer and encoder are autoreleased by Metal.
 		NS.scoped_autoreleasepool()
-		device := MTL.CreateSystemDefaultDevice()
-		if device == nil { return {}, false }
-		defer device->release()
-		lib, _ := device->newLibraryWithSource(NS.AT(GPU_DFM_SOURCE), nil)
-		if lib == nil { return {}, false }
-		defer lib->release()
-		fn := lib->newFunctionWithName(NS.AT("classify_dfm"))
-		if fn == nil { return {}, false }
-		defer fn->release()
-		pso, _ := device->newComputePipelineStateWithFunction(fn)
-		if pso == nil { return {}, false }
-		defer pso->release()
-		queue := device->newCommandQueue()
-		if queue == nil { return {}, false }
-		defer queue->release()
+		device, pso, queue, pipeline_ok := gpu_dfm_cache_ensure()
+		if !pipeline_ok {
+			return {}, false
+		}
 
 		WIDTH :: 256
 		groups := (n + WIDTH - 1) / WIDTH
@@ -163,6 +255,9 @@ gpu_dfm_classify :: proc(m: ^mesh.Tri_Mesh, cfg := DEFAULT_CONFIG) -> (stats: GP
 		for i in 0 ..< groups {
 			stats.overhang_area_mm2 += f64(partials[i][0])
 			stats.bed_area_mm2 += f64(partials[i][1])
+		}
+		if !gpu_dfm_finite(stats.overhang_area_mm2) || !gpu_dfm_finite(stats.bed_area_mm2) {
+			return {}, false
 		}
 		return stats, true
 	} else {

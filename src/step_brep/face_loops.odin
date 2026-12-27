@@ -55,6 +55,16 @@ dist3_sq :: proc(a, b: [3]f64) -> f64 {
 	return dx * dx + dy * dy + dz * dz
 }
 
+// Rejects NaN/Inf coordinates so a bad curve evaluation never poisons a loop polyline.
+is_finite_pt :: proc(p: [3]f64) -> bool {
+	for c in p {
+		if math.is_nan(c) || math.is_inf(c, 0) {
+			return false
+		}
+	}
+	return true
+}
+
 unwrap_curve_ent :: proc(f: ^p21.File, id: u32) -> (^p21.Entity, bool) {
 	cur_id := id
 	for _ in 0 ..< 4 {
@@ -67,6 +77,11 @@ unwrap_curve_ent :: proc(f: ^p21.File, id: u32) -> (^p21.Entity, bool) {
 				cur_id = args[1].ref_id
 				continue
 			}
+		}
+		// A PCURVE lives in a surface's 2D parameter space and can never yield 3D edge points;
+		// bail out instead of sampling garbage.
+		if !ent.is_complex && ent.type_name == "PCURVE" {
+			return nil, false
 		}
 		return ent, true
 	}
@@ -88,6 +103,15 @@ append_edge_curve_samples :: proc(
 	segs := max(curve_segs, 4)
 	ent, ok := unwrap_curve_ent(f, curve_id)
 	if !ok {
+		append(out, p_start)
+		return
+	}
+
+	// `unwrap_curve_ent` already peels SURFACE_CURVE/SEAM_CURVE/INTERSECTION_CURVE wrappers and
+	// rejects PCURVE, so every entity sampled below is a 3D basis curve. Keep the pcurve exclusion
+	// explicit here so the intent stays self-documenting (a PCURVE is 2D surface param space only).
+	is_pcurve := ent.type_name == "PCURVE"
+	if is_pcurve {
 		append(out, p_start)
 		return
 	}
@@ -124,19 +148,50 @@ append_edge_curve_samples :: proc(
 					if ds < best_s_d { best_s_d = ds; best_s_u = u }
 					if de < best_e_d { best_e_d = de; best_e_u = u }
 				}
+				// Chord-scaled endpoint agreement tolerance (squared distance). A fixed 1.0 mm bound
+				// is far too loose for sub-millimetre edges (it would accept a bogus parameter
+				// window on a 0.05 mm edge), so scale with the edge chord and clamp to
+				// [1e-2, 1.0] mm^2. Degenerate/closed chords keep the tight 1e-2 floor because
+				// there p_start == p_end and the match distance is ~0 by construction.
+				chord_sq := dist3_sq(p_start, p_end)
+				tol_sq := 1e-2
+				if chord_sq > 1e-12 {
+					tol_sq = chord_sq * 0.25
+					if tol_sq < 1e-2 { tol_sq = 1e-2 }
+					if tol_sq > 1.0 { tol_sq = 1.0 }
+				}
+				is_closed_edge := chord_sq <= 1e-12
+
 				// Only emit interior samples when both curve endpoints actually agree with the edge vertices.
-				if best_s_d < 1.0 && best_e_d < 1.0 && math.abs(best_e_u - best_s_u) > 1e-9 {
-					n := max(segs, 6)
-					append(out, p_start)
-					for k := 1; k < n; k += 1 {
-						t := f64(k) / f64(n)
-						u := best_s_u + (best_e_u - best_s_u) * t
-						pt, ep := nurbs.curve_eval(&crv, u)
-						if ep == .None {
-							append(out, pt)
+				if best_s_d < tol_sq && best_e_d < tol_sq {
+					if is_closed_edge {
+						// Closed edge (p_start == p_end): best_s_u and best_e_u collapse onto the same
+						// parameter, so a windowed sweep would emit a single point. When the domain
+						// start still matches p_start, sample the whole [u0, u1] domain instead.
+						n := max(segs, 12)
+						append(out, p_start)
+						for k := 1; k < n; k += 1 {
+							u := u0 + (u1 - u0) * f64(k) / f64(n)
+							pt, ep := nurbs.curve_eval(&crv, u)
+							if ep == .None && is_finite_pt(pt) {
+								append(out, pt)
+							}
 						}
+						return
 					}
-					return
+					if math.abs(best_e_u - best_s_u) > 1e-9 {
+						n := max(segs, 6)
+						append(out, p_start)
+						for k := 1; k < n; k += 1 {
+							t := f64(k) / f64(n)
+							u := best_s_u + (best_e_u - best_s_u) * t
+							pt, ep := nurbs.curve_eval(&crv, u)
+							if ep == .None && is_finite_pt(pt) {
+								append(out, pt)
+							}
+						}
+						return
+					}
 				}
 			}
 		}
@@ -266,6 +321,9 @@ extract_face_loops_3d :: proc(
 			v0, ok_v0 := resolve_vertex_point(f, eargs[1].ref_id, scale_mm)
 			v1, ok_v1 := resolve_vertex_point(f, eargs[2].ref_id, scale_mm)
 			if !ok_v0 || !ok_v1 { continue }
+			// Degenerate/degenerate-numeric vertices (NaN/Inf from a malformed or zero-scale
+			// CARTESIAN_POINT) would poison every point appended for this edge: skip just the edge.
+			if !is_finite_pt(v0) || !is_finite_pt(v1) { continue }
 
 			p_start := v0 if edge_orient else v1
 			p_end := v1 if edge_orient else v0
@@ -274,8 +332,25 @@ extract_face_loops_3d :: proc(
 		if len(pts) < 3 {
 			continue
 		}
-		out_pts := make([][3]f64, len(pts), allocator)
-		copy(out_pts, pts[:])
+		// Drop any residual non-finite samples before publishing the loop.
+		n_valid := 0
+		for p in pts {
+			if is_finite_pt(p) {
+				n_valid += 1
+			}
+		}
+		if n_valid < 3 {
+			continue
+		}
+		out_pts := make([][3]f64, n_valid, allocator)
+		wi := 0
+		for p in pts {
+			if !is_finite_pt(p) {
+				continue
+			}
+			out_pts[wi] = p
+			wi += 1
+		}
 		append(&loops_dyn, Face_Loop_3D{is_outer = b.is_outer, pts = out_pts})
 	}
 

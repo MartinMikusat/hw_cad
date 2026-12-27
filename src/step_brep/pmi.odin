@@ -1,5 +1,6 @@
 package step_brep
 
+import "core:math"
 import p21 "hwcad:step_p21"
 
 // Role: Semantic STEP AP203/AP214/AP242 GD&T / PMI extractor.
@@ -89,12 +90,30 @@ pmi_is_measure_name :: proc(type_name: string) -> bool {
 		type_name == "MEASURE_WITH_UNIT"
 }
 
-// Unwraps one argument value into a scaled magnitude. Handles bare reals, typed measures such as
-// LENGTH_MEASURE(0.05) / POSITIVE_LENGTH_MEASURE(1.), and nested lists.
+// Strict length-unit entities carry a bare magnitude at argument 0. Generic MEASURE_WITH_UNIT also
+// wraps angles, masses, and counts, so it only resolves through a typed LENGTH_MEASURE(...) /
+// POSITIVE_LENGTH_MEASURE(...) value and is never scaled blindly by the length scale.
+pmi_is_strict_length_unit_name :: proc(type_name: string) -> bool {
+	return type_name == "LENGTH_MEASURE_WITH_UNIT" || type_name == "POSITIVE_LENGTH_MEASURE_WITH_UNIT"
+}
+
+// Typed value wrappers that unambiguously denote a length magnitude.
+pmi_is_length_measure_keyword :: proc(keyword: string) -> bool {
+	return keyword == "LENGTH_MEASURE" || keyword == "POSITIVE_LENGTH_MEASURE"
+}
+
+pmi_is_finite :: proc(x: f64) -> bool {
+	return !(math.is_nan(x) || math.is_inf(x, 0))
+}
+
+// Unwraps one argument value into a scaled magnitude. A typed wrapper must be LENGTH_MEASURE /
+// POSITIVE_LENGTH_MEASURE, and `allow_bare` admits an unwrapped Real/Int only for argument slots
+// known to hold a length, never for arbitrary scalars in unrelated argument positions.
 pmi_value_mm :: proc(
 	pa: ^p21.Parsed_Args,
 	v: p21.Value,
 	scale_mm: f64,
+	allow_bare: bool,
 	depth: int,
 ) -> (f64, bool) {
 	if depth > PMI_MAX_VALUE_DEPTH {
@@ -102,31 +121,47 @@ pmi_value_mm :: proc(
 	}
 	switch v.kind {
 	case .Real:
+		if !allow_bare {
+			return 0, false
+		}
 		return v.real_val * scale_mm, true
 	case .Int:
-		return f64(v.int_val) * scale_mm, true
-	case .Typed, .List:
-		if v.list.count >= 1 {
-			return pmi_value_mm(pa, pa.values[v.list.offset], scale_mm, depth + 1)
+		if !allow_bare {
+			return 0, false
 		}
+		return f64(v.int_val) * scale_mm, true
+	case .Typed:
+		// PLANE_ANGLE_MEASURE(0.5), COUNT_MEASURE(3), MASS_MEASURE(...), ... are not lengths.
+		if !pmi_is_length_measure_keyword(v.str_val) || v.list.count < 1 {
+			return 0, false
+		}
+		return pmi_value_mm(pa, pa.values[v.list.offset], scale_mm, true, depth + 1)
+	case .List:
+		if v.list.count < 1 {
+			return 0, false
+		}
+		return pmi_value_mm(pa, pa.values[v.list.offset], scale_mm, allow_bare, depth + 1)
 	case .Null, .Derived, .String, .Enum, .Ref:
 		return 0, false
 	}
 	return 0, false
 }
 
-// Resolves the magnitude of the entity `id` when it is a length measure with unit (standalone or
-// as one part of a complex entity).
-pmi_measure_mm_from_entity :: proc(
-	f: ^p21.File,
-	id: u32,
-	scale_mm: f64,
-	allocator := context.allocator,
-	depth := 0,
-) -> (f64, bool) {
-	if depth > PMI_MAX_RESOLVE_DEPTH {
+// Resolves the magnitude stored at argument 0 of one measure-with-unit entity or complex part.
+// Arguments are parsed into context.temp_allocator and released before returning, so nothing
+// leaks into the summary's allocator.
+pmi_measure_args_mm :: proc(args_raw: string, scale_mm: f64, allow_bare: bool) -> (f64, bool) {
+	pa := p21.parse_args(args_raw, context.temp_allocator)
+	defer p21.parsed_args_destroy(&pa)
+	if pa.top.count < 1 {
 		return 0, false
 	}
+	return pmi_value_mm(&pa, pa.values[pa.top.offset], scale_mm, allow_bare, 0)
+}
+
+// Resolves the magnitude of the entity `id` when it is a length measure with unit (standalone or
+// as one part of a complex entity).
+pmi_measure_mm_from_entity :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> (f64, bool) {
 	ent, found := p21.file_find_entity(f, id)
 	if !found {
 		return 0, false
@@ -137,7 +172,8 @@ pmi_measure_mm_from_entity :: proc(
 			if !pmi_is_measure_name(part.type_name) {
 				continue
 			}
-			if v, ok := pmi_scan_args_measure_mm(f, part.args_raw, scale_mm, allocator, depth + 1); ok {
+			allow_bare := pmi_is_strict_length_unit_name(part.type_name)
+			if v, ok := pmi_measure_args_mm(part.args_raw, scale_mm, allow_bare); ok {
 				return v, true
 			}
 		}
@@ -146,36 +182,38 @@ pmi_measure_mm_from_entity :: proc(
 	if !pmi_is_measure_name(ent.type_name) {
 		return 0, false
 	}
-	return pmi_scan_args_measure_mm(f, ent.args_raw, scale_mm, allocator, depth + 1)
+	allow_bare := pmi_is_strict_length_unit_name(ent.type_name)
+	return pmi_measure_args_mm(ent.args_raw, scale_mm, allow_bare)
 }
 
-// Scans one raw argument list in order for the first magnitude it can resolve: either an inline
-// measure literal or a #ref to a LENGTH_MEASURE_WITH_UNIT (direct or complex).
+// Scans one raw argument list of a tolerance/dimension entity for a length magnitude: a #ref to a
+// length measure-with-unit entity, or an inline typed LENGTH_MEASURE(...) /
+// POSITIVE_LENGTH_MEASURE(...) literal. Bare numbers in unrelated argument positions (indexes,
+// angle magnitudes, counts) are deliberately ignored.
 pmi_scan_args_measure_mm :: proc(
 	f: ^p21.File,
 	args_raw: string,
 	scale_mm: f64,
-	allocator := context.allocator,
 	depth := 0,
 ) -> (f64, bool) {
 	if depth > PMI_MAX_RESOLVE_DEPTH {
 		return 0, false
 	}
-	pa := p21.parse_args(args_raw, allocator)
+	pa := p21.parse_args(args_raw, context.temp_allocator)
 	defer p21.parsed_args_destroy(&pa)
 
 	for i := u32(0); i < pa.top.count; i += 1 {
 		v := pa.values[pa.top.offset + i]
 		switch v.kind {
 		case .Ref:
-			if mv, ok := pmi_measure_mm_from_entity(f, v.ref_id, scale_mm, allocator, depth + 1); ok {
+			if mv, ok := pmi_measure_mm_from_entity(f, v.ref_id, scale_mm); ok {
 				return mv, true
 			}
-		case .Real, .Int, .Typed, .List:
-			if mv, ok := pmi_value_mm(&pa, v, scale_mm, 0); ok {
+		case .Typed, .List:
+			if mv, ok := pmi_value_mm(&pa, v, scale_mm, false, 0); ok {
 				return mv, true
 			}
-		case .Null, .Derived, .String, .Enum:
+		case .Real, .Int, .Null, .Derived, .String, .Enum:
 			continue
 		}
 	}
@@ -183,8 +221,8 @@ pmi_scan_args_measure_mm :: proc(
 }
 
 // First non-empty string literal in an argument list; slices the Part-21 source buffer.
-pmi_first_name :: proc(args_raw: string, allocator := context.allocator) -> string {
-	pa := p21.parse_args(args_raw, allocator)
+pmi_first_name :: proc(args_raw: string) -> string {
+	pa := p21.parse_args(args_raw, context.temp_allocator)
 	defer p21.parsed_args_destroy(&pa)
 
 	for i := u32(0); i < pa.top.count; i += 1 {
@@ -199,7 +237,6 @@ pmi_first_name :: proc(args_raw: string, allocator := context.allocator) -> stri
 pmi_entity_kind :: proc(
 	f: ^p21.File,
 	ent: p21.Entity,
-	allocator := context.allocator,
 ) -> (kind: PMI_Kind, name: string, ok: bool) {
 	kind = .Flatness
 	if !ent.is_complex {
@@ -207,7 +244,7 @@ pmi_entity_kind :: proc(
 		if !k_ok {
 			return kind, "", false
 		}
-		return k, pmi_first_name(ent.args_raw, allocator), true
+		return k, pmi_first_name(ent.args_raw), true
 	}
 	for i := u32(0); i < ent.parts.count; i += 1 {
 		part := f.complex_parts[ent.parts.offset + i]
@@ -220,7 +257,7 @@ pmi_entity_kind :: proc(
 			ok = true
 		}
 		if len(name) == 0 {
-			name = pmi_first_name(part.args_raw, allocator)
+			name = pmi_first_name(part.args_raw)
 		}
 	}
 	return kind, name, ok
@@ -230,16 +267,15 @@ pmi_entity_measure_mm :: proc(
 	f: ^p21.File,
 	ent: p21.Entity,
 	scale_mm: f64,
-	allocator := context.allocator,
 ) -> (f64, bool) {
 	if !ent.is_complex {
-		return pmi_scan_args_measure_mm(f, ent.args_raw, scale_mm, allocator, 0)
+		return pmi_scan_args_measure_mm(f, ent.args_raw, scale_mm, 0)
 	}
 	// Complex tolerance entities may carry the magnitude in their own part args or in a sibling
 	// LENGTH_MEASURE_WITH_UNIT part, so every part is scanned in declaration order.
 	for i := u32(0); i < ent.parts.count; i += 1 {
 		part := f.complex_parts[ent.parts.offset + i]
-		if v, ok := pmi_scan_args_measure_mm(f, part.args_raw, scale_mm, allocator, 0); ok {
+		if v, ok := pmi_scan_args_measure_mm(f, part.args_raw, scale_mm, 0); ok {
 			return v, true
 		}
 	}
@@ -247,7 +283,9 @@ pmi_entity_measure_mm :: proc(
 }
 
 // Extracts every GD&T, datum, and dimensional PMI entity reachable from `f.entities`.
-// `scale_mm` converts file length units to millimeters (see detect_length_scale_mm).
+// `scale_mm` converts file length units to millimeters (see detect_length_scale_mm). A scale that is
+// not strictly positive and finite yields an empty summary: scaling by it would report bogus
+// magnitudes instead of a diagnosable failure.
 extract_pmi_summary :: proc(
 	f: ^p21.File,
 	scale_mm := 1.0,
@@ -257,12 +295,15 @@ extract_pmi_summary :: proc(
 	if f == nil {
 		return res
 	}
+	if !(scale_mm > 0 && pmi_is_finite(scale_mm)) {
+		return res
+	}
 
 	list := make([dynamic]PMI_Entry, allocator)
 	defer delete(list)
 
 	for ent in f.entities {
-		kind, name, is_pmi := pmi_entity_kind(f, ent, allocator)
+		kind, name, is_pmi := pmi_entity_kind(f, ent)
 		if !is_pmi {
 			continue
 		}
@@ -270,7 +311,12 @@ extract_pmi_summary :: proc(
 		value_mm: f64 = 0
 		has_value := false
 		if kind != .Datum {
-			value_mm, has_value = pmi_entity_measure_mm(f, ent, scale_mm, allocator)
+			value_mm, has_value = pmi_entity_measure_mm(f, ent, scale_mm)
+			// Never publish a NaN/Inf magnitude: it would poison tightest_mm and any consumer math.
+			if has_value && (!pmi_is_finite(value_mm) || value_mm < 0) {
+				value_mm = 0
+				has_value = false
+			}
 		}
 
 		append(&list, PMI_Entry {

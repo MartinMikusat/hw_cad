@@ -1,6 +1,7 @@
 package brep
 
 import "core:math"
+import "core:mem"
 import "hwcad:mesh"
 import "hwcad:sketch2d"
 import poly "polygon:"
@@ -40,6 +41,12 @@ slice_cross :: proc(a, b: [3]f64) -> [3]f64 {
 	}
 }
 
+// Non-finite input would poison mm_to_grid quantization downstream, so every
+// caller-facing number passes through this gate before any arithmetic.
+slice_finite :: proc(x: f64) -> bool {
+	return !(math.is_nan(x) || math.is_inf(x, 0))
+}
+
 // Each pair stores one undirected segment. Heads and links are one-based
 // so a missing map entry ends the list. Never iterate the map for ordering.
 Slice_End :: struct {
@@ -56,11 +63,17 @@ slice_mesh_plane :: proc(
 	allocator := context.allocator,
 ) -> (sr: Slice_Result, ok: bool) {
 	if m == nil || len(m.idx) == 0 || len(m.idx)%3 != 0 ||
-	   len(m.vx) != len(m.vy) || len(m.vx) != len(m.vz) || !(eps >= 0) {
+	   len(m.vx) != len(m.vy) || len(m.vx) != len(m.vz) ||
+	   !slice_finite(eps) || !(eps >= 0) {
 		return {}, false
 	}
+	for i in 0 ..< 3 {
+		if !slice_finite(plane_origin[i]) || !slice_finite(plane_normal[i]) {
+			return {}, false
+		}
+	}
 	scale := max(abs(plane_normal[0]), abs(plane_normal[1]), abs(plane_normal[2]))
-	if !(scale > 0) || math.is_inf(scale, 0) {
+	if !(scale > 0) {
 		return {}, false
 	}
 	n := plane_normal / scale
@@ -73,10 +86,18 @@ slice_mesh_plane :: proc(
 	u /= math.sqrt(slice_dot(u, u))
 	v := slice_cross(n, u)
 
-	heads := make(map[poly.Point64]int, allocator)
-	defer delete(heads)
-	ends := make([dynamic]Slice_End, allocator)
-	defer delete(ends)
+	// Every transient buffer dies with this arena, so a 1,000-layer stack keeps
+	// the caller's allocator (and context.temp_allocator) free of per-layer churn.
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	scratch := mem.dynamic_arena_allocator(&arena)
+
+	// Scratch lives in the arena: individual buffers are reclaimed wholesale by
+	// dynamic_arena_destroy, so nothing here is freed one allocation at a time.
+	capacity := max(len(m.idx)/12, 16)
+	heads := make(map[poly.Point64]int, capacity, scratch)
+	ends := make([dynamic]Slice_End, 0, capacity, scratch)
 	for tri in 0 ..< len(m.idx)/3 {
 		p: [3][3]f64
 		d: [3]f64
@@ -85,7 +106,11 @@ slice_mesh_plane :: proc(
 			if int(id) >= len(m.vx) {
 				return {}, false
 			}
-			p[i] = [3]f64{f64(m.vx[id]), f64(m.vy[id]), f64(m.vz[id])} - plane_origin
+			raw := [3]f64{f64(m.vx[id]), f64(m.vy[id]), f64(m.vz[id])}
+			if !slice_finite(raw[0]) || !slice_finite(raw[1]) || !slice_finite(raw[2]) {
+				return {}, false // Degenerate geometry: never interpolate from a NaN vertex.
+			}
+			p[i] = raw - plane_origin
 			d[i] = slice_dot(p[i], n)
 			if abs(d[i]) <= eps {
 				d[i] = 0
@@ -133,12 +158,9 @@ slice_mesh_plane :: proc(
 
 	// Each segment contributes one point. Keep the backing slice fixed
 	// so paths can borrow spans even when several contours touch.
-	used := make([]bool, len(ends)/2, allocator)
-	defer delete(used, allocator)
-	points := make(poly.Path64, len(used), allocator)
-	defer delete(points, allocator)
-	paths := make([dynamic]poly.Path64, allocator)
-	defer delete(paths)
+	used := make([]bool, len(ends)/2, scratch)
+	points := make(poly.Path64, len(used), scratch)
+	paths := make([dynamic]poly.Path64, 0, len(used)/4 + 1, scratch)
 	cursor := 0
 	for seed in 0 ..< len(used) {
 		if used[seed] {
@@ -172,8 +194,7 @@ slice_mesh_plane :: proc(
 	if len(paths) == 0 {
 		return {}, false
 	}
-	clean, valid := poly.boolean(.Union, .Even_Odd, paths[:], nil, allocator, preserve_collinear = false)
-	defer poly.destroy_paths(clean, allocator)
+	clean, valid := poly.boolean(.Union, .Even_Odd, paths[:], nil, scratch, preserve_collinear = false)
 	if !valid || len(clean) == 0 {
 		return {}, false
 	}
@@ -181,12 +202,20 @@ slice_mesh_plane :: proc(
 	if area <= 0 {
 		return {}, false
 	}
-	sr.z_mm = plane_origin[2]
-	sr.area_mm2 = area
-	sr.allocator = allocator
+	// Only the returned contours touch the caller's allocator.
 	sr.loops = make([][][2]f64, len(clean), allocator)
+	if sr.loops == nil {
+		return {}, false
+	}
 	for path, i in clean {
 		loop := make([][2]f64, len(path) + 1, allocator)
+		if loop == nil {
+			for prev in 0 ..< i {
+				delete(sr.loops[prev], allocator)
+			}
+			delete(sr.loops, allocator)
+			return {}, false
+		}
 		for point, j in path {
 			loop[j] = {
 				sketch2d.grid_to_mm(point.x, SLICE_SCALE_INV),
@@ -196,6 +225,9 @@ slice_mesh_plane :: proc(
 		loop[len(path)] = loop[0]
 		sr.loops[i] = loop
 	}
+	sr.z_mm = plane_origin[2]
+	sr.area_mm2 = area
+	sr.allocator = allocator
 	return sr, true
 }
 
@@ -215,16 +247,22 @@ slice_stack_z :: proc(
 	layer_height_mm: f64,
 	allocator := context.allocator,
 ) -> []Slice_Result {
-	if m == nil || !(layer_height_mm > 0) {
+	if m == nil || !(layer_height_mm > 0) || !slice_finite(layer_height_mm) {
 		return nil
 	}
 	bottom := f64(m.bounds_min[2])
 	height := f64(m.bounds_max[2]) - bottom
+	if !slice_finite(bottom) || !slice_finite(height) || !(height > 0) {
+		return nil // A NaN/Inf bounding box must not invent a layer count.
+	}
 	count := math.floor(height / layer_height_mm + 0.5)
-	if !(count >= 1 && count < f64(max(int) / size_of(Slice_Result))) {
+	if !slice_finite(count) || !(count >= 1 && count < f64(max(int) / size_of(Slice_Result))) {
 		return nil
 	}
 	stack := make([]Slice_Result, int(count), allocator)
+	if stack == nil {
+		return nil
+	}
 	for k in 0 ..< len(stack) {
 		z := bottom + (f64(k) + 0.5) * layer_height_mm
 		layer, ok := slice_mesh_z(m, z, allocator = allocator)

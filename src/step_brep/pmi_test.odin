@@ -1,5 +1,6 @@
 package step_brep
 
+import "core:math"
 import "core:os"
 import "core:testing"
 import p21 "hwcad:step_p21"
@@ -156,4 +157,195 @@ END-ISO-10303-21;
 	// Destroy clears the owned slice so nothing leaks back to context.allocator.
 	pmi_summary_destroy(&ps)
 	testing.expect(t, len(ps.entries) == 0, "pmi_summary_destroy must release entries")
+}
+
+// Parses one synthetic Part-21 snippet into `f`. Returns false when the snippet is malformed so the
+// caller can bail out instead of asserting against a half-built file.
+@(private = "file")
+pmi_test_parse :: proc(t: ^testing.T, src: string, f: ^p21.File) -> bool {
+	perr := p21.parse(transmute([]byte)src, f)
+	testing.expect_value(t, perr.message, "")
+	return len(perr.message) == 0
+}
+
+@(private = "file")
+pmi_test_entry :: proc(ps: ^PMI_Summary, id: u32) -> (entry: PMI_Entry, found: bool) {
+	for e in ps.entries {
+		if e.entity_id == id {
+			return e, true
+		}
+	}
+	return {}, false
+}
+
+@(test)
+test_extract_pmi_summary_rejects_non_length_measures :: proc(t: ^testing.T) {
+	// Only typed LENGTH_MEASURE(...) / POSITIVE_LENGTH_MEASURE(...) values and refs to
+	// length-measure entities may become millimeter magnitudes: plane-angle measures, count
+	// measures, and bare scalars sitting in tolerance argument positions must be ignored.
+	src := `ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION((''),'2;1');
+FILE_NAME('synthetic_pmi_units.stp','',(''),(''),'','','');
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));
+ENDSEC;
+DATA;
+#1=FLATNESS_TOLERANCE('','angle tolerance',#10,#30);
+#2=POSITION_TOLERANCE('','count tolerance',#11,#30);
+#3=CYLINDRICITY_TOLERANCE('','length tolerance',#12,#30);
+#4=PERPENDICULARITY_TOLERANCE('','typed length tolerance',#13,#30);
+#5=SURFACE_PROFILE_TOLERANCE('','bare scalar tolerance',#30,1);
+#6=STRAIGHTNESS_TOLERANCE('','bare real tolerance',#30,0.05);
+#10=MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.5236),#41);
+#11=MEASURE_WITH_UNIT(COUNT_MEASURE(3),#42);
+#12=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.0025),#40);
+#13=MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(0.04),#40);
+#30=SHAPE_ASPECT('','',#50,.T.);
+#40=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#41=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));
+#42=NAMED_UNIT(*);
+#50=SHAPE_REPRESENTATION('',(),#60);
+#60=GEOMETRIC_REPRESENTATION_CONTEXT(3);
+ENDSEC;
+END-ISO-10303-21;
+`
+	f: p21.File
+	if !pmi_test_parse(t, src, &f) {
+		return
+	}
+	defer p21.file_destroy(&f)
+
+	ps := extract_pmi_summary(&f, 1.0, context.allocator)
+	defer pmi_summary_destroy(&ps)
+
+	testing.expect_value(t, len(ps.entries), 6)
+	testing.expect_value(t, ps.gdt_count, 6)
+	testing.expect_value(t, ps.dim_count, 0)
+	testing.expect_value(t, ps.datum_count, 0)
+
+	// PLANE_ANGLE_MEASURE(0.5236) must never be treated as 0.5236 mm.
+	angle, angle_found := pmi_test_entry(&ps, 1)
+	testing.expect(t, angle_found, "expected the angle tolerance entry")
+	testing.expect(t, !angle.has_value, "PLANE_ANGLE_MEASURE magnitude must not become a length")
+	testing.expect_value(t, angle.value_mm, 0)
+
+	// COUNT_MEASURE(3) must never be treated as 3 mm.
+	count, count_found := pmi_test_entry(&ps, 2)
+	testing.expect(t, count_found, "expected the count tolerance entry")
+	testing.expect(t, !count.has_value, "COUNT_MEASURE magnitude must not become a length")
+
+	// Bare int/real arguments elsewhere in the tolerance argument list are not lengths either.
+	bare_int, bare_int_found := pmi_test_entry(&ps, 5)
+	testing.expect(t, bare_int_found, "expected the bare scalar tolerance entry")
+	testing.expect(t, !bare_int.has_value, "bare Int in a tolerance argument list must be ignored")
+
+	bare_real, bare_real_found := pmi_test_entry(&ps, 6)
+	testing.expect(t, bare_real_found, "expected the bare real tolerance entry")
+	testing.expect(t, !bare_real.has_value, "bare Real in a tolerance argument list must be ignored")
+
+	// A strict length-measure-with-unit still resolves, and generic MEASURE_WITH_UNIT resolves
+	// through a typed POSITIVE_LENGTH_MEASURE wrapper.
+	length, length_found := pmi_test_entry(&ps, 3)
+	testing.expect(t, length_found, "expected the length tolerance entry")
+	testing.expect(t, length.has_value, "LENGTH_MEASURE within LENGTH_MEASURE_WITH_UNIT must resolve")
+	testing.expect(t, abs(length.value_mm - 0.0025) < 1e-12, "length tolerance must be 0.0025 mm")
+
+	typed, typed_found := pmi_test_entry(&ps, 4)
+	testing.expect(t, typed_found, "expected the typed length tolerance entry")
+	testing.expect(t, typed.has_value, "POSITIVE_LENGTH_MEASURE within MEASURE_WITH_UNIT must resolve")
+	testing.expect(t, abs(typed.value_mm - 0.04) < 1e-12, "typed length tolerance must be 0.04 mm")
+
+	testing.expect(t, abs(ps.tightest_mm - 0.0025) < 1e-12, "tightest_mm must come from resolved lengths only")
+}
+
+@(test)
+test_extract_pmi_summary_inch_scale_length_measure :: proc(t: ^testing.T) {
+	// A 0.001 inch tolerance with a 25.4 mm-per-unit scale must report 0.0254 mm.
+	src := `ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION((''),'2;1');
+FILE_NAME('synthetic_pmi_inch.stp','',(''),(''),'','','');
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));
+ENDSEC;
+DATA;
+#1=FLATNESS_TOLERANCE('','inch tolerance',#10,#30);
+#10=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.001),#40);
+#30=SHAPE_ASPECT('','',#50,.T.);
+#40=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.)CONVERSION_BASED_UNIT('INCH',#41));
+#41=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#42);
+#42=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#50=SHAPE_REPRESENTATION('',(),#60);
+#60=GEOMETRIC_REPRESENTATION_CONTEXT(3);
+ENDSEC;
+END-ISO-10303-21;
+`
+	f: p21.File
+	if !pmi_test_parse(t, src, &f) {
+		return
+	}
+	defer p21.file_destroy(&f)
+
+	inch_scale := 25.4
+	ps := extract_pmi_summary(&f, inch_scale, context.allocator)
+	defer pmi_summary_destroy(&ps)
+
+	testing.expect_value(t, len(ps.entries), 1)
+	entry, found := pmi_test_entry(&ps, 1)
+	testing.expect(t, found, "expected the inch tolerance entry")
+	testing.expect(t, entry.has_value, "inch LENGTH_MEASURE must resolve")
+	testing.expect(t, abs(entry.value_mm - 0.001 * inch_scale) < 1e-12, "0.001 in must scale to 0.0254 mm")
+	testing.expect(t, abs(ps.tightest_mm - 0.0254) < 1e-12, "tightest_mm must be 0.0254 mm")
+}
+
+@(test)
+test_extract_pmi_summary_rejects_invalid_scale_and_non_finite :: proc(t: ^testing.T) {
+	// A 1E308 magnitude scaled by 1E300 overflows to +Inf: it must never be stored in an entry or
+	// in tightest_mm.
+	src := `ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION((''),'2;1');
+FILE_NAME('synthetic_pmi_nonfinite.stp','',(''),(''),'','','');
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));
+ENDSEC;
+DATA;
+#1=FLATNESS_TOLERANCE('','overflow tolerance',#10,#30);
+#10=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E308),#40);
+#30=SHAPE_ASPECT('','',#50,.T.);
+#40=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#50=SHAPE_REPRESENTATION('',(),#60);
+#60=GEOMETRIC_REPRESENTATION_CONTEXT(3);
+ENDSEC;
+END-ISO-10303-21;
+`
+	f: p21.File
+	if !pmi_test_parse(t, src, &f) {
+		return
+	}
+	defer p21.file_destroy(&f)
+
+	zero: f64 = 0
+	one: f64 = 1
+	overflow_scale: f64 = 1e300
+
+	ps := extract_pmi_summary(&f, overflow_scale, context.allocator)
+	defer pmi_summary_destroy(&ps)
+
+	testing.expect_value(t, len(ps.entries), 1)
+	for e in ps.entries {
+		testing.expect(t, !math.is_nan(e.value_mm) && !math.is_inf(e.value_mm, 0), "value_mm must stay finite")
+	}
+	entry, found := pmi_test_entry(&ps, 1)
+	testing.expect(t, found, "expected the overflow tolerance entry")
+	testing.expect(t, !entry.has_value, "an overflowing magnitude must be rejected, not stored as +Inf")
+	testing.expect_value(t, entry.value_mm, 0)
+	testing.expect_value(t, ps.tightest_mm, 0)
+
+	// Scale factors that are not strictly positive and finite yield an empty summary.
+	bad_scales := [5]f64{0, -1, -25.4, math.nan_f64(), one / zero}
+	for bad in bad_scales {
+		rejected := extract_pmi_summary(&f, bad, context.allocator)
+		testing.expect_value(t, len(rejected.entries), 0)
+		testing.expect_value(t, rejected.tightest_mm, 0)
+		pmi_summary_destroy(&rejected)
+	}
 }

@@ -31,6 +31,53 @@ Curve_Pair_Closest :: struct {
 }
 
 @(private = "file")
+project_is_finite :: proc(x: f64) -> bool {
+	return !math.is_nan(x) && !math.is_inf(x, 0)
+}
+
+@(private = "file")
+project_vec_finite :: proc(v: [3]f64) -> bool {
+	return project_is_finite(v[0]) && project_is_finite(v[1]) && project_is_finite(v[2])
+}
+
+// Knots must be finite and non-decreasing; a NaN knot would silently stall the
+// span walk and an inverted pair makes the sampled domain meaningless.
+@(private = "file")
+project_knots_valid :: proc(knots: []f64) -> bool {
+	for k, i in knots {
+		if !project_is_finite(k) {
+			return false
+		}
+		if i > 0 && k < knots[i - 1] {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+project_ctrl_valid :: proc(ctrl: [][3]f64) -> bool {
+	for p in ctrl {
+		if !project_vec_finite(p) {
+			return false
+		}
+	}
+	return true
+}
+
+// Rational weights must be finite and strictly positive: w <= 0 flips the
+// homogeneous denominator sign and w == 0 collapses the evaluation to NaN.
+@(private = "file")
+project_weights_valid :: proc(weights: []f64) -> bool {
+	for w in weights {
+		if !project_is_finite(w) || !(w > 0) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
 project_domain :: proc(knots: []f64, degree, count: int) -> (lo, hi: f64, err: Basis_Error) {
 	if degree < 0 || degree > MAX_DEGREE {
 		return 0, 0, .Invalid_Degree
@@ -38,7 +85,13 @@ project_domain :: proc(knots: []f64, degree, count: int) -> (lo, hi: f64, err: B
 	if count <= degree || len(knots) != count + degree + 1 {
 		return 0, 0, .Invalid_Knots
 	}
+	if !project_knots_valid(knots) {
+		return 0, 0, .Invalid_Knots
+	}
 	lo, hi = knots[degree], knots[count]
+	if !project_is_finite(lo) || !project_is_finite(hi) {
+		return 0, 0, .Invalid_Knots
+	}
 	if !(lo < hi) {
 		return 0, 0, .Degenerate_Span
 	}
@@ -53,6 +106,9 @@ project_curve_domain :: proc(c: ^Curve) -> (lo, hi: f64, err: Basis_Error) {
 	if len(c.weights) != 0 && len(c.weights) != len(c.ctrl) {
 		return 0, 0, .Invalid_Knots
 	}
+	if !project_ctrl_valid(c.ctrl) || !project_weights_valid(c.weights) {
+		return 0, 0, .Invalid_Knots
+	}
 	return project_domain(c.knots, c.degree, len(c.ctrl))
 }
 
@@ -63,6 +119,9 @@ project_grid :: proc(lo, hi: f64, i, count: int) -> f64 {
 
 @(private = "file")
 project_active :: proc(x, lo, hi, gradient: f64) -> bool {
+	if !project_is_finite(gradient) {
+		return false
+	}
 	return (x == lo && gradient >= 0) || (x == hi && gradient <= 0)
 }
 
@@ -77,7 +136,13 @@ curve_closest_point :: proc(
 	if domain_err != .None {
 		return {}, domain_err
 	}
-	if samples < 1 || max_iters < 0 || !(tol > 0) {
+	if samples < 1 || max_iters < 0 {
+		return {}, .Invalid_Knots
+	}
+	if !project_vec_finite(target) {
+		return {}, .Invalid_Knots
+	}
+	if !project_is_finite(tol) || !(tol > 0) {
 		return {}, .Invalid_Knots
 	}
 	best: f64
@@ -89,6 +154,9 @@ curve_closest_point :: proc(
 		}
 		d := p - target
 		d2 := la.dot(d, d)
+		if !project_is_finite(d2) {
+			return {}, .Invalid_Knots
+		}
 		if i == 0 || d2 < best {
 			res.u, res.point, best = u, p, d2
 		}
@@ -101,6 +169,11 @@ curve_closest_point :: proc(
 		r := p - target
 		g := la.dot(r, tangent)
 		speed2 := la.dot(tangent, tangent)
+		// A non-finite gradient or speed cannot drive Newton: stop unrefined
+		// rather than report a bogus minimum.
+		if !project_is_finite(g) || !project_is_finite(speed2) {
+			break
+		}
 		if best <= tol * tol || project_active(res.u, lo, hi, g) ||
 		   (speed2 > 0 && math.abs(g) <= tol * math.sqrt(speed2)) {
 			res.converged = true
@@ -111,6 +184,9 @@ curve_closest_point :: proc(
 		}
 		h := speed2 + la.dot(r, accel)
 		step := -g / (h if h > 0 else speed2)
+		if !project_is_finite(step) {
+			break
+		}
 		step = clamp(res.u + step, lo, hi) - res.u
 		accepted := false
 		for _ in 0..<24 {
@@ -124,6 +200,9 @@ curve_closest_point :: proc(
 			}
 			d := q - target
 			d2 := la.dot(d, d)
+			if !project_is_finite(d2) {
+				break
+			}
 			if d2 <= best {
 				res.u, res.point, best = u, q, d2
 				accepted = true
@@ -196,6 +275,12 @@ project_refine :: proc(
 		r := p - q
 		gu, gv := la.dot(r, du), la.dot(r, dv)
 		e, f, g := la.dot(du, du), la.dot(du, dv), la.dot(dv, dv)
+		// Non-finite gradients or metric terms cannot drive Newton: stop
+		// unrefined instead of marking a bogus minimum as converged.
+		if !project_is_finite(gu) || !project_is_finite(gv) ||
+		   !project_is_finite(e) || !project_is_finite(g) {
+			break
+		}
 		fix_u := project_active(u, job.lo[0], job.hi[0], gu)
 		fix_v := project_active(v, job.lo[1], job.hi[1], gv)
 		if best <= tol * tol ||
@@ -215,8 +300,11 @@ project_refine :: proc(
 		// descent step also handles parallel tangents and singular patches.
 		su, sv: f64
 		det := a * c - b * b
-		if !fix_u && !fix_v && det > 1e-14 * a * c {
+		if !fix_u && !fix_v && project_is_finite(det) && det > 1e-14 * a * c {
 			su, sv = (b * gv - c * gu) / det, (b * gu - a * gv) / det
+		}
+		if !project_is_finite(su) || !project_is_finite(sv) {
+			break
 		}
 		su = clamp(u + su, job.lo[0], job.hi[0]) - u
 		sv = clamp(v + sv, job.lo[1], job.hi[1]) - v
@@ -226,6 +314,9 @@ project_refine :: proc(
 			}
 			if !fix_v && c > 0 {
 				sv = clamp(v - gv / c, job.lo[1], job.hi[1]) - v
+			}
+			if !project_is_finite(su) || !project_is_finite(sv) {
+				break
 			}
 		}
 		accepted := false
@@ -241,6 +332,9 @@ project_refine :: proc(
 			}
 			delta := p1 - p2
 			d2 := la.dot(delta, delta)
+			if !project_is_finite(d2) {
+				break
+			}
 			if d2 <= best + 2e-4 * (gu * su + gv * sv) {
 				res.u1, res.u2, res.p1, res.p2 = x, y, p1, p2
 				best = d2
@@ -258,14 +352,20 @@ project_refine :: proc(
 	return .None
 }
 
+// Returns false when the sample pair yields a non-finite squared distance, so
+// callers never seed the solve from poisoned geometry.
 @(private = "file")
-project_seed :: proc(res: ^Curve_Pair_Closest, u, v: f64, p, q: [3]f64, first: bool) {
+project_seed :: proc(res: ^Curve_Pair_Closest, u, v: f64, p, q: [3]f64, first: bool) -> bool {
 	d := p - q
 	d2 := la.dot(d, d)
+	if !project_is_finite(d2) {
+		return false
+	}
 	// Keep squared distances until refinement finishes.
 	if first || d2 < res.dist {
 		res.u1, res.u2, res.p1, res.p2, res.dist = u, v, p, q, d2
 	}
+	return true
 }
 
 surface_closest_point :: proc(
@@ -279,8 +379,17 @@ surface_closest_point :: proc(
 	if s == nil {
 		return {}, .Invalid_Degree
 	}
-	if grid_u < 1 || grid_v < 1 || max_iters < 0 || !(tol > 0) ||
+	if grid_u < 1 || grid_v < 1 || max_iters < 0 ||
 	   (len(s.weights) != 0 && len(s.weights) != len(s.ctrl)) {
+		return {}, .Invalid_Knots
+	}
+	if !project_vec_finite(target) {
+		return {}, .Invalid_Knots
+	}
+	if !project_is_finite(tol) || !(tol > 0) {
+		return {}, .Invalid_Knots
+	}
+	if !project_ctrl_valid(s.ctrl) || !project_weights_valid(s.weights) {
 		return {}, .Invalid_Knots
 	}
 	job := Projection_Problem{s = s, target = target}
@@ -293,6 +402,7 @@ surface_closest_point :: proc(
 		return {}, err
 	}
 	best: Curve_Pair_Closest
+	seeded := false
 	for i in 0..=grid_u {
 		u := project_grid(job.lo[0], job.hi[0], i, grid_u)
 		for j in 0..=grid_v {
@@ -301,8 +411,13 @@ surface_closest_point :: proc(
 			if eval_err != .None {
 				return {}, eval_err
 			}
-			project_seed(&best, u, v, sample.pos, target, i == 0 && j == 0)
+			if project_seed(&best, u, v, sample.pos, target, !seeded) {
+				seeded = true
+			}
 		}
+	}
+	if !seeded {
+		return {}, .Invalid_Knots
 	}
 	err = project_refine(&job, &best, max_iters, tol)
 	if err != .None {
@@ -317,7 +432,10 @@ curve_curve_closest_points :: proc(
 	max_iters := 24,
 	tol := 1e-8,
 ) -> (res: Curve_Pair_Closest, err: Basis_Error) {
-	if samples < 1 || max_iters < 0 || !(tol > 0) {
+	if samples < 1 || max_iters < 0 {
+		return {}, .Invalid_Knots
+	}
+	if !project_is_finite(tol) || !(tol > 0) {
 		return {}, .Invalid_Knots
 	}
 	job := Projection_Problem{c1 = c1, c2 = c2}
@@ -329,6 +447,7 @@ curve_curve_closest_points :: proc(
 	if err != .None {
 		return {}, err
 	}
+	seeded := false
 	for i in 0..=samples {
 		u := project_grid(job.lo[0], job.hi[0], i, samples)
 		p, first_err := curve_eval(c1, u)
@@ -341,8 +460,13 @@ curve_curve_closest_points :: proc(
 			if second_err != .None {
 				return {}, second_err
 			}
-			project_seed(&res, u, v, p, q, i == 0 && j == 0)
+			if project_seed(&res, u, v, p, q, !seeded) {
+				seeded = true
+			}
 		}
+	}
+	if !seeded {
+		return {}, .Invalid_Knots
 	}
 	err = project_refine(&job, &res, max_iters, tol)
 	if err != .None {
@@ -356,7 +480,10 @@ point_on_curve :: proc(
 	target: [3]f64,
 	tol := 1e-5,
 ) -> (on: bool, u: f64, dist: f64, err: Basis_Error) {
-	if !(tol >= 0) {
+	if !project_is_finite(tol) || !(tol >= 0) {
+		return false, 0, 0, .Invalid_Knots
+	}
+	if !project_vec_finite(target) {
 		return false, 0, 0, .Invalid_Knots
 	}
 	res, query_err := curve_closest_point(c, target, tol = min(1e-9, max(1e-15, tol * 0.01)))
@@ -368,7 +495,10 @@ point_on_surface :: proc(
 	target: [3]f64,
 	tol := 1e-5,
 ) -> (on: bool, u, v: f64, dist: f64, err: Basis_Error) {
-	if !(tol >= 0) {
+	if !project_is_finite(tol) || !(tol >= 0) {
+		return false, 0, 0, 0, .Invalid_Knots
+	}
+	if !project_vec_finite(target) {
 		return false, 0, 0, 0, .Invalid_Knots
 	}
 	res, query_err := surface_closest_point(s, target, tol = min(1e-8, max(1e-15, tol * 0.01)))
