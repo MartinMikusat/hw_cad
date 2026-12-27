@@ -81,9 +81,14 @@ drawing_edges :: proc(m: ^mesh.Tri_Mesh, span: f64) -> [dynamic]Drawing_Edge {
 	}
 	base := [3]f64{f64(m.bounds_min[0]), f64(m.bounds_min[1]), f64(m.bounds_min[2])}
 	// Quantize each vertex exactly once; the triangle loop only reuses the keys.
-	qkey := make([][3]i32, len(m.vx), temp)
-	defer delete(qkey)
-	for i in 0..<len(m.vx) {
+	vcount := min(len(m.vx), min(len(m.vy), len(m.vz)))
+	tcount := min(m.tri_count, min(len(m.idx) / 3, len(m.tri_area)))
+	if vcount == 0 || tcount == 0 {
+		return edges
+	}
+	qkey := make([][3]i32, vcount, temp)
+	defer delete(qkey, temp)
+	for i in 0..<vcount {
 		p := [3]f64{f64(m.vx[i]), f64(m.vy[i]), f64(m.vz[i])}
 		key: [3]i32
 		for axis in 0..<3 {
@@ -97,13 +102,18 @@ drawing_edges :: proc(m: ^mesh.Tri_Mesh, span: f64) -> [dynamic]Drawing_Edge {
 		}
 		qkey[i] = key
 	}
-	for t in 0..<m.tri_count {
+	for t in 0..<tcount {
 		if m.tri_area[t] <= 0 {
 			continue
 		}
 		ids: [3]u32
+		bad_idx := false
 		for k in 0..<3 {
 			i := m.idx[3 * t + k]
+			if int(i) >= vcount {
+				bad_idx = true
+				break
+			}
 			key := qkey[i]
 			id, found := weld[key]
 			if !found {
@@ -111,6 +121,9 @@ drawing_edges :: proc(m: ^mesh.Tri_Mesh, span: f64) -> [dynamic]Drawing_Edge {
 				weld[key] = id
 			}
 			ids[k] = id
+		}
+		if bad_idx {
+			continue
 		}
 		if ids[0] == ids[1] || ids[1] == ids[2] || ids[2] == ids[0] {
 			continue
@@ -340,21 +353,23 @@ drawing_view :: proc(
 		if !(proj_len >= DRAWING_MIN_EDGE_PX) {
 			continue
 		}
-		// Sample the edge in k intervals (denser on longer edges) and merge runs
-		// of equal visibility, so a partially hidden edge emits one <line> per
-		// contiguous visible/hidden stretch instead of a single midpoint verdict.
-		// Sampling stays exact: no endpoint short-circuit, because a coarser run
-		// would merge a visible stretch into its hidden neighbour. The cost is
-		// bounded instead of reduced — k is clamped to 2..8 and the edge loop
-		// stops at `max_edges`, so a view performs at most 8 ray casts per
-		// emitted edge (the edges_tested cap).
-		k := clamp(int(proj_len / 2.0), 2, 8)
-		dir3 := edge.b - edge.a
+		// Sample sub-pixel edges once (midpoint) and longer edges in 2..8 intervals.
+		k := 1 if proj_len < 1.0 else clamp(int(proj_len / 2.0), 2, 8)
+		ax, ay, az := f64(edge.a[0]), f64(edge.a[1]), f64(edge.a[2])
+		dx, dy, dz := f64(edge.b[0]) - ax, f64(edge.b[1]) - ay, f64(edge.b[2]) - az
+		max_c := max(math.abs(ax), max(math.abs(ay), math.abs(az)))
+		max_c = max(max_c, max(math.abs(f64(edge.b[0])), max(math.abs(f64(edge.b[1])), math.abs(f64(edge.b[2])))))
+		eps_abs := max(f64(eps), max_c * 1e-6)
 		run_start := f64(0)
 		run_hidden := false
 		for i in 0..<k {
 			t := (f64(i) + 0.5) / f64(k)
-			hidden := drawing_occluded(b, m, view, edge.a + dir3 * f32(t) + eye * eps, eye)
+			sp := [3]f32{
+				f32(ax + dx * t + f64(eye[0]) * eps_abs),
+				f32(ay + dy * t + f64(eye[1]) * eps_abs),
+				f32(az + dz * t + f64(eye[2]) * eps_abs),
+			}
+			hidden := drawing_occluded(b, m, view, sp, eye)
 			if i == 0 {
 				run_hidden = hidden
 				continue
@@ -518,7 +533,7 @@ render_engineering_drawing_svg :: proc(
 	width := drawing_extent(opts.width_mm, DEFAULT_DRAWING_OPTIONS.width_mm)
 	height := drawing_extent(opts.height_mm, DEFAULT_DRAWING_OPTIONS.height_mm)
 	// Preserve the drafting margins and type proportions on smaller sheets.
-	unit := min(1.0, width / 297.0, height / 210.0)
+	unit := max(min(1.0, width / 297.0, height / 210.0), 1e-12)
 	w, h := width / unit, height / unit
 	cw, ch := (w - 12) * 0.5, (h - 46) * 0.5
 	// Extents and the sheet center are f64 so a huge-but-finite bounding box
@@ -545,7 +560,7 @@ render_engineering_drawing_svg :: proc(
 	if min_pos > 0 {
 		thinnest = min_pos
 	}
-	eps_floor :: 1e-5
+	eps_floor :: 4e-5
 	eps := f32(clamp(thinnest * 1e-4, eps_floor, max(span * 1e-3, eps_floor)))
 	// A non-finite bounding box cannot be projected or quantized; emit an empty
 	// but structurally valid sheet instead of corrupt geometry.
@@ -598,8 +613,22 @@ write_engineering_drawing_svg :: proc(
 	b: ^mesh.BVH,
 	opts := DEFAULT_DRAWING_OPTIONS,
 ) -> bool {
+	if len(path) == 0 {
+		return false
+	}
 	svg := render_engineering_drawing_svg(m, b, opts)
 	defer delete(svg)
 	file := strings.concatenate({DRAWING_XML_PROLOG, svg}, context.temp_allocator)
-	return os.write_entire_file_from_string(path, file) == nil
+	defer delete(file, context.temp_allocator)
+	tmp_path := strings.concatenate({path, ".tmp"}, context.temp_allocator)
+	defer delete(tmp_path, context.temp_allocator)
+	if os.write_entire_file_from_string(tmp_path, file) != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	if os.rename(tmp_path, path) != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	return true
 }

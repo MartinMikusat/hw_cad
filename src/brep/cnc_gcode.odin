@@ -103,6 +103,19 @@ emit_contour_gcode :: proc(
 
 	for loop in loops {
 		start := loop[0]
+		// Skip degenerate loops whose vertices all collapse within duplicate tolerance:
+		// never emit a blind vertical plunge into stock with zero lateral feed.
+		has_move := false
+		prev_check := start
+		for i in 1 ..< len(loop) {
+			if !cnc_gcode_same_point(prev_check, loop[i]) {
+				has_move = true
+				break
+			}
+		}
+		if !has_move {
+			continue
+		}
 		for pass in 1 ..= passes {
 			// Clamping the final pass lands exactly on -cut_depth instead of an overshoot caused by
 			// rounding up the pass count.
@@ -176,8 +189,15 @@ write_contour_gcode :: proc(
 	if len(gcode) == 0 {
 		return "cnc_gcode: emitted program is empty", false
 	}
-	if os.write_entire_file_from_string(path, gcode) != nil {
-		return "cnc_gcode: cannot write the requested output path", false
+	tmp_path := strings.concatenate({path, ".tmp"}, context.temp_allocator)
+	defer delete(tmp_path, context.temp_allocator)
+	if werr := os.write_entire_file_from_string(tmp_path, gcode); werr != nil {
+		_ = os.remove(tmp_path)
+		return fmt.tprintf("cnc_gcode: write failed for '%s': %v", tmp_path, werr), false
+	}
+	if rerr := os.rename(tmp_path, path); rerr != nil {
+		_ = os.remove(tmp_path)
+		return fmt.tprintf("cnc_gcode: rename failed for '%s': %v", path, rerr), false
 	}
 	return "", true
 }
@@ -193,8 +213,8 @@ cnc_gcode_options_validate :: proc(opts: GCode_Options) -> (err_msg: string, ok:
 	if !cnc_gcode_finite(opts.feed_z_mmpm) || !(opts.feed_z_mmpm > 0) {
 		return "cnc_gcode: feed_z_mmpm must be finite and > 0", false
 	}
-	if !cnc_gcode_finite(opts.safe_z_mm) || !(opts.safe_z_mm > 0) {
-		return "cnc_gcode: safe_z_mm must be finite and > 0", false
+	if !cnc_gcode_finite(opts.safe_z_mm) || opts.safe_z_mm <= CNC_GCODE_ZERO_SNAP {
+		return "cnc_gcode: safe_z_mm must be finite and > 0.0005 mm (non-zero clearance)", false
 	}
 	if !cnc_gcode_finite(opts.cut_depth_mm) || !(opts.cut_depth_mm > 0) {
 		return "cnc_gcode: cut_depth_mm must be finite and > 0", false
@@ -250,7 +270,7 @@ cnc_gcode_write_program_name :: proc(sb: ^strings.Builder, name: string) {
 
 // Snap sub-micron negatives to +0 so no block reads "-0.000".
 cnc_gcode_coord :: proc(v: f64) -> f64 {
-	if math.abs(v) < CNC_GCODE_ZERO_SNAP {
+	if math.abs(v) <= CNC_GCODE_ZERO_SNAP + 1e-12 {
 		return 0.0
 	}
 	return v
