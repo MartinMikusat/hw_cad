@@ -2659,3 +2659,48 @@ test_mcp_flange_and_bolt_plates_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, int(tool_num(mount_payload, "genus")), 5)
 }
 
+// Wave 50: the bolted-flange-hub primitive must reach MCP end to end. It exports as a 10-face AP242
+// shell (top/bottom flange annulus, flange outer cylinder, hub outer cylinder, hub bore, and four
+// bolt bores) and round-trips through cad_brep_dfm as five exact holes (four bolt holes plus the
+// hub bore). The half-edge bridge must report a genus-5 closed manifold.
+@(test)
+test_mcp_bolted_flange_hub_roundtrip :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	hub_step := fmt.tprintf("/tmp/hwcad_mcp_bolted_flange_hub_%d.step", os.get_pid())
+	defer os.remove(hub_step)
+
+	hub_req := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":448,"method":"tools/call","params":{{"name":"cad_export_mech_step","arguments":{{"shape":"bolted-flange-hub","flange_r":40,"hub_r":20,"bore_r":10,"flange_h":10,"hub_h":18,"bolt_count":4,"pcd_r":30,"bolt_r":3.3,"out_step":"%s"}}}}}}`,
+		hub_step,
+	)
+	hub_reply := handle_request(hub_req)
+	testing.expect(t, strings.contains(hub_reply, `"id":448`), "bolted-flange-hub export must preserve the id")
+	testing.expect(t, strings.contains(hub_reply, `"isError":false`), hub_reply)
+	hub_payload := tool_text_json(t, hub_reply)
+	testing.expect_value(t, int(tool_num(hub_payload, "advanced_face_count")), 10)
+	testing.expect(t, os.exists(hub_step), "bolted-flange-hub STEP must be written")
+
+	dfm_req := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":449,"method":"tools/call","params":{{"name":"cad_brep_dfm","arguments":{{"path":"%s"}}}}}}`,
+		hub_step,
+	)
+	dfm_reply := handle_request(dfm_req)
+	testing.expect(t, strings.contains(dfm_reply, `"isError":false`), dfm_reply)
+	dfm_payload := tool_text_json(t, dfm_reply)
+	testing.expect(t, tool_bool(dfm_payload, "ok"), "the bolted-flange-hub brep DFM report must be ok")
+	testing.expect_value(t, int(tool_num(dfm_payload, "hole_count")), 5)
+	testing.expect(t, math.abs(tool_num(dfm_payload, "min_hole_diam_mm") - 6.6) <= 1e-3,
+		"the bolted-flange-hub smallest hole must be a 6.6 mm bolt bore")
+	testing.expect(t, math.abs(tool_num(dfm_payload, "max_hole_diam_mm") - 20.0) <= 1e-3,
+		"the bolted-flange-hub largest hole must be the 20 mm hub bore")
+
+	euler_reply := handle_request(`{"jsonrpc":"2.0","id":450,"method":"tools/call","params":{"name":"cad_tbrep_euler_check","arguments":{"shape":"bolted-flange-hub","flange_r":40,"hub_r":20,"bore_r":10,"flange_h":10,"hub_h":18,"bolt_count":4,"pcd_r":30,"bolt_r":3.3}}}`)
+	testing.expect(t, strings.contains(euler_reply, `"id":450`), "bolted-flange-hub check must preserve the id")
+	testing.expect(t, strings.contains(euler_reply, `"isError":false`), euler_reply)
+	euler_payload := tool_text_json(t, euler_reply)
+	testing.expect(t, tool_bool(euler_payload, "valid"), "the bolted-flange-hub half-edge mesh must be valid")
+	testing.expect_value(t, int(tool_num(euler_payload, "euler_chi")), -8)
+	testing.expect_value(t, int(tool_num(euler_payload, "genus")), 5)
+}
+

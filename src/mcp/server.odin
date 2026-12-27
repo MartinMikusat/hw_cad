@@ -1302,9 +1302,9 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"required":["path"]}}`,
 		`,`,
 		`{"name":"cad_export_mech_step",`,
-		`"description":"Export a lossless ISO 10303-21 AP242 ADVANCED_FACE STEP solid for a mechanical analytic part (tube, flange-bushing, l-bracket, u-channel, pocket-plate, counterbore-plate, tslot-plate, stair-block, dovetail-plate, rib-plate, rect-tube, hex-prism, hex-standoff, stepped-shaft, slotted-plate, c-channel, angle-gusset, hollow-sphere, multi-slot-plate, bolt-circle-plate, mounting-plate, or pipe-flange), optionally writing it to disk.",`,
+		`"description":"Export a lossless ISO 10303-21 AP242 ADVANCED_FACE STEP solid for a mechanical analytic part (tube, flange-bushing, l-bracket, u-channel, pocket-plate, counterbore-plate, tslot-plate, stair-block, dovetail-plate, rib-plate, rect-tube, hex-prism, hex-standoff, stepped-shaft, slotted-plate, c-channel, angle-gusset, hollow-sphere, multi-slot-plate, bolt-circle-plate, mounting-plate, pipe-flange, or bolted-flange-hub), optionally writing it to disk.",`,
 		`"inputSchema":{"type":"object","properties":{`,
-		`"shape":{"type":"string","enum":["tube","flange-bushing","l-bracket","u-channel","pocket-plate","counterbore-plate","tslot-plate","stair-block","dovetail-plate","rib-plate","rect-tube","hex-prism","hex-standoff","stepped-shaft","slotted-plate","c-channel","angle-gusset","hollow-sphere","multi-slot-plate","bolt-circle-plate","mounting-plate","pipe-flange"],"description":"Mechanical solid kind"},`,
+		`"shape":{"type":"string","enum":["tube","flange-bushing","l-bracket","u-channel","pocket-plate","counterbore-plate","tslot-plate","stair-block","dovetail-plate","rib-plate","rect-tube","hex-prism","hex-standoff","stepped-shaft","slotted-plate","c-channel","angle-gusset","hollow-sphere","multi-slot-plate","bolt-circle-plate","mounting-plate","pipe-flange","bolted-flange-hub"],"description":"Mechanical solid kind"},`,
 		`"name":{"type":"string","description":"STEP part name (default hw_cad_mech)"},`,
 		`"out_step":{"type":"string","description":"Optional output .step file path"},`,
 		`"outer_r":{"type":"number","description":"Tube or hollow-sphere outer radius in mm"},`,
@@ -1318,6 +1318,8 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"bore_r":{"type":"number","description":"Flange-bushing or hex-standoff bore radius in mm"},`,
 		`"flange_h":{"type":"number","description":"Flange-bushing flange height in mm"},`,
 		`"boss_h":{"type":"number","description":"Flange-bushing boss height in mm"},`,
+		`"hub_r":{"type":"number","description":"Bolted-flange-hub hub radius in mm"},`,
+		`"hub_h":{"type":"number","description":"Bolted-flange-hub hub height in mm"},`,
 		`"width":{"type":"number","description":"L-bracket width or U-channel width in mm"},`,
 		`"leg_x":{"type":"number","description":"L-bracket horizontal leg length in mm"},`,
 		`"leg_z":{"type":"number","description":"L-bracket vertical leg length in mm"},`,
@@ -1382,7 +1384,7 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`{"name":"cad_tbrep_euler_check",`,
 		`"description":"Bridge a trimmed analytic B-Rep solid to the oriented half-edge mesh and report its Euler characteristic, genus (for closed connected manifolds), vertex/edge/face counts, and validity, returning JSON.",`,
 		`"inputSchema":{"type":"object","properties":{`,
-		`"shape":{"type":"string","enum":["box","cylinder","tube","flange-bushing","l-bracket","u-channel","pocket-plate","chamfered-plate","rounded-plate","tslot-plate","stair-block","dovetail-plate","rib-plate","rect-tube","hex-prism","hex-standoff","stepped-shaft","slotted-plate","c-channel","angle-gusset","hollow-sphere","multi-slot-plate","bolt-circle-plate","mounting-plate","pipe-flange"],"description":"Solid kind to build and check (including stepped-shaft, slotted-plate, c-channel, angle-gusset, hollow-sphere, multi-slot-plate, bolt-circle-plate, mounting-plate, and pipe-flange)"},`,
+		`"shape":{"type":"string","enum":["box","cylinder","tube","flange-bushing","l-bracket","u-channel","pocket-plate","chamfered-plate","rounded-plate","tslot-plate","stair-block","dovetail-plate","rib-plate","rect-tube","hex-prism","hex-standoff","stepped-shaft","slotted-plate","c-channel","angle-gusset","hollow-sphere","multi-slot-plate","bolt-circle-plate","mounting-plate","pipe-flange","bolted-flange-hub"],"description":"Solid kind to build and check (including stepped-shaft, slotted-plate, c-channel, angle-gusset, hollow-sphere, multi-slot-plate, bolt-circle-plate, mounting-plate, pipe-flange, and bolted-flange-hub)"},`,
 		`"name":{"type":"string","description":"Solid name (default hw_cad_euler)"},`,
 		`"grid_res":{"type":"integer","description":"Tessellation grid resolution for the half-edge bridge (default 32)"},`,
 		`"sx":{"type":"number","description":"Box, plate, slotted-plate, or rect-tube X size in mm"},`,
@@ -1400,6 +1402,8 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"bore_r":{"type":"number","description":"Flange-bushing or hex-standoff bore radius in mm"},`,
 		`"flange_h":{"type":"number","description":"Flange-bushing flange height in mm"},`,
 		`"boss_h":{"type":"number","description":"Flange-bushing boss height in mm"},`,
+		`"hub_r":{"type":"number","description":"Bolted-flange-hub hub radius in mm"},`,
+		`"hub_h":{"type":"number","description":"Bolted-flange-hub hub height in mm"},`,
 		`"width":{"type":"number","description":"L-bracket, U-channel, T-slot plate, or stair-block width in mm"},`,
 		`"leg_x":{"type":"number","description":"L-bracket horizontal leg length in mm"},`,
 		`"leg_z":{"type":"number","description":"L-bracket vertical leg length in mm"},`,
@@ -6257,8 +6261,28 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 				return wrap(fmt.tprintf("%s: %s", shape, make_err), true, allocator)
 			}
 		}
+		case "bolted-flange-hub": {
+			count_req := get_f64_arg(args, "bolt_count", 0)
+			if !f64_is_finite(count_req) || count_req != math.floor(count_req) || count_req < 0 || count_req > 64 {
+				return wrap(fmt.tprintf("invalid bolt_count %g (must be a finite integer in 0..64)", count_req), true, allocator)
+			}
+			make_err := ""
+			solid, make_err, ok = brep.tbrep_make_bolted_flange_hub(part_name, {0, 0, 0},
+				get_f64_arg(args, "flange_r", 0),
+				get_f64_arg(args, "hub_r", 0),
+				get_f64_arg(args, "bore_r", 0),
+				get_f64_arg(args, "flange_h", 0),
+				get_f64_arg(args, "hub_h", 0),
+				int(count_req),
+				get_f64_arg(args, "pcd_r", 0),
+				get_f64_arg(args, "bolt_r", 0),
+				32, allocator)
+			if !ok && len(make_err) > 0 {
+				return wrap(fmt.tprintf("%s: %s", shape, make_err), true, allocator)
+			}
+		}
 		case:
-			return wrap(fmt.tprintf("unknown mechanical shape '%s' (expected tube|flange-bushing|l-bracket|u-channel|pocket-plate|counterbore-plate|tslot-plate|stair-block|dovetail-plate|rib-plate|rect-tube|hex-prism|hex-standoff|stepped-shaft|slotted-plate|c-channel|angle-gusset|hollow-sphere|multi-slot-plate|bolt-circle-plate|mounting-plate|pipe-flange)", shape), true, allocator)
+			return wrap(fmt.tprintf("unknown mechanical shape '%s' (expected tube|flange-bushing|l-bracket|u-channel|pocket-plate|counterbore-plate|tslot-plate|stair-block|dovetail-plate|rib-plate|rect-tube|hex-prism|hex-standoff|stepped-shaft|slotted-plate|c-channel|angle-gusset|hollow-sphere|multi-slot-plate|bolt-circle-plate|mounting-plate|pipe-flange|bolted-flange-hub)", shape), true, allocator)
 		}
 		if !ok {
 			return wrap(fmt.tprintf("invalid geometry parameters for mechanical shape '%s'", shape), true, allocator)
@@ -6524,8 +6548,24 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 				get_f64_arg(args, "bolt_r", 0),
 				segs, allocator)
 		}
+		case "bolted-flange-hub": {
+			count_req := get_f64_arg(args, "bolt_count", 0)
+			if !f64_is_finite(count_req) || count_req != math.floor(count_req) || count_req < 0 || count_req > 64 {
+				return wrap(fmt.tprintf("invalid bolt_count %g (must be a finite integer in 0..64)", count_req), true, allocator)
+			}
+			solid, make_err, ok = brep.tbrep_make_bolted_flange_hub(part_name, {0, 0, 0},
+				get_f64_arg(args, "flange_r", 0),
+				get_f64_arg(args, "hub_r", 0),
+				get_f64_arg(args, "bore_r", 0),
+				get_f64_arg(args, "flange_h", 0),
+				get_f64_arg(args, "hub_h", 0),
+				int(count_req),
+				get_f64_arg(args, "pcd_r", 0),
+				get_f64_arg(args, "bolt_r", 0),
+				segs, allocator)
+		}
 		case:
-			return wrap(fmt.tprintf("unknown shape '%s' (expected box|cylinder|tube|flange-bushing|l-bracket|u-channel|pocket-plate|chamfered-plate|rounded-plate|tslot-plate|stair-block|dovetail-plate|rib-plate|rect-tube|hex-prism|hex-standoff|stepped-shaft|slotted-plate|c-channel|angle-gusset|hollow-sphere|multi-slot-plate|bolt-circle-plate|mounting-plate|pipe-flange)", shape), true, allocator)
+			return wrap(fmt.tprintf("unknown shape '%s' (expected box|cylinder|tube|flange-bushing|l-bracket|u-channel|pocket-plate|chamfered-plate|rounded-plate|tslot-plate|stair-block|dovetail-plate|rib-plate|rect-tube|hex-prism|hex-standoff|stepped-shaft|slotted-plate|c-channel|angle-gusset|hollow-sphere|multi-slot-plate|bolt-circle-plate|mounting-plate|pipe-flange|bolted-flange-hub)", shape), true, allocator)
 		}
 		if !ok {
 			if len(make_err) > 0 {

@@ -34,7 +34,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad pmi <file.step>")
 	fmt.println("  hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--glb out.glb] [--3mf out.3mf] [--step out.step] [--svg out.svg] [--hwcb out.hwcb]")
 	fmt.println("  hw_cad export-step <in.stl> <out.step> [--name PART]")
-	fmt.println("  hw_cad export-brep <box sx sy sz | cylinder r h | sphere r | cone r h | frustum rb rt h | torus R r | rounded-plate w d h r | chamfered-plate w d h c | box-hole sx sy sz hx hy hr | tube outer_r inner_r h | flange-bushing flange_r boss_r bore_r flange_h boss_h | l-bracket width leg_x leg_z t | u-channel length width height t | pocket-plate w d h px py pw pd pdepth | tslot-plate length width height mouth_w neck_h slot_w slot_h | dovetail-plate length width height top_w bot_w slot_depth | rib-plate w d base_h rib_t rib_h | counterbore-plate w d h hx hy hole_r cb_r cb_depth | boss-plate w d h bx by boss_r boss_h bore_r | stair-block width run_x rise_z steps | rect-tube w d h wall | hex-prism across_flats h | hex-standoff across_flats bore_r h | stepped-shaft r1 h1 r2 h2 r3 h3 | slotted-plate w d h sx sy sw sd | c-channel length width height lip t | angle-gusset thickness leg_x leg_z | hollow-sphere outer_r inner_r | multi-slot-plate w d h count slot_w slot_d | bolt-circle-plate w d h bolt_count pcd_r bolt_r center_bore_r | mounting-plate w d h inset corner_r center_bore_r | pipe-flange outer_r bore_r thickness bolt_count pcd_r bolt_r> <out.step> [--name PART]")
+	fmt.println("  hw_cad export-brep <box sx sy sz | cylinder r h | sphere r | cone r h | frustum rb rt h | torus R r | rounded-plate w d h r | chamfered-plate w d h c | box-hole sx sy sz hx hy hr | tube outer_r inner_r h | flange-bushing flange_r boss_r bore_r flange_h boss_h | l-bracket width leg_x leg_z t | u-channel length width height t | pocket-plate w d h px py pw pd pdepth | tslot-plate length width height mouth_w neck_h slot_w slot_h | dovetail-plate length width height top_w bot_w slot_depth | rib-plate w d base_h rib_t rib_h | counterbore-plate w d h hx hy hole_r cb_r cb_depth | boss-plate w d h bx by boss_r boss_h bore_r | stair-block width run_x rise_z steps | rect-tube w d h wall | hex-prism across_flats h | hex-standoff across_flats bore_r h | stepped-shaft r1 h1 r2 h2 r3 h3 | slotted-plate w d h sx sy sw sd | c-channel length width height lip t | angle-gusset thickness leg_x leg_z | hollow-sphere outer_r inner_r | multi-slot-plate w d h count slot_w slot_d | bolt-circle-plate w d h bolt_count pcd_r bolt_r center_bore_r | mounting-plate w d h inset corner_r center_bore_r | pipe-flange outer_r bore_r thickness bolt_count pcd_r bolt_r | bolted-flange-hub flange_r hub_r bore_r flange_h hub_h bolt_count pcd_r bolt_r> <out.step> [--name PART]")
 	fmt.println("  hw_cad reverse-brep <in.stl|in.obj|in.3mf> <out.step> [--name PART]")
 	fmt.println("  hw_cad export-glb <in.stl|in.obj> <out.glb> [--flat]")
 	fmt.println("  hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]")
@@ -3768,8 +3768,31 @@ cmd_export_brep :: proc(args: []string) -> int {
 		}
 		defer brep.tbrep_destroy(&pf_solid)
 		step_txt, ok = brep.export_tbrep_solid_step(&pf_solid)
+	case "bolted-flange-hub":
+		if len(clean) != 9 {
+			fmt.eprintln("usage: hw_cad export-brep bolted-flange-hub <flange_r> <hub_r> <bore_r> <flange_h> <hub_h> <bolt_count> <pcd_r> <bolt_r> <out.step> [--name PART]")
+			return 2
+		}
+		bfh_flange_r, ok1 := parse_arg(clean[0])
+		bfh_hub_r, ok2 := parse_arg(clean[1])
+		bfh_bore_r, ok3 := parse_arg(clean[2])
+		bfh_flange_h, ok4 := parse_arg(clean[3])
+		bfh_hub_h, ok5 := parse_arg(clean[4])
+		bfh_count, bfh_count_ok := strconv.parse_int(clean[5])
+		bfh_pcd_r, ok7 := parse_arg(clean[6])
+		bfh_bolt_r, ok8 := parse_arg(clean[7])
+		out_path = clean[8]
+		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok7 || !ok8 { fmt.eprintln("error: bolted-flange-hub dimensions must be finite numbers"); return 2 }
+		if !bfh_count_ok { fmt.eprintln("error: bolted-flange-hub bolt_count must be an integer:", clean[5]); return 2 }
+		bfh_solid, bfh_err, bfh_ok := brep.tbrep_make_bolted_flange_hub(part_name, {0, 0, 0}, bfh_flange_r, bfh_hub_r, bfh_bore_r, bfh_flange_h, bfh_hub_h, int(bfh_count), bfh_pcd_r, bfh_bolt_r, 32, context.allocator)
+		if !bfh_ok {
+			fmt.eprintln("error:", bfh_err)
+			return 1
+		}
+		defer brep.tbrep_destroy(&bfh_solid)
+		step_txt, ok = brep.export_tbrep_solid_step(&bfh_solid)
 	case:
-		fmt.eprintln("error: unknown export-brep shape (expected box|cylinder|sphere|cone|frustum|torus|rounded-plate|chamfered-plate|box-hole|tube|flange-bushing|l-bracket|u-channel|pocket-plate|tslot-plate|dovetail-plate|rib-plate|counterbore-plate|boss-plate|stair-block|rect-tube|hex-prism|hex-standoff|stepped-shaft|slotted-plate|c-channel|angle-gusset|hollow-sphere|multi-slot-plate|bolt-circle-plate|mounting-plate|pipe-flange):", shape)
+		fmt.eprintln("error: unknown export-brep shape (expected box|cylinder|sphere|cone|frustum|torus|rounded-plate|chamfered-plate|box-hole|tube|flange-bushing|l-bracket|u-channel|pocket-plate|tslot-plate|dovetail-plate|rib-plate|counterbore-plate|boss-plate|stair-block|rect-tube|hex-prism|hex-standoff|stepped-shaft|slotted-plate|c-channel|angle-gusset|hollow-sphere|multi-slot-plate|bolt-circle-plate|mounting-plate|pipe-flange|bolted-flange-hub):", shape)
 		return 2
 	}
 	if !ok {
