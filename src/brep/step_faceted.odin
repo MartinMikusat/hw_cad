@@ -220,9 +220,11 @@ sf_triangulate_loop :: proc(pts: [][3]f32, flip: bool, tris: ^[dynamic][3][3]f32
 				if ij == ia || ij == ib || ij == ic {
 					continue
 				}
-				if sf_orient2d(p2[ia], p2[ib], p2[ij]) > 0 &&
-				   sf_orient2d(p2[ib], p2[ic], p2[ij]) > 0 &&
-				   sf_orient2d(p2[ic], p2[ia], p2[ij]) > 0 {
+				// Use >= 0 so a reflex vertex sitting exactly ON the ear diagonal (e.g. an
+				// L-shape notch corner) blocks the diagonal instead of cutting across the notch.
+				if sf_orient2d(p2[ia], p2[ib], p2[ij]) >= 0 &&
+				   sf_orient2d(p2[ib], p2[ic], p2[ij]) >= 0 &&
+				   sf_orient2d(p2[ic], p2[ia], p2[ij]) >= 0 {
 					inside = true
 					break
 				}
