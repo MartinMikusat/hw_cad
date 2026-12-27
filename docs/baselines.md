@@ -129,6 +129,30 @@ Total 203-STL sweep wall time (incl. disk load, BVH build, unshared per-process 
 
 Note: total wall time **47.0 s**, `exit 0` (previously SIGSEGV due to concurrent `context.temp_allocator` passed to `dfm.check_all`). Absolute times reflect concurrent host load; compare `all-1T` vs `all-4T` on an idle host (load < 2.0).
 
+### 4f. Post-Wave-26 Refresh (`fe00931`, `-o:speed`, incl. `FACETED_BREP` & peer Wave 3/5/6 speedups)
+
+**203-STL `dfm_bench` (`6,838.5 ms` total — down from `37.7 s` Wave D / `47.0 s` Wave 16):**
+
+| Check | Median (ms) | p95 (ms) | Max (ms) | vs Wave D |
+| --- | ---: | ---: | ---: | ---: |
+| `thickness` (shared) | 6.37 | 10.43 | 25.53 | 3.8× faster |
+| `cnc` | 2.56 | 5.48 | 14.20 | 3.0× faster |
+| `sheet` | 0.01 | 0.01 | 0.03 | — |
+| `molding` | 2.46 | 5.36 | 19.31 | 3.2× faster |
+| `printing` | 0.09 | 0.38 | 2.65 | — |
+| **`all-1T`** | **8.85** | **15.97** | **28.23** | **5.0× faster** |
+| **`all-4T`** | **2.97** | **6.16** | **13.40** | **11.5× faster** |
+
+`benchy.stl` (225,706 tris): load `36.23 ms`, BVH `52.70 ms`, thickness `14.19 ms`, `cnc` `6.97 ms`, `molding` `7.73 ms`, `printing` `1.62 ms`, `sheet` `0.01 ms`.
+
+**609-file real STEP tessellation sweep (`step_tess_sweep`):**
+
+| Files OK / Empty / Err | Faces Tessellated | Skipped | Hit Rate | Triangles | Time (s) | Throughput |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **607 / 2 / 0** | **261,829 / 261,842** | **13** | **100.00%** | **15,867,824** | **13.93** | **1.14M tris/s** |
+
+Down from `27.6 s` (**2.0× faster**); `FACETED_BREP` fallback lifted OK files from `606` to `607` (`2` empty, `0` err). *(Measured under light concurrent background activity; re-run on idle host for final IQR intervals.)*
+
 ## 5. Next Verification Step (Idle-Host Re-run)
 
 Once the host load drops below ~2.0, re-run an interleaved idle-host baseline for both `profile_phase0.py` and `dfm_bench.py` (including `wall_cleat.step`, `dirigera_holder.step`, and `cr_box_assembly.step`) to tighten wall-time confidence intervals (median ± IQR) for Phase 1 A/B comparisons.
