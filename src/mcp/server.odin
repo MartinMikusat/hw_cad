@@ -1301,9 +1301,9 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"required":["path"]}}`,
 		`,`,
 		`{"name":"cad_export_mech_step",`,
-		`"description":"Export a lossless ISO 10303-21 AP242 ADVANCED_FACE STEP solid for a mechanical analytic part (tube, flange-bushing, l-bracket, u-channel, pocket-plate, counterbore-plate, tslot-plate, stair-block, dovetail-plate, rib-plate, rect-tube, hex-prism, or hex-standoff), optionally writing it to disk.",`,
+		`"description":"Export a lossless ISO 10303-21 AP242 ADVANCED_FACE STEP solid for a mechanical analytic part (tube, flange-bushing, l-bracket, u-channel, pocket-plate, counterbore-plate, tslot-plate, stair-block, dovetail-plate, rib-plate, rect-tube, hex-prism, hex-standoff, stepped-shaft, slotted-plate, c-channel, or angle-gusset), optionally writing it to disk.",`,
 		`"inputSchema":{"type":"object","properties":{`,
-		`"shape":{"type":"string","enum":["tube","flange-bushing","l-bracket","u-channel","pocket-plate","counterbore-plate","tslot-plate","stair-block","dovetail-plate","rib-plate","rect-tube","hex-prism","hex-standoff"],"description":"Mechanical solid kind"},`,
+		`"shape":{"type":"string","enum":["tube","flange-bushing","l-bracket","u-channel","pocket-plate","counterbore-plate","tslot-plate","stair-block","dovetail-plate","rib-plate","rect-tube","hex-prism","hex-standoff","stepped-shaft","slotted-plate","c-channel","angle-gusset"],"description":"Mechanical solid kind"},`,
 		`"name":{"type":"string","description":"STEP part name (default hw_cad_mech)"},`,
 		`"out_step":{"type":"string","description":"Optional output .step file path"},`,
 		`"outer_r":{"type":"number","description":"Tube outer radius in mm"},`,
@@ -1322,9 +1322,9 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"t":{"type":"number","description":"Bracket or channel wall thickness in mm"},`,
 		`"length":{"type":"number","description":"U-channel length in mm"},`,
 		`"height":{"type":"number","description":"U-channel height in mm"},`,
-		`"sx":{"type":"number","description":"Plate or rect-tube X size in mm (pocket-plate, counterbore-plate, rect-tube)"},`,
-		`"sy":{"type":"number","description":"Plate or rect-tube Y size in mm (pocket-plate, counterbore-plate, rect-tube)"},`,
-		`"sz":{"type":"number","description":"Plate or rect-tube Z size in mm (pocket-plate, counterbore-plate, rect-tube)"},`,
+		`"sx":{"type":"number","description":"Plate or rect-tube X size in mm (pocket-plate, counterbore-plate, slotted-plate, rect-tube)"},`,
+		`"sy":{"type":"number","description":"Plate or rect-tube Y size in mm (pocket-plate, counterbore-plate, slotted-plate, rect-tube)"},`,
+		`"sz":{"type":"number","description":"Plate or rect-tube Z size in mm (pocket-plate, counterbore-plate, slotted-plate, rect-tube)"},`,
 		`"px":{"type":"number","description":"Pocket X origin in mm"},`,
 		`"py":{"type":"number","description":"Pocket Y origin in mm"},`,
 		`"pw":{"type":"number","description":"Pocket X size in mm"},`,
@@ -1337,8 +1337,11 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"cb_depth":{"type":"number","description":"Counterbore upper depth in mm"},`,
 		`"mouth_w":{"type":"number","description":"T-slot plate mouth width in mm"},`,
 		`"neck_h":{"type":"number","description":"T-slot plate neck height in mm"},`,
-		`"slot_w":{"type":"number","description":"T-slot plate undercut slot width in mm"},`,
+		`"slot_w":{"type":"number","description":"T-slot plate undercut slot width or slotted-plate slot X width in mm"},`,
 		`"slot_h":{"type":"number","description":"T-slot plate undercut slot height in mm"},`,
+		`"slot_x":{"type":"number","description":"Slotted-plate slot X origin in mm"},`,
+		`"slot_y":{"type":"number","description":"Slotted-plate slot Y origin in mm"},`,
+		`"slot_d":{"type":"number","description":"Slotted-plate slot Y depth in mm"},`,
 		`"run_x":{"type":"number","description":"Stair-block tread run in mm"},`,
 		`"rise_z":{"type":"number","description":"Stair-block riser rise in mm"},`,
 		`"steps":{"type":"integer","description":"Stair-block step count (2..8)"},`,
@@ -1347,7 +1350,15 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"slot_depth":{"type":"number","description":"Dovetail-plate slot depth in mm"},`,
 		`"base_h":{"type":"number","description":"Rib-plate base slab height in mm"},`,
 		`"rib_t":{"type":"number","description":"Rib-plate rib thickness in mm"},`,
-		`"rib_h":{"type":"number","description":"Rib-plate rib height above the base in mm"}},`,
+		`"rib_h":{"type":"number","description":"Rib-plate rib height above the base in mm"},`,
+		`"r1":{"type":"number","description":"Stepped-shaft stage-1 radius in mm"},`,
+		`"h1":{"type":"number","description":"Stepped-shaft stage-1 height in mm"},`,
+		`"r2":{"type":"number","description":"Stepped-shaft stage-2 radius in mm"},`,
+		`"h2":{"type":"number","description":"Stepped-shaft stage-2 height in mm"},`,
+		`"r3":{"type":"number","description":"Stepped-shaft stage-3 radius in mm"},`,
+		`"h3":{"type":"number","description":"Stepped-shaft stage-3 height in mm"},`,
+		`"lip":{"type":"number","description":"C-channel lip length in mm"},`,
+		`"thickness":{"type":"number","description":"Angle-gusset extrusion thickness in mm"}},`,
 		`"required":["shape"]}}`,
 		`,`,
 		`{"name":"cad_dfm_matrix",`,
@@ -1363,12 +1374,12 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`{"name":"cad_tbrep_euler_check",`,
 		`"description":"Bridge a trimmed analytic B-Rep solid to the oriented half-edge mesh and report its Euler characteristic, genus (for closed connected manifolds), vertex/edge/face counts, and validity, returning JSON.",`,
 		`"inputSchema":{"type":"object","properties":{`,
-		`"shape":{"type":"string","enum":["box","cylinder","tube","flange-bushing","l-bracket","u-channel","pocket-plate","chamfered-plate","rounded-plate","tslot-plate","stair-block","dovetail-plate","rib-plate","rect-tube","hex-prism","hex-standoff"],"description":"Solid kind to build and check"},`,
+		`"shape":{"type":"string","enum":["box","cylinder","tube","flange-bushing","l-bracket","u-channel","pocket-plate","chamfered-plate","rounded-plate","tslot-plate","stair-block","dovetail-plate","rib-plate","rect-tube","hex-prism","hex-standoff","stepped-shaft","slotted-plate","c-channel","angle-gusset"],"description":"Solid kind to build and check (including stepped-shaft, slotted-plate, c-channel, and angle-gusset)"},`,
 		`"name":{"type":"string","description":"Solid name (default hw_cad_euler)"},`,
 		`"grid_res":{"type":"integer","description":"Tessellation grid resolution for the half-edge bridge (default 32)"},`,
-		`"sx":{"type":"number","description":"Box, plate, or rect-tube X size in mm"},`,
-		`"sy":{"type":"number","description":"Box, plate, or rect-tube Y size in mm"},`,
-		`"sz":{"type":"number","description":"Box, plate, or rect-tube Z size in mm"},`,
+		`"sx":{"type":"number","description":"Box, plate, slotted-plate, or rect-tube X size in mm"},`,
+		`"sy":{"type":"number","description":"Box, plate, slotted-plate, or rect-tube Y size in mm"},`,
+		`"sz":{"type":"number","description":"Box, plate, slotted-plate, or rect-tube Z size in mm"},`,
 		`"wall":{"type":"number","description":"Rect-tube wall thickness in mm"},`,
 		`"across_flats":{"type":"number","description":"Hex-prism or hex-standoff across-flats width in mm"},`,
 		`"r":{"type":"number","description":"Cylinder radius in mm"},`,
@@ -1395,8 +1406,11 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"chamfer":{"type":"number","description":"Chamfered-plate 45-degree corner chamfer size in mm"},`,
 		`"mouth_w":{"type":"number","description":"T-slot plate mouth width in mm"},`,
 		`"neck_h":{"type":"number","description":"T-slot plate neck height in mm"},`,
-		`"slot_w":{"type":"number","description":"T-slot plate undercut slot width in mm"},`,
+		`"slot_w":{"type":"number","description":"T-slot plate undercut slot width or slotted-plate slot X width in mm"},`,
 		`"slot_h":{"type":"number","description":"T-slot plate undercut slot height in mm"},`,
+		`"slot_x":{"type":"number","description":"Slotted-plate slot X origin in mm"},`,
+		`"slot_y":{"type":"number","description":"Slotted-plate slot Y origin in mm"},`,
+		`"slot_d":{"type":"number","description":"Slotted-plate slot Y depth in mm"},`,
 		`"run_x":{"type":"number","description":"Stair-block tread run in mm"},`,
 		`"rise_z":{"type":"number","description":"Stair-block riser rise in mm"},`,
 		`"steps":{"type":"integer","description":"Stair-block step count (2..8)"},`,
@@ -1405,7 +1419,15 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"slot_depth":{"type":"number","description":"Dovetail-plate slot depth in mm"},`,
 		`"base_h":{"type":"number","description":"Rib-plate base slab height in mm"},`,
 		`"rib_t":{"type":"number","description":"Rib-plate rib thickness in mm"},`,
-		`"rib_h":{"type":"number","description":"Rib-plate rib height above the base in mm"}},`,
+		`"rib_h":{"type":"number","description":"Rib-plate rib height above the base in mm"},`,
+		`"r1":{"type":"number","description":"Stepped-shaft stage-1 radius in mm"},`,
+		`"h1":{"type":"number","description":"Stepped-shaft stage-1 height in mm"},`,
+		`"r2":{"type":"number","description":"Stepped-shaft stage-2 radius in mm"},`,
+		`"h2":{"type":"number","description":"Stepped-shaft stage-2 height in mm"},`,
+		`"r3":{"type":"number","description":"Stepped-shaft stage-3 radius in mm"},`,
+		`"h3":{"type":"number","description":"Stepped-shaft stage-3 height in mm"},`,
+		`"lip":{"type":"number","description":"C-channel lip length in mm"},`,
+		`"thickness":{"type":"number","description":"Angle-gusset extrusion thickness in mm"}},`,
 		`"required":["shape"]}}`,
 		`,`,
 		`{"name":"cad_dfm_v2_scorecard_svg",`,
@@ -6080,8 +6102,41 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 				get_f64_arg(args, "bore_r", 0),
 				get_f64_arg(args, "h", 0),
 				32, allocator)
+		case "stepped-shaft":
+			solid, ok = brep.tbrep_make_stepped_shaft(part_name, {0, 0, 0},
+				get_f64_arg(args, "r1", 0),
+				get_f64_arg(args, "h1", 0),
+				get_f64_arg(args, "r2", 0),
+				get_f64_arg(args, "h2", 0),
+				get_f64_arg(args, "r3", 0),
+				get_f64_arg(args, "h3", 0),
+				32, allocator)
+		case "slotted-plate":
+			solid, ok = brep.tbrep_make_slotted_plate(part_name, {0, 0, 0},
+				get_f64_arg(args, "sx", 0),
+				get_f64_arg(args, "sy", 0),
+				get_f64_arg(args, "sz", 0),
+				get_f64_arg(args, "slot_x", 0),
+				get_f64_arg(args, "slot_y", 0),
+				get_f64_arg(args, "slot_w", 0),
+				get_f64_arg(args, "slot_d", 0),
+				allocator)
+		case "c-channel":
+			solid, ok = brep.tbrep_make_c_channel(part_name, {0, 0, 0},
+				get_f64_arg(args, "length", 0),
+				get_f64_arg(args, "width", 0),
+				get_f64_arg(args, "height", 0),
+				get_f64_arg(args, "lip", 0),
+				get_f64_arg(args, "t", 0),
+				allocator)
+		case "angle-gusset":
+			solid, ok = brep.tbrep_make_angle_gusset(part_name, {0, 0, 0},
+				get_f64_arg(args, "thickness", 0),
+				get_f64_arg(args, "leg_x", 0),
+				get_f64_arg(args, "leg_z", 0),
+				allocator)
 		case:
-			return wrap(fmt.tprintf("unknown mechanical shape '%s' (expected tube|flange-bushing|l-bracket|u-channel|pocket-plate|counterbore-plate|tslot-plate|stair-block|dovetail-plate|rib-plate|rect-tube|hex-prism|hex-standoff)", shape), true, allocator)
+			return wrap(fmt.tprintf("unknown mechanical shape '%s' (expected tube|flange-bushing|l-bracket|u-channel|pocket-plate|counterbore-plate|tslot-plate|stair-block|dovetail-plate|rib-plate|rect-tube|hex-prism|hex-standoff|stepped-shaft|slotted-plate|c-channel|angle-gusset)", shape), true, allocator)
 		}
 		if !ok {
 			return wrap(fmt.tprintf("invalid geometry parameters for mechanical shape '%s'", shape), true, allocator)
@@ -6236,8 +6291,41 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 				get_f64_arg(args, "bore_r", 0),
 				get_f64_arg(args, "h", 0),
 				segs, allocator)
+		case "stepped-shaft":
+			solid, ok = brep.tbrep_make_stepped_shaft(part_name, {0, 0, 0},
+				get_f64_arg(args, "r1", 0),
+				get_f64_arg(args, "h1", 0),
+				get_f64_arg(args, "r2", 0),
+				get_f64_arg(args, "h2", 0),
+				get_f64_arg(args, "r3", 0),
+				get_f64_arg(args, "h3", 0),
+				segs, allocator)
+		case "slotted-plate":
+			solid, ok = brep.tbrep_make_slotted_plate(part_name, {0, 0, 0},
+				get_f64_arg(args, "sx", 0),
+				get_f64_arg(args, "sy", 0),
+				get_f64_arg(args, "sz", 0),
+				get_f64_arg(args, "slot_x", 0),
+				get_f64_arg(args, "slot_y", 0),
+				get_f64_arg(args, "slot_w", 0),
+				get_f64_arg(args, "slot_d", 0),
+				allocator)
+		case "c-channel":
+			solid, ok = brep.tbrep_make_c_channel(part_name, {0, 0, 0},
+				get_f64_arg(args, "length", 0),
+				get_f64_arg(args, "width", 0),
+				get_f64_arg(args, "height", 0),
+				get_f64_arg(args, "lip", 0),
+				get_f64_arg(args, "t", 0),
+				allocator)
+		case "angle-gusset":
+			solid, ok = brep.tbrep_make_angle_gusset(part_name, {0, 0, 0},
+				get_f64_arg(args, "thickness", 0),
+				get_f64_arg(args, "leg_x", 0),
+				get_f64_arg(args, "leg_z", 0),
+				allocator)
 		case:
-			return wrap(fmt.tprintf("unknown shape '%s' (expected box|cylinder|tube|flange-bushing|l-bracket|u-channel|pocket-plate|chamfered-plate|rounded-plate|tslot-plate|stair-block|dovetail-plate|rib-plate|rect-tube|hex-prism|hex-standoff)", shape), true, allocator)
+			return wrap(fmt.tprintf("unknown shape '%s' (expected box|cylinder|tube|flange-bushing|l-bracket|u-channel|pocket-plate|chamfered-plate|rounded-plate|tslot-plate|stair-block|dovetail-plate|rib-plate|rect-tube|hex-prism|hex-standoff|stepped-shaft|slotted-plate|c-channel|angle-gusset)", shape), true, allocator)
 		}
 		if !ok {
 			if len(make_err) > 0 {
