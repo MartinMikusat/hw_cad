@@ -45,6 +45,8 @@ print_usage :: proc() {
 	fmt.println("  hw_cad deviation <a.stl|obj|3mf> <b.stl|obj|3mf> [--samples N]")
 	fmt.println("  hw_cad gyroid <size_mm> <cell_mm> <wall_mm> <out.stl> [--res N]")
 	fmt.println("  hw_cad spring <mean_r> <wire_r> <pitch> <turns> <out.stl> [--segs N] [--wire-segs N]")
+	fmt.println("  hw_cad orient <in.stl|in.obj|in.3mf> [--overhang-deg DEG]")
+	fmt.println("  hw_cad fastener <M3|M4|M5|M6|M8|M10|M12|M16> <nut|washer|head> <out.stl>")
 	fmt.println("  hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>")
 	fmt.println("  hw_cad repair <in.stl|in.obj> [out.stl]")
 	fmt.println("  hw_cad mass <in.stl|in.obj> [--material pla|petg|abs|pa12|al6061|steel|brass|ti]")
@@ -1076,6 +1078,65 @@ cmd_spring :: proc(args: []string) -> int {
 	return 0
 }
 
+cmd_orient :: proc(args: []string) -> int {
+	if len(args) < 1 { fmt.eprintln("usage: hw_cad orient <in.stl|in.obj|in.3mf> [--overhang-deg DEG]"); return 2 }
+	oh_deg := 45.0
+	for i := 1; i + 1 < len(args); i += 1 {
+		if args[i] == "--overhang-deg" { v, _ := strconv.parse_f64(args[i + 1]); oh_deg = clamp(v, 5.0, 85.0); i += 1 }
+	}
+	lower := strings.to_lower(args[0], context.temp_allocator)
+	m: mesh.Tri_Mesh
+	msg: string
+	ok: bool
+	switch {
+	case strings.has_suffix(lower, ".obj"): m, msg, ok = mesh.obj_load_file(args[0], context.allocator, false)
+	case strings.has_suffix(lower, ".3mf"): m, msg, ok = mesh.threemf_load_file(args[0], context.allocator, false)
+	case:                                   m, msg, ok = mesh.stl_load_file(args[0], context.allocator, false)
+	}
+	if !ok { fmt.eprintln("error:", msg); return 1 }
+	defer mesh.mesh_destroy(&m)
+
+	if obb, ook := mesh.mesh_compute_obb(&m); ook {
+		fmt.printf("OBB: %.2f x %.2f x %.2f mm (vol=%.1f mm^3)\n",
+			obb.half_ext[0] * 2.0, obb.half_ext[1] * 2.0, obb.half_ext[2] * 2.0, obb.volume)
+	}
+	rep, rok := mesh.mesh_suggest_fdm_orientation(&m, oh_deg)
+	if !rok { fmt.eprintln("error: orient failed"); return 1 }
+	fmt.printf("Best FDM orientation: %s up\n", rep.candidates[rep.best_idx].name)
+	for c, i in rep.candidates {
+		mark := "*" if i == rep.best_idx else " "
+		fmt.printf(" %s %-3s | bed=%.1f mm^2  overhang=%.1f mm^2  h=%.1f mm  score=%.1f\n",
+			mark, c.name, c.bed_contact_area, c.overhang_area, c.support_height, c.score)
+	}
+	return 0
+}
+
+cmd_fastener :: proc(args: []string) -> int {
+	if len(args) < 3 { fmt.eprintln("usage: hw_cad fastener <M3..M16> <nut|washer|head> <out.stl>"); return 2 }
+	spec, found := brep.find_iso_fastener(args[0])
+	if !found { fmt.eprintln("error: unknown ISO fastener size (use M3, M4, M5, M6, M8, M10, M12, M16):", args[0]); return 2 }
+	doc: ir.Document
+	ir.document_init(&doc, "fastener")
+	defer ir.document_destroy(&doc)
+	m: mesh.Tri_Mesh
+	err: ir.Eval_Error
+	switch args[1] {
+	case "nut":    m, _, err = brep.make_hex_nut_mesh(&doc, spec.name, spec)
+	case "washer": m, _, err = brep.make_washer_mesh(&doc, spec.name, spec)
+	case "head":   m, _, err = brep.make_hex_head_prism_mesh(&doc, spec.name, spec.across_flats_mm, spec.head_h_mm)
+	case:
+		fmt.eprintln("error: kind must be nut, washer, or head")
+		return 2
+	}
+	if err.kind != .None { fmt.eprintln("error:", err.message); return 1 }
+	defer mesh.mesh_destroy(&m)
+	bin := mesh.stl_encode_binary(&m)
+	defer delete(bin)
+	if werr := os.write_entire_file_from_bytes(args[2], bin); werr != nil { fmt.eprintln("error:", werr); return 1 }
+	fmt.printf("fastener: %s %s -> %s (tris=%d wt=%v vol=%.2f mm^3)\n", spec.name, args[1], args[2], m.tri_count, m.watertight, m.volume_mm3)
+	return 0
+}
+
 cmd_export_3mf :: proc(args: []string) -> int {
 	if len(args) < 2 { fmt.eprintln("usage: hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]"); return 2 }
 	part_name := "hw_cad_part"
@@ -1260,6 +1321,10 @@ main :: proc() {
 		code = cmd_gyroid(os.args[2:])
 	case "spring":
 		code = cmd_spring(os.args[2:])
+	case "orient":
+		code = cmd_orient(os.args[2:])
+	case "fastener":
+		code = cmd_fastener(os.args[2:])
 	case "csg":
 		code = cmd_csg(os.args[2:])
 	case "repair":
