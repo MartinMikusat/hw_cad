@@ -43,6 +43,7 @@ THREAD_MAX_TURNS :: 1024 // thread turns along the shaft (length / pitch)
 THREAD_MAX_ROWS :: 256 * 1024 // axial rings, 4x THREAD_MAX_TURNS * THREAD_ROWS_PER_PITCH
 THREAD_MAX_VERTS :: 8_000_000
 THREAD_MAX_TRIS :: 16_000_000
+THREAD_COORD_LIMIT_MM :: 1.0e6
 
 // True only for finite mm values (neither NaN nor +/-Inf).
 thread_finite :: #force_inline proc(x: f64) -> bool {
@@ -154,6 +155,23 @@ make_threaded_shaft_mesh :: proc(
 			message  = "threaded shaft length must be at least one full pitch (partial turns are not supported)",
 		}
 	}
+	reach := max(major_d_mm * 0.5, length_mm)
+	if reach > THREAD_COORD_LIMIT_MM {
+		return {}, 0, ir.Eval_Error{
+			kind = .Param_Out_Of_Range,
+			measured = reach,
+			limit    = THREAD_COORD_LIMIT_MM,
+			message  = "threaded shaft exceeds the 1e6 mm f32/quantizer limit; reduce major_d_mm or length_mm",
+		}
+	}
+	if !(pitch_mm > 1.0e-6 * reach) {
+		return {}, 0, ir.Eval_Error{
+			kind = .Param_Out_Of_Range,
+			measured = pitch_mm,
+			limit    = 1.0e-6 * reach,
+			message  = "thread pitch is below f32 resolution at this shaft size; increase pitch_mm or shorten length_mm",
+		}
+	}
 	if segs_per_turn < THREAD_MIN_SEGS_PER_TURN {
 		return {}, 0, ir.Eval_Error{
 			kind = .Param_Out_Of_Range,
@@ -243,14 +261,12 @@ make_threaded_shaft_mesh :: proc(
 
 	// 4. Per-column trig table: cos/sin are column invariants, hoisted out of the
 	// row loop so each vertex costs one multiply instead of two transcendentals.
-	cos_tab: [dynamic]f64
-	sin_tab: [dynamic]f64
-	reserve(&cos_tab, cols, allocator)
-	reserve(&sin_tab, cols, allocator)
+	cos_tab := make([]f64, cols, context.temp_allocator)
+	sin_tab := make([]f64, cols, context.temp_allocator)
 	for c in 0 ..< cols {
 		t := dtheta * f64(c)
-		append(&cos_tab, math.cos(t))
-		append(&sin_tab, math.sin(t))
+		cos_tab[c] = math.cos(t)
+		sin_tab[c] = math.sin(t)
 	}
 
 	v := 0
@@ -269,8 +285,6 @@ make_threaded_shaft_mesh :: proc(
 			v += 1
 		}
 	}
-	delete(cos_tab)
-	delete(sin_tab)
 
 	bottom_center := u32(rows * cols)
 	top_center := bottom_center + 1

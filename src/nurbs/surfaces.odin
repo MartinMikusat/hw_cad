@@ -157,6 +157,14 @@ curve_reversed :: proc(c: ^Curve, allocator := context.allocator) -> Curve {
 	if len(c.weights) != 0 {
 		result.weights = make([]f64, len(c.weights), allocator)
 	}
+	// Allocation failure must not surface as a half-built curve: release what was
+	// taken, leave the caller's curve untouched, and hand back an empty copy.
+	if len(result.knots) != len(c.knots) ||
+	   len(result.ctrl) != len(c.ctrl) ||
+	   (len(c.weights) != 0 && len(result.weights) != len(c.weights)) {
+		curve_destroy(&result)
+		return Curve{}
+	}
 	copy(result.knots, c.knots)
 	copy(result.ctrl, c.ctrl)
 	copy(result.weights, c.weights)
@@ -193,6 +201,11 @@ linear_surface :: proc(
 		return {}, .Invalid_Knots
 	}
 	if len(b.weights) != 0 && len(b.weights) != len(b.ctrl) {
+		return {}, .Invalid_Knots
+	}
+	// Matching hull sizes are not enough: the u knot vector of `a` is borrowed by
+	// the net, so the two profiles must share it exactly.
+	if !same_profile_knots(a, b) {
 		return {}, .Invalid_Knots
 	}
 	rational := len(a.weights) + len(b.weights) > 0
@@ -296,6 +309,11 @@ surface_ruled :: proc(c0, c1: ^Curve, allocator := context.allocator) -> (s: Sur
 	if c0.degree != c1.degree {
 		return {}, .Invalid_Degree
 	}
+	// A degree-zero profile has no span to rule across; reject it here instead of
+	// letting it become a constant surface with a misleading downstream error.
+	if c0.degree < 1 || c1.degree < 1 {
+		return {}, .Invalid_Degree
+	}
 	// Identical knot vectors need no refinement, whatever the domain is.
 	if same_profile_knots(c0, c1) {
 		if !curve_orientation_reversed(c0, c1) {
@@ -303,6 +321,9 @@ surface_ruled :: proc(c0, c1: ^Curve, allocator := context.allocator) -> (s: Sur
 		}
 		rev := curve_reversed(c1, allocator)
 		defer curve_destroy(&rev)
+		if rev.knots == nil || rev.ctrl == nil {
+			return {}, .Degenerate_Span
+		}
 		return linear_surface(c0, &rev, {}, allocator)
 	}
 	for c in ([2]^Curve{c0, c1}) {
@@ -323,6 +344,9 @@ surface_ruled :: proc(c0, c1: ^Curve, allocator := context.allocator) -> (s: Sur
 	if curve_orientation_reversed(&a, &b) {
 		rev := curve_reversed(&b, allocator)
 		defer curve_destroy(&rev)
+		if rev.knots == nil || rev.ctrl == nil {
+			return {}, .Degenerate_Span
+		}
 		return linear_surface(&a, &rev, {}, allocator)
 	}
 	return linear_surface(&a, &b, {}, allocator)
@@ -368,14 +392,14 @@ surface_revolve :: proc(
 	// Frame per profile point: the center/radial pair only depends on `j`, so
 	// hoist it out of the `nu` sweep instead of recomputing dot/cross products.
 	nv := len(profile.ctrl)
-	centers := make([][3]f64, nv, allocator)
-	defer delete(centers, allocator)
-	radials := make([][3]f64, nv, allocator)
-	defer delete(radials, allocator)
-	tangents := make([][3]f64, nv, allocator)
-	defer delete(tangents, allocator)
-	point_weights := make([]f64, nv, allocator)
-	defer delete(point_weights, allocator)
+	centers := make([][3]f64, nv, context.temp_allocator)
+	defer delete(centers, context.temp_allocator)
+	radials := make([][3]f64, nv, context.temp_allocator)
+	defer delete(radials, context.temp_allocator)
+	tangents := make([][3]f64, nv, context.temp_allocator)
+	defer delete(tangents, context.temp_allocator)
+	point_weights := make([]f64, nv, context.temp_allocator)
+	defer delete(point_weights, context.temp_allocator)
 	for pt, j in profile.ctrl {
 		centers[j] = axis_origin + axis * la.dot(pt - axis_origin, axis)
 		radials[j] = pt - centers[j]
@@ -398,16 +422,22 @@ surface_revolve :: proc(
 			s.ctrl[idx] = centers[j] + x * radials[j] + y * tangents[j]
 		}
 	}
-	polynomial := true
-	for wv in s.weights {
-		if wv != 1.0 {
-			polynomial = false
-			break
+	// Odd rows scale the weight by `mid_weight = cos(half_step)`, which stays
+	// below 1 for every sweep with a positive angle. Only when that cosine rounds
+	// to exactly 1 and the profile itself carries no weights is the net actually
+	// polynomial, so gate on that instead of scanning every `nu * nv` weight.
+	if mid_weight == 1.0 {
+		polynomial := true
+		for pw in point_weights {
+			if pw != 1.0 {
+				polynomial = false
+				break
+			}
 		}
-	}
-	if polynomial {
-		delete(s.weights, allocator)
-		s.weights = nil
+		if polynomial {
+			delete(s.weights)
+			s.weights = nil
+		}
 	}
 	return
 }
@@ -485,6 +515,11 @@ coons_axis :: proc(
 	axis.degree = d
 	axis.ctrl = make([]Coons_Control, spans * d + 1, allocator)
 	axis.knots = make([]f64, len(axis.ctrl) + d + 1, allocator)
+	if axis.ctrl == nil || axis.knots == nil {
+		delete(axis.ctrl, allocator)
+		delete(axis.knots, allocator)
+		return {}, .Degenerate_Span
+	}
 	for seg in 0 ..< spans {
 		lo := x.knots[(seg + 1) * p]
 		hi := x.knots[(seg + 2) * p]
@@ -593,8 +628,10 @@ surface_coons_bilinear :: proc(
 	if !exact {
 		N :: 33
 		grid: [N][][3]f64
-		points := make([][3]f64, N*N, allocator)
-		defer delete(points, allocator)
+		// `surface_interpolate_grid` copies the grid, so the sample block only has
+		// to live for this call.
+		points := make([][3]f64, N*N, context.temp_allocator)
+		defer delete(points, context.temp_allocator)
 		us, vs: [N]Coons_Control
 		for i in 0 ..< N {
 			t := f64(i) / (N - 1)

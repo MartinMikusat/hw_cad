@@ -39,6 +39,12 @@ make_box_shell_mesh :: proc(
 	origin := [3]f64{0, 0, 0},
 	allocator := context.allocator,
 ) -> (m: mesh.Tri_Mesh, fid: ir.Feature_Id, err: ir.Eval_Error) {
+	if doc == nil {
+		return {}, 0, ir.Eval_Error {
+			kind = .Param_Out_Of_Range,
+			message = "box shell requires an initialized ir.Document",
+		}
+	}
 	if !shell_finite(sx) || !shell_finite(sy) || !shell_finite(sz) || !shell_finite(wall_mm) ||
 	   !shell_finite(origin[0]) || !shell_finite(origin[1]) || !shell_finite(origin[2]) {
 		return {}, 0, ir.Eval_Error {
@@ -81,6 +87,14 @@ make_box_shell_mesh :: proc(
 				reach,
 				SHELL_COORD_LIMIT_MM,
 			),
+		}
+	}
+	if !(wall_mm > 1.0e-6 * reach) {
+		return {}, 0, ir.Eval_Error {
+			kind     = .Param_Out_Of_Range,
+			measured = wall_mm,
+			limit    = 1.0e-6 * reach,
+			message  = "box shell wall_mm is below f32 resolution at this world reach; thicken wall_mm or move the box toward 0,0,0",
 		}
 	}
 
@@ -146,6 +160,12 @@ make_half_torus_shell_mesh :: proc(
 	v_segs := 24,
 	allocator := context.allocator,
 ) -> (m: mesh.Tri_Mesh, fid: ir.Feature_Id, err: ir.Eval_Error) {
+	if doc == nil {
+		return {}, 0, ir.Eval_Error {
+			kind = .Param_Out_Of_Range,
+			message = "half-torus shell requires an initialized ir.Document",
+		}
+	}
 	if !shell_finite(major_r) || !shell_finite(minor_r) || !shell_finite(wall_mm) {
 		return {}, 0, ir.Eval_Error {
 			kind = .Param_Out_Of_Range,
@@ -177,6 +197,14 @@ make_half_torus_shell_mesh :: proc(
 				major_r + minor_r,
 				SHELL_COORD_LIMIT_MM,
 			),
+		}
+	}
+	if !(wall_mm > 1.0e-6 * (major_r + minor_r)) {
+		return {}, 0, ir.Eval_Error {
+			kind     = .Param_Out_Of_Range,
+			measured = wall_mm,
+			limit    = 1.0e-6 * (major_r + minor_r),
+			message  = "half-torus wall_mm is below f32 resolution at this torus reach; thicken wall_mm or scale the torus down",
 		}
 	}
 	if u_segs < 12 || v_segs < 6 || u_segs > SHELL_TORUS_MAX_U_SEGS || v_segs > SHELL_TORUS_MAX_V_SEGS {

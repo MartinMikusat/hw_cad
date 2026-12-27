@@ -162,6 +162,10 @@ fillet_rail_mesh :: proc(
 	doc: ^ir.Document, label: string, r_cyl, h_cyl, r_blend: f64, profile: Blend_Profile,
 	origin: [3]f64, segs_u, segs_v: int, allocator: type_of(context.allocator),
 ) -> (m: mesh.Tri_Mesh, fid: ir.Feature_Id, err: ir.Eval_Error) {
+	if doc == nil {
+		return {}, 0, {kind = .Param_Out_Of_Range,
+		               message = "Fillet rail requires an initialized ir.Document"}
+	}
 	props, ok := cyl_plane_fillet_analytic_props(r_cyl, r_blend, profile)
 	if !ok {
 		return {}, 0, {kind = .Param_Out_Of_Range,
@@ -186,10 +190,17 @@ fillet_rail_mesh :: proc(
 			return {}, 0, {kind = .Param_Out_Of_Range, measured = x,
 			               message = "Use a finite blend origin"}
 		}
-		if math.abs(x) + extent > FILLET_RAIL_COORD_LIMIT_MM {
+		reach := math.abs(x) + extent
+		if reach > FILLET_RAIL_COORD_LIMIT_MM {
 			return {}, 0, {kind = .Param_Out_Of_Range, measured = x,
 			               limit = FILLET_RAIL_COORD_LIMIT_MM,
 			               message = "Move the blend origin back toward the world origin: the f32 mesh cannot represent this extent"}
+		}
+		min_blend := 1.0e-6 * reach
+		if !(r_blend > min_blend) {
+			return {}, 0, {kind = .Param_Out_Of_Range, measured = r_blend,
+			               limit = min_blend,
+			               message = "Blend radius is below f32 resolution at this origin offset; raise r_blend or move the origin closer to zero"}
 		}
 	}
 	arc_profile := profile == .Fillet_Concave
@@ -292,7 +303,7 @@ fillet_rail_mesh :: proc(
 	// building a filleted boss) as a real oracle: the tessellated body may only
 	// differ by the chord budget implied by nu/nv.
 	expected_vol := props.volume_mm3 + (math.PI*r_cyl*r_cyl*h_cyl if boss else 0.0)
-	budget := fillet_rail_volume_budget(m.volume_mm3, r_cyl, r_blend, profile, nu, nv)
+	budget := fillet_rail_volume_budget(expected_vol, r_cyl, r_blend, profile, nu, nv)
 	if math.abs(m.volume_mm3 - expected_vol) > budget {
 		mesh.mesh_destroy(&m)
 		return {}, 0, {kind = .Topology_Invalid, measured = m.volume_mm3, limit = expected_vol,

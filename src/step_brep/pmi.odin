@@ -212,10 +212,28 @@ pmi_measure_args_mm :: proc(
 
 // Resolves the magnitude of the entity `id` when it is a length measure with unit (standalone or
 // as one part of a complex entity).
-pmi_measure_mm_from_entity :: proc(f: ^p21.File, id: u32, scale_mm: f64, depth := 0) -> (f64, bool) {
+pmi_measure_mm_from_entity :: proc(
+	f: ^p21.File,
+	id: u32,
+	scale_mm: f64,
+	depth := 0,
+	visited: ^[PMI_MAX_RESOLVE_DEPTH + 1]u32 = nil,
+) -> (f64, bool) {
 	if f == nil || depth > PMI_MAX_RESOLVE_DEPTH {
 		return 0, false
 	}
+	// Reject cycles in #ref chains so self/mutual references cannot fan out to k^6 parses.
+	local_visited: [PMI_MAX_RESOLVE_DEPTH + 1]u32
+	vbuf := visited
+	if vbuf == nil {
+		vbuf = &local_visited
+	}
+	for i in 0 ..< depth {
+		if vbuf[i] == id {
+			return 0, false
+		}
+	}
+	vbuf[depth] = id
 	ent, found := p21.file_find_entity(f, id)
 	if !found {
 		return 0, false
@@ -253,6 +271,7 @@ pmi_scan_args_measure_mm :: proc(
 	args_raw: string,
 	scale_mm: f64,
 	depth := 0,
+	visited: ^[PMI_MAX_RESOLVE_DEPTH + 1]u32 = nil,
 ) -> (f64, bool) {
 	if depth > PMI_MAX_RESOLVE_DEPTH {
 		return 0, false
@@ -268,7 +287,7 @@ pmi_scan_args_measure_mm :: proc(
 		v := pa.values[base + i]
 		#partial switch v.kind {
 		case .Ref:
-			if mv, ok := pmi_measure_mm_from_entity(f, v.ref_id, scale_mm, depth + 1); ok {
+			if mv, ok := pmi_measure_mm_from_entity(f, v.ref_id, scale_mm, depth + 1, visited); ok {
 				return mv, true
 			}
 		case .Typed, .List:
@@ -350,17 +369,26 @@ pmi_entity_measure_mm :: proc(
 		return 0, false
 	}
 	if !ent.is_complex {
-		return pmi_scan_args_measure_mm(f, ent.args_raw, scale_mm, depth + 1)
+		visited: [PMI_MAX_RESOLVE_DEPTH + 1]u32
+		visited[0] = ent.id
+		return pmi_scan_args_measure_mm(f, ent.args_raw, scale_mm, depth + 1, &visited)
 	}
 	// Complex tolerance entities may carry the magnitude in their own part args or in a sibling
 	// LENGTH_MEASURE_WITH_UNIT part, so every part is scanned in declaration order.
+	visited: [PMI_MAX_RESOLVE_DEPTH + 1]u32
+	visited[0] = ent.id
 	parts := min(ent.parts.count, u32(PMI_MAX_PARTS))
 	for i := u32(0); i < parts; i += 1 {
 		if !pmi_part_index_ok(f, ent.parts.offset, i) {
 			continue
 		}
 		part := f.complex_parts[ent.parts.offset + i]
-		if v, ok := pmi_scan_args_measure_mm(f, part.args_raw, scale_mm, depth + 1); ok {
+		if pmi_is_strict_length_unit_name(part.type_name) {
+			if v, ok := pmi_measure_args_mm(part.args_raw, scale_mm, true, depth + 1); ok {
+				return v, true
+			}
+		}
+		if v, ok := pmi_scan_args_measure_mm(f, part.args_raw, scale_mm, depth + 1, &visited); ok {
 			return v, true
 		}
 	}

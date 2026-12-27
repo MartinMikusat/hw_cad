@@ -35,6 +35,7 @@ profile_record_faces :: proc(doc: ^ir.Document, fid: ir.Feature_Id, walls: int, 
 }
 
 profile_caps :: proc(paths: poly.Paths64, scale: i64) -> (poly.Paths64, bool) {
+	_ = scale // exact i128 cross products need only the grid coordinates
 	caps, ok := poly.triangulate(paths, context.temp_allocator, true)
 	if !ok || len(caps) == 0 {
 		return nil, false
@@ -44,14 +45,11 @@ profile_caps :: proc(paths: poly.Paths64, scale: i64) -> (poly.Paths64, bool) {
 		if len(tri) != 3 {
 			return nil, false
 		}
-		area := sketch2d.paths_area_mm2(poly.Paths64{tri}, scale)
-		if math.is_nan(area) || math.is_inf(area, 0) {
-			return nil, false
-		}
-		if area == 0 {
+		cross := i128(tri[1].x - tri[0].x) * i128(tri[2].y - tri[0].y) - i128(tri[1].y - tri[0].y) * i128(tri[2].x - tri[0].x)
+		if cross == 0 {
 			continue // drop collinear sliver emitted after grid snapping
 		}
-		if area < 0 {
+		if cross < 0 {
 			tri[1], tri[2] = tri[2], tri[1]
 		}
 		append(&kept, tri)
@@ -72,6 +70,17 @@ profile_mesh_valid :: proc(m: ^mesh.Tri_Mesh) -> bool {
 		}
 	}
 	return true
+}
+
+// Quantization multiplier for mesh_check_watertight that keeps i32 coordinate keys
+// inside range no matter how far the mesh sits from the origin.
+watertight_quant_inv :: proc(m: ^mesh.Tri_Mesh) -> f64 {
+	max_abs := f64(1.0)
+	for i in 0 ..< 3 {
+		max_abs = max(max_abs, math.abs(f64(m.bounds_min[i])))
+		max_abs = max(max_abs, math.abs(f64(m.bounds_max[i])))
+	}
+	return min(f64(1000.0), 2.0e9 / max_abs)
 }
 
 extrude_point :: proc(p: poly.Point64, scale: i64, z: f64) -> [3]f32 {
@@ -97,10 +106,22 @@ extrude_profile_mesh :: proc(
 	// Resolve both cap planes up front: a height that overflows the f32
 	// coordinate range would otherwise emit infinite vertices.
 	z1 := z0_mm + height_mm
-	if math.is_nan(z1) || math.is_inf(z1, 0) || math.abs(z0_mm) > FEATURES_MAX_COORD_MM || math.abs(z1) > FEATURES_MAX_COORD_MM {
+	if math.is_nan(z1) || math.is_inf(z1, 0) || math.abs(z1) > FEATURES_MAX_COORD_MM {
 		return {}, 0, ir.Eval_Error{
 			kind = .Param_Out_Of_Range, measured = z1,
 			message = "extrusion planes must stay inside the supported ±1e7 mm modeling range",
+		}
+	}
+	if math.abs(z0_mm) > FEATURES_MAX_COORD_MM {
+		return {}, 0, ir.Eval_Error{
+			kind = .Param_Out_Of_Range, measured = z0_mm,
+			message = "extrusion planes must stay inside the supported ±1e7 mm modeling range",
+		}
+	}
+	if f32(z1) == f32(z0_mm) {
+		return {}, 0, ir.Eval_Error{
+			kind = .Param_Out_Of_Range, measured = height_mm,
+			message = "height is below f32 resolution at this base plane",
 		}
 	}
 	if len(loops_mm) == 0 || len(loops_mm) > FEATURES_MAX_LOOPS {
@@ -118,20 +139,38 @@ extrude_profile_mesh :: proc(
 			}
 		}
 		for p in loop {
-			if math.is_nan(p[0]) || math.is_inf(p[0], 0) || math.is_nan(p[1]) || math.is_inf(p[1], 0) {
+			if math.is_nan(p[0]) || math.is_inf(p[0], 0) {
 				return {}, 0, ir.Eval_Error{
 					kind = .Param_Out_Of_Range, measured = p[0],
 					message = "extrusion loop coordinates must be finite",
 				}
 			}
-			if math.abs(p[0]) > FEATURES_MAX_COORD_MM || math.abs(p[1]) > FEATURES_MAX_COORD_MM {
+			if math.is_nan(p[1]) || math.is_inf(p[1], 0) {
+				return {}, 0, ir.Eval_Error{
+					kind = .Param_Out_Of_Range, measured = p[1],
+					message = "extrusion loop coordinates must be finite",
+				}
+			}
+			if math.abs(p[0]) > FEATURES_MAX_COORD_MM {
 				return {}, 0, ir.Eval_Error{
 					kind = .Param_Out_Of_Range, measured = p[0],
 					message = "extrusion loop coordinates must stay inside the supported ±1e7 mm range",
 				}
 			}
+			if math.abs(p[1]) > FEATURES_MAX_COORD_MM {
+				return {}, 0, ir.Eval_Error{
+					kind = .Param_Out_Of_Range, measured = p[1],
+					message = "extrusion loop coordinates must stay inside the supported ±1e7 mm range",
+				}
+			}
 		}
 		scaled_loops[i] = sketch2d.loop_to_path64(loop, scale, context.temp_allocator)
+		if len(scaled_loops[i]) < 3 {
+			return {}, 0, ir.Eval_Error{
+				kind = .Sketch_Open_Profile, measured = f64(len(scaled_loops[i])),
+				message = "extrusion loop collapses to fewer than 3 points on the grid, enlarge the profile or refine the grid scale",
+			}
+		}
 	}
 	paths, ok := poly.boolean(.Union, .Even_Odd, scaled_loops, nil, context.temp_allocator)
 	if !ok || len(paths) == 0 {
@@ -211,7 +250,8 @@ extrude_profile_mesh :: proc(
 			append(&tris, Triangle{lo[ja], lo[jb], hi[jb]}, Triangle{lo[ja], hi[jb], hi[ja]})
 		}
 	}
-	m = mesh.mesh_from_triangles(tris[:], allocator, true)
+	m = mesh.mesh_from_triangles(tris[:], allocator, false)
+	_ = mesh.mesh_check_watertight(&m, watertight_quant_inv(&m))
 	expected := math.abs(area) * height_mm
 	if math.is_nan(expected) || math.is_inf(expected, 0) || !profile_mesh_valid(&m) || math.abs(m.volume_mm3 - expected) > expected * 1e-5 {
 		mesh.mesh_destroy(&m)
@@ -233,9 +273,9 @@ revolve_profile_mesh :: proc(
 	allocator := context.allocator,
 ) -> (m: mesh.Tri_Mesh, fid: ir.Feature_Id, err: ir.Eval_Error) {
 	scale := tol.polygon_scale_inv
-	if math.is_nan(angle_deg) || !(angle_deg > 0 && angle_deg <= 360) || scale <= 0 || math.is_nan(tol.chordal_mm) || !(tol.chordal_mm > 0) || math.is_inf(tol.chordal_mm, 0) {
+	if math.is_nan(angle_deg) || !(angle_deg > 0 && angle_deg <= 360) || scale <= 0 || math.is_nan(tol.chordal_mm) || !(tol.chordal_mm > 0) || math.is_inf(tol.chordal_mm, 0) || math.is_nan(tol.linear_mm) || math.is_inf(tol.linear_mm, 0) || tol.linear_mm < 0 {
 		return {}, 0, ir.Eval_Error{
-			kind = .Param_Out_Of_Range, message = "revolve requires an angle in (0, 360] and positive grid and chord settings",
+			kind = .Param_Out_Of_Range, message = "revolve requires an angle in (0, 360] and finite non-negative grid, linear, and chord settings",
 		}
 	}
 	if len(profile_rz) < 3 || len(profile_rz) > FEATURES_MAX_LOOP_VERTS {
@@ -249,14 +289,24 @@ revolve_profile_mesh :: proc(
 	axis_snap := max(tol.linear_mm, 1e-6)
 	raw := make(poly.Path64, len(profile_rz), context.temp_allocator)
 	for p, i in profile_rz {
-		if !(p[0] >= 0) || math.is_inf(p[0], 0) || math.is_nan(p[1]) || math.is_inf(p[1], 0) {
+		if math.is_nan(p[0]) || math.is_inf(p[0], 0) || p[0] < 0 {
 			return {}, 0, ir.Eval_Error{
 				kind = .Param_Out_Of_Range, measured = p[0], message = "revolution profile coordinates must be finite with radii >= 0",
 			}
 		}
-		if p[0] > FEATURES_MAX_COORD_MM || math.abs(p[1]) > FEATURES_MAX_COORD_MM {
+		if math.is_nan(p[1]) || math.is_inf(p[1], 0) {
+			return {}, 0, ir.Eval_Error{
+				kind = .Param_Out_Of_Range, measured = p[1], message = "revolution profile coordinates must be finite",
+			}
+		}
+		if p[0] > FEATURES_MAX_COORD_MM {
 			return {}, 0, ir.Eval_Error{
 				kind = .Param_Out_Of_Range, measured = p[0], message = "revolution profile coordinates must stay inside the supported ±1e7 mm range",
+			}
+		}
+		if math.abs(p[1]) > FEATURES_MAX_COORD_MM {
+			return {}, 0, ir.Eval_Error{
+				kind = .Param_Out_Of_Range, measured = p[1], message = "revolution profile coordinates must stay inside the supported ±1e7 mm range",
 			}
 		}
 		r := f64(0) if p[0] <= axis_snap else p[0]
@@ -443,9 +493,8 @@ revolve_profile_mesh :: proc(
 			message = "revolution emitted an unexpected triangle count, check the profile for degenerate axis contacts",
 		}
 	}
-	m.idx = m.idx[:k]
 	mesh.mesh_compute_derived(&m)
-	_ = mesh.mesh_check_watertight(&m)
+	_ = mesh.mesh_check_watertight(&m, watertight_quant_inv(&m))
 	volume := m.volume_mm3
 	if !profile_mesh_valid(&m) {
 		mesh.mesh_destroy(&m)

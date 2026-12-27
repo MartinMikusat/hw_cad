@@ -1,5 +1,6 @@
 package nurbs
 
+import "core:math"
 import la "core:math/linalg"
 import "core:mem"
 
@@ -35,9 +36,19 @@ GORDON_PIVOT_REL :: 1e-12
 // Relative tolerance when harmonizing rational skin weights.
 GORDON_WEIGHT_REL :: 1e-12
 
+// Absolute floor for the derived intersection tolerance. A fixed 1e-6 would
+// swamp a micro-scale (1e-3 mm) network, so only round-off level slack is
+// granted unconditionally.
+GORDON_TOL_MIN :: 1e-12
+
+// Consecutive network chords may sweep up to ~120 degrees apart (a curved
+// network such as a torus quadrant crosses 90 degrees); only a chord that folds
+// back against its neighbour, i.e. a reversed curve, is rejected.
+GORDON_ORIENT_COS :: -0.5
+
 @(private = "file")
 gordon_scalar_finite :: proc(v: f64) -> bool {
-	return abs(v) <= max(f64)
+	return !math.is_nan(v) && !math.is_inf(v, 0)
 }
 
 @(private = "file")
@@ -82,39 +93,46 @@ gordon_check_axis :: proc(curves: []Curve, params: []f64) -> Error {
 	return .None
 }
 
-// Every row (and column) curve must travel in the same direction as curve 0,
-// otherwise the skin folds the network into a self-intersecting bowtie.
+// Net chord of a curve: end point minus start point.
+@(private = "file")
+gordon_chord :: proc(c: ^Curve) -> (chord: [3]f64, err: Error) {
+	a := curve_eval(c, 0) or_return
+	b := curve_eval(c, 1) or_return
+	chord = b - a
+	if !gordon_point_finite(chord) {
+		return {}, .Degenerate_Span
+	}
+	return chord, .None
+}
+
+// No curve may run backwards relative to its neighbour, otherwise the skin
+// folds the network into a self-intersecting bowtie. Consecutive chords are
+// compared (not every chord against curve 0): a valid curved network rotates
+// its chords — the end chords of a quarter-torus cross at 90 degrees — while a
+// flipped curve still opposes its neighbour.
 @(private = "file")
 gordon_check_orientation :: proc(curves: []Curve) -> Error {
 	if len(curves) < 2 {
 		return .Invalid_Knots
 	}
-	start, end: [3]f64
-	a, a_err := curve_eval(&curves[0], 0)
-	if a_err != .None {
-		return a_err
-	}
-	b, b_err := curve_eval(&curves[0], 1)
-	if b_err != .None {
-		return b_err
-	}
-	start, end = a, b
-	ref := end - start
-	if !gordon_point_finite(ref) || !(la.length(ref) > 0) {
+	prev := gordon_chord(&curves[0]) or_return
+	prev_len := la.length(prev)
+	if !(prev_len > 0) {
 		return .Degenerate_Span
 	}
 	for j in 1 ..< len(curves) {
-		c, c_err := curve_eval(&curves[j], 0)
-		if c_err != .None {
-			return c_err
+		cur := gordon_chord(&curves[j]) or_return
+		cur_len := la.length(cur)
+		if !(cur_len > 0) {
+			// A collapsed chord carries no direction; keep the last usable
+			// neighbour and let the station/interpolation checks decide.
+			continue
 		}
-		d, d_err := curve_eval(&curves[j], 1)
-		if d_err != .None {
-			return d_err
-		}
-		if !(la.dot(d - c, ref) > 0) {
+		// Normalized so the test is independent of model scale.
+		if !(la.dot(cur / cur_len, prev / prev_len) >= GORDON_ORIENT_COS) {
 			return .Invalid_Knots
 		}
+		prev, prev_len = cur, cur_len
 	}
 	return .None
 }
@@ -158,7 +176,9 @@ gordon_resolve_tol :: proc(g: ^Gordon_Grid) -> (tol: f64, err: Error) {
 	if !gordon_scalar_finite(diag) || diag < 0 {
 		return 0, .Invalid_Knots
 	}
-	return max(1e-6 * diag, 1e-6), .None
+	// Scale-relative floor: 1e-6 of the diagonal for a normal-size network,
+	// round-off level slack only for a micro-scale one.
+	return max(1e-6 * diag, GORDON_TOL_MIN), .None
 }
 
 // Single validation + sampling pass. When `grid` is non-nil it receives the
@@ -227,32 +247,42 @@ gordon_skin :: proc(
 	// A common denominator lets the transverse spline blend Euclidean
 	// points exactly. Independent weight scales cancel within each row.
 	if len(s.weights) > 0 {
-		// Hoist the reference column weight and validate every input weight
-		// BEFORE any write: normalizing in place made the (j == 0, i > 0)
-		// entries read the 1.0 this loop had just written.
-		w0 := s.weights[0]
-		if !gordon_scalar_finite(w0) || !(w0 > 0) {
-			surface_destroy(&s)
-			return {}, .Degenerate_Span
-		}
+		// Hoist the reference weight and validate every input weight BEFORE any
+		// write: normalizing in place made the (j == 0, i > 0) entries read the
+		// 1.0 this loop had just written.
+		//
+		// The reference is the largest weight in the net rather than weights[0]:
+		// projectively the net is scale free, so dividing by the peak is exactly
+		// the `1 / max_abs_w` rescale, and it keeps every normalized weight in
+		// (0, 1]. Dividing by a huge weights[0] instead would flush the smaller
+		// weights into the subnormal range (or to zero) before the rescale could
+		// help.
+		w_ref := 0.0
 		for w in s.weights {
 			if !gordon_scalar_finite(w) || !(w > 0) {
 				surface_destroy(&s)
 				return {}, .Degenerate_Span
 			}
+			w_ref = max(w_ref, w)
+		}
+		if !gordon_scalar_finite(w_ref) || !(w_ref > 0) {
+			surface_destroy(&s)
+			return {}, .Degenerate_Span
 		}
 		for j := s.nv - 1; j >= 0; j -= 1 {
 			scale := s.weights[j]
 			if !(scale > 0) {
 				surface_destroy(&s)
-				return {}, .Degenerate_Span
+				return {}, .Invalid_Knots
 			}
 			for i in 0 ..< s.nu {
 				k := i*s.nv + j
-				w := s.weights[i*s.nv] / w0
-				if abs(s.weights[k]/scale - w) > GORDON_WEIGHT_REL * w {
+				w := s.weights[i*s.nv] / w_ref
+				// A weight ratio that is not separable across the network cannot
+				// be harmonized into one common denominator.
+				if !gordon_scalar_finite(w) || abs(s.weights[k]/scale - w) > GORDON_WEIGHT_REL * w {
 					surface_destroy(&s)
-					return {}, .Degenerate_Span
+					return {}, .Invalid_Knots
 				}
 				s.weights[k] = w
 			}
@@ -264,12 +294,20 @@ gordon_skin :: proc(
 			return {}, .Degenerate_Span
 		}
 	}
-	delete(s.knots_v, allocator)
 	s.deg_v = degree
-	s.knots_v = make([]f64, s.nv + degree + 1, allocator)
-	if s.knots_v == nil {
-		surface_destroy(&s)
-		return {}, .Degenerate_Span
+	if len(s.knots_v) == s.nv + degree + 1 {
+		// Same knot vector length: zero it in place instead of paying an
+		// alloc/free/realloc round-trip (gordon_fit_axis overwrites it anyway).
+		for i in 0 ..< len(s.knots_v) {
+			s.knots_v[i] = 0
+		}
+	} else {
+		delete(s.knots_v, s.allocator)
+		s.knots_v = make([]f64, s.nv + degree + 1, s.allocator)
+		if s.knots_v == nil {
+			surface_destroy(&s)
+			return {}, .Degenerate_Span
+		}
 	}
 	return s, .None
 }
@@ -330,7 +368,10 @@ gordon_fit_axis :: proc(
 	for k in 0 ..< n {
 		diag := k*width + p
 		row_max := 0.0
-		for o in 0 ..< width {
+		// Scan only the U block (offsets p ..< width, the stored p+1 basis
+		// values); the leading 0 ..< p slots hold L multipliers and would
+		// dilute the row norm.
+		for o in p ..< width {
 			v := abs(lu[k*width + o])
 			if v > row_max {
 				row_max = v
@@ -467,5 +508,10 @@ gordon_eval :: proc(gs: ^Gordon_Surface, u, v: f64) -> (pt: [3]f64, err: Error) 
 	// Skinning always puts the profile parameter first, hence (v, u).
 	b := surface_eval_sample(&gs.surf_v, v, u) or_return
 	c := surface_eval_sample(&gs.tensor, u, v) or_return
-	return a.pos + b.pos - c.pos, .None
+	res := a.pos + b.pos - c.pos
+	// The blend is a difference of large terms: never let Inf/NaN escape.
+	if !gordon_point_finite(res) {
+		return {}, .Degenerate_Span
+	}
+	return res, .None
 }

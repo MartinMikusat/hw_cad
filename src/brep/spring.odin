@@ -150,12 +150,15 @@ spring_spec_validate_geometry :: proc(spec: Spring_Spec) -> ir.Eval_Error {
 			message = "spring mean radius must exceed the wire radius so the coil keeps a bore, raise mean_radius_mm or thin the wire",
 		}
 	}
-	if !(spec.pitch_mm > 2 * spec.wire_radius_mm) {
+	// Steep helices shrink perpendicular coil spacing by cos(alpha) = C / sqrt(C^2 + p^2).
+	circ := 2 * math.PI * spec.mean_radius_mm
+	perp_pitch := spec.pitch_mm * (circ / math.sqrt(circ * circ + spec.pitch_mm * spec.pitch_mm))
+	if !(perp_pitch > 2 * spec.wire_radius_mm) {
 		return ir.Eval_Error {
 			kind = .Param_Out_Of_Range,
-			measured = spec.pitch_mm,
+			measured = perp_pitch,
 			limit = 2 * spec.wire_radius_mm,
-			message = "spring pitch must exceed the wire diameter, otherwise adjacent active coils collide; raise pitch_mm or thin the wire",
+			message = "spring coil clearance (pitch * cos(helix_angle)) must exceed the wire diameter, otherwise adjacent active coils collide; raise pitch_mm, enlarge mean_radius_mm, or thin the wire",
 		}
 	}
 	if !(spec.turns > 0) {
@@ -334,8 +337,16 @@ make_helical_spring_mesh :: proc(
 
 	// f32 mesh + i32 weld keys: reject non-finite origins, anything that would
 	// flush the millimetre detail out of the f32 mantissa, and a wire radius too
-	// fine to survive the offset from the world origin.
+	// fine to survive the offset from the world origin (including axial height).
 	extent := spec.mean_radius_mm + spec.wire_radius_mm
+	height := spec.turns * spec.pitch_mm
+	if !spring_finite(height) {
+		return {}, 0, ir.Eval_Error {
+			kind = .Param_Out_Of_Range,
+			measured = height,
+			message = "helical spring height (turns * pitch_mm) overflows f64; lower turns or pitch_mm",
+		}
+	}
 	for axis, i in origin {
 		if !spring_finite(axis) {
 			return {}, 0, ir.Eval_Error {
@@ -348,7 +359,10 @@ make_helical_spring_mesh :: proc(
 			}
 		}
 		reach := math.abs(axis) + extent
-		if reach > SPRING_COORD_LIMIT_MM {
+		if i == 2 {
+			reach = max(math.abs(axis), math.abs(axis + height)) + spec.wire_radius_mm
+		}
+		if !spring_finite(reach) || reach > SPRING_COORD_LIMIT_MM {
 			return {}, 0, ir.Eval_Error {
 				kind = .Param_Out_Of_Range,
 				measured = axis,

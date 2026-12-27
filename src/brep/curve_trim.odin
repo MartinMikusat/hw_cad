@@ -1,6 +1,7 @@
 package brep
 
 import "core:math"
+import "core:mem"
 import "hwcad:nurbs"
 import poly "polygon:"
 
@@ -46,6 +47,10 @@ CELL_VERT_CACHE_CAP :: 64
 // the whole convex fan path stack-only (16 * 16 B) and leaves pathological
 // clips to the general ear-clipping/Delaunay fallback.
 CONFORMAL_TRIM_FAN_MAX :: 16
+
+// Largest single ring that gets the pairwise self-intersection check before
+// taking the no-boolean fast path. Bigger rings fall through to the sweep.
+CONFORMAL_TRIM_SIMPLE_CHECK_MAX :: 256
 
 // f32 -> f64 widening is exact, so the widened position needs no cache slot:
 // it is rebuilt from `pos_f32` only where the negative-space cross product runs.
@@ -302,6 +307,29 @@ conformal_trim_ring_doubled_area :: proc(ring: poly.Path64) -> (area: i64, ok: b
 	return area, area != 0
 }
 
+// A single even-odd ring is only safe to copy verbatim when it does not cross
+// itself; otherwise the boolean sweep has to split it into simple loops. The
+// pairwise check is bounded so pathological rings just take the sweep path.
+conformal_trim_ring_is_simple :: proc(ring: poly.Path64) -> bool {
+	n := len(ring)
+	if n < 3 || n > CONFORMAL_TRIM_SIMPLE_CHECK_MAX {
+		return false
+	}
+	for i in 0 ..< n {
+		a := poly.Segment64{ring[i], ring[(i + 1) % n]}
+		for j in i + 1 ..< n {
+			if j == i + 1 || (i == 0 && j == n - 1) {
+				continue // adjacent edges share an endpoint by construction
+			}
+			b := poly.Segment64{ring[j], ring[(j + 1) % n]}
+			if poly.segments_intersection(a, b).kind != .None {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // A simple ring is convex exactly when every consecutive cross product keeps
 // one strict sign; a zero product means a collinear (or duplicated) run, which
 // also rules out the fan because the fan triangle would be degenerate there.
@@ -404,7 +432,7 @@ conformal_trim_tessellate_nurbs :: proc(
 		if rn > 1 && ring[rn - 1] == ring[0] {
 			rn -= 1
 		}
-		if area, ring_ok := conformal_trim_ring_doubled_area(ring[:rn]); ring_ok {
+		if area, ring_ok := conformal_trim_ring_doubled_area(ring[:rn]); ring_ok && conformal_trim_ring_is_simple(ring[:rn]) {
 			if area < 0 {
 				for k in 0 ..< rn / 2 {
 					ring[k], ring[rn - 1 - k] = ring[rn - 1 - k], ring[k]
@@ -444,9 +472,10 @@ conformal_trim_tessellate_nurbs :: proc(
 	grid_count := cols * rows
 	grid_valid := make([]bool, grid_count, temp)
 	defer delete(grid_valid, temp)
+	cap_hint := nu * nv * 2 + 4 * (nu + nv)
 	grid := conformal_trim_grid{
 		surf = surf, origin = lo, step = step, same_sense = same_sense,
-		output     = make([dynamic][3][3]f32, 0, min(nu * nv * 2 + 4 * (nu + nv), 65536), temp),
+		output     = make([dynamic][3][3]f32, 0, cap_hint, temp),
 		nu         = nu,
 		nv         = nv,
 		grid_pos   = make([][3]f32, grid_count, temp),
@@ -490,6 +519,14 @@ conformal_trim_tessellate_nurbs :: proc(
 	near_buf := make(poly.Paths64, len(region), temp)
 	defer delete(near_buf, temp)
 
+	// Boundary-cell clip/triangulate scratch lives in one reusable arena so peak
+	// dead temporaries are released per cell instead of accumulating on `temp`.
+	cell_cache: conformal_trim_vert_cache
+	cell_arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&cell_arena)
+	defer mem.dynamic_arena_destroy(&cell_arena)
+	cell_scratch := mem.dynamic_arena_allocator(&cell_arena)
+
 	for j in 0..<nv {
 		y0, y1 := ys[j], ys[j + 1]
 		// Row-constant v coordinates: hoisted out of the inner `i` loop.
@@ -520,6 +557,7 @@ conformal_trim_tessellate_nurbs :: proc(
 			case .On_Boundary:
 				// Only loops overlapping this cell matter to the clip; passing the
 				// whole region would make every boundary cell scan all loops.
+				cell_cache.count = 0
 				nn := 0
 				if len(region) == 1 {
 					// Single-loop region: one hoisted bbox test instead of a scan.
@@ -545,27 +583,33 @@ conformal_trim_tessellate_nurbs :: proc(
 				cut: poly.Paths64
 				clipped: bool
 				if len(region) == 1 {
-					cut, clipped = poly.rect_clip(poly.BBox{min_x = x0, min_y = y0, max_x = x1, max_y = y1}, near, temp)
+					cut, clipped = poly.rect_clip(poly.BBox{min_x = x0, min_y = y0, max_x = x1, max_y = y1}, near, cell_scratch)
 				} else {
 					cell := [1]poly.Path64{quad[:]}
-					cut, clipped = poly.boolean(.Intersection, .Even_Odd, cell[:], near, temp)
+					cut, clipped = poly.boolean(.Intersection, .Even_Odd, cell[:], near, cell_scratch)
 				}
 				if !clipped {
-					poly.destroy_paths(cut, temp)
+					mem.dynamic_arena_reset(&cell_arena)
 					return nil, {}, false
 				}
 				if len(cut) == 0 {
-					poly.destroy_paths(cut, temp)
+					mem.dynamic_arena_reset(&cell_arena)
 					stats.skipped_cells += 1
 					continue
 				}
-				cell_cache: conformal_trim_vert_cache
 				// A clipped cell is nearly always a single small convex ring. Fan
 				// triangulating it inline skips `poly.triangulate` (scratch arena
 				// create/destroy, ear-clipping, active-list memmoves) entirely.
 				if len(cut) == 1 {
 					cring := cut[0]
-					if len(cring) >= 3 && len(cring) <= CONFORMAL_TRIM_FAN_MAX {
+					// A degenerate ring is an empty cell, not a face failure. Check
+					// both the raw clip and the branch before spending work on it.
+					if _, ring_ok := conformal_trim_ring_doubled_area(cring); !ring_ok {
+						mem.dynamic_arena_reset(&cell_arena)
+						stats.skipped_cells += 1
+						continue
+					}
+					if len(cring) <= CONFORMAL_TRIM_FAN_MAX {
 						// Clipping on a cell edge repeats points; a duplicate would
 						// make a degenerate fan triangle and a zero cross product.
 						fan: [CONFORMAL_TRIM_FAN_MAX]poly.Point64
@@ -588,7 +632,7 @@ conformal_trim_tessellate_nurbs :: proc(
 									break
 								}
 							}
-							poly.destroy_paths(cut, temp)
+							mem.dynamic_arena_reset(&cell_arena)
 							if !fan_ok {
 								return nil, {}, false
 							}
@@ -604,10 +648,22 @@ conformal_trim_tessellate_nurbs :: proc(
 						max_len = len(path)
 					}
 				}
-				faces, triangulated := poly.triangulate(cut, temp, max_len > 4)
+				faces, triangulated := poly.triangulate(cut, cell_scratch, max_len > 4)
 				if !triangulated || len(faces) == 0 {
-					poly.destroy_paths(faces, temp)
-					poly.destroy_paths(cut, temp)
+					// A zero-area sliver can defeat triangulation; skip the empty
+					// cell instead of discarding the whole face.
+					degenerate := true
+					for path in cut {
+						if _, ring_ok := conformal_trim_ring_doubled_area(path); ring_ok {
+							degenerate = false
+							break
+						}
+					}
+					mem.dynamic_arena_reset(&cell_arena)
+					if degenerate {
+						stats.skipped_cells += 1
+						continue
+					}
 					return nil, {}, false
 				}
 				emit_ok := true
@@ -617,8 +673,7 @@ conformal_trim_tessellate_nurbs :: proc(
 						break
 					}
 				}
-				poly.destroy_paths(faces, temp)
-				poly.destroy_paths(cut, temp)
+				mem.dynamic_arena_reset(&cell_arena)
 				if !emit_ok {
 					return nil, {}, false
 				}

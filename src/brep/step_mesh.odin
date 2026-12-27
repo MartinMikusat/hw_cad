@@ -59,6 +59,8 @@ orient_tri_to_normal :: #force_inline proc(a, b, c: [3]f64, target_n: [3]f64) ->
 	}
 	e1x, e1y, e1z := b[0] - a[0], b[1] - a[1], b[2] - a[2]
 	e2x, e2y, e2z := c[0] - a[0], c[1] - a[1], c[2] - a[2]
+	e1_2 := e1x * e1x + e1y * e1y + e1z * e1z
+	e2_2 := e2x * e2x + e2y * e2y + e2z * e2z
 	nx := e1y * e2z - e1z * e2y
 	ny := e1z * e2x - e1x * e2z
 	nz := e1x * e2y - e1y * e2x
@@ -67,8 +69,11 @@ orient_tri_to_normal :: #force_inline proc(a, b, c: [3]f64, target_n: [3]f64) ->
 	if !finite_f64(tn2) || !finite_f64(n2) || !(tn2 > 0) || !(n2 > 0) {
 		return {}, false
 	}
-	// Relative guard: a normal that is rounding noise compared to the surface normal is degenerate.
-	if tn2 <= 1e-24 * n2 {
+	// Scale-free guard: tn2 == |e1|^2 * |e2|^2 * sin^2(theta), so comparing it against the edge
+	// product rejects only triangles whose turn is pure rounding noise. The previous n2 (surface
+	// normal) ratio was unit-dependent, so it silently dropped valid sub-millimetre facets and
+	// accepted slivers on far-from-origin models.
+	if !(e1_2 > 0) || !(e2_2 > 0) || tn2 <= 1e-24 * e1_2 * e2_2 {
 		return {}, false
 	}
 	if nx * target_n[0] + ny * target_n[1] + nz * target_n[2] < 0 {
@@ -131,7 +136,9 @@ analytic_project_uv :: #force_inline proc(s: ^step_brep.Analytic_Surface, p: [3]
 // of revolution (rho -> 0), where atan2 is numerically meaningless and would poison the unwrap.
 analytic_project_uv_carry :: proc(s: ^step_brep.Analytic_Surface, p: [3]f64, prev: [2]f64, have_prev: bool) -> [2]f64 {
 	uv := analytic_project_uv(s, p)
-	if !have_prev || (s.kind != .Sphere && s.kind != .Torus) {
+	// Cylinders never carry: their rho is the surface radius, not a distance to the axis. A cone
+	// only reaches rho == 0 at its apex, where atan2 is equally meaningless, so it joins the set.
+	if !have_prev || (s.kind != .Sphere && s.kind != .Torus && s.kind != .Cone) {
 		return uv
 	}
 	d := [3]f64{p[0] - s.frame.origin[0], p[1] - s.frame.origin[1], p[2] - s.frame.origin[2]}
@@ -279,9 +286,12 @@ tessellate_planar_face :: proc(
 						before := len(out)
 						append_oriented_tri(out, pts[ridx[0]], pts[ridx[1]], pts[ridx[2]], tn)
 						append_oriented_tri(out, pts[ridx[0]], pts[ridx[2]], pts[ridx[3]], tn)
-						if len(out) > before {
+						// P9: only a complete two-triangle quad may claim this path; a half-quad
+						// would ship a hole, so roll it back and let the CDT decide.
+						if len(out) - before == 2 {
 							return true
 						}
+						resize(out, before)
 					}
 				} else {
 					sign := 0.0
@@ -309,9 +319,12 @@ tessellate_planar_face :: proc(
 						for k := 1; k + 1 < n; k += 1 {
 							append_oriented_tri(out, pts[ridx[0]], pts[ridx[k]], pts[ridx[k + 1]], tn)
 						}
-						if len(out) > before {
+						// A convex fan must emit exactly n-2 triangles; any rejected sliver would
+						// leave a gap, so roll back and defer the whole loop to the CDT.
+						if len(out) - before == n - 2 {
 							return true
 						}
+						resize(out, before)
 					}
 				}
 			}
@@ -345,6 +358,7 @@ tessellate_planar_face :: proc(
 	if !ok_t || len(tris) == 0 {
 		return false
 	}
+	cdt_before := len(out)
 	for tri in tris {
 		if len(tri) != 3 { continue }
 		u0 := sketch2d.grid_to_mm(tri[0].x, scale_inv)
@@ -360,7 +374,7 @@ tessellate_planar_face :: proc(
 		p2 := s.frame.origin + u2 * s.frame.x_dir + v2 * s.frame.y_dir
 		append_oriented_tri(out, p0, p1, p2, tn)
 	}
-	return true
+	return len(out) > cdt_before
 }
 
 // Tessellates a trimmed curved analytic face (cylinder, cone, sphere, torus).
@@ -383,7 +397,8 @@ tessellate_curved_analytic_face :: proc(
 			prev = uvs[pi]
 			have_prev = true
 		}
-		_ = unwrap_angle_seq(uvs, wrap_v)
+		// A1: in-place unwrap; the reported extent is recomputed after the hole shift below.
+		unwrap_angle_seq(uvs, wrap_v)
 		uv_loops[li] = uvs
 	}
 	// A2: shift inner loops near the reference loop's mean angle so hole rings align across the
@@ -523,12 +538,17 @@ tessellate_curved_analytic_face :: proc(
 				// leaves a pinhole crack around the tip; the loop point is watertight by
 				// construction and saves one surface evaluation.
 				apex = ring[apex_idx]
+				// H2: a partial fan is rolled back before the generic paths run, otherwise the
+				// already-appended triangles are emitted a second time by the grid/CDT fallback.
+				out_before := len(out)
+				fan_edge_count := 0
 				for i := 0; i < n_ring; i += 1 {
 					j := (i + 1) % n_ring
 					if math.abs(uv_loops[0][i][1] - v_apex) <= apex_eps ||
 					   math.abs(uv_loops[0][j][1] - v_apex) <= apex_eps {
 						continue
 					}
+					fan_edge_count += 1
 					p0, p1 := ring[i], ring[j]
 					um := (uv_loops[0][i][0] + uv_loops[0][j][0]) * 0.5
 					vm := (uv_loops[0][i][1] + uv_loops[0][j][1]) * 0.5
@@ -538,11 +558,12 @@ tessellate_curved_analytic_face :: proc(
 						emitted_fan += 1
 					}
 				}
-				// H1: require the fan to cover at least half of the available ring edges, so a
-				// near-total rejection cannot masquerade as a complete seam-slit cap.
-				if emitted_fan > 0 && emitted_fan * 2 >= n_ring - 2 {
+				// H1/H2: only a fan that covers every available ring edge is a complete seam-slit
+				// cap. Anything less is discarded here so it cannot be emitted twice.
+				if emitted_fan > 0 && emitted_fan == fan_edge_count {
 					return true
 				}
+				resize(out, out_before)
 			}
 		}
 	}
@@ -566,6 +587,7 @@ tessellate_curved_analytic_face :: proc(
 				nrm_grid[row + iu] = gn
 			}
 		}
+		grid_before := len(out)
 		for iv := 0; iv < nv; iv += 1 {
 			r0 := iv * stride
 			r1 := r0 + stride
@@ -580,7 +602,7 @@ tessellate_curved_analytic_face :: proc(
 				append_oriented_tri(out, p00, p11, p01, tn)
 			}
 		}
-		return true
+		return len(out) > grid_before
 	}
 
 	// Special case 2: Closed full-turn cylinder/cone/sphere/torus band bounded by two parallel constant-v loops
@@ -625,6 +647,7 @@ tessellate_curved_analytic_face :: proc(
 					nrm_grid[row + iu] = gn
 				}
 			}
+			grid_before := len(out)
 			for iv := 0; iv < nv; iv += 1 {
 				r0 := iv * stride
 				r1 := r0 + stride
@@ -639,7 +662,7 @@ tessellate_curved_analytic_face :: proc(
 					append_oriented_tri(out, p00, p11, p01, tn)
 				}
 			}
-			return true
+			return len(out) > grid_before
 		}
 	}
 
@@ -674,6 +697,7 @@ tessellate_curved_analytic_face :: proc(
 					nrm_grid[row + iu] = gn
 				}
 			}
+			grid_before := len(out)
 			for iv := 0; iv < nv; iv += 1 {
 				r0 := iv * stride
 				r1 := r0 + stride
@@ -688,14 +712,15 @@ tessellate_curved_analytic_face :: proc(
 					append_oriented_tri(out, p00, p11, p01, tn)
 				}
 			}
-			return true
+			return len(out) > grid_before
 		}
 		// Pole-touching spherical lune/sector (e.g. v reaches +-pi/2 and u spans cleanly in [u0_min, u0_max])
 		// OR a full closed sphere bounded by a single pole-to-pole meridian seam-slit.
 		if (v0_min < -math.PI * 0.49 || v0_max > math.PI * 0.49) && (v0_max - v0_min) > 1e-3 {
-			// Compute raw (non-unwrapped) angle range and wrapped deviation from the first
-			// non-pole longitude so a seam at +-pi never splits into two fake extremes.
-			raw_u_min, raw_u_max := math.F64_MAX, -math.F64_MAX
+			// Seam-continuous angle range measured around the first non-pole longitude: a sector
+			// that crosses +-pi would otherwise report a raw atan2 span of ~5.8 rad instead of its
+			// true ~1 rad sweep and be resampled as a near-full turn with doubled seam geometry.
+			u_rel_min, u_rel_max := math.F64_MAX, -math.F64_MAX
 			u_ref := 0.0
 			have_ref := false
 			max_meridian_dev := 0.0
@@ -706,10 +731,11 @@ tessellate_curved_analytic_face :: proc(
 					u_ref = uv[0]
 					have_ref = true
 				}
-				dev := math.abs(math.remainder(uv[0] - u_ref, 2.0 * math.PI))
+				u_rel := u_ref + math.remainder(uv[0] - u_ref, 2.0 * math.PI)
+				dev := math.abs(u_rel - u_ref)
 				if dev > max_meridian_dev { max_meridian_dev = dev }
-				if uv[0] < raw_u_min { raw_u_min = uv[0] }
-				if uv[0] > raw_u_max { raw_u_max = uv[0] }
+				if u_rel < u_rel_min { u_rel_min = u_rel }
+				if u_rel > u_rel_max { u_rel_max = u_rel }
 			}
 			// Special case 3b: Full closed 360-degree sphere bounded by a single pole-to-pole
 			// meridian seam-slit (forward + backward along one longitude, e.g. SolidWorks/RatRig).
@@ -732,6 +758,7 @@ tessellate_curved_analytic_face :: proc(
 						nrm_grid[row + iu] = gn
 					}
 				}
+				grid_before := len(out)
 				for iv := 0; iv < nv; iv += 1 {
 					r0 := iv * stride
 					r1 := r0 + stride
@@ -746,10 +773,10 @@ tessellate_curved_analytic_face :: proc(
 						append_oriented_tri(out, p00, p11, p01, tn)
 					}
 				}
-				return true
+				return len(out) > grid_before
 			}
-			if (u0_max - u0_min) > 1e-3 && raw_u_max > raw_u_min + 1e-3 {
-				nu := clamp(int(math.ceil((raw_u_max - raw_u_min) / (2.0 * math.PI) * f64(max(grid_res, 12) * 2))), 6, 48)
+			if (u0_max - u0_min) > 1e-3 && u_rel_max > u_rel_min + 1e-3 {
+				nu := clamp(int(math.ceil((u_rel_max - u_rel_min) / (2.0 * math.PI) * f64(max(grid_res, 12) * 2))), 6, 48)
 				nv := clamp(int(math.ceil((v0_max - v0_min) / math.PI * f64(max(grid_res, 10)))), 6, 24)
 				// P11: node-cached grid (one eval per vertex instead of four per quad); the node
 				// parameters match the former per-quad `ua/ub/va/vb` expressions exactly.
@@ -760,11 +787,12 @@ tessellate_curved_analytic_face :: proc(
 					vv := v0_min + (v0_max - v0_min) * f64(iv) / f64(nv)
 					row := iv * stride
 					for iu := 0; iu <= nu; iu += 1 {
-						gp, gn := step_brep.analytic_surface_eval(s, raw_u_min + (raw_u_max - raw_u_min) * f64(iu) / f64(nu), vv)
+						gp, gn := step_brep.analytic_surface_eval(s, u_rel_min + (u_rel_max - u_rel_min) * f64(iu) / f64(nu), vv)
 						pos_grid[row + iu] = gp
 						nrm_grid[row + iu] = gn
 					}
 				}
+				grid_before := len(out)
 				for iv := 0; iv < nv; iv += 1 {
 					r0 := iv * stride
 					r1 := r0 + stride
@@ -779,7 +807,7 @@ tessellate_curved_analytic_face :: proc(
 						append_oriented_tri(out, p00, p11, p01, tn)
 					}
 				}
-				return true
+				return len(out) > grid_before
 			}
 		}
 	}
@@ -877,6 +905,7 @@ tessellate_curved_analytic_face :: proc(
 	if !ok_t || len(tris) == 0 {
 		return false
 	}
+	cdt_before := len(out)
 	for tri in tris {
 		if len(tri) != 3 { continue }
 		u0 := sketch2d.grid_to_mm(tri[0].x, scale_inv)
@@ -891,7 +920,7 @@ tessellate_curved_analytic_face :: proc(
 		tn := n0 if rf.same_sense else [3]f64{-n0[0], -n0[1], -n0[2]}
 		append_oriented_tri(out, p0, p1, p2, tn)
 	}
-	return true
+	return len(out) > cdt_before
 }
 
 @(private = "file")
@@ -955,8 +984,13 @@ try_trim_bspline_face :: proc(
 		if n < 3 { return false }
 		// Use nesting parity because STEP can omit the explicit outer bound.
 		loops[li] = nurbs.trim_loop_make(uv[:n], false, context.temp_allocator)
-		// A nonzero signed area requires at least three distinct UV points.
-		if len(loops[li].pts) < 3 || loops[li].signed_area == 0 { return false }
+		// A nonzero signed area requires at least three distinct UV points. Test it against the
+		// loop's own bounding box instead of an exact zero so a needle-thin Newton-degenerate
+		// loop is rejected the same way regardless of patch scale.
+		bbox_area := (loops[li].bmax[0] - loops[li].bmin[0]) * (loops[li].bmax[1] - loops[li].bmin[1])
+		if len(loops[li].pts) < 3 || math.abs(loops[li].signed_area) <= 1e-12 * max(1e-12, bbox_area) {
+			return false
+		}
 		projected_loops[li] = loops[li].pts
 		for d in 0 ..< 2 {
 			if loops[li].bmax[d] <= loops[li].bmin[d] { return false }

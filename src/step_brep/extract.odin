@@ -88,7 +88,8 @@ value_as_int :: proc(v: p21.Value) -> (int, bool) {
 	case .Real:
 		if !is_finite_val(v.real_val) { return 0, false }
 		r := math.round(v.real_val)
-		if math.abs(r - v.real_val) > 1e-9 || r < f64(min(int)) || r > f64(max(int)) { return 0, false }
+		// `2^63` converts to `min(int)` under two's complement; compare against the exclusive bound.
+		if math.abs(r - v.real_val) > 1e-9 || r < f64(min(int)) || r >= 9223372036854775808.0 { return 0, false }
 		return int(r), true
 	case:
 		return 0, false
@@ -112,58 +113,130 @@ summarize :: proc(f: ^p21.File) -> Summary {
 	}
 	len_s, ang_s := detect_unit_scales(f)
 	s := Summary{length_scale_mm = len_s, angle_scale_rad = ang_s}
-	for ent in f.entities {
+	// One pass, no per-entity copy: `Entity` is 56 bytes and files carry millions of them.
+	for &ent in f.entities {
 		if ent.is_complex {
 			// A dangling part span would read past `complex_parts`; skip the entity instead.
 			if !span_in_bounds(ent.parts, len(f.complex_parts)) { continue }
-			parts := f.complex_parts[ent.parts.offset:ent.parts.offset + ent.parts.count]
-			for part in parts {
-				if part.type_name == "B_SPLINE_SURFACE" || part.type_name == "B_SPLINE_SURFACE_WITH_KNOTS" {
-					s.bspline_surfs += 1
-					break
+			has_surf := false
+			has_crv := false
+			for &part in f.complex_parts[ent.parts.offset:ent.parts.offset + ent.parts.count] {
+				switch part.type_name {
+				case "B_SPLINE_SURFACE", "B_SPLINE_SURFACE_WITH_KNOTS", "BEZIER_SURFACE":
+					has_surf = true
+				case "B_SPLINE_CURVE", "B_SPLINE_CURVE_WITH_KNOTS", "BEZIER_CURVE":
+					has_crv = true
 				}
 			}
-			for part in parts {
-				if part.type_name == "B_SPLINE_CURVE" || part.type_name == "B_SPLINE_CURVE_WITH_KNOTS" {
-					s.bspline_curves += 1
-					break
-				}
-			}
+			if has_surf { s.bspline_surfs += 1 }
+			if has_crv { s.bspline_curves += 1 }
 			continue
 		}
 		switch ent.type_name {
 		case "ADVANCED_FACE":                 s.advanced_faces += 1
 		case "CLOSED_SHELL":                  s.closed_shells += 1
 		case "OPEN_SHELL":                    s.open_shells += 1
-		case "MANIFOLD_SOLID_BREP":           s.manifold_solids += 1
+		case "MANIFOLD_SOLID_BREP",
+		     "BREP_WITH_VOIDS",
+		     "FACETED_BREP",
+		     "SHELL_BASED_SURFACE_MODEL":
+			s.manifold_solids += 1
 		case "NEXT_ASSEMBLY_USAGE_OCCURRENCE": s.occurrences += 1
 		case "PLANE":                         s.planes += 1
 		case "CYLINDRICAL_SURFACE":           s.cylinders += 1
 		case "CONICAL_SURFACE":               s.cones += 1
 		case "SPHERICAL_SURFACE":             s.spheres += 1
 		case "TOROIDAL_SURFACE":              s.tori += 1
-		case "B_SPLINE_SURFACE_WITH_KNOTS":   s.bspline_surfs += 1
-		case "B_SPLINE_CURVE_WITH_KNOTS":     s.bspline_curves += 1
+		case "B_SPLINE_SURFACE",
+		     "B_SPLINE_SURFACE_WITH_KNOTS",
+		     "BEZIER_SURFACE":
+			s.bspline_surfs += 1
+		case "B_SPLINE_CURVE",
+		     "B_SPLINE_CURVE_WITH_KNOTS",
+		     "BEZIER_CURVE":
+			s.bspline_curves += 1
 		}
 	}
 	return s
 }
 
+// Exact `prefix` and `name` enum tokens of an `SI_UNIT(prefix, name)` argument list.
+// Parsed token equality keeps `.STERADIAN.` from matching a `.RADIAN.` substring test.
+@(private = "file")
+si_unit_tokens :: proc(args_raw: string) -> (prefix: string, has_prefix: bool, name: string, ok: bool) {
+	pa := p21.parse_args(args_raw, context.temp_allocator)
+	defer p21.parsed_args_destroy(&pa)
+	args, ok_args := top_args(&pa)
+	if !ok_args || len(args) < 2 || args[1].kind != .Enum {
+		return "", false, "", false
+	}
+	#partial switch args[0].kind {
+	case .Null:
+		// `SI_UNIT($,.METRE.)` is the unprefixed base unit.
+		return "", false, args[1].str_val, true
+	case .Enum:
+		return args[0].str_val, true, args[1].str_val, true
+	}
+	return "", false, "", false
+}
+
 si_unit_factor :: proc(args_raw: string, is_angle: bool) -> (f64, bool) {
+	prefix, has_prefix, name, ok_tokens := si_unit_tokens(args_raw)
+	if !ok_tokens { return 0, false }
 	if is_angle {
-		if strings.contains(args_raw, ".RADIAN.") { return 1.0, true }
-		if strings.contains(args_raw, ".DEGREE.") { return math.PI / 180.0, true }
+		if name == "RADIAN" { return 1.0, true }
+		if name == "DEGREE" { return math.PI / 180.0, true }
 		return 0, false
 	}
-	if strings.contains(args_raw, ".METRE.") {
-		if strings.contains(args_raw, ".MILLI.") { return 1.0, true }
-		if strings.contains(args_raw, ".CENTI.") { return 10.0, true }
-		if strings.contains(args_raw, ".DECI.") { return 100.0, true }
-		if strings.contains(args_raw, ".MICRO.") { return 0.001, true }
-		if strings.contains(args_raw, ".KILO.") { return 1.0e6, true }
-		return 1000.0, true
+	if name != "METRE" { return 0, false }
+	if !has_prefix { return 1000.0, true }
+	switch prefix {
+	case "MILLI": return 1.0, true
+	case "CENTI": return 10.0, true
+	case "DECI":  return 100.0, true
+	case "MICRO": return 0.001, true
+	case "NANO":  return 1.0e-6, true
+	case "DECA":  return 1.0e4, true
+	case "HECTO": return 1.0e5, true
+	case "KILO":  return 1.0e6, true
+	case "MEGA":  return 1.0e9, true
 	}
+	// An unknown prefix must not silently become millimetres; the caller falls back explicitly.
 	return 0, false
+}
+
+// Magnitude × base-unit factor of a `*_MEASURE_WITH_UNIT(value, unit_ref)` argument list.
+@(private = "file")
+measure_with_unit_factor :: proc(f: ^p21.File, args_raw: string, is_angle: bool, depth: int) -> (f64, bool) {
+	pa := p21.parse_args(args_raw, context.temp_allocator)
+	defer p21.parsed_args_destroy(&pa)
+	args, ok_args := top_args(&pa)
+	if !ok_args || len(args) < 2 || args[1].kind != .Ref {
+		return 0, false
+	}
+	factor: f64
+	#partial switch args[0].kind {
+	case .Typed:
+		// `LENGTH_MEASURE(1.0)`-style wrapper: the magnitude lives in the inner list.
+		if !span_in_bounds(args[0].list, len(pa.values)) || args[0].list.count < 1 {
+			return 0, false
+		}
+		inner, ok_inner := value_as_real(pa.values[args[0].list.offset])
+		if !ok_inner { return 0, false }
+		factor = inner
+	case .Int, .Real:
+		mag, ok_mag := value_as_real(args[0])
+		if !ok_mag { return 0, false }
+		factor = mag
+	case:
+		return 0, false
+	}
+	if !(factor > 0) || !is_finite_val(factor) { return 0, false }
+	base, ok_base := resolve_unit_scale(f, args[1].ref_id, is_angle, depth + 1)
+	if !ok_base { return 0, false }
+	total := factor * base
+	if !(total > 0) || !is_finite_val(total) { return 0, false }
+	return total, true
 }
 
 resolve_unit_scale :: proc(f: ^p21.File, id: u32, is_angle: bool, depth := 0) -> (f64, bool) {
@@ -176,35 +249,7 @@ resolve_unit_scale :: proc(f: ^p21.File, id: u32, is_angle: bool, depth := 0) ->
 	if !ent.is_complex {
 		if (is_angle && ent.type_name == "PLANE_ANGLE_MEASURE_WITH_UNIT") ||
 		   (!is_angle && ent.type_name == "LENGTH_MEASURE_WITH_UNIT") {
-			pa := p21.parse_args(ent.args_raw, context.temp_allocator)
-			defer p21.parsed_args_destroy(&pa)
-			args, ok_args := top_args(&pa)
-			if !ok_args || len(args) < 2 || args[1].kind != .Ref {
-				return 0, false
-			}
-			factor: f64
-			#partial switch args[0].kind {
-			case .Typed:
-				// `LENGTH_MEASURE(1.0)`-style wrapper: the magnitude lives in the inner list.
-				if !span_in_bounds(args[0].list, len(pa.values)) || args[0].list.count < 1 {
-					return 0, false
-				}
-				inner, ok_inner := value_as_real(pa.values[args[0].list.offset])
-				if !ok_inner { return 0, false }
-				factor = inner
-			case .Int, .Real:
-				mag, ok_mag := value_as_real(args[0])
-				if !ok_mag { return 0, false }
-				factor = mag
-			case:
-				return 0, false
-			}
-			if !(factor > 0) || !is_finite_val(factor) { return 0, false }
-			base_s, base_ok := resolve_unit_scale(f, args[1].ref_id, is_angle, depth + 1)
-			if !base_ok { return 0, false }
-			total := factor * base_s
-			if !(total > 0) || !is_finite_val(total) { return 0, false }
-			return total, true
+			return measure_with_unit_factor(f, ent.args_raw, is_angle, depth)
 		}
 		return 0, false
 	}
@@ -214,7 +259,9 @@ resolve_unit_scale :: proc(f: ^p21.File, id: u32, is_angle: bool, depth := 0) ->
 	conv_ref: u32 = 0
 	si_factor: f64 = 0
 	has_si := false
-	for part in f.complex_parts[ent.parts.offset:ent.parts.offset + ent.parts.count] {
+	measure_factor: f64 = 0
+	has_measure := false
+	for &part in f.complex_parts[ent.parts.offset:ent.parts.offset + ent.parts.count] {
 		if (is_angle && part.type_name == "PLANE_ANGLE_UNIT") ||
 		   (!is_angle && part.type_name == "LENGTH_UNIT") {
 			has_kind = true
@@ -230,15 +277,32 @@ resolve_unit_scale :: proc(f: ^p21.File, id: u32, is_angle: bool, depth := 0) ->
 				si_factor = fs
 				has_si = true
 			}
+		} else if part.type_name == "MEASURE_WITH_UNIT" ||
+		          part.type_name == "LENGTH_MEASURE_WITH_UNIT" ||
+		          part.type_name == "PLANE_ANGLE_MEASURE_WITH_UNIT" {
+			// AP242 may inline the measure part instead of referencing a separate entity.
+			if mf, mok := measure_with_unit_factor(f, part.args_raw, is_angle, depth); mok {
+				measure_factor = mf
+				has_measure = true
+			}
 		}
 	}
 	if !has_kind { return 0, false }
 	if conv_ref != 0 {
-		return resolve_unit_scale(f, conv_ref, is_angle, depth + 1)
+		base, ok_base := resolve_unit_scale(f, conv_ref, is_angle, depth + 1)
+		if !ok_base { return 0, false }
+		if !has_measure { return base, true }
+		total := measure_factor * base
+		if !(total > 0) || !is_finite_val(total) { return 0, false }
+		return total, true
 	}
-	if has_si {
-		return si_factor, true
+	if has_si && has_measure {
+		total := measure_factor * si_factor
+		if !(total > 0) || !is_finite_val(total) { return 0, false }
+		return total, true
 	}
+	if has_si { return si_factor, true }
+	if has_measure { return measure_factor, true }
 	return 0, false
 }
 
@@ -387,9 +451,13 @@ expand_knots :: proc(
 	has_prev := false
 	k := 0
 	for m, i in mults {
-		// Distinct knot values must be finite and monotone before they are expanded.
+		// Distinct knot values must be finite and strictly increasing before they are expanded.
 		val, ok_v := value_as_real(knots[i])
-		if !ok_v || (has_prev && val < prev) {
+		if !ok_v || math.is_nan(val) || math.is_inf(val, 0) {
+			delete(out, allocator)
+			return nil, false
+		}
+		if has_prev && !(val > prev) {
 			delete(out, allocator)
 			return nil, false
 		}
@@ -477,9 +545,13 @@ extract_bspline_surface :: proc(
 		if !span_in_bounds(ent.parts, len(f.complex_parts)) {
 			return {}, "complex entity part span out of bounds", false
 		}
-		for part in f.complex_parts[ent.parts.offset:ent.parts.offset + ent.parts.count] {
+		parts := f.complex_parts[ent.parts.offset:ent.parts.offset + ent.parts.count]
+		for &part in parts {
 			switch part.type_name {
 			case "B_SPLINE_SURFACE":
+				if n_args >= len(args) {
+					return {}, "too many B_SPLINE_SURFACE complex parts", false
+				}
 				slot, pushed := push_args(args[:], &n_args, part.args_raw)
 				if !pushed {
 					return {}, "complex B_SPLINE_SURFACE has no arguments", false
@@ -501,6 +573,9 @@ extract_bspline_surface :: proc(
 				ctrl_rows = rows
 				has_base = true
 			case "B_SPLINE_SURFACE_WITH_KNOTS":
+				if n_args >= len(args) {
+					return {}, "too many B_SPLINE_SURFACE_WITH_KNOTS complex parts", false
+				}
 				slot, pushed := push_args(args[:], &n_args, part.args_raw)
 				if !pushed {
 					return {}, "complex B_SPLINE_SURFACE_WITH_KNOTS has no arguments", false
@@ -521,6 +596,9 @@ extract_bspline_surface :: proc(
 				u_mults, v_mults, u_knots, v_knots = um, vm, uk, vk
 				has_knots = true
 			case "RATIONAL_B_SPLINE_SURFACE":
+				if n_args >= len(args) {
+					return {}, "too many RATIONAL_B_SPLINE_SURFACE complex parts", false
+				}
 				slot, pushed := push_args(args[:], &n_args, part.args_raw)
 				if !pushed {
 					return {}, "complex RATIONAL_B_SPLINE_SURFACE has no arguments", false
@@ -596,6 +674,10 @@ extract_bspline_surface :: proc(
 	}
 
 	ctrl = make([][3]f64, nu * nv, allocator)
+	// Control points are shared between adjacent surfaces far more often than they are unique;
+	// memoizing the parse per surface avoids re-destroying/re-parsing the same #ref nu*nv times.
+	pt_cache: map[u32][3]f64
+	defer delete(pt_cache)
 	for i in 0..<nu {
 		row, ok_row := list_slice(base_values, ctrl_rows[i])
 		if !ok_row || len(row) != nv {
@@ -606,9 +688,16 @@ extract_bspline_surface :: proc(
 			if ref.kind != .Ref {
 				return {}, "control point entry is not a #ref", false
 			}
-			pt, ok_pt := resolve_cartesian_point(f, ref.ref_id, scale_mm)
-			if !ok_pt {
-				return {}, fmt.tprintf("unresolved CARTESIAN_POINT #%d", ref.ref_id), false
+			pt: [3]f64
+			if cached, hit := pt_cache[ref.ref_id]; hit {
+				pt = cached
+			} else {
+				resolved, ok_pt := resolve_cartesian_point(f, ref.ref_id, scale_mm)
+				if !ok_pt {
+					return {}, fmt.tprintf("unresolved CARTESIAN_POINT #%d", ref.ref_id), false
+				}
+				pt = resolved
+				pt_cache[ref.ref_id] = pt
 			}
 			ctrl[i * nv + j] = pt
 		}
