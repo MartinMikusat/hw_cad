@@ -18,7 +18,10 @@ import p21 "hwcad:step_p21"
 STEP_EXPORT_TEST_ESCAPED_NAME :: "\\X2\\00D8\\X0\\''\\\\\\X2\\D83DDE00\\X0\\"
 STEP_EXPORT_TEST_FILE_NAME :: "FILE_NAME('" + STEP_EXPORT_TEST_ESCAPED_NAME + ".step',"
 STEP_EXPORT_TEST_SHAPE_REP :: "SHAPE_REPRESENTATION('" + STEP_EXPORT_TEST_ESCAPED_NAME + "',"
-STEP_EXPORT_TEST_PRODUCT :: "PRODUCT('" + STEP_EXPORT_TEST_ESCAPED_NAME + "','" + STEP_EXPORT_TEST_ESCAPED_NAME + "',(#3));"
+// PRODUCT carries four attributes (identification, name, description, frame_of_reference); the
+// identification slot is the sanitized identifier — four non-identifier runes (Ø, ', \, 😀) each
+// collapse to one '_' — and the description stays empty.
+STEP_EXPORT_TEST_PRODUCT :: "PRODUCT('____','" + STEP_EXPORT_TEST_ESCAPED_NAME + "','',(#3));"
 
 step_export_check_tracker :: proc(t: ^testing.T, tracker: ^mem.Tracking_Allocator) {
 	testing.expect_value(t, len(tracker.allocation_map), 0)
@@ -71,9 +74,9 @@ test_step_ap242_faceted_export_roundtrip :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(txt, "SHAPE_DEFINITION_REPRESENTATION"), "missing representation link")
 	testing.expect(t, strings.contains(txt, "END-ISO-10303-21;"), "missing Part 21 epilogue")
 	// HEADER regressions: the ".step" extension must sit inside the escaped string literal, and
-	// PRODUCT must carry exactly three arguments (id, name, frame_of_reference).
+	// PRODUCT must carry exactly four arguments (id, name, description, frame_of_reference).
 	testing.expect(t, strings.contains(txt, "FILE_NAME('hw_cad_box.step',"), "FILE_NAME must quote name plus .step extension")
-	testing.expect(t, strings.contains(txt, "PRODUCT('hw_cad_box','hw_cad_box',(#3));"), "PRODUCT must carry exactly three arguments")
+	testing.expect(t, strings.contains(txt, "PRODUCT('hw_cad_box','hw_cad_box','',(#3));"), "PRODUCT must carry exactly four arguments")
 	testing.expect(t, !strings.contains(txt, "FILE_NAME('hw_cad_box,'.step"), "extension must not leak outside the quoted FILE_NAME")
 
 	f: p21.File
@@ -189,11 +192,40 @@ test_step_ap242_faceted_export_escapes_strings :: proc(t: ^testing.T) {
 
 	testing.expect(t, strings.contains(txt, STEP_EXPORT_TEST_FILE_NAME), "FILE_NAME must escape apostrophe, backslash and non-ASCII")
 	testing.expect(t, strings.contains(txt, STEP_EXPORT_TEST_SHAPE_REP), "SHAPE_REPRESENTATION must use the same escaping")
-	testing.expect(t, strings.contains(txt, STEP_EXPORT_TEST_PRODUCT), "PRODUCT must carry exactly three arguments")
+	testing.expect(t, strings.contains(txt, STEP_EXPORT_TEST_PRODUCT), "PRODUCT must carry exactly four arguments")
 	// No raw non-ASCII byte may leak into the document, and backslashes must be doubled.
 	testing.expect(t, !strings.contains(txt, "Ø"), "non-ASCII runes must be \\X2\\ escaped")
 	testing.expect(t, !strings.contains(txt, "'\\😀'"), "raw astral rune must not survive")
 	testing.expect(t, strings.contains(txt, "\\\\\\X2\\"), "backslash must be doubled before an escape directive")
+
+	f: p21.File
+	perr := p21.parse(transmute([]byte)txt, &f)
+	defer p21.file_destroy(&f)
+	testing.expect_value(t, perr.message, "")
+	testing.expect_value(t, f.schema, p21.Schema_Kind.AP242)
+}
+
+@(test)
+test_step_ap242_faceted_export_rejects_lone_surrogates :: proc(t: ^testing.T) {
+	xs := [3]f32{0, 1, 0}
+	ys := [3]f32{0, 0, 1}
+	zs := [3]f32{0, 0, 0}
+	idx := [3]u32{0, 1, 2}
+	m := mesh.Tri_Mesh{vx = xs[:], vy = ys[:], vz = zs[:], idx = idx[:], tri_count = 1}
+
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	defer step_export_check_tracker(t, &tracker)
+	alloc := mem.tracking_allocator(&tracker)
+
+	// ED A0 80 is the (illegal) UTF-8 encoding of the lone high surrogate U+D800. It must never
+	// surface as \X2\D800\X0\, which every consumer would decode into an unpaired UTF-16 code unit.
+	txt := export_step_ap242_faceted(&m, "bad\xED\xA0\x80name", alloc)
+	defer delete(txt, alloc)
+
+	testing.expect(t, len(txt) > 0, "a lone surrogate in the name must not abort the export")
+	testing.expect(t, !strings.contains(txt, "D800"), "a lone surrogate must never be emitted as a \\X2\\ escape")
+	testing.expect(t, strings.contains(txt, "PRODUCT('bad"), "PRODUCT identifier must stay a plain ASCII identifier")
 
 	f: p21.File
 	perr := p21.parse(transmute([]byte)txt, &f)

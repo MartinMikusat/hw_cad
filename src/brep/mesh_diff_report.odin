@@ -22,7 +22,9 @@ import "hwcad:mesh"
 MESH_DIFF_MIN_SAMPLES :: 16
 
 // Upper bound on the sample budget: keeps a hostile `samples` argument from turning one
-// diff into an unbounded number of BVH traversals.
+// diff into an unbounded number of BVH traversals. The budget is *per direction*: the
+// same sample count is spent on candidate -> reference and again on reference ->
+// candidate, so the worst case is 2x this many BVH queries per diff.
 MESH_DIFF_MAX_SAMPLES :: 1 << 20
 
 // Denominator floor for the relative volume delta so a zero-volume reference (open shell
@@ -75,11 +77,32 @@ mesh_diff_delta_pct :: #force_inline proc(value, ref: f64) -> f64 {
 	return (value - ref) / max(math.abs(ref), MESH_DIFF_VOL_EPS) * 100.0
 }
 
+// A mesh that has triangles but whose derived mass properties were never computed still
+// carries a zero volume, a zero area *and* zero bounds, so diffing it against another
+// underived mesh would report a perfect match out of two empty summaries. Reject it as
+// `ok == false` instead of silently claiming a pass.
+@(private = "file")
+mesh_diff_underived :: proc(m: ^mesh.Tri_Mesh) -> bool {
+	if m.tri_count <= 0 {
+		return false
+	}
+	if m.volume_mm3 != 0 || m.surface_area_mm2 != 0 {
+		return false
+	}
+	zero_bounds := [3]f32{}
+	return m.bounds_min == zero_bounds && m.bounds_max == zero_bounds
+}
+
 // Compares `a` (candidate) against `b` (reference). Returns `ok == false` for nil
-// pointers, empty/malformed meshes, a non-finite or non-positive `tol_mm`, or a failed BVH
-// build / deviation pass; in every one of those cases `res` is the zero summary.
+// pointers, empty/malformed meshes, non-finite or underived mass properties, non-finite
+// bounds, a non-finite or non-positive `tol_mm`, or a failed BVH build / deviation pass;
+// in every one of those cases `res` is the zero summary.
 compute_mesh_diff :: proc(
 	a, b: ^mesh.Tri_Mesh,
+	// `samples` is the budget **per direction**: candidate -> reference gets up to
+	// `samples` picks and reference -> candidate gets up to `samples` more, so one call
+	// costs at most 2 * samples BVH queries (clamped to
+	// [MESH_DIFF_MIN_SAMPLES, MESH_DIFF_MAX_SAMPLES] on each side).
 	samples := 1024,
 	tol_mm := 0.1,
 	allocator := context.allocator,
@@ -112,11 +135,21 @@ compute_mesh_diff :: proc(
 	   !mesh_diff_finite(res.area_a) || !mesh_diff_finite(res.area_b) {
 		return {}, false
 	}
+	// Triangles with all-zero volume, area and bounds mean `mesh_compute_derived` never
+	// ran: the census below would compare two empty summaries and report a clean diff.
+	if mesh_diff_underived(a) || mesh_diff_underived(b) {
+		return {}, false
+	}
 	res.vol_delta_pct = mesh_diff_delta_pct(res.vol_b, res.vol_a)
 	res.area_delta_pct = mesh_diff_delta_pct(res.area_b, res.area_a)
+	if !mesh_diff_finite(res.vol_delta_pct) || !mesh_diff_finite(res.area_delta_pct) {
+		return {}, false
+	}
 
 	// Per-axis extent growth: catches a candidate that is the right size overall but
-	// stretched on one axis, which both volume and area can hide.
+	// stretched on one axis, which both volume and area can hide. The extents come from
+	// the f32 bounds, so a poisoned or never-derived bound would hand `bbox_delta_mm` an
+	// Inf/NaN that no later comparison can recover from: gate every axis before use.
 	ext_a := [3]f64 {
 		f64(a.bounds_max[0]) - f64(a.bounds_min[0]),
 		f64(a.bounds_max[1]) - f64(a.bounds_min[1]),
@@ -128,7 +161,14 @@ compute_mesh_diff :: proc(
 		f64(b.bounds_max[2]) - f64(b.bounds_min[2]),
 	}
 	for axis in 0 ..< 3 {
-		res.bbox_delta_mm[axis] = math.abs(ext_b[axis] - ext_a[axis])
+		if !mesh_diff_finite(ext_a[axis]) || !mesh_diff_finite(ext_b[axis]) {
+			return {}, false
+		}
+		delta := math.abs(ext_b[axis] - ext_a[axis])
+		if !mesh_diff_finite(delta) {
+			return {}, false
+		}
+		res.bbox_delta_mm[axis] = delta
 	}
 
 	// Both trees live exactly as long as this call; `defer` runs on the failure paths too.
@@ -172,11 +212,15 @@ mesh_diff_write_bool :: proc(sb: ^strings.Builder, v: bool) {
 	strings.write_string(sb, v ? "true" : "false")
 }
 
-// Single-line JSON object with one key per summary field, in declaration order. A nil
-// `d` renders as `{}` rather than an invalid fragment.
+// Single-line JSON object with one key per summary field, in declaration order.
+//
+// Ownership: the returned string is always allocated with `allocator` — including the
+// nil-`d` `"{}"` fallback, which is cloned for exactly that reason — so the caller can
+// `delete(text, allocator)` unconditionally, with no special case for the empty summary
+// and no bad-free when the allocator is a tracking or arena allocator.
 format_mesh_diff_json :: proc(d: ^Mesh_Diff_Summary, allocator := context.allocator) -> string {
 	if d == nil {
-		return "{}"
+		return strings.clone("{}", allocator)
 	}
 	// ~40 bytes per scalar key/value pair; sized once so the builder never regrows.
 	sb := strings.builder_make_len_cap(0, 640, allocator)

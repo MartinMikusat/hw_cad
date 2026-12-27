@@ -293,6 +293,7 @@ he_mef :: proc(
 }
 
 he_make_box :: proc(b: ^HE_BRep, sx, sy, sz: f64, origin: [3]f64 = {}) -> bool {
+	// Every failure below empties `b`: callers never observe a half-built B-rep.
 	dims := [3]f64{sx, sy, sz}
 	for d, i in dims {
 		if !(d > 0 && origin[i] + d > origin[i]) || math.is_inf(origin[i] + d, 0) {
@@ -305,28 +306,36 @@ he_make_box :: proc(b: ^HE_BRep, sx, sy, sz: f64, origin: [3]f64 = {}) -> bool {
 	for i in 1 ..< 4 {
 		_, _, _, _, made := he_mev(b, l, u32(i - 1), origin + base[i])
 		if !made {
+			he_clear(b)
 			return false
 		}
 	}
 	// Keep the counterclockwise ring for the lid. The new bottom faces down.
 	_, _, _, closed := he_mef(b, l, 0, 3)
 	if !closed {
+		he_clear(b)
 		return false
 	}
 	for p, i in base {
 		_, _, _, _, made := he_mev(b, l, u32(i), origin + p + [3]f64{0, 0, sz})
 		if !made {
+			he_clear(b)
 			return false
 		}
 	}
 	for i in 0 ..< 4 {
 		_, _, _, split := he_mef(b, l, 4 + u32((i + 1) % 4), 4 + u32(i))
 		if !split {
+			he_clear(b)
 			return false
 		}
 	}
 	report := he_validate(b)
-	return report.valid && report.euler_chi == 2
+	if !report.valid || report.euler_chi != 2 {
+		he_clear(b)
+		return false
+	}
+	return true
 }
 
 // Success means import produced faces. Open and non-manifold input stays inspectable.
@@ -337,8 +346,8 @@ he_from_mesh :: proc(
 		return
 	}
 	// Bounds first: every id derived below is a u32 that must stay below HE_NONE.
-	// `tri_count`'s product with 3 is never formed; the loop is driven by len(m.idx),
-	// and a mesh that claims more triangles than indices is rejected instead.
+	// `tri_count`'s product with 3 is never formed; the corner loop below is driven
+	// by `3 * tc`, and a mesh that claims more triangles than indices is rejected.
 	if m == nil || !(quant_inv > 0) || math.is_inf(quant_inv, 0) ||
 	   len(m.vx) != len(m.vy) || len(m.vx) != len(m.vz) ||
 	   len(m.idx) % 3 != 0 || len(m.idx) >= int(HE_NONE) ||
@@ -348,7 +357,15 @@ he_from_mesh :: proc(
 		he_clear(b)
 		return
 	}
-	for idx in m.idx {
+	// An unset tri_count means "all indices"; a set one wins over an over-allocated
+	// index tail so stale capacity never imports garbage triangles.
+	tc := m.tri_count
+	if tc == 0 {
+		tc = len(m.idx) / 3
+	}
+	corner_count := 3 * tc
+	for i in 0 ..< corner_count {
+		idx := m.idx[i]
 		if int(idx) >= len(m.vx) || !mesh.repair_coord_weldable(m.vx[idx], quant_inv) ||
 		   !mesh.repair_coord_weldable(m.vy[idx], quant_inv) ||
 		   !mesh.repair_coord_weldable(m.vz[idx], quant_inv) {
@@ -359,6 +376,8 @@ he_from_mesh :: proc(
 	he_clear(b)
 	// Quantize each vertex once; triangles index into the shared key table.
 	grid := make([]mesh.Repair_Key, len(m.vx), context.temp_allocator)
+	// Large imports must not pin this scratch array in the caller's frame.
+	defer delete(grid, context.temp_allocator)
 	for x, i in m.vx {
 		grid[i] = mesh.repair_quantize(x, m.vy[i], m.vz[i], quant_inv)
 	}
@@ -374,7 +393,7 @@ he_from_mesh :: proc(
 	reserve(&b.edges, len(m.idx) / 2 + 1)
 	reserve(&b.loops, len(m.idx) / 3)
 	reserve(&b.faces, len(m.idx) / 3)
-	for t := 0; t < len(m.idx); t += 3 {
+	for t := 0; t < corner_count; t += 3 {
 		keys: [3]mesh.Repair_Key
 		points: [3][3]f64
 		for j in 0 ..< 3 {
@@ -383,7 +402,23 @@ he_from_mesh :: proc(
 				points[j][axis] = f64(value) / quant_inv
 			}
 		}
-		if he_cross(points[1] - points[0], points[2] - points[0]) == ([3]f64{}) {
+		// Exact degeneracy on the quantized integer corners: coincident or collinear
+		// triangles are dropped without the rounding a divided cross product adds.
+		d0 := [3]i128{
+			i128(keys[1][0]) - i128(keys[0][0]),
+			i128(keys[1][1]) - i128(keys[0][1]),
+			i128(keys[1][2]) - i128(keys[0][2]),
+		}
+		d1 := [3]i128{
+			i128(keys[2][0]) - i128(keys[0][0]),
+			i128(keys[2][1]) - i128(keys[0][1]),
+			i128(keys[2][2]) - i128(keys[0][2]),
+		}
+		exact_degenerate := d0[1]*d1[2] - d0[2]*d1[1] == 0 &&
+			d0[2]*d1[0] - d0[0]*d1[2] == 0 &&
+			d0[0]*d1[1] - d0[1]*d1[0] == 0
+		if exact_degenerate ||
+		   he_cross(points[1] - points[0], points[2] - points[0]) == ([3]f64{}) {
 			continue
 		}
 		first := u32(len(b.halfedges))
@@ -507,6 +542,24 @@ he_validate :: proc(b: ^HE_BRep) -> HE_Validation {
 			r.bad_geometry += 1
 		}
 	}
+	// A closed face with non-positive area is degenerate, and a positive-area face must
+	// carry a unit plane normal so offset/extrude consumers can trust it. Isolated MVFS
+	// vertex faces have an empty loop (halfedge == HE_NONE) and legitimately carry area 0.
+	for face in b.faces {
+		if int(face.outer_loop) < len(b.loops) && b.loops[face.outer_loop].halfedge == HE_NONE {
+			continue
+		}
+		if !(face.area > 0) || math.is_nan(face.area) || math.is_inf(face.area, 0) {
+			r.bad_geometry += 1
+			continue
+		}
+		n := face.plane_normal
+		magnitude := math.sqrt(n[0]*n[0] + n[1]*n[1] + n[2]*n[2])
+		if !(magnitude > 0) || math.is_nan(magnitude) || math.is_inf(magnitude, 0) ||
+		   math.abs(magnitude - 1.0) > 1e-6 {
+			r.bad_geometry += 1
+		}
+	}
 	total := 0
 	for l, i in b.loops {
 		n, _ := he_ring(b, u32(i))
@@ -519,12 +572,17 @@ he_validate :: proc(b: ^HE_BRep) -> HE_Validation {
 	if total != len(b.halfedges) || len(b.loops) != len(b.faces) {
 		r.loop_broken += 1
 	}
-	// Scratch lives in the temp arena; it is released with the caller's frame.
+	// Scratch lives in the temp arena and is released here, not with the caller's
+	// frame, so validating a large import never pins its working set.
 	uses := make([]int, len(b.edges), context.temp_allocator)
+	defer delete(uses, context.temp_allocator)
 	degree := make([]int, len(b.verts), context.temp_allocator)
+	defer delete(degree, context.temp_allocator)
 	// A second half-edge leaving the same origin along an edge is a directed duplicate.
 	edge_origin := make([]u32, len(b.edges), context.temp_allocator)
+	defer delete(edge_origin, context.temp_allocator)
 	edge_dup := make([]bool, len(b.edges), context.temp_allocator)
+	defer delete(edge_dup, context.temp_allocator)
 	for &origin in edge_origin {
 		origin = HE_NONE
 	}
@@ -564,11 +622,11 @@ he_validate :: proc(b: ^HE_BRep) -> HE_Validation {
 	// Every step is guarded: a fan that never returns to its first corner cannot spin.
 	if r.boundary_halfedges > 0 && len(b.halfedges) > 0 {
 		seen := make([]bool, len(b.halfedges), context.temp_allocator)
+		defer delete(seen, context.temp_allocator)
 		for h, i in b.halfedges {
 			if h.twin != HE_NONE || seen[i] {
 				continue
 			}
-			r.boundary_loops += 1
 			cur := u32(i)
 			closed := false
 			for _ in 0 ..= len(b.halfedges) {
@@ -586,9 +644,12 @@ he_validate :: proc(b: ^HE_BRep) -> HE_Validation {
 				}
 				cur = next
 			}
-			if !closed {
+			// Only a cycle that returns to its own start is a boundary loop; an open
+			// fan is a defect, and the remaining candidates are still worth checking.
+			if closed {
+				r.boundary_loops += 1
+			} else {
 				r.loop_broken += 1
-				break
 			}
 		}
 	}
@@ -605,6 +666,7 @@ he_validate :: proc(b: ^HE_BRep) -> HE_Validation {
 	}
 	// Two edges between the same unordered vertex pair are never a valid B-rep edge.
 	pairs := make(map[[2]u32]u32, context.temp_allocator)
+	defer delete(pairs)
 	reserve(&pairs, len(b.edges))
 	for edge in b.edges {
 		if int(edge.halfedge) >= len(b.halfedges) {
@@ -632,7 +694,9 @@ he_validate :: proc(b: ^HE_BRep) -> HE_Validation {
 
 	// Each closed vertex must have exactly one fan, even when all twins match.
 	parent := make([]u32, len(b.verts), context.temp_allocator)
+	defer delete(parent, context.temp_allocator)
 	sizes := make([]u32, len(b.verts), context.temp_allocator)
+	defer delete(sizes, context.temp_allocator)
 	for v, i in b.verts {
 		parent[i], sizes[i] = u32(i), 1
 		h := v.halfedge

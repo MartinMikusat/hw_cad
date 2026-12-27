@@ -190,8 +190,9 @@ test_mesh_diff_json_and_no_leaks :: proc(t: ^testing.T) {
 	_, tol_ok := compute_mesh_diff(&a, &b, tol_mm = 0, allocator = alloc)
 	testing.expect(t, !tol_ok, "a zero tolerance must be rejected")
 
-	// A nil summary is the constant "{}": still parseable, and nothing to free.
+	// A nil summary returns an allocated "{}": still parseable and always safe to delete.
 	empty_text := format_mesh_diff_json(nil, alloc)
+	defer delete(empty_text, alloc)
 	testing.expect_value(t, empty_text, "{}")
 
 	val, perr := json.parse_string(text, .JSON, true, context.temp_allocator)

@@ -80,6 +80,9 @@ blend_patch :: proc(
 	// Every tolerance below applies to dot products of unit vectors, so it is
 	// dimensionless and therefore independent of the model scale.
 	EPS :: 1e-12
+	// Orthogonality tolerance for unit normals against the blend axis: 1e-12 rejects valid
+	// OCCT/STEP round-trip inputs (~1e-10 drift), while 1e-9 still keeps the arc well-conditioned.
+	ORTHO_EPS :: 1e-9
 	// A near-parallel or near-antiparallel pair is a flat or folded corner,
 	// not a blend, so the dihedral guard is far looser than the unit tolerance.
 	MIN_SINE :: 1e-6
@@ -98,7 +101,7 @@ blend_patch :: proc(
 	t1, t2 := a*c - b, b*c - a
 	sine := math.sqrt(1 - c*c)
 	if !(blend_dot(axis, axis) > 0 && blend_dot(a, a) > 0 && blend_dot(b, b) > 0 &&
-	     sine > MIN_SINE && math.abs(blend_dot(axis, a)) < EPS && math.abs(blend_dot(axis, b)) < EPS) {
+	     sine > MIN_SINE && math.abs(blend_dot(axis, a)) < ORTHO_EPS && math.abs(blend_dot(axis, b)) < ORTHO_EPS) {
 		return {}, {kind = .Param_Out_Of_Range, message = "Use independent plane normals perpendicular to the blend axis"}
 	}
 

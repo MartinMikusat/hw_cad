@@ -314,6 +314,10 @@ csg_choose_plane :: proc(polys: []CSG_Poly, eps: f64) -> CSG_Plane {
 	return best
 }
 
+// One BSP build may never hold more polygons than this. A widened split can multiply the soup,
+// so an adversarial input is rejected as Topology_Invalid before it can exhaust the arena.
+CSG_BUILD_POLY_BUDGET :: 2_000_000
+
 csg_build :: proc(
 	slot: ^^CSG_Node, polys: []CSG_Poly, eps: f64, allocator: mem.Allocator, depth := 0,
 ) -> bool {
@@ -321,6 +325,9 @@ csg_build :: proc(
 		return true
 	}
 	if depth >= 256 {
+		return false
+	}
+	if len(polys) > CSG_BUILD_POLY_BUDGET {
 		return false
 	}
 	n := slot^
@@ -337,6 +344,11 @@ csg_build :: proc(
 	b := make([dynamic]CSG_Poly, 0, half, allocator)
 	for p in polys {
 		csg_split_poly(n.plane, p, eps, &n.polys, &n.polys, &f, &b, allocator)
+		// A widening plane can multiply the soup: bail out before the children allocate more
+		// than the budget allows instead of growing until the arena runs dry.
+		if len(f) + len(b) > CSG_BUILD_POLY_BUDGET {
+			return false
+		}
 	}
 	return csg_build(&n.front, f[:], eps, allocator, depth + 1) &&
 	       csg_build(&n.back, b[:], eps, allocator, depth + 1)
@@ -460,11 +472,19 @@ csg_grid_gather :: proc(
 	return true
 }
 
+// The single fan area gate: a triangle is usable only when its squared area clears the
+// quantization floor relative to its longest edge. Root selection and the emit loop both call
+// this, so a triangle the root approved is never dropped again by a stricter second threshold.
+csg_fan_area_ok :: #force_inline proc(area_sq, edge_sq, eps: f64) -> bool {
+	return area_sq > eps * eps * max(edge_sq, 0)
+}
+
 // Corner test for one fan triangle: positive area, clearly above the quantization floor.
 csg_fan_turn_ok :: #force_inline proc(a, b, c, normal: [3]f64, eps: f64) -> bool {
 	u, v := b - a, c - a
 	area := csg_dot(csg_cross(u, v), normal)
-	return area > 0 && area * area > eps * eps * max(csg_dot(u, u), csg_dot(v, v))
+	edge_sq := max(csg_dot(u, u), csg_dot(v, v))
+	return area > 0 && csg_fan_area_ok(area * area, edge_sq, eps)
 }
 
 // A fan diagonal along a subdivided edge would leave a flat triangle that
@@ -488,16 +508,12 @@ csg_fan_root :: proc(ring: []int, pts: [][3]f64, normal: [3]f64, eps: f64) -> in
 	}
 	for id, k in ring {
 		a := pts[id]
-		u := pts[ring[(k + 1) % count]] - a
 		valid := true
-		for i in 2 ..< count {
-			v := pts[ring[(k + i) % count]] - a
-			area := csg_dot(csg_cross(u, v), normal)
-			if area <= 0 || area * area <= eps * eps * max(csg_dot(u, u), csg_dot(v, v)) {
+		for i in 1 ..< count - 1 {
+			if !csg_fan_turn_ok(a, pts[ring[(k + i) % count]], pts[ring[(k + i + 1) % count]], normal, eps) {
 				valid = false
 				break
 			}
-			u = v
 		}
 		if valid {
 			return k
@@ -643,11 +659,22 @@ csg_triangulate :: proc(
 			if !(length_sq > 0) {
 				continue
 			}
-			if !csg_ring_holds(ring[:], ia) {
+			// Anchor the edge on `ia`'s existing ring position when it is already there: the split
+			// points belong directly after it, not appended at the ring end.
+			at := -1
+			for r, idx in ring {
+				if r == ia {
+					at = idx
+					break
+				}
+			}
+			if at < 0 {
 				append(&ring, ia)
 				append(&ring_t, 0)
+				at = len(ring) - 1
 			}
-			first := len(ring)
+			first := at + 1
+			inserted := 0
 			clear(&cand)
 			if !csg_grid_gather(grid, a, b, eps, inv_cell, &cand) {
 				for qi in 0 ..< len(pts) {
@@ -673,13 +700,19 @@ csg_triangulate :: proc(
 				j := len(ring)
 				append(&ring, qi)
 				append(&ring_t, t)
-				for j > first && ring_t[j - 1] > t {
+				// Order this edge's own split points among themselves, starting at `first`.
+				pos := first + inserted
+				for pos > first && ring_t[pos - 1] > t {
+					pos -= 1
+				}
+				for j > pos {
 					ring[j] = ring[j - 1]
 					ring_t[j] = ring_t[j - 1]
 					j -= 1
 				}
-				ring[j] = qi
-				ring_t[j] = t
+				ring[pos] = qi
+				ring_t[pos] = t
+				inserted += 1
 			}
 		}
 		if len(ring) < 3 {
@@ -706,16 +739,15 @@ csg_triangulate :: proc(
 			if !csg_finite(area4) {
 				continue
 			}
-			max_edge_sq := max(
-				csg_dot(r1 - r0, r1 - r0),
-				max(csg_dot(r2 - r1, r2 - r1), csg_dot(r0 - r2, r0 - r2)),
-			)
-			// Relative area gate against the working tolerance instead of a hardcoded
-			// 4e-18. A triangle at or below the quantization floor has no usable
+			max_edge_sq := max(csg_dot(r1 - r0, r1 - r0), csg_dot(r2 - r0, r2 - r0))
+			// Relative area gate shared with the fan-root probe (csg_fan_area_ok), on the very
+			// same apex-edge basis as csg_fan_turn_ok: a triangle the root approved survives
+			// emission. A triangle at or below the quantization floor has no usable
 			// orientation: emitting it only adds a zero-area sliver that breaks the
-			// watertight check, so drop it rather than flip it. A clearly larger
-			// reversed triangle is flipped instead of dropped.
-			if !(area4 > 4.0 * eps * eps * max_edge_sq) {
+			// watertight check, so drop it rather than flip it. A clearly larger reversed
+			// triangle is flipped instead of dropped.
+			area := csg_dot(n, p.normal)
+			if !csg_fan_area_ok(area * area, max_edge_sq, eps) {
 				continue
 			}
 			tri := [3][3]f32{
@@ -723,7 +755,7 @@ csg_triangulate :: proc(
 				csg_out_vert(r1, center),
 				csg_out_vert(r2, center),
 			}
-			if csg_dot(n, p.normal) < 0 {
+			if area < 0 {
 				tri[1], tri[2] = tri[2], tri[1]
 			}
 			append(&tris, tri)
@@ -837,22 +869,20 @@ csg_cancel_flush :: proc(polys: []CSG_Poly, allocator: mem.Allocator) -> []CSG_P
 		return polys
 	}
 	inv := 1.0 / tol
+	cancelled := make([]bool, len(polys), allocator)
 	pending := make(map[CSG_Flush_Key][dynamic]int, 16, allocator)
-	kept := 0
-	for p in polys {
+	for p, i in polys {
 		key, ok := csg_flush_key(p, inv)
 		if !ok {
-			polys[kept] = p
-			kept += 1
 			continue
 		}
-		hit := false
 		other := key
 		other.side = 1 - key.side
 		if list, found := pending[other]; found {
+			matched := -1
 			for k := len(list) - 1; k >= 0; k -= 1 {
 				if csg_flush_pair(p, polys[list[k]], tol) {
-					hit = true
+					matched = list[k]
 					for m := k; m + 1 < len(list); m += 1 {
 						list[m] = list[m + 1]
 					}
@@ -861,18 +891,28 @@ csg_cancel_flush :: proc(polys: []CSG_Poly, allocator: mem.Allocator) -> []CSG_P
 				}
 			}
 			pending[other] = list
+			if matched >= 0 {
+				// Both sheets are internal walls once they meet, so cancel the partner too:
+				// dropping only this poly would leave the opposite sheet behind.
+				cancelled[matched] = true
+				cancelled[i] = true
+				continue
+			}
 		}
-		if hit {
-			continue
-		}
-		polys[kept] = p
-		kept += 1
 		list, found := pending[key]
 		if !found {
 			list = make([dynamic]int, allocator)
 		}
-		append(&list, kept - 1)
+		append(&list, i)
 		pending[key] = list
+	}
+	kept := 0
+	for p, i in polys {
+		if cancelled[i] {
+			continue
+		}
+		polys[kept] = p
+		kept += 1
 	}
 	if kept == len(polys) {
 		return polys
@@ -900,12 +940,13 @@ csg_boolean_mesh :: proc(
 	if len(left) == 0 || len(right) == 0 {
 		return {}, {kind = .Topology_Invalid, message = "Supply two nonempty meshes with valid, nondegenerate triangles."}
 	}
-	depth_error := ir.Eval_Error{
-		kind = .Topology_Invalid, message = "Boolean exceeded 256 BSP levels. Simplify the input meshes.",
+	build_error := ir.Eval_Error{
+		kind = .Topology_Invalid,
+		message = "Boolean exceeded 256 BSP levels or the polygon budget. Simplify the input meshes.",
 	}
 	x, y: ^CSG_Node
 	if !csg_build(&x, left, eps_eff, scratch) || !csg_build(&y, right, eps_eff, scratch) {
-		return {}, depth_error
+		return {}, build_error
 	}
 	if op != .Union {
 		csg_invert(x)
@@ -924,8 +965,10 @@ csg_boolean_mesh :: proc(
 	}
 	polys := make([dynamic]CSG_Poly, 0, len(left) + len(right), scratch)
 	csg_all_polys(y, &polys)
+	// Clipping into the existing tree `x` keeps operand A's surviving polys while inserting B's
+	// clipped polys. Do NOT overwrite `x` with a fresh root built from `polys` alone (that drops A!).
 	if !csg_build(&x, polys[:], eps_eff, scratch) {
-		return {}, depth_error
+		return {}, build_error
 	}
 	if op != .Union {
 		csg_invert(x)
@@ -962,7 +1005,10 @@ csg_boolean_with_provenance :: proc(
 	kinds := [CSG_Op]ir.Feature_Kind{
 		.Union = .Boolean_Union, .Subtract = .Boolean_Subtract, .Intersect = .Boolean_Intersect,
 	}
-	inputs := make([]ir.Entity_Id, len(deps), context.temp_allocator)
+	// Owned by this call's allocator (not the temp allocator) and released before returning:
+	// document_record_provenance copies the ids into the document's own storage.
+	inputs := make([]ir.Entity_Id, len(deps), allocator)
+	defer delete(inputs, allocator)
 	for dep, i in deps {
 		inputs[i] = ir.derive_entity_id(dep, ir.ROLE_BODY, 0, 0)
 	}

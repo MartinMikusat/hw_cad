@@ -362,8 +362,13 @@ mesh_hausdorff_deviation :: proc(
 	peaks: [2]f64
 	src, dst, tree := a, b, bb
 	for direction in 0 ..< 2 {
-		nv := min(len(src.vx), max_samples)
+		// Split the sample budget so face centers are never starved when len(vx) >= max_samples.
+		v_budget := (max_samples + 1) / 2
+		nv := min(len(src.vx), v_budget)
 		nc := min(src.tri_count, max_samples - nv)
+		if nc < max_samples - nv {
+			nv = min(len(src.vx), max_samples - nc)
+		}
 		stride_v := sdf_coprime_stride(len(src.vx))
 		stride_c := sdf_coprime_stride(src.tri_count)
 		for i in 0 ..< nv + nc {

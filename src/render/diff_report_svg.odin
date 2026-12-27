@@ -61,9 +61,12 @@ DRS_LABEL_MAX_RUNES :: 18
 DRS_PCT_PASS :: 0.5
 DRS_PCT_FAIL :: 2.0
 
-// Above this magnitude a metric is printed with `%g` instead of fixed-point: a
-// value near 1e9 would otherwise spill a 300-digit string over its box.
-DRS_METRIC_COMPACT_AT :: 1.0e9
+// Above this magnitude a metric is printed with `%g` instead of fixed-point. The
+// threshold is sized to the 175 px KPI card: the widest fixed-point form is `%g`-free
+// two-decimal (e.g. `999999.99`, nine glyphs), while a denominator-floored delta such
+// as `99999999.99` would spill fourteen glyphs of 24 px monospace straight over the
+// card edge and into the neighbouring one.
+DRS_METRIC_COMPACT_AT :: 1.0e6
 
 // KPI row geometry: four cards share the sheet width exactly
 // (4 * 175 + 3 * 12 == 800 - 2 * 32).
@@ -851,7 +854,10 @@ render_diff_report_svg :: proc(data: Diff_SVG_Data, allocator := context.allocat
 		2,
 		"%",
 		drs_level_pct(data.vol_delta_pct),
-		"REF",
+		// Both volumes are printed in the order the caller passed them (`vol_a` then
+		// `vol_b`), so the sub-line names the pair instead of calling one side the
+		// reference: `vol_a` is the candidate at every current call site.
+		"A &#183; B",
 		data.vol_a,
 		data.vol_b,
 		1,
@@ -868,7 +874,9 @@ render_diff_report_svg :: proc(data: Diff_SVG_Data, allocator := context.allocat
 		2,
 		"%",
 		drs_level_pct(data.area_delta_pct),
-		"REF",
+		// Same order as passed (`area_a` then `area_b`); neither side is assumed to be
+		// the reference, so the label stays neutral.
+		"A &#183; B",
 		data.area_a,
 		data.area_b,
 		1,

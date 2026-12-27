@@ -27,8 +27,9 @@ STEP_AP242_TIMESTAMP :: "2026-01-01T00:00:00"
 
 // Number of fixed-weight preamble entities (APPLICATION_CONTEXT ... PRODUCT_DEFINITION_SHAPE),
 // occupying ids 1 .. STEP_AP242_PREAMBLE_ENTITIES in ascending order. step_ap242_write_preamble
-// derives every id from one running counter and asserts this bound, so geometry entity ids always
-// start at STEP_AP242_PREAMBLE_ENTITIES + 1 and this constant cannot drift from the emitted lines.
+// derives every id from one running counter and reports a mismatch as a failure (never an assert,
+// which compiles away under -o:speed), so geometry entity ids always start at
+// STEP_AP242_PREAMBLE_ENTITIES + 1 and this constant cannot drift from the emitted lines.
 STEP_AP242_PREAMBLE_ENTITIES :: 11
 
 // Preamble ids referenced from outside the preamble block (fixed positions inside the asserted
@@ -171,6 +172,12 @@ step_ap242_write_escaped_body :: proc(sb: ^strings.Builder, s: string) {
 				step_ap242_write_escape_unit(sb, u16(b))
 			} else if step_ap242_rune_forbidden(r) {
 				// Dropped: a C1 control or Unicode line separator would still break record framing.
+			} else if r >= 0xD800 && r <= 0xDFFF {
+				// A lone UTF-16 surrogate is not a Unicode scalar value, so \X2\D800\X0\ would decode
+				// to an unpaired code unit in every consumer. Substitute U+FFFD instead of emitting
+				// an invalid escape; a real astral rune arrives here as one scalar (>= 0x10000) and
+				// is paired below.
+				step_ap242_write_escape_unit(sb, 0xFFFD)
 			} else if r < 0x10000 {
 				step_ap242_write_escape_unit(sb, u16(r))
 			} else {
@@ -187,6 +194,36 @@ step_ap242_write_escaped_body :: proc(sb: ^strings.Builder, s: string) {
 	}
 }
 
+// Writes an AP242 `identifier` string literal (single-quoted, never escaped) derived from s. The
+// PRODUCT.id slot admits only ASCII identifier characters, so every rune outside [A-Za-z0-9_.-]
+// collapses to one '_' — one '_' per rune, not per UTF-8 byte, so a multi-byte glyph does not
+// inflate the suffix. An empty s uses the fallback, which keeps the attribute non-empty.
+step_ap242_write_identifier :: proc(sb: ^strings.Builder, s: string, fallback: string) {
+	src := s
+	if len(src) == 0 {
+		src = fallback
+	}
+	strings.write_byte(sb, '\'')
+	i := 0
+	for i < len(src) {
+		b := src[i]
+		is_ident := b == '_' || b == '-' || b == '.' ||
+			(b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+		if is_ident {
+			strings.write_byte(sb, b)
+			i += 1
+		} else {
+			_, size := utf8.decode_rune(src[i:])
+			if size <= 0 {
+				size = 1
+			}
+			strings.write_byte(sb, '_')
+			i += size
+		}
+	}
+	strings.write_byte(sb, '\'')
+}
+
 // Writes a STEP REAL. `%.9g` keeps 9 significant digits, so tiny/huge values neither collapse to
 // zero nor lose precision; the mantissa is then guaranteed to carry a decimal point and the
 // exponent an uppercase 'E' (ISO 10303-21 REAL grammar requires both). -0.0 is emitted as 0.0 and
@@ -201,8 +238,10 @@ step_ap242_write_real :: proc(sb: ^strings.Builder, v: f64) {
 	}
 
 	// Fast path for the overwhelmingly common case (axis-aligned / quantized coordinates): an
-	// integral magnitude below 1e9 prints identically as "<digits>.0" and "%.9g" (which only falls
-	// back to exponent form at 9+ integer digits), so it can skip fmt's varargs machinery entirely.
+	// integral magnitude <= 999_999_999 (9 digits) prints identically as "<digits>.0" and "%.9g",
+	// because that many significant digits covers every integer exactly and %.9g only falls back
+	// to exponent form at 1e9, so the shortcut can skip fmt's varargs machinery entirely. Anything
+	// larger or fractional keeps the printf path below.
 	if math.abs(val) <= 999_999_999 {
 		if iv := i64(val); f64(iv) == val {
 			mag := iv
@@ -456,8 +495,10 @@ step_ap242_edges_closed :: proc(edges: ^map[Step_AP242_Edge_Key]Step_AP242_Edge_
 }
 
 // Emits DATA-section entities #1 .. #STEP_AP242_PREAMBLE_ENTITIES (product definition, units and
-// geometric representation context) and leaves next_id pointing at the first geometry id.
-step_ap242_write_preamble :: proc(sb: ^strings.Builder, name: string, next_id: ^u32) {
+// geometric representation context) and leaves next_id pointing at the first geometry id. Returns
+// false if the emitted entity count drifted from that bound (unreachable while the block is
+// fixed-weight); the caller turns that into an error instead of aborting the process.
+step_ap242_write_preamble :: proc(sb: ^strings.Builder, name: string, next_id: ^u32) -> bool {
 	next_id^ = 1
 
 	// #1
@@ -481,13 +522,15 @@ step_ap242_write_preamble :: proc(sb: ^strings.Builder, name: string, next_id: ^
 	// #7
 	step_ap242_entity_begin(sb, next_id)
 	strings.write_string(sb, "( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#4,#5,#6)) REPRESENTATION_CONTEXT('','') );\n")
-	// #8: PRODUCT(id, name, description, frame_of_reference) — exactly three arguments.
+	// #8: PRODUCT(identification, name, description, frame_of_reference) — exactly four attributes
+	// per ISO 10303-41. The description is the empty string; the identification slot is a separate
+	// sanitized AP242 identifier because it must not carry spaces or punctuation.
 	step_ap242_entity_begin(sb, next_id)
 	strings.write_string(sb, "PRODUCT(")
-	step_ap242_write_escaped(sb, name)
+	step_ap242_write_identifier(sb, name, "hw_cad_part")
 	strings.write_byte(sb, ',')
 	step_ap242_write_escaped(sb, name)
-	strings.write_string(sb, ",(#")
+	strings.write_string(sb, ",'',(#")
 	step_ap242_write_u32(sb, STEP_AP242_PRODUCT_DEFINITION_CONTEXT_ID)
 	strings.write_string(sb, "));\n")
 	// #9
@@ -502,12 +545,15 @@ step_ap242_write_preamble :: proc(sb: ^strings.Builder, name: string, next_id: ^
 	step_ap242_entity_begin(sb, next_id)
 	strings.write_string(sb, "PRODUCT_DEFINITION_SHAPE('','',#10);\n")
 
-	// The preamble is a fixed-weight block: if these drift, geometry ids would overlap it.
-	assert(next_id^ == STEP_AP242_PREAMBLE_ENTITIES + 1)
+	// The preamble is a fixed-weight block: if these drift, geometry ids would overlap it. Report it
+	// as a failure rather than asserting, because `assert` is compiled out under `-o:speed` and an
+	// overlapping id range would silently corrupt the document instead.
+	return next_id^ == STEP_AP242_PREAMBLE_ENTITIES + 1
 }
 
 // Encodes m as an AP242 document. The returned string is caller-owned: free it with
-// delete(s, allocator).
+// delete(s, allocator). It is empty only when the fixed-weight preamble fails its own consistency
+// check, which no self-consistent build can reach.
 export_step_ap242_faceted :: proc(
 	m: ^mesh.Tri_Mesh,
 	part_name := "hw_cad_part",
@@ -553,11 +599,13 @@ export_step_ap242_faceted :: proc(
 	defer delete(dir_ids)
 	plane_ids := make(map[Step_AP242_Plane_Key]u32, 0, 64, allocator)
 	defer delete(plane_ids)
-	// Half-edge map: at most three directed edges per surviving facet, sized with the same overflow
-	// guard so a corrupt tri_count cannot wrap the capacity negative.
+	// Half-edge map: a closed manifold uses exactly 3*f/2 undirected edges (each edge shared by two
+	// facets), so 3n/2+1 covers the watertight case — the common one — with no growth step, while a
+	// non-manifold input simply grows once. The overflow guard keeps a corrupt tri_count from
+	// wrapping the capacity negative.
 	edge_cap := 16
-	if tri_count > 0 && tri_count <= (max(int) - edge_cap) / 3 {
-		edge_cap = max(16, tri_count * 3)
+	if tri_count > 0 && tri_count <= (max(int) - edge_cap) / 3 * 2 {
+		edge_cap = max(16, tri_count * 3 / 2 + 1)
 	}
 	edges := make(map[Step_AP242_Edge_Key]Step_AP242_Edge_Stat, 0, edge_cap, allocator)
 	defer delete(edges)
@@ -590,7 +638,13 @@ export_step_ap242_faceted :: proc(
 
 	// ---- Product / unit preamble (ids 1 .. STEP_AP242_PREAMBLE_ENTITIES) -------------------
 	next_id := u32(0)
-	step_ap242_write_preamble(&sb, name, &next_id)
+	if !step_ap242_write_preamble(&sb, name, &next_id) {
+		// Defensive: the preamble is fixed-weight, so this cannot trigger while the emitter is
+		// self-consistent. Return an empty document (and release the builder) instead of aborting,
+		// so a drifted preamble surfaces as a caller-visible empty export rather than a crash.
+		strings.builder_destroy(&sb)
+		return ""
+	}
 
 	// ---- Facets ---------------------------------------------------------------------------
 	for t := 0; t < tri_count; t += 1 {
@@ -750,5 +804,10 @@ write_step_ap242_file :: proc(path: string, m: ^mesh.Tri_Mesh, part_name := "hw_
 	}
 	txt := export_step_ap242_faceted(m, part_name, context.allocator)
 	defer delete(txt)
+	// An empty encoding means the writer refused the document (see export_step_ap242_faceted):
+	// never truncate or create a file for it.
+	if len(txt) == 0 {
+		return false
+	}
 	return os.write_entire_file_from_string(path, txt) == nil
 }

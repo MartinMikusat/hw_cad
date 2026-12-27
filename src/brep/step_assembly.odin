@@ -1,6 +1,7 @@
 package brep
 
 import "core:math"
+import "core:mem"
 import "core:slice"
 import "hwcad:mesh"
 import "hwcad:nurbs"
@@ -184,6 +185,7 @@ collect_shell_faces :: proc(
 	out: ^[dynamic]u32,
 	depth := 0,
 	max_faces := asm_max_faces_per_rep,
+	alloc := context.temp_allocator,
 ) {
 	if f == nil || out == nil { return }
 	if depth > 6 || len(out^) >= max_faces { return }
@@ -194,7 +196,7 @@ collect_shell_faces :: proc(
 		case "ADVANCED_FACE":
 			append(out, id)
 		case "CLOSED_SHELL", "OPEN_SHELL":
-			pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+			pa := p21.parse_args(ent.args_raw, alloc)
 			args := pa.values[pa.top.offset:pa.top.offset + pa.top.count]
 			if len(args) >= 2 && args[1].kind == .List {
 				for r in pa.values[args[1].list.offset:args[1].list.offset + args[1].list.count] {
@@ -205,27 +207,27 @@ collect_shell_faces :: proc(
 				}
 			}
 		case "MANIFOLD_SOLID_BREP", "BREP_WITH_VOIDS":
-			pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+			pa := p21.parse_args(ent.args_raw, alloc)
 			args := pa.values[pa.top.offset:pa.top.offset + pa.top.count]
 			if len(args) >= 2 && args[1].kind == .Ref {
-				collect_shell_faces(f, args[1].ref_id, out, depth + 1, max_faces)
+				collect_shell_faces(f, args[1].ref_id, out, depth + 1, max_faces, alloc)
 			}
 			if ent.type_name == "BREP_WITH_VOIDS" && len(args) >= 3 && args[2].kind == .List {
 				for r in pa.values[args[2].list.offset:args[2].list.offset + args[2].list.count] {
 					if len(out^) >= max_faces { return }
 					if r.kind == .Ref {
-						collect_shell_faces(f, r.ref_id, out, depth + 1, max_faces)
+						collect_shell_faces(f, r.ref_id, out, depth + 1, max_faces, alloc)
 					}
 				}
 			}
 		case "SHELL_BASED_SURFACE_MODEL", "FACETED_BREP_SHAPE_REPRESENTATION":
-			pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+			pa := p21.parse_args(ent.args_raw, alloc)
 			args := pa.values[pa.top.offset:pa.top.offset + pa.top.count]
 			if len(args) >= 2 && args[1].kind == .List {
 				for r in pa.values[args[1].list.offset:args[1].list.offset + args[1].list.count] {
 					if len(out^) >= max_faces { return }
 					if r.kind == .Ref {
-						collect_shell_faces(f, r.ref_id, out, depth + 1, max_faces)
+						collect_shell_faces(f, r.ref_id, out, depth + 1, max_faces, alloc)
 					}
 				}
 			}
@@ -302,10 +304,10 @@ tessellate_single_face :: proc(
 }
 
 // Checks whether a SHAPE_REPRESENTATION entity's item list directly references `item_id`.
-rep_contains_item :: proc(f: ^p21.File, rep_id, item_id: u32) -> bool {
+rep_contains_item :: proc(f: ^p21.File, rep_id, item_id: u32, alloc := context.temp_allocator) -> bool {
 	ent, ok := p21.file_find_entity(f, rep_id)
 	if !ok || ent.is_complex { return false }
-	pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+	pa := p21.parse_args(ent.args_raw, alloc)
 	args := pa.values[pa.top.offset:pa.top.offset + pa.top.count]
 	if len(args) < 2 || args[1].kind != .List { return false }
 	for item in pa.values[args[1].list.offset:args[1].list.offset + args[1].list.count] {
@@ -339,33 +341,52 @@ resolve_cdsr_edge :: proc(
 	cdsr_ent: ^p21.Entity,
 	scale_mm: f64,
 	pd_to_rep: ^map[u32]u32,
+	alloc := context.temp_allocator,
 ) -> (parent_rep, child_rep: u32, xf: Mat4_F64, ok: bool) {
-	pa := p21.parse_args(cdsr_ent.args_raw, context.temp_allocator)
+	pa := p21.parse_args(cdsr_ent.args_raw, alloc)
 	args := pa.values[pa.top.offset:pa.top.offset + pa.top.count]
 	if len(args) < 1 || args[0].kind != .Ref {
 		return 0, 0, {}, false
 	}
 	rr_ent, found := p21.file_find_entity(f, args[0].ref_id)
-	if !found || !rr_ent.is_complex {
+	if !found {
 		return 0, 0, {}, false
 	}
 	rep1, rep2, idt_id: u32
-	for i := u32(0); i < rr_ent.parts.count; i += 1 {
-		part := f.complex_parts[rr_ent.parts.offset + i]
-		if part.type_name == "REPRESENTATION_RELATIONSHIP" {
-			rpa := p21.parse_args(part.args_raw, context.temp_allocator)
-			rargs := rpa.values[rpa.top.offset:rpa.top.offset + rpa.top.count]
-			if len(rargs) >= 4 && rargs[2].kind == .Ref && rargs[3].kind == .Ref {
-				rep1 = rargs[2].ref_id
-				rep2 = rargs[3].ref_id
-			}
-		} else if part.type_name == "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION" {
-			tpa := p21.parse_args(part.args_raw, context.temp_allocator)
-			targs := tpa.values[tpa.top.offset:tpa.top.offset + tpa.top.count]
-			if len(targs) >= 1 && targs[0].kind == .Ref {
-				idt_id = targs[0].ref_id
+	if rr_ent.is_complex {
+		// `parts` indexes `f.complex_parts`: a truncated/over-long span must not index out of range.
+		if u64(rr_ent.parts.offset) + u64(rr_ent.parts.count) > u64(len(f.complex_parts)) {
+			return 0, 0, {}, false
+		}
+		for i := u32(0); i < rr_ent.parts.count; i += 1 {
+			part := f.complex_parts[rr_ent.parts.offset + i]
+			if part.type_name == "REPRESENTATION_RELATIONSHIP" {
+				rpa := p21.parse_args(part.args_raw, alloc)
+				rargs := rpa.values[rpa.top.offset:rpa.top.offset + rpa.top.count]
+				if len(rargs) >= 4 && rargs[2].kind == .Ref && rargs[3].kind == .Ref {
+					rep1 = rargs[2].ref_id
+					rep2 = rargs[3].ref_id
+				}
+			} else if part.type_name == "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION" {
+				tpa := p21.parse_args(part.args_raw, alloc)
+				targs := tpa.values[tpa.top.offset:tpa.top.offset + tpa.top.count]
+				if len(targs) >= 1 && targs[0].kind == .Ref {
+					idt_id = targs[0].ref_id
+				}
 			}
 		}
+	} else if rr_ent.type_name == "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION" {
+		// Simple (non-complex) relationship: (name, description, rep_1, rep_2, transformation_operator).
+		// Some exporters emit this shape instead of the complex instance.
+		rpa := p21.parse_args(rr_ent.args_raw, alloc)
+		rargs := rpa.values[rpa.top.offset:rpa.top.offset + rpa.top.count]
+		if len(rargs) >= 5 && rargs[2].kind == .Ref && rargs[3].kind == .Ref && rargs[4].kind == .Ref {
+			rep1 = rargs[2].ref_id
+			rep2 = rargs[3].ref_id
+			idt_id = rargs[4].ref_id
+		}
+	} else {
+		return 0, 0, {}, false
 	}
 	if rep1 == 0 || rep2 == 0 || idt_id == 0 {
 		return 0, 0, {}, false
@@ -374,7 +395,7 @@ resolve_cdsr_edge :: proc(
 	if !ok_i || idt_ent.type_name != "ITEM_DEFINED_TRANSFORMATION" {
 		return 0, 0, {}, false
 	}
-	ipa := p21.parse_args(idt_ent.args_raw, context.temp_allocator)
+	ipa := p21.parse_args(idt_ent.args_raw, alloc)
 	iargs := ipa.values[ipa.top.offset:ipa.top.offset + ipa.top.count]
 	if len(iargs) < 4 || iargs[2].kind != .Ref || iargs[3].kind != .Ref {
 		return 0, 0, {}, false
@@ -392,12 +413,12 @@ resolve_cdsr_edge :: proc(
 	if len(args) >= 2 && args[1].kind == .Ref {
 		pds_ent, ok_p := p21.file_find_entity(f, args[1].ref_id)
 		if ok_p && pds_ent.type_name == "PRODUCT_DEFINITION_SHAPE" {
-			ppa := p21.parse_args(pds_ent.args_raw, context.temp_allocator)
+			ppa := p21.parse_args(pds_ent.args_raw, alloc)
 			pargs := ppa.values[ppa.top.offset:ppa.top.offset + ppa.top.count]
 			if len(pargs) >= 3 && pargs[2].kind == .Ref {
 				nauo_ent, ok_n := p21.file_find_entity(f, pargs[2].ref_id)
 				if ok_n && nauo_ent.type_name == "NEXT_ASSEMBLY_USAGE_OCCURRENCE" {
-					npa := p21.parse_args(nauo_ent.args_raw, context.temp_allocator)
+					npa := p21.parse_args(nauo_ent.args_raw, alloc)
 					nargs := npa.values[npa.top.offset:npa.top.offset + npa.top.count]
 					if len(nargs) >= 5 && nargs[3].kind == .Ref && nargs[4].kind == .Ref {
 						rel_rep, has_rel := pd_to_rep[nargs[3].ref_id]
@@ -420,7 +441,16 @@ resolve_cdsr_edge :: proc(
 	m1 := mat4_from_frame(fr1)
 	m2 := mat4_from_frame(fr2)
 	// Map child local coords -> parent coords: xf = M(parent_frame) * inv(M(child_frame)).
-	if rep_contains_item(f, p_rep, ax2_id) || rep_contains_item(f, c_rep, ax1_id) {
+	// Ownership comes from the resolved reps first: ITEM_DEFINED_TRANSFORMATION's item_1 (frame m1)
+	// belongs to rep1 and item_2 (frame m2) to rep2, so `rep1 == c_rep` means m1 is the child-side
+	// frame. Only when that resolution is degenerate do the `items` lists decide; relying on
+	// `rep_contains_item` alone inverted every placement whose frames are not listed in `items`.
+	child_owns_first := rep1 == c_rep
+	if p_rep == c_rep || (p_rep != rep1 && p_rep != rep2) {
+		child_owns_first = rep_contains_item(f, c_rep, ax1_id, alloc) ||
+			rep_contains_item(f, p_rep, ax2_id, alloc)
+	}
+	if child_owns_first {
 		xf = mat4_mul(m2, mat4_inv_rigid(m1))
 	} else {
 		xf = mat4_mul(m1, mat4_inv_rigid(m2))
@@ -451,22 +481,32 @@ tessellate_step_assembly :: proc(
 	if gr > 512 { gr = 512 }
 	// Unit scales only: a full summarize() walk would scan every entity in multi-million-entity files.
 	length_scale_mm, angle_scale_rad := step_brep.detect_unit_scales(f)
-	children := make(map[u32][dynamic]Asm_Edge, 64, context.temp_allocator)
-	is_child := make(map[u32]bool, 64, context.temp_allocator)
-	all_parents := make(map[u32]bool, 64, context.temp_allocator)
-	rep_to_brep := make(map[u32][dynamic]u32, 64, context.temp_allocator)
-	pd_to_rep := make(map[u32]u32, 64, context.temp_allocator)
+	// All of the state below is call-local scratch, so it must die with the call: a dynamic arena
+	// keeps ~288 MB of intermediate maps/slices out of `context.temp_allocator` (which callers do not
+	// reset between assemblies) at a handful of allocations instead of thousands of them.
+	// `mesh_from_triangles` copies `world_tris` into `allocator` before returning, so destroying the
+	// arena on the way out never frees returned geometry.
+	work_arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&work_arena)
+	defer mem.dynamic_arena_destroy(&work_arena)
+	work := mem.dynamic_arena_allocator(&work_arena)
+
+	children := make(map[u32][dynamic]Asm_Edge, 64, work)
+	is_child := make(map[u32]bool, 64, work)
+	all_parents := make(map[u32]bool, 64, work)
+	rep_to_brep := make(map[u32][dynamic]u32, 64, work)
+	pd_to_rep := make(map[u32]u32, 64, work)
 
 	// Pass 1: build PRODUCT_DEFINITION -> SHAPE_REPRESENTATION map + SRR links.
 	for &ent in f.entities {
 		if ent.is_complex { continue }
 		if ent.type_name == "SHAPE_DEFINITION_REPRESENTATION" {
-			pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+			pa := p21.parse_args(ent.args_raw, work)
 			args := pa.values[pa.top.offset:pa.top.offset + pa.top.count]
 			if len(args) >= 2 && args[0].kind == .Ref && args[1].kind == .Ref {
 				pds_ent, ok_p := p21.file_find_entity(f, args[0].ref_id)
 				if ok_p && pds_ent.type_name == "PRODUCT_DEFINITION_SHAPE" {
-					ppa := p21.parse_args(pds_ent.args_raw, context.temp_allocator)
+					ppa := p21.parse_args(pds_ent.args_raw, work)
 					pargs := ppa.values[ppa.top.offset:ppa.top.offset + ppa.top.count]
 					if len(pargs) >= 3 && pargs[2].kind == .Ref {
 						// Prefer the primary SHAPE_REPRESENTATION over secondary ABSR entries.
@@ -479,21 +519,21 @@ tessellate_step_assembly :: proc(
 				}
 			}
 		} else if ent.type_name == "SHAPE_REPRESENTATION_RELATIONSHIP" {
-			pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+			pa := p21.parse_args(ent.args_raw, work)
 			args := pa.values[pa.top.offset:pa.top.offset + pa.top.count]
 			if len(args) >= 4 && args[2].kind == .Ref && args[3].kind == .Ref {
 				a := args[2].ref_id
 				b := args[3].ref_id
 				arr_a, has_a := rep_to_brep[a]
 				if !has_a {
-					arr_a = make([dynamic]u32, 0, 4, context.temp_allocator)
+					arr_a = make([dynamic]u32, 0, 4, work)
 				}
 				append(&arr_a, b)
 				rep_to_brep[a] = arr_a
 
 				arr_b, has_b := rep_to_brep[b]
 				if !has_b {
-					arr_b = make([dynamic]u32, 0, 4, context.temp_allocator)
+					arr_b = make([dynamic]u32, 0, 4, work)
 				}
 				append(&arr_b, a)
 				rep_to_brep[b] = arr_b
@@ -508,12 +548,12 @@ tessellate_step_assembly :: proc(
 		if ent.is_complex || ent.type_name != "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" {
 			continue
 		}
-		p_rep, c_rep, xf, ok_e := resolve_cdsr_edge(f, &ent, length_scale_mm, &pd_to_rep)
+		p_rep, c_rep, xf, ok_e := resolve_cdsr_edge(f, &ent, length_scale_mm, &pd_to_rep, work)
 		if !ok_e { continue }
 		cdsr_count += 1
 		edges, has_edges := children[p_rep]
 		if !has_edges {
-			edges = make([dynamic]Asm_Edge, 0, 4, context.temp_allocator)
+			edges = make([dynamic]Asm_Edge, 0, 4, work)
 		}
 		append(&edges, Asm_Edge{child_rep = c_rep, xf = xf})
 		children[p_rep] = edges
@@ -525,7 +565,7 @@ tessellate_step_assembly :: proc(
 	}
 
 	// Tessellate each unique geometry-bearing representation once (cached by rep_id).
-	rep_cache := make(map[u32][][3][3]f32, 64, context.temp_allocator)
+	rep_cache := make(map[u32][][3][3]f32, 64, work)
 
 	get_rep_tris :: proc(
 		f: ^p21.File,
@@ -536,16 +576,17 @@ tessellate_step_assembly :: proc(
 		rep_to_brep: ^map[u32][dynamic]u32,
 		rep_cache: ^map[u32][][3][3]f32,
 		stats: ^STEP_Tess_Stats,
+		alloc: mem.Allocator,
 	) -> [][3][3]f32 {
 		if cached, found := rep_cache[rep_id]; found {
 			return cached
 		}
-		face_ids := make([dynamic]u32, context.temp_allocator)
+		face_ids := make([dynamic]u32, alloc)
 		// Inspect items directly on rep_id AND any linked ADVANCED_BREP_SHAPE_REPRESENTATION.
 		// rep_id itself is always scanned: Fusion/Onshape exports put geometry items straight on a
 		// plain SHAPE_REPRESENTATION without any SHAPE_REPRESENTATION_RELATIONSHIP link.
-		cand_reps := make([dynamic]u32, 0, 4, context.temp_allocator)
-		cand_seen := make(map[u32]bool, 8, context.temp_allocator)
+		cand_reps := make([dynamic]u32, 0, 4, alloc)
+		cand_seen := make(map[u32]bool, 8, alloc)
 		append(&cand_reps, rep_id)
 		cand_seen[rep_id] = true
 		if links, has := rep_to_brep[rep_id]; has {
@@ -559,23 +600,23 @@ tessellate_step_assembly :: proc(
 			cent, ok_c := p21.file_find_entity(f, cid)
 			if !ok_c || cent.is_complex { continue }
 			if !rep_is_geometry_rep(cent.type_name) { continue }
-			pa := p21.parse_args(cent.args_raw, context.temp_allocator)
+			pa := p21.parse_args(cent.args_raw, alloc)
 			args := pa.values[pa.top.offset:pa.top.offset + pa.top.count]
 			if len(args) >= 2 && args[1].kind == .List {
 				for item in pa.values[args[1].list.offset:args[1].list.offset + args[1].list.count] {
 					if len(face_ids) >= asm_max_faces_per_rep { break }
 					if item.kind == .Ref {
-						collect_shell_faces(f, item.ref_id, &face_ids, 0, asm_max_faces_per_rep)
+						collect_shell_faces(f, item.ref_id, &face_ids, 0, asm_max_faces_per_rep, alloc)
 					}
 				}
 			}
 		}
-		// `local_tris` is backed by context.temp_allocator: `rep_cache` hands out these slices, so the
-		// temp allocator must never be reset per node once caching has started.
+		// `local_tris` comes from the call-local arena: `rep_cache` hands out these slices, so they
+		// must stay valid for the whole walk (they do, until the arena is destroyed on return).
 		want := len(face_ids) * 4
 		if want > asm_max_total_tris { want = asm_max_total_tris }
-		local_tris := make([dynamic][3][3]f32, 0, want, context.temp_allocator)
-		seen := make(map[u32]bool, len(face_ids), context.temp_allocator)
+		local_tris := make([dynamic][3][3]f32, 0, want, alloc)
+		seen := make(map[u32]bool, len(face_ids), alloc)
 		for fid in face_ids {
 			if len(local_tris) >= asm_max_total_tris { break }
 			if seen[fid] { continue }
@@ -589,7 +630,7 @@ tessellate_step_assembly :: proc(
 		return res
 	}
 
-	world_tris := make([dynamic][3][3]f32, context.temp_allocator)
+	world_tris := make([dynamic][3][3]f32, work)
 	max_instances := asm_max_instances
 	max_depth := asm_max_depth
 	max_world_tris := asm_max_total_tris
@@ -615,6 +656,7 @@ tessellate_step_assembly :: proc(
 		max_depth: int,
 		max_world_tris: int,
 		path: ^[asm_max_depth + 1]u32,
+		alloc: mem.Allocator,
 	) {
 		if world_tris == nil || path == nil || children == nil { return }
 		depth_limit := max_depth
@@ -630,7 +672,7 @@ tessellate_step_assembly :: proc(
 			if path[i] == rep_id { return }
 		}
 		path[depth] = rep_id
-		local := get_rep_tris(f, rep_id, length_scale_mm, angle_scale_rad, grid_res, rep_to_brep, rep_cache, stats)
+		local := get_rep_tris(f, rep_id, length_scale_mm, angle_scale_rad, grid_res, rep_to_brep, rep_cache, stats, alloc)
 		if len(local) > 0 {
 			room := max_world_tris - len(world_tris^)
 			if room <= 0 { return }
@@ -660,13 +702,13 @@ tessellate_step_assembly :: proc(
 		}
 		if edges, has := children[rep_id]; has {
 			for e in edges {
-				walk(f, e.child_rep, mat4_mul(xf, e.xf), depth + 1, length_scale_mm, angle_scale_rad, grid_res, children, rep_to_brep, rep_cache, world_tris, stats, instances, max_instances, depth_limit, max_world_tris, path)
+				walk(f, e.child_rep, mat4_mul(xf, e.xf), depth + 1, length_scale_mm, angle_scale_rad, grid_res, children, rep_to_brep, rep_cache, world_tris, stats, instances, max_instances, depth_limit, max_world_tris, path, alloc)
 			}
 		}
 	}
 
 	// Deterministic root traversal: map iteration order is not stable.
-	roots := make([dynamic]u32, 0, 16, context.temp_allocator)
+	roots := make([dynamic]u32, 0, 16, work)
 	for p_rep in all_parents {
 		if is_child[p_rep] { continue }
 		append(&roots, p_rep)
@@ -689,11 +731,13 @@ tessellate_step_assembly :: proc(
 	reserve(&world_tris, pre)
 
 	for p_rep in roots {
-		walk(f, p_rep, mat4_identity(), 0, length_scale_mm, angle_scale_rad, gr, &children, &rep_to_brep, &rep_cache, &world_tris, &stats, &instances, max_instances, max_depth, max_world_tris, &path_stack)
+		walk(f, p_rep, mat4_identity(), 0, length_scale_mm, angle_scale_rad, gr, &children, &rep_to_brep, &rep_cache, &world_tris, &stats, &instances, max_instances, max_depth, max_world_tris, &path_stack, work)
 	}
 
 	if len(world_tris) == 0 {
-		return {}, stats, instances, true, false
+		// The assembly graph resolved but produced no geometry: report `used_assembly = false` so the
+		// caller falls back to flat face traversal instead of failing hard with 0 triangles.
+		return {}, stats, instances, false, false
 	}
 	m = mesh.mesh_from_triangles(world_tris[:], allocator, false)
 	return m, stats, instances, true, true

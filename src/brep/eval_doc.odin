@@ -434,6 +434,9 @@ evaluate_document :: proc(
 			}
 			si, oks := body_index[src_id]
 			if !oks { return {}, ir.Eval_Error{kind = .Selector_Empty, feature_id = feat.id, message = "circular_pattern missing dep body"} }
+			if p[4] < 0 {
+				return {}, ir.Eval_Error{kind = .Param_Out_Of_Range, feature_id = feat.id, measured = p[4], message = fmt.tprintf("circular_pattern '%s' total_angle_deg must be >= 0 (0 defaults to 360)", feat.label)}
+			}
 			src_watertight := bodies[si].mesh_data.watertight
 			ang := p[4] if p[4] > 0 else 360.0
 			m_p, _, p_err := circular_pattern_mesh(&scratch, feat.label, &bodies[si].mesh_data, {p[0], p[1], p[2]}, {0, 0, 1}, count, ang, allocator)
@@ -470,6 +473,9 @@ evaluate_document :: proc(
 			switch feat.ref_path {
 			case "thread":
 				// params: major_d_mm, pitch_mm, length_mm, segs_per_turn (0/absent => 32)
+				if p[3] < 0 {
+					return {}, ir.Eval_Error{kind = .Param_Out_Of_Range, feature_id = feat.id, measured = p[3], message = fmt.tprintf("thread '%s' segs_per_turn must be >= 0 (0 defaults to %d)", feat.label, EVAL_DEFAULT_SEGS_PER_TURN)}
+				}
 				segs := EVAL_DEFAULT_SEGS_PER_TURN
 				if p[3] > 0 {
 					validated, segs_err := eval_count_param(p[3], EVAL_MIN_SEGS_PER_TURN, EVAL_MAX_SEGS_PER_TURN, EVAL_DEFAULT_SEGS_PER_TURN, feat.id, feat.label, "thread segments per turn")
@@ -487,6 +493,9 @@ evaluate_document :: proc(
 				// params: teeth, module_mm, width_mm, bore_r_mm, pressure_angle_deg (default 20)
 				teeth, teeth_err := eval_count_param(p[0], 3, EVAL_MAX_REPEAT, 0, feat.id, feat.label, "gear tooth count")
 				if teeth_err.kind != .None { return {}, teeth_err }
+				if p[4] < 0 {
+					return {}, ir.Eval_Error{kind = .Param_Out_Of_Range, feature_id = feat.id, measured = p[4], message = fmt.tprintf("gear '%s' pressure_angle_deg must be >= 0 (0 defaults to 20)", feat.label)}
+				}
 				pa := p[4] if p[4] > 0 else 20.0
 				m_g, _, g_err := make_involute_spur_gear_mesh(&scratch, feat.label, teeth, p[1], p[2], pa, p[3], allocator = allocator)
 				if g_err.kind != .None { return {}, g_err }
@@ -553,8 +562,12 @@ eval_result_merge_mesh :: proc(res: ^Eval_Result, allocator := context.allocator
 		idx       = make([]u32, vcount, allocator),
 		allocator = allocator,
 	}
+	all_watertight := len(res.bodies) > 0
 	w := 0
 	for &b in res.bodies {
+		if !b.mesh_data.watertight {
+			all_watertight = false
+		}
 		src := &b.mesh_data
 		for t := 0; t < src.tri_count; t += 1 {
 			i0 := src.idx[t * 3 + 0]
@@ -570,5 +583,6 @@ eval_result_merge_mesh :: proc(res: ^Eval_Result, allocator := context.allocator
 		}
 	}
 	mesh.mesh_compute_derived(&m)
+	m.watertight = all_watertight
 	return m
 }
