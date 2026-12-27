@@ -80,6 +80,14 @@ find_span_unchecked :: proc(knots: []f64, degree: int, u: f64, left_side := fals
 	p := degree
 	m := len(knots) - 1
 
+	// Single-span (Bezier) knot vector, len == 2*p + 2: both endpoint guards below collapse to
+	// `i_tmp = p` (the `m - p - 1 == p` loops cannot iterate) and the binary search starts at
+	// mid == p with knots[p] <= u <= knots[p + 1], so every path returns `p`. Skip the search and
+	// every `knot_eq` call outright: no comparison, no branch beyond this one.
+	if m == 2 * p + 1 {
+		return p
+	}
+
 	if u >= knots[m - p] {
 		i_tmp := m - p - 1
 		for i_tmp > p && knot_eq(knots[i_tmp + 1], knots[i_tmp]) {
@@ -257,6 +265,110 @@ basis_derivs :: proc(
 	return spn, .None
 }
 
+// Specialized A2.3 kernel for `p == 1` with derivatives 0..=1 (bilinear ruled/extruded patches).
+// Zero loops, one reciprocal and four multiplies. Bit-identical to the generic recurrence:
+// the latter forms `denom` as `right[1] + left[1]` and then `tmp = 1.0 / denom`, from which it
+// derives N0 = right[1] * tmp, N1 = left[1] * tmp, dN0 = -tmp, dN1 = +tmp (fac == 1.0).
+@(private)
+basis_derivs_p1_d1 :: proc(
+	knots: []f64,
+	spn: int,
+	uc: f64,
+	out_ders: ^[MAX_DERIV + 1][MAX_DEGREE + 1]f64,
+) -> Basis_Error {
+	ZERO_TOL :: 1e-24
+	left1 := uc - knots[spn]
+	right1 := knots[spn + 1] - uc
+	denom := right1 + left1
+	if denom < ZERO_TOL {
+		return .Degenerate_Span
+	}
+	inv := 1.0 / denom
+	out_ders[0][0] = right1 * inv
+	out_ders[0][1] = left1 * inv
+	out_ders[1][0] = -inv
+	out_ders[1][1] = inv
+	return .None
+}
+
+// Specialized A2.3 kernel for `p == 3` with derivatives 0..=1 (the bicubic STEP surface case).
+// Replaces the 2.3 KB `ndu[17][17]` frame with a handful of f64 scalars. For p == 3, k == 1 the
+// generic inner `j1..j2` loop is always empty (r - 1 <= p - k), so the whole recurrence reduces to
+// the unrolled triangle below; the *same* divisions in the *same* order keep the results bit-exact.
+@(private)
+basis_derivs_p3_d1 :: proc(
+	knots: []f64,
+	spn: int,
+	uc: f64,
+	out_ders: ^[MAX_DERIV + 1][MAX_DEGREE + 1]f64,
+) -> Basis_Error {
+	ZERO_TOL :: 1e-24
+	// j = 1: ndu[0][1], ndu[1][1] and the first denominator ndu[1][0].
+	left1 := uc - knots[spn]
+	right1 := knots[spn + 1] - uc
+	d10 := right1 + left1
+	if d10 < ZERO_TOL {
+		return .Degenerate_Span
+	}
+	t1 := 1.0 / d10
+	n01 := right1 * t1
+	n11 := left1 * t1
+
+	// j = 2: ndu[0..2][2] plus the denominators ndu[2][0..1].
+	left2 := uc - knots[spn - 1]
+	right2 := knots[spn + 2] - uc
+	d20 := right1 + left2
+	if d20 < ZERO_TOL {
+		return .Degenerate_Span
+	}
+	t2 := n01 / d20
+	n02 := right1 * t2
+	saved := left2 * t2
+	d21 := right2 + left1
+	if d21 < ZERO_TOL {
+		return .Degenerate_Span
+	}
+	t3 := n11 / d21
+	n12 := saved + right2 * t3
+	n22 := left1 * t3
+
+	// j = 3: the basis values ndu[0..3][3] plus the denominators ndu[3][0..2].
+	left3 := uc - knots[spn - 2]
+	right3 := knots[spn + 3] - uc
+	d30 := right1 + left3
+	if d30 < ZERO_TOL {
+		return .Degenerate_Span
+	}
+	t4 := n02 / d30
+	out_ders[0][0] = right1 * t4
+	saved = left3 * t4
+	d31 := right2 + left2
+	if d31 < ZERO_TOL {
+		return .Degenerate_Span
+	}
+	t5 := n12 / d31
+	out_ders[0][1] = saved + right2 * t5
+	saved = left2 * t5
+	d32 := right3 + left1
+	if d32 < ZERO_TOL {
+		return .Degenerate_Span
+	}
+	t6 := n22 / d32
+	out_ders[0][2] = saved + right3 * t6
+	out_ders[0][3] = left1 * t6
+
+	// First derivatives: a[0][0] == 1 throughout, so each row is +-1/den * ndu[j][2]; the generic
+	// tail then scales every row by fac == f64(p) == 3.0.
+	inv30 := 1.0 / d30
+	inv31 := 1.0 / d31
+	inv32 := 1.0 / d32
+	out_ders[1][0] = -inv30 * n02 * 3.0
+	out_ders[1][1] = (inv30 * n02 - inv31 * n12) * 3.0
+	out_ders[1][2] = (inv31 * n12 - inv32 * n22) * 3.0
+	out_ders[1][3] = inv32 * n22 * 3.0
+	return .None
+}
+
 // Hot-path kernel of `basis_derivs`: the caller guarantees 0 <= degree <= MAX_DEGREE, a finite `u`,
 // a sane knot vector with len >= 2*degree + 2, and a non-nil `out_ders`.
 // Every entry of out_ders[0..=dmax][0..=p] is written outright, so the 408-byte `out_ders^ = {}`
@@ -272,6 +384,33 @@ basis_derivs_unchecked :: proc(
 	dmax := clamp(max_d, 0, min(MAX_DERIV, p))
 	spn := find_span_unchecked(knots, p, u, false)
 	u_clamped := clamp(u, knots[p], knots[len(knots) - 1 - p])
+
+	// >95% of STEP B-spline surfaces are bilinear or bicubic, and every tessellator/Newton sample
+	// asks only for derivatives 0..=1. Dispatch those two degrees to the unrolled scalar kernels so
+	// the 2.3 KB `ndu`/`left`/`right`/`a` frame and its loops never come into play.
+	if dmax == 1 {
+		if p == 1 {
+			err := basis_derivs_p1_d1(knots, spn, u_clamped, out_ders)
+			if err != .None {
+				return spn, err
+			}
+			// p == 1 leaves dmax = 1 for every max_d >= 1, so max_d == 2 still owns a zeroed tail row.
+			for k := dmax + 1; k <= min(max_d, MAX_DERIV); k += 1 {
+				for j := 0; j <= p; j += 1 {
+					out_ders[k][j] = 0.0
+				}
+			}
+			return spn, .None
+		}
+		if p == 3 {
+			// dmax == 1 with p == 3 implies max_d == 1, so there are no higher rows to zero.
+			err := basis_derivs_p3_d1(knots, spn, u_clamped, out_ders)
+			if err != .None {
+				return spn, err
+			}
+			return spn, .None
+		}
+	}
 
 	// Every ndu[j][r], ndu[r][j], left[1..=p] and right[1..=p] entry read below is written by the
 	// j := 1..=p recurrence first, and `a[s1][j]` only reads indices written by the previous k step.

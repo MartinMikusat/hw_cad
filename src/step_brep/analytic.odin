@@ -107,7 +107,9 @@ read_len :: proc(pa: p21.Parsed_Args, i: u32, scale: f64) -> (f64, bool) {
 // ---------------------------------------------------------------------------
 
 // Exact powers of ten for the inline decimal parser. Odin cannot index a constant
-// array with a runtime index, so `fast_parse_f64` copies this into a local first.
+// array with a runtime index, so `fast_parse_f64` copies this into a local first —
+// but only on the rare `exp10 != 0` branch: values with no decimal shift (`0.`, `1`,
+// `-1`, `12.`, single-digit integers) never touch the table at all.
 @(private = "file")
 POW10_TBL :: [23]f64{
 	1e0,
@@ -137,45 +139,61 @@ POW10_TBL :: [23]f64{
 
 // Skips Part 21 whitespace. `false` means "syntax we do not fast-path" (a `/* ... */`
 // comment, which `parse_args` skips for us), so the caller must fall back.
+//
+// Force-inlined into every scanner below: the overwhelmingly common case is *no*
+// whitespace at all (compact `'name',(1.,2.)` args), and `' '` is `0x20` while `\t`,
+// `\r` and `\n` are all `< 0x20`, so one unsigned `b > ' '` compare settles it and
+// returns — the whitespace test only runs for the rare byte that is `<= ' '`.
 @(private = "file")
-fast_skip_ws :: proc(s: []byte, p: ^int) -> bool {
+fast_skip_ws :: #force_inline proc(s: []byte, p: ^int) -> bool {
 	n := len(s)
 	for p^ < n {
 		b := s[p^]
+		if b > ' ' {
+			// Not whitespace. A `/*` here is syntax we do not fast-path.
+			if b == '/' && p^ + 1 < n && s[p^ + 1] == '*' {
+				return false
+			}
+			return true
+		}
 		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
 			p^ += 1
 			continue
 		}
-		if b == '/' && p^ + 1 < n && s[p^ + 1] == '*' {
-			return false
-		}
-		break
+		return true // other control byte: neither whitespace nor a comment, stop here
 	}
 	return true
 }
 
 // Skips a `'...'` Part 21 string, honoring doubled `''` escapes. `false` on an
 // unterminated name or an embedded comment.
+//
+// Force-inlined and streamlined for the two shapes that dominate STEP `args`:
+// the empty name `''` (one compare for the doubled quote) and a plain ASCII name
+// without any doubling — the inner loop does a single byte compare per character.
 @(private = "file")
-fast_skip_quoted_name :: proc(s: []byte, p: ^int) -> bool {
+fast_skip_quoted_name :: #force_inline proc(s: []byte, p: ^int) -> bool {
 	n := len(s)
-	if p^ >= n || s[p^] != '\'' {
+	i := p^
+	if i >= n || s[i] != '\'' {
 		return false
 	}
-	p^ += 1
-	for p^ < n {
-		if s[p^] == '\'' {
-			if p^ + 1 < n && s[p^ + 1] == '\'' {
-				p^ += 2
-				continue
+	i += 1
+	for i < n {
+		b := s[i]
+		if b != '\'' {
+			if b == '/' && i + 1 < n && s[i + 1] == '*' {
+				return false // comment inside the name: leave it to `parse_args`
 			}
-			p^ += 1
-			return true
+			i += 1
+			continue
 		}
-		if s[p^] == '/' && p^ + 1 < n && s[p^ + 1] == '*' {
-			return false // comment inside the name: leave it to `parse_args`
+		if i + 1 < n && s[i + 1] == '\'' {
+			i += 2 // doubled `''` escape
+			continue
 		}
-		p^ += 1
+		p^ = i + 1
+		return true
 	}
 	return false
 }
@@ -183,7 +201,7 @@ fast_skip_quoted_name :: proc(s: []byte, p: ^int) -> bool {
 // Parses `#123` (`has_ref = true`) or `$` (`is_null = true`). `ok = false` means the
 // token is neither (or the reference is empty/zero/overflowing), i.e. fall back.
 @(private = "file")
-fast_parse_ref :: proc(s: []byte, p: ^int) -> (id: u32, has_ref: bool, is_null: bool, ok: bool) {
+fast_parse_ref :: #force_inline proc(s: []byte, p: ^int) -> (id: u32, has_ref: bool, is_null: bool, ok: bool) {
 	n := len(s)
 	if p^ >= n {
 		return 0, false, false, false
@@ -310,6 +328,18 @@ fast_parse_f64 :: proc(s: []byte, p: ^int) -> (value: f64, is_int: bool, ok: boo
 			iv = -iv
 		}
 		return f64(iv), true, true
+	}
+	// Fast path: no decimal shift (`0.`, `1.`, `-1.`, `12.`, `1e0`) — the mantissa is
+	// already the exact value, so skip the power-of-ten table copy and the multiply.
+	if exp10 == 0 {
+		if mant > (u64(1) << 53) {
+			return 0, false, false
+		}
+		m := f64(mant)
+		if neg {
+			m = -m
+		}
+		return m, false, true
 	}
 	if mant > (u64(1) << 53) || exp10 > 22 || exp10 < -22 {
 		return 0, false, false

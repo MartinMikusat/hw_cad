@@ -170,24 +170,45 @@ surface_eval_sample_unchecked :: proc(s: ^Surface, u, v: f64) -> (Surface_Sample
 
 	a00, a10, a01: [3]f64
 	w00, w10, w01: f64
-	rational := len(s.weights) == len(s.ctrl)
 
-	for i := 0; i <= s.deg_u; i += 1 {
-		iu := su - s.deg_u + i
-		nu0 := du_tab[0][i]
-		nu1 := du_tab[1][i]
-		row := iu * s.nv
-		for j := 0; j <= s.deg_v; j += 1 {
-			iv := sv - s.deg_v + j
-			idx := row + iv
-			w := s.weights[idx] if rational else 1.0
-			pt := s.ctrl[idx]
-			c00 := nu0 * dv_tab[0][j] * w
-			c10 := nu1 * dv_tab[0][j] * w
-			c01 := nu0 * dv_tab[1][j] * w
-			a00[0] += c00 * pt[0]; a00[1] += c00 * pt[1]; a00[2] += c00 * pt[2]; w00 += c00
-			a10[0] += c10 * pt[0]; a10[1] += c10 * pt[1]; a10[2] += c10 * pt[2]; w10 += c10
-			a01[0] += c01 * pt[0]; a01[1] += c01 * pt[1]; a01[2] += c01 * pt[2]; w01 += c01
+	// The rational and polynomial accumulations are separate loops: a polynomial patch never touches
+	// `s.weights`, never re-tests `rational`, and never scales each contribution by the constant 1.0
+	// (which is exact, so the sums are bit-identical to the shared loop).
+	if len(s.weights) == len(s.ctrl) {
+		for i := 0; i <= s.deg_u; i += 1 {
+			iu := su - s.deg_u + i
+			nu0 := du_tab[0][i]
+			nu1 := du_tab[1][i]
+			row := iu * s.nv
+			for j := 0; j <= s.deg_v; j += 1 {
+				iv := sv - s.deg_v + j
+				idx := row + iv
+				w := s.weights[idx]
+				pt := s.ctrl[idx]
+				c00 := nu0 * dv_tab[0][j] * w
+				c10 := nu1 * dv_tab[0][j] * w
+				c01 := nu0 * dv_tab[1][j] * w
+				a00[0] += c00 * pt[0]; a00[1] += c00 * pt[1]; a00[2] += c00 * pt[2]; w00 += c00
+				a10[0] += c10 * pt[0]; a10[1] += c10 * pt[1]; a10[2] += c10 * pt[2]; w10 += c10
+				a01[0] += c01 * pt[0]; a01[1] += c01 * pt[1]; a01[2] += c01 * pt[2]; w01 += c01
+			}
+		}
+	} else {
+		for i := 0; i <= s.deg_u; i += 1 {
+			iu := su - s.deg_u + i
+			nu0 := du_tab[0][i]
+			nu1 := du_tab[1][i]
+			row := iu * s.nv
+			for j := 0; j <= s.deg_v; j += 1 {
+				iv := sv - s.deg_v + j
+				pt := s.ctrl[row + iv]
+				c00 := nu0 * dv_tab[0][j]
+				c10 := nu1 * dv_tab[0][j]
+				c01 := nu0 * dv_tab[1][j]
+				a00[0] += c00 * pt[0]; a00[1] += c00 * pt[1]; a00[2] += c00 * pt[2]; w00 += c00
+				a10[0] += c10 * pt[0]; a10[1] += c10 * pt[1]; a10[2] += c10 * pt[2]; w10 += c10
+				a01[0] += c01 * pt[0]; a01[1] += c01 * pt[1]; a01[2] += c01 * pt[2]; w01 += c01
+			}
 		}
 	}
 	if math.abs(w00) < 1e-24 {
@@ -210,11 +231,18 @@ surface_eval_sample_unchecked :: proc(s: ^Surface, u, v: f64) -> (Surface_Sample
 		du[2] * dv[0] - du[0] * dv[2],
 		du[0] * dv[1] - du[1] * dv[0],
 	}
-	nlen := math.sqrt(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2])
+	// Only pay for the square root when the cross product has real magnitude: `nlen2 > 1e-36` is the
+	// old `nlen > 1e-18` test, and the inner compare keeps the exact same boundary behaviour. One
+	// reciprocal replaces three divides.
+	nlen2 := cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]
 	res := Surface_Sample{pos = p, du = du, dv = dv}
-	if nlen > 1e-18 {
-		res.normal = {cr[0] / nlen, cr[1] / nlen, cr[2] / nlen}
-		res.has_norm = true
+	if nlen2 > 1e-36 {
+		nlen := math.sqrt(nlen2)
+		if nlen > 1e-18 {
+			inv_n := 1.0 / nlen
+			res.normal = {cr[0] * inv_n, cr[1] * inv_n, cr[2] * inv_n}
+			res.has_norm = true
+		}
 	}
 	return res, .None
 }

@@ -89,16 +89,19 @@ aabb_grow_finite :: #force_inline proc(mn, mx: ^[3]f32, pmn, pmx: [3]f32) {
 	aabb_grow(mn, mx, pmn, pmx)
 }
 
+// Perf: this rescan is now only used for the rare degenerate-centroid fallback in `bvh_subdivide`
+// (`left_count == 0 || left_count == tri_count`). The normal split path grows both child AABBs inside
+// the partition loop itself, and `bvh_build` grows the root AABB inside its triangle-AABB pass, so no
+// well-formed node pays for a second walk over its triangles here.
 node_update_bounds_cached :: proc(b: ^BVH, sc: ^Build_Scratch, node_idx: u32) {
 	node := &b.nodes[node_idx]
 	start := int(node.left_first)
 	end := start + int(node.tri_count)
 	mn := [3]f32{math.F32_MAX, math.F32_MAX, math.F32_MAX}
 	mx := [3]f32{-math.F32_MAX, -math.F32_MAX, -math.F32_MAX}
-	// Perf: this is the hottest loop in the whole build (every node, at every tree level re-grows its
-	// children). `bvh_build` already sanitises every `sc.bmin/sc.bmax` entry to a finite AABB and
-	// `tri_indices` is filled with `u32(t)` for `t < tri_count == len(sc.bmin)`, so the per-triangle
-	// range guard and the 6-`abs` finiteness test of `aabb_grow_finite` are both dead weight here.
+	// Fallback-only rescan: `bvh_build` already sanitises every `sc.bmin/sc.bmax` entry to a finite
+	// AABB and `tri_indices` is filled with `u32(t)` for `t < tri_count == len(sc.bmin)`, so the
+	// per-triangle range guard and the 6-`abs` finiteness test of `aabb_grow_finite` are dead weight.
 	for i := start; i < end; i += 1 {
 		ti := b.tri_indices[i]
 		aabb_grow(&mn, &mx, sc.bmin[ti], sc.bmax[ti])
@@ -311,16 +314,29 @@ bvh_subdivide :: proc(b: ^BVH, m: ^Tri_Mesh, sc: ^Build_Scratch, node_idx: u32, 
 	// Perf: the axis `switch` is hoisted *outside* the partition loop, so each of the three variants is
 	// a tight swap loop that reads `m.cx`/`m.cy`/`m.cz` directly — no per-iteration `switch` dispatch
 	// and no `tri_centroid_axis` call. The partition predicate itself is unchanged (centroid < split).
+	// Perf: both child AABBs are accumulated *inside* that same partition loop, because it already
+	// touches every triangle of this node. Every element of `[start, end)` is grown into exactly the
+	// side it is finally placed on — left: `c < split_pos`, grown just before `i += 1`; right: the
+	// element that lands in slot `j`, grown just before `j -= 1` (the element swapped *up* into slot
+	// `i` is the old `tris[j]` and is grown on a later pass, so nothing is grown twice). That removes
+	// the two whole-node `node_update_bounds_cached` rescans after the split on every normal node.
 	tris := b.tri_indices
 	i := int(node.left_first)
 	j := i + int(node.tri_count) - 1
+	lmin := [3]f32{math.F32_MAX, math.F32_MAX, math.F32_MAX}
+	lmax := [3]f32{-math.F32_MAX, -math.F32_MAX, -math.F32_MAX}
+	rmin := [3]f32{math.F32_MAX, math.F32_MAX, math.F32_MAX}
+	rmax := [3]f32{-math.F32_MAX, -math.F32_MAX, -math.F32_MAX}
 	switch axis {
 	case 0:
 		cx := m.cx
 		for i <= j {
-			if cx[tris[i]] < split_pos {
+			ti := tris[i]
+			if cx[ti] < split_pos {
+				aabb_grow(&lmin, &lmax, sc.bmin[ti], sc.bmax[ti])
 				i += 1
 			} else {
+				aabb_grow(&rmin, &rmax, sc.bmin[ti], sc.bmax[ti])
 				tris[i], tris[j] = tris[j], tris[i]
 				j -= 1
 			}
@@ -328,9 +344,12 @@ bvh_subdivide :: proc(b: ^BVH, m: ^Tri_Mesh, sc: ^Build_Scratch, node_idx: u32, 
 	case 1:
 		cy := m.cy
 		for i <= j {
-			if cy[tris[i]] < split_pos {
+			ti := tris[i]
+			if cy[ti] < split_pos {
+				aabb_grow(&lmin, &lmax, sc.bmin[ti], sc.bmax[ti])
 				i += 1
 			} else {
+				aabb_grow(&rmin, &rmax, sc.bmin[ti], sc.bmax[ti])
 				tris[i], tris[j] = tris[j], tris[i]
 				j -= 1
 			}
@@ -338,31 +357,49 @@ bvh_subdivide :: proc(b: ^BVH, m: ^Tri_Mesh, sc: ^Build_Scratch, node_idx: u32, 
 	case:
 		cz := m.cz
 		for i <= j {
-			if cz[tris[i]] < split_pos {
+			ti := tris[i]
+			if cz[ti] < split_pos {
+				aabb_grow(&lmin, &lmax, sc.bmin[ti], sc.bmax[ti])
 				i += 1
 			} else {
+				aabb_grow(&rmin, &rmax, sc.bmin[ti], sc.bmax[ti])
 				tris[i], tris[j] = tris[j], tris[i]
 				j -= 1
 			}
 		}
 	}
 	left_count := u32(i - int(node.left_first))
-	if left_count == 0 || left_count == node.tri_count {
+	// `left_count == 0 || left_count == node.tri_count` means the centroid cluster is degenerate on
+	// this axis; that midpoint fallback re-splits the *already permuted* range, so the two fused AABBs
+	// above do not describe the resulting children and those (rare) nodes keep the cached rescan.
+	midpoint_fallback := left_count == 0 || left_count == node.tri_count
+	if midpoint_fallback {
 		// Fall back to balanced midpoint split so degenerate centroid clusters never stall.
 		left_count = node.tri_count / 2
 	}
 	left_idx := b.nodes_used
 	assert(b.nodes_used + 2 <= u32(len(b.nodes)), "bvh_subdivide: node arena exhausted (max_nodes must be >= 2 * tri_count)")
 	b.nodes_used += 2
-	b.nodes[left_idx].left_first = node.left_first
-	b.nodes[left_idx].tri_count = left_count
-	b.nodes[left_idx + 1].left_first = node.left_first + left_count
-	b.nodes[left_idx + 1].tri_count = node.tri_count - left_count
+	left := &b.nodes[left_idx]
+	right := &b.nodes[left_idx + 1]
+	left.left_first = node.left_first
+	left.tri_count = left_count
+	right.left_first = node.left_first + left_count
+	right.tri_count = node.tri_count - left_count
 	node.left_first = left_idx
 	node.tri_count = 0
 
-	node_update_bounds_cached(b, sc, left_idx)
-	node_update_bounds_cached(b, sc, left_idx + 1)
+	if midpoint_fallback {
+		node_update_bounds_cached(b, sc, left_idx)
+		node_update_bounds_cached(b, sc, left_idx + 1)
+	} else {
+		// The partition loop already grew these from exactly the triangles of each side, so the
+		// AABBs are bit-identical to a rescan (min/max is order-independent).
+		left.bmin = lmin
+		left.bmax = lmax
+		right.bmin = rmin
+		right.bmax = rmax
+	}
 	bvh_subdivide(b, m, sc, left_idx, depth + 1)
 	bvh_subdivide(b, m, sc, left_idx + 1, depth + 1)
 }
@@ -397,6 +434,11 @@ bvh_build :: proc(m: ^Tri_Mesh, allocator := context.allocator) -> BVH {
 		delete(sc.bmax, context.temp_allocator)
 	}
 	vcount := min(len(m.vx), min(len(m.vy), len(m.vz)))
+	// Perf: the root AABB is grown right here instead of in a second pass over `sc.bmin/sc.bmax`,
+	// so the triangle-AABB pass both fills the scratch cache and produces `b.nodes[0]`'s bounds from
+	// the same in-register values (every entry is already sanitised finite above, hence no inversion).
+	root_min := [3]f32{math.F32_MAX, math.F32_MAX, math.F32_MAX}
+	root_max := [3]f32{-math.F32_MAX, -math.F32_MAX, -math.F32_MAX}
 	for t := 0; t < m.tri_count; t += 1 {
 		b.tri_indices[t] = u32(t)
 		// H3: clamp any out-of-range vertex reference to vertex 0 (non-finite coords are skipped
@@ -424,10 +466,12 @@ bvh_build :: proc(m: ^Tri_Mesh, allocator := context.allocator) -> BVH {
 		}
 		sc.bmin[t] = mn
 		sc.bmax[t] = mx
+		aabb_grow(&root_min, &root_max, mn, mx)
 	}
+	b.nodes[0].bmin = root_min
+	b.nodes[0].bmax = root_max
 	b.nodes[0].left_first = 0
 	b.nodes[0].tri_count = u32(m.tri_count)
-	node_update_bounds_cached(&b, &sc, 0)
 	bvh_subdivide(&b, m, &sc, 0, 0)
 	return b
 }
@@ -684,17 +728,21 @@ bvh_ray_occluded :: proc(b: ^BVH, m: ^Tri_Mesh, orig, dir: [3]f32, max_t: f32 = 
 	}
 
 	tri_count := u32(m.tri_count)
+	// Perf: hoist both slice headers out of `b` exactly like `bvh_ray_nearest` does, so the node and
+	// triangle steps index locals instead of reloading the pair of slice headers every iteration.
+	nodes := b.nodes
+	tris := b.tri_indices
 	// Perf: uninitialised stack, same rationale as `bvh_ray_nearest` (no per-ray memset).
 	stack: [BVH_MAX_STACK]u32 = ---
 	node_idx: u32 = 0
 	sp := 0
 	for {
-		node := &b.nodes[node_idx]
+		node := &nodes[node_idx]
 		if node.tri_count > 0 {
 			start := int(node.left_first)
 			end := start + int(node.tri_count)
 			for i := start; i < end; i += 1 {
-				tri := b.tri_indices[i]
+				tri := tris[i]
 				if tri == skip_tri || tri >= tri_count { continue }
 				if _, _, _, ok := ray_tri_intersect(m, tri, orig, dir, max_t); ok {
 					return true
@@ -704,8 +752,8 @@ bvh_ray_occluded :: proc(b: ^BVH, m: ^Tri_Mesh, orig, dir: [3]f32, max_t: f32 = 
 			c1 := node.left_first
 			c2 := c1 + 1
 			// Perf: node references, not copies.
-			n1 := &b.nodes[c1]
-			n2 := &b.nodes[c2]
+			n1 := &nodes[c1]
+			n2 := &nodes[c2]
 			_, ok1 := ray_node_hit_slabs(slabs, n1, max_t)
 			_, ok2 := ray_node_hit_slabs(slabs, n2, max_t)
 			if ok1 && ok2 {

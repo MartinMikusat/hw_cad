@@ -2,7 +2,6 @@ package brep
 
 import "core:math"
 import "hwcad:nurbs"
-import "hwcad:step_brep"
 import poly "polygon:"
 
 conformal_trim_stats :: struct {
@@ -48,10 +47,11 @@ CELL_VERT_CACHE_CAP :: 64
 // clips to the general ear-clipping/Delaunay fallback.
 CONFORMAL_TRIM_FAN_MAX :: 16
 
+// f32 -> f64 widening is exact, so the widened position needs no cache slot:
+// it is rebuilt from `pos_f32` only where the negative-space cross product runs.
 conformal_trim_cached_vert :: struct {
 	pt:       poly.Point64,
 	pos_f32:  [3]f32,
-	pos_f64:  [3]f64,
 	norm:     [3]f64,
 	has_norm: bool,
 }
@@ -76,8 +76,16 @@ conformal_trim_cell :: proc(
 	if len(region) == 1 && len(bboxes) == 1 {
 		bb := bboxes[0]
 		sane := bb.lo.x <= bb.hi.x && bb.lo.y <= bb.hi.y
-		if sane && bb.lo.x > lo.x && bb.hi.x < hi.x && bb.lo.y > lo.y && bb.hi.y < hi.y {
-			return .On_Boundary
+		if sane {
+			// Sole loop disjoint from the cell: it cannot cross any edge and
+			// cannot contain the cell corner, so the cell is empty. One bbox
+			// test replaces the whole edge scan below (the common far cell).
+			if bb.hi.x < lo.x || bb.lo.x > hi.x || bb.hi.y < lo.y || bb.lo.y > hi.y {
+				return .Outside
+			}
+			if bb.lo.x > lo.x && bb.hi.x < hi.x && bb.lo.y > lo.y && bb.hi.y < hi.y {
+				return .On_Boundary
+			}
 		}
 	} else {
 		for bb in bboxes {
@@ -123,15 +131,25 @@ conformal_trim_cell :: proc(
 }
 
 conformal_trim_emit_grid_tri :: proc(grid: ^conformal_trim_grid, i0, i1, i2: int) -> bool {
-	tri := [3][3]f32{grid.grid_pos[i0], grid.grid_pos[i1], grid.grid_pos[i2]}
-	rounded: [3][3]f64
-	for p, k in tri {
-		rounded[k] = {f64(p[0]), f64(p[1]), f64(p[2])}
-	}
-	n := step_brep.vec3_cross(rounded[1] - rounded[0], rounded[2] - rounded[0])
-	if n[0] == 0 && n[1] == 0 && n[2] == 0 {
+	p0 := grid.grid_pos[i0]
+	p1 := grid.grid_pos[i1]
+	p2 := grid.grid_pos[i2]
+	// f32 -> f64 widening is exact, so the edge vectors can be formed straight
+	// from the f32 samples: no `rounded` copy, and only the six components the
+	// cross product actually needs get widened.
+	ax := f64(p1[0]) - f64(p0[0])
+	ay := f64(p1[1]) - f64(p0[1])
+	az := f64(p1[2]) - f64(p0[2])
+	bx := f64(p2[0]) - f64(p0[0])
+	by := f64(p2[1]) - f64(p0[1])
+	bz := f64(p2[2]) - f64(p0[2])
+	nx := ay * bz - az * by
+	ny := az * bx - ax * bz
+	nz := ax * by - ay * bx
+	if nx == 0 && ny == 0 && nz == 0 {
 		return true
 	}
+	tri := [3][3]f32{p0, p1, p2}
 	ref_n: [3]f64
 	has_ref := false
 	if grid.grid_has_n[i0] || grid.grid_has_n[i1] || grid.grid_has_n[i2] {
@@ -140,7 +158,7 @@ conformal_trim_emit_grid_tri :: proc(grid: ^conformal_trim_grid, i0, i1, i2: int
 		if grid.grid_has_n[i2] { ref_n += grid.grid_nrm[i2] }
 		has_ref = ref_n[0] != 0 || ref_n[1] != 0 || ref_n[2] != 0
 	}
-	reversed := has_ref && step_brep.vec3_dot(n, ref_n) < 0
+	reversed := has_ref && nx * ref_n[0] + ny * ref_n[1] + nz * ref_n[2] < 0
 	if reversed == grid.same_sense {
 		tri[1], tri[2] = tri[2], tri[1]
 	}
@@ -161,30 +179,34 @@ conformal_trim_emit :: proc(
 		return true
 	}
 	tri: [3][3]f32
-	rounded: [3][3]f64
 	// Sum of the corner normals replaces the redundant centroid evaluation.
 	ref_n: [3]f64
 	has_ref := false
+	origin := grid.origin
+	step := grid.step
 	for p, i in points {
 		hit := -1
-		for c, ci in cache.verts[:cache.count] {
+		// `&c` scans the entries in place instead of copying a 64 B entry per test.
+		for &c, ci in cache.verts[:cache.count] {
 			if c.pt == p {
 				hit = ci
 				break
 			}
 		}
 		if hit >= 0 {
-			cached := cache.verts[hit]
+			cached := &cache.verts[hit]
 			tri[i] = cached.pos_f32
-			rounded[i] = cached.pos_f64
 			if cached.has_norm {
 				ref_n += cached.norm
 				has_ref = true
 			}
 			continue
 		}
-		uv := grid.origin + [2]f64{f64(p.x), f64(p.y)} * grid.step
-		sample, err := nurbs.surface_eval_sample_unchecked(grid.surf, uv[0], uv[1])
+		// `origin + {x, y} * step` unrolled: one conversion and one multiply per
+		// axis, no temporary vector to build and no indexing on the hot path.
+		u := origin[0] + f64(p.x) * step[0]
+		v := origin[1] + f64(p.y) * step[1]
+		sample, err := nurbs.surface_eval_sample_unchecked(grid.surf, u, v)
 		if err != .None {
 			return false
 		}
@@ -195,9 +217,6 @@ conformal_trim_emit :: proc(
 			}
 		}
 		tri[i] = pt
-		for x, axis in pt {
-			rounded[i][axis] = f64(x)
-		}
 		if sample.has_norm {
 			ref_n += sample.normal
 			has_ref = true
@@ -206,7 +225,6 @@ conformal_trim_emit :: proc(
 			cache.verts[cache.count] = conformal_trim_cached_vert{
 				pt       = p,
 				pos_f32  = pt,
-				pos_f64  = rounded[i],
 				norm     = sample.normal,
 				has_norm = sample.has_norm,
 			}
@@ -214,16 +232,25 @@ conformal_trim_emit :: proc(
 		}
 	}
 	// Check the actual output precision, including collapse during f32 conversion.
-	n := step_brep.vec3_cross(rounded[1] - rounded[0], rounded[2] - rounded[0])
-	if n[0] == 0 && n[1] == 0 && n[2] == 0 {
+	ax := f64(tri[1][0]) - f64(tri[0][0])
+	ay := f64(tri[1][1]) - f64(tri[0][1])
+	az := f64(tri[1][2]) - f64(tri[0][2])
+	bx := f64(tri[2][0]) - f64(tri[0][0])
+	by := f64(tri[2][1]) - f64(tri[0][1])
+	bz := f64(tri[2][2]) - f64(tri[0][2])
+	nx := ay * bz - az * by
+	ny := az * bx - ax * bz
+	nz := ax * by - ay * bx
+	if nx == 0 && ny == 0 && nz == 0 {
 		return true
 	}
-	// Poles and singular regions expose no corner normal; only then does the
-	// centroid sample exist to supply a reference normal.
+	// Poles and singular regions expose no corner normal; only that rare
+	// fallback pays for the centroid evaluation.
 	if !has_ref {
 		center: [2]f64
 		for p in points {
-			center += (grid.origin + [2]f64{f64(p.x), f64(p.y)} * grid.step) / 3.0
+			center[0] += (origin[0] + f64(p.x) * step[0]) / 3.0
+			center[1] += (origin[1] + f64(p.y) * step[1]) / 3.0
 		}
 		ref, err := nurbs.surface_eval_sample_unchecked(grid.surf, center[0], center[1])
 		if err != .None {
@@ -235,7 +262,7 @@ conformal_trim_emit :: proc(
 		}
 	}
 	// Both CDT and the regular grid use positive UV winding at singularities.
-	reversed := has_ref && step_brep.vec3_dot(n, ref_n) < 0
+	reversed := has_ref && nx * ref_n[0] + ny * ref_n[1] + nz * ref_n[2] < 0
 	if reversed == grid.same_sense {
 		tri[1], tri[2] = tri[2], tri[1]
 	}
@@ -431,11 +458,10 @@ conformal_trim_tessellate_nurbs :: proc(
 	defer delete(grid.grid_nrm, temp)
 	defer delete(grid.grid_has_n, temp)
 
-	ensure_grid_vertex :: proc(g: ^conformal_trim_grid, valid: []bool, i, j: int, gx, gy: i64) -> bool {
+	ensure_grid_vertex :: proc(g: ^conformal_trim_grid, valid: []bool, i, j: int, u, v: f64) -> bool {
 		idx := j * (g.nu + 1) + i
 		if valid[idx] { return true }
-		uv := g.origin + [2]f64{f64(gx), f64(gy)} * g.step
-		sample, err := nurbs.surface_eval_sample_unchecked(g.surf, uv[0], uv[1])
+		sample, err := nurbs.surface_eval_sample_unchecked(g.surf, u, v)
 		if err != .None { return false }
 		pt := f32_pt(sample.pos)
 		for x in pt {
@@ -458,8 +484,17 @@ conformal_trim_tessellate_nurbs :: proc(
 	xs[nu] = CONFORMAL_TRIM_SPAN
 	ys[nv] = CONFORMAL_TRIM_SPAN
 
+	// One reused container for the per-cell overlapping loops. Boundary cells
+	// previously allocated and freed a fresh `poly.Paths64` each, which is
+	// thousands of make/delete pairs per face for a few pointer slots.
+	near_buf := make(poly.Paths64, len(region), temp)
+	defer delete(near_buf, temp)
+
 	for j in 0..<nv {
 		y0, y1 := ys[j], ys[j + 1]
+		// Row-constant v coordinates: hoisted out of the inner `i` loop.
+		uy0 := lo[1] + f64(y0) * step[1]
+		uy1 := lo[1] + f64(y1) * step[1]
 		for i in 0..<nu {
 			x0, x1 := xs[i], xs[i + 1]
 			quad := [4]poly.Point64{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}
@@ -467,14 +502,16 @@ conformal_trim_tessellate_nurbs :: proc(
 			case .Outside:
 				stats.skipped_cells += 1
 			case .Inside:
+				ux0 := lo[0] + f64(x0) * step[0]
+				ux1 := lo[0] + f64(x1) * step[0]
 				i00 := j * cols + i
 				i10 := i00 + 1
 				i01 := i00 + cols
 				i11 := i01 + 1
-				if !ensure_grid_vertex(&grid, grid_valid, i, j, x0, y0) ||
-				   !ensure_grid_vertex(&grid, grid_valid, i + 1, j, x1, y0) ||
-				   !ensure_grid_vertex(&grid, grid_valid, i + 1, j + 1, x1, y1) ||
-				   !ensure_grid_vertex(&grid, grid_valid, i, j + 1, x0, y1) ||
+				if !ensure_grid_vertex(&grid, grid_valid, i, j, ux0, uy0) ||
+				   !ensure_grid_vertex(&grid, grid_valid, i + 1, j, ux1, uy0) ||
+				   !ensure_grid_vertex(&grid, grid_valid, i + 1, j + 1, ux1, uy1) ||
+				   !ensure_grid_vertex(&grid, grid_valid, i, j + 1, ux0, uy1) ||
 				   !conformal_trim_emit_grid_tri(&grid, i00, i10, i11) ||
 				   !conformal_trim_emit_grid_tri(&grid, i00, i11, i01) {
 					return nil, {}, false
@@ -483,13 +520,12 @@ conformal_trim_tessellate_nurbs :: proc(
 			case .On_Boundary:
 				// Only loops overlapping this cell matter to the clip; passing the
 				// whole region would make every boundary cell scan all loops.
-				near := make(poly.Paths64, len(region), temp)
 				nn := 0
 				if len(region) == 1 {
 					// Single-loop region: one hoisted bbox test instead of a scan.
 					bb := bboxes[0]
 					if !(bb.hi.x < x0 || bb.lo.x > x1 || bb.hi.y < y0 || bb.lo.y > y1) {
-						near[0] = region[0]
+						near_buf[0] = region[0]
 						nn = 1
 					}
 				} else {
@@ -498,22 +534,22 @@ conformal_trim_tessellate_nurbs :: proc(
 						if bb.hi.x < x0 || bb.lo.x > x1 || bb.hi.y < y0 || bb.lo.y > y1 {
 							continue
 						}
-						near[nn] = path
+						near_buf[nn] = path
 						nn += 1
 					}
 				}
+				near := near_buf[:nn]
 				// rect_clip clips individual loops independently (no even-odd hole subtraction),
 				// so use the fast rect_clip path when the face has a single outer loop and fall
 				// back to boolean(.Intersection) on the overlapping loops when holes are present.
 				cut: poly.Paths64
 				clipped: bool
 				if len(region) == 1 {
-					cut, clipped = poly.rect_clip(poly.BBox{min_x = x0, min_y = y0, max_x = x1, max_y = y1}, near[:nn], temp)
+					cut, clipped = poly.rect_clip(poly.BBox{min_x = x0, min_y = y0, max_x = x1, max_y = y1}, near, temp)
 				} else {
 					cell := [1]poly.Path64{quad[:]}
-					cut, clipped = poly.boolean(.Intersection, .Even_Odd, cell[:], near[:nn], temp)
+					cut, clipped = poly.boolean(.Intersection, .Even_Odd, cell[:], near, temp)
 				}
-				delete(near, temp)
 				if !clipped {
 					poly.destroy_paths(cut, temp)
 					return nil, {}, false

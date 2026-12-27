@@ -3,6 +3,9 @@ package step_tess_sweep
 import "core:fmt"
 import "core:os"
 import "core:slice"
+import "core:strconv"
+import "core:sync"
+import "core:thread"
 import "core:time"
 import "hwcad:brep"
 import "hwcad:mesh"
@@ -126,7 +129,25 @@ main :: proc() {
 		delete(steps)
 	}
 
-	list_skips := len(os.args) >= 2 && os.args[1] == "--list-skips"
+	list_skips := false
+	num_threads := 1
+	for arg in os.args[1:] {
+		if arg == "--list-skips" {
+			list_skips = true
+		} else if len(arg) > 10 && arg[:10] == "--threads=" {
+			if n, ok := strconv.parse_int(arg[10:]); ok {
+				num_threads = clamp(n, 1, 16)
+			}
+		} else if len(arg) > 2 && arg[:2] == "-j" {
+			if n, ok := strconv.parse_int(arg[2:]); ok {
+				num_threads = clamp(n, 1, 16)
+			}
+		}
+	}
+	if list_skips {
+		num_threads = 1
+	}
+
 	t0 := time.now()
 	files_ok := 0
 	files_empty := 0
@@ -136,47 +157,117 @@ main :: proc() {
 	worst_skip := 0
 	worst_path := ""
 
-	for path in steps {
-		data, rerr := os.read_entire_file_from_path(path, context.allocator)
-		if rerr != nil {
-			files_err += 1
-			free_all(context.temp_allocator)
-			continue
-		}
-		f: p21.File
-		perr := p21.parse(data, &f)
-		if perr.message != "" {
+	Sweep_Worker :: struct {
+		steps:       []string,
+		next_idx:    ^int,
+		list_skips:  bool,
+		files_ok:    int,
+		files_empty: int,
+		files_err:   int,
+		total_tris:  i64,
+		tot:         brep.STEP_Tess_Stats,
+		worst_skip:  int,
+		worst_path:  string,
+	}
+
+	run_worker :: proc(w: ^Sweep_Worker) {
+		for {
+			idx := sync.atomic_add(w.next_idx, 1)
+			if idx >= len(w.steps) { break }
+			path := w.steps[idx]
+			data, rerr := os.read_entire_file_from_path(path, context.allocator)
+			if rerr != nil {
+				w.files_err += 1
+				free_all(context.temp_allocator)
+				continue
+			}
+			f: p21.File
+			perr := p21.parse(data, &f)
+			if perr.message != "" {
+				delete(data)
+				w.files_err += 1
+				free_all(context.temp_allocator)
+				continue
+			}
+			m, st, ok_m := brep.tessellate_step_file(&f, 6, context.allocator)
+			w.tot.faces_total   += st.faces_total
+			w.tot.faces_plane   += st.faces_plane
+			w.tot.faces_cyl     += st.faces_cyl
+			w.tot.faces_cone    += st.faces_cone
+			w.tot.faces_sphere  += st.faces_sphere
+			w.tot.faces_torus   += st.faces_torus
+			w.tot.faces_bspline += st.faces_bspline
+			w.tot.faces_skipped += st.faces_skipped
+			if w.list_skips && st.faces_skipped > 0 {
+				fmt.printf("SKIP %3d/%3d %s\n", st.faces_skipped, st.faces_total, path)
+			}
+			if st.faces_skipped > w.worst_skip {
+				w.worst_skip = st.faces_skipped
+				w.worst_path = path
+			}
+			if ok_m {
+				w.files_ok += 1
+				w.total_tris += i64(m.tri_count)
+				mesh.mesh_destroy(&m)
+			} else {
+				w.files_empty += 1
+			}
+			p21.file_destroy(&f)
 			delete(data)
-			files_err += 1
 			free_all(context.temp_allocator)
-			continue
 		}
-		m, st, ok_m := brep.tessellate_step_file(&f, 6, context.allocator)
-		tot.faces_total   += st.faces_total
-		tot.faces_plane   += st.faces_plane
-		tot.faces_cyl     += st.faces_cyl
-		tot.faces_cone    += st.faces_cone
-		tot.faces_sphere  += st.faces_sphere
-		tot.faces_torus   += st.faces_torus
-		tot.faces_bspline += st.faces_bspline
-		tot.faces_skipped += st.faces_skipped
-		if list_skips && st.faces_skipped > 0 {
-			fmt.printf("SKIP %3d/%3d %s\n", st.faces_skipped, st.faces_total, path)
+	}
+
+	next_idx := 0
+	workers := make([]Sweep_Worker, num_threads, context.allocator)
+	defer delete(workers)
+	for &w in workers {
+		w.steps = steps
+		w.next_idx = &next_idx
+		w.list_skips = list_skips
+	}
+	if num_threads <= 1 {
+		run_worker(&workers[0])
+	} else {
+		threads := make([]^thread.Thread, num_threads - 1, context.allocator)
+		defer delete(threads)
+		started := 0
+		for i := 1; i < num_threads; i += 1 {
+			t := thread.create(proc(th: ^thread.Thread) {
+				run_worker((^Sweep_Worker)(th.data))
+			})
+			if t == nil {
+				run_worker(&workers[i])
+				continue
+			}
+			t.data = &workers[i]
+			threads[started] = t
+			started += 1
+			thread.start(t)
 		}
-		if st.faces_skipped > worst_skip {
-			worst_skip = st.faces_skipped
-			worst_path = path
+		run_worker(&workers[0])
+		for i := 0; i < started; i += 1 {
+			thread.join(threads[i])
+			thread.destroy(threads[i])
 		}
-		if ok_m {
-			files_ok += 1
-			total_tris += i64(m.tri_count)
-			mesh.mesh_destroy(&m)
-		} else {
-			files_empty += 1
+	}
+	for &w in workers {
+		files_ok          += w.files_ok
+		files_empty       += w.files_empty
+		files_err         += w.files_err
+		total_tris        += w.total_tris
+		tot.faces_total   += w.tot.faces_total
+		tot.faces_plane   += w.tot.faces_plane
+		tot.faces_cyl     += w.tot.faces_cyl
+		tot.faces_cone    += w.tot.faces_cone
+		tot.faces_sphere  += w.tot.faces_sphere
+		tot.faces_torus   += w.tot.faces_torus
+		tot.faces_bspline += w.tot.faces_bspline
+		tot.faces_skipped += w.tot.faces_skipped
+		if w.worst_skip > worst_skip {
+			worst_skip = w.worst_skip
+			worst_path = w.worst_path
 		}
-		p21.file_destroy(&f)
-		delete(data)
-		free_all(context.temp_allocator)
 	}
 
 	ms := time.duration_milliseconds(time.since(t0))
