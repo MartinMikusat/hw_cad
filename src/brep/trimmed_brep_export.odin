@@ -10,11 +10,9 @@ import "core:strings"
 //         as the full seam-slit loops), wraps them in CLOSED_SHELL / MANIFOLD_SOLID_BREP and frames
 //         the document with the shared AP242 preamble, so brep.tessellate_step_file round-trips the
 //         solid with 0 skipped faces. write_tbrep_step_file is the atomic-file wrapper.
-// Note:   The step_ab_* entity writers in step_brep_export.odin are `@(private = "file")`, so they
-//         cannot be linked from a second file in the same package. This file therefore carries a
-//         byte-identical local mirror of those writers (tbrep_step_* below) built on the *package
-//         wide* step_ap242_* preamble/REAL/escaping helpers: any change to the emitted entity shapes
-//         must be applied to both copies so the parsers in hwcad:step_p21 + step_brep keep agreeing.
+// Note:   Reuses the package-wide step_ab_* entity writers in step_brep_export.odin (built on the
+//         shared step_ap242_* preamble/REAL/escaping helpers) so all analytic exporters emit
+//         identical ISO 10303-21 entity shapes with one source of truth.
 
 // Initial builder reserve. The builder grows on demand, so this only avoids the first reallocations
 // on the common one-or-two-face solid.
@@ -63,7 +61,7 @@ export_tbrep_solid_step :: proc(s: ^TBRep_Solid, allocator := context.allocator)
 	init_cap := max(4096, 1024 + len(s.faces)*512 + total_corners*320)
 	sb := strings.builder_make_len_cap(0, init_cap, allocator)
 	next_id := u32(0)
-	if !tbrep_step_begin_document(&sb, name, &next_id) {
+	if !step_ab_begin_document(&sb, name, &next_id, "hw_cad AP242 analytic brep", "hw_cad_trimmed_brep_export") {
 		strings.builder_destroy(&sb)
 		return "", false
 	}
@@ -79,10 +77,10 @@ export_tbrep_solid_step :: proc(s: ^TBRep_Solid, allocator := context.allocator)
 		append(&face_ids, id)
 	}
 
-	shell := tbrep_step_closed_shell(&sb, &next_id, face_ids[:])
-	brep := tbrep_step_manifold_solid_brep(&sb, &next_id, name, shell)
+	shell := step_ab_closed_shell(&sb, &next_id, face_ids[:])
+	brep := step_ab_manifold_solid_brep(&sb, &next_id, name, shell)
 	items := [1]u32{brep}
-	tbrep_step_end_document(&sb, &next_id, name, items[:])
+	step_ab_end_document(&sb, &next_id, name, items[:])
 
 	return strings.to_string(sb), true
 }
@@ -193,7 +191,7 @@ tbrep_step_emit_plane_face :: proc(
 		if !loop_ok {
 			return 0, false
 		}
-		append(&bounds, tbrep_step_face_bound(sb, next_id, loop_id, true, true))
+		append(&bounds, step_ab_face_bound(sb, next_id, loop_id, true, true))
 	}
 	for _, i in face.loops {
 		if i == outer_index {
@@ -211,14 +209,14 @@ tbrep_step_emit_plane_face :: proc(
 		if !loop_ok {
 			return 0, false
 		}
-		append(&bounds, tbrep_step_face_bound(sb, next_id, loop_id, false, true))
+		append(&bounds, step_ab_face_bound(sb, next_id, loop_id, false, true))
 	}
 	if len(bounds) == 0 {
 		return 0, false
 	}
 
-	surface := tbrep_step_plane_surface(sb, next_id, frame.origin, normal, ref)
-	return tbrep_step_advanced_face(sb, next_id, surface, bounds[:], face.same_sense), true
+	surface := step_ab_plane_surface(sb, next_id, frame.origin, normal, ref)
+	return step_ab_advanced_face(sb, next_id, surface, bounds[:], face.same_sense), true
 }
 
 // Closed LINE polygon in the plane spanned by `x_dir` / `y_dir`. Vertices are shared between the
@@ -294,17 +292,17 @@ tbrep_step_emit_planar_loop :: proc(
 	verts := make([dynamic]u32, 0, len(pts), scratch)
 	defer delete(verts)
 	for p in pts {
-		append(&verts, tbrep_step_vertex_point(sb, next_id, p))
+		append(&verts, step_ab_vertex_point(sb, next_id, p))
 	}
 	o_edges := make([dynamic]u32, 0, len(pts), scratch)
 	defer delete(o_edges)
 	for i in 0 ..< len(pts) {
 		j := (i + 1) % len(pts)
-		curve := tbrep_step_line_curve(sb, next_id, pts[i], pts[j])
-		edge := tbrep_step_edge_curve(sb, next_id, verts[i], verts[j], curve, true)
-		append(&o_edges, tbrep_step_oriented_edge(sb, next_id, edge, true))
+		curve := step_ab_line_curve(sb, next_id, pts[i], pts[j])
+		edge := step_ab_edge_curve(sb, next_id, verts[i], verts[j], curve, true)
+		append(&o_edges, step_ab_oriented_edge(sb, next_id, edge, true))
 	}
-	return tbrep_step_edge_loop(sb, next_id, o_edges[:]), true
+	return step_ab_edge_loop(sb, next_id, o_edges[:]), true
 }
 
 // ---- Cylinder faces ---------------------------------------------------------------------
@@ -371,28 +369,28 @@ tbrep_step_emit_cylinder_face :: proc(
 		return 0, false
 	}
 
-	v_bottom := tbrep_step_vertex_point(sb, next_id, seam_bottom)
-	v_top := tbrep_step_vertex_point(sb, next_id, seam_top)
+	v_bottom := step_ab_vertex_point(sb, next_id, seam_bottom)
+	v_top := step_ab_vertex_point(sb, next_id, seam_top)
 	// Both rims are closed edges: EDGE_CURVE(start = end) is the ISO form for a full circle.
-	circle_bottom := tbrep_step_circle_curve(sb, next_id, base, axis, ref, radius)
-	circle_top := tbrep_step_circle_curve(sb, next_id, top, axis, ref, radius)
-	line_seam := tbrep_step_line_curve(sb, next_id, seam_bottom, seam_top)
-	edge_bottom := tbrep_step_edge_curve(sb, next_id, v_bottom, v_bottom, circle_bottom, true)
-	edge_top := tbrep_step_edge_curve(sb, next_id, v_top, v_top, circle_top, true)
-	edge_seam := tbrep_step_edge_curve(sb, next_id, v_bottom, v_top, line_seam, true)
+	circle_bottom := step_ab_circle_curve(sb, next_id, base, axis, ref, radius)
+	circle_top := step_ab_circle_curve(sb, next_id, top, axis, ref, radius)
+	line_seam := step_ab_line_curve(sb, next_id, seam_bottom, seam_top)
+	edge_bottom := step_ab_edge_curve(sb, next_id, v_bottom, v_bottom, circle_bottom, true)
+	edge_top := step_ab_edge_curve(sb, next_id, v_top, v_top, circle_top, true)
+	edge_seam := step_ab_edge_curve(sb, next_id, v_bottom, v_top, line_seam, true)
 
 	// Bottom rim forward, up the seam, top rim reversed, back down the seam: visiting the seam from
 	// both ends is what makes the unwrapped (u, v) loop continuous over a full turn.
 	lateral_edges := [4]u32 {
-		tbrep_step_oriented_edge(sb, next_id, edge_bottom, true),
-		tbrep_step_oriented_edge(sb, next_id, edge_seam, true),
-		tbrep_step_oriented_edge(sb, next_id, edge_top, false),
-		tbrep_step_oriented_edge(sb, next_id, edge_seam, false),
+		step_ab_oriented_edge(sb, next_id, edge_bottom, true),
+		step_ab_oriented_edge(sb, next_id, edge_seam, true),
+		step_ab_oriented_edge(sb, next_id, edge_top, false),
+		step_ab_oriented_edge(sb, next_id, edge_seam, false),
 	}
-	lateral_loop := tbrep_step_edge_loop(sb, next_id, lateral_edges[:])
-	lateral_surface := tbrep_step_cylindrical_surface(sb, next_id, base, axis, ref, radius)
-	lateral_bounds := [1]u32{tbrep_step_face_bound(sb, next_id, lateral_loop, true, true)}
-	return tbrep_step_advanced_face(sb, next_id, lateral_surface, lateral_bounds[:], face.same_sense), true
+	lateral_loop := step_ab_edge_loop(sb, next_id, lateral_edges[:])
+	lateral_surface := step_ab_cylindrical_surface(sb, next_id, base, axis, ref, radius)
+	lateral_bounds := [1]u32{step_ab_face_bound(sb, next_id, lateral_loop, true, true)}
+	return step_ab_advanced_face(sb, next_id, lateral_surface, lateral_bounds[:], face.same_sense), true
 }
 
 // ---- Sphere faces -----------------------------------------------------------------------
@@ -450,20 +448,20 @@ tbrep_step_emit_sphere_face :: proc(
 		return 0, false
 	}
 
-	v_north := tbrep_step_vertex_point(sb, next_id, north)
-	v_south := tbrep_step_vertex_point(sb, next_id, south)
-	meridian := tbrep_step_circle_curve(sb, next_id, center, meridian_normal, axis, radius)
-	edge_seam := tbrep_step_edge_curve(sb, next_id, v_north, v_south, meridian, true)
+	v_north := step_ab_vertex_point(sb, next_id, north)
+	v_south := step_ab_vertex_point(sb, next_id, south)
+	meridian := step_ab_circle_curve(sb, next_id, center, meridian_normal, axis, radius)
+	edge_seam := step_ab_edge_curve(sb, next_id, v_north, v_south, meridian, true)
 
 	// Seam slit: down the meridian, then straight back up along the same curve.
 	seam_edges := [2]u32 {
-		tbrep_step_oriented_edge(sb, next_id, edge_seam, true),
-		tbrep_step_oriented_edge(sb, next_id, edge_seam, false),
+		step_ab_oriented_edge(sb, next_id, edge_seam, true),
+		step_ab_oriented_edge(sb, next_id, edge_seam, false),
 	}
-	seam_loop := tbrep_step_edge_loop(sb, next_id, seam_edges[:])
-	surface := tbrep_step_spherical_surface(sb, next_id, center, axis, meridian_normal, radius)
-	bounds := [1]u32{tbrep_step_face_bound(sb, next_id, seam_loop, true, true)}
-	return tbrep_step_advanced_face(sb, next_id, surface, bounds[:], face.same_sense), true
+	seam_loop := step_ab_edge_loop(sb, next_id, seam_edges[:])
+	surface := step_ab_spherical_surface(sb, next_id, center, axis, meridian_normal, radius)
+	bounds := [1]u32{step_ab_face_bound(sb, next_id, seam_loop, true, true)}
+	return step_ab_advanced_face(sb, next_id, surface, bounds[:], face.same_sense), true
 }
 
 // ---- Numeric guards ---------------------------------------------------------------------
@@ -547,366 +545,4 @@ tbrep_step_perpendicular :: proc(axis: [3]f64) -> ([3]f64, bool) {
 @(private = "file")
 tbrep_step_part_name :: proc(name: string) -> string {
 	return name if len(name) > 0 else "hw_cad_tbrep_part"
-}
-
-// ---- Geometry entity writers -----------------------------------------------------------
-// Byte-identical mirrors of step_brep_export.odin's @(private = "file") step_ab_* writers.
-
-@(private = "file")
-tbrep_step_cartesian_point :: proc(sb: ^strings.Builder, next_id: ^u32, p: [3]f64) -> u32 {
-	id := next_id^
-	step_ap242_entity_begin(sb, next_id)
-	strings.write_string(sb, "CARTESIAN_POINT('',")
-	step_ap242_write_vec3(sb, p)
-	strings.write_string(sb, ");\n")
-	return id
-}
-
-@(private = "file")
-tbrep_step_direction :: proc(sb: ^strings.Builder, next_id: ^u32, d: [3]f64) -> u32 {
-	id := next_id^
-	step_ap242_entity_begin(sb, next_id)
-	strings.write_string(sb, "DIRECTION('',")
-	step_ap242_write_vec3(sb, d)
-	strings.write_string(sb, ");\n")
-	return id
-}
-
-@(private = "file")
-tbrep_step_axis2_placement :: proc(
-	sb: ^strings.Builder,
-	next_id: ^u32,
-	origin: [3]f64,
-	axis: [3]f64,
-	ref_dir: [3]f64,
-) -> u32 {
-	o := tbrep_step_cartesian_point(sb, next_id, origin)
-	z := tbrep_step_direction(sb, next_id, axis)
-	x := tbrep_step_direction(sb, next_id, ref_dir)
-	id := next_id^
-	step_ap242_entity_begin(sb, next_id)
-	strings.write_string(sb, "AXIS2_PLACEMENT_3D('',")
-	step_ap242_write_ref(sb, o)
-	strings.write_byte(sb, ',')
-	step_ap242_write_ref(sb, z)
-	strings.write_byte(sb, ',')
-	step_ap242_write_ref(sb, x)
-	strings.write_string(sb, ");\n")
-	return id
-}
-
-@(private = "file")
-tbrep_step_vertex_point :: proc(sb: ^strings.Builder, next_id: ^u32, p: [3]f64) -> u32 {
-	cp := tbrep_step_cartesian_point(sb, next_id, p)
-	id := next_id^
-	step_ap242_entity_begin(sb, next_id)
-	strings.write_string(sb, "VERTEX_POINT('',")
-	step_ap242_write_ref(sb, cp)
-	strings.write_string(sb, ");\n")
-	return id
-}
-
-// `#id = LINE('',#point,#VECTOR('',#dir,length));` — the bounded segment between p0 and p1.
-@(private = "file")
-tbrep_step_line_curve :: proc(sb: ^strings.Builder, next_id: ^u32, p0: [3]f64, p1: [3]f64) -> u32 {
-	d := [3]f64{p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]}
-	l := math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
-	// A zero-length LINE carries no direction; fall back to +X so the record stays well-formed. The
-	// entry points reject non-finite geometry, so this only guards the unit division itself.
-	unit := [3]f64{1, 0, 0}
-	if l > 0 && !math.is_inf(l, 0) {
-		unit = [3]f64{d[0] / l, d[1] / l, d[2] / l}
-	}
-	cp := tbrep_step_cartesian_point(sb, next_id, p0)
-	dir := tbrep_step_direction(sb, next_id, unit)
-	vec := next_id^
-	step_ap242_entity_begin(sb, next_id)
-	strings.write_string(sb, "VECTOR('',")
-	step_ap242_write_ref(sb, dir)
-	strings.write_byte(sb, ',')
-	step_ap242_write_real(sb, l)
-	strings.write_string(sb, ");\n")
-	id := next_id^
-	step_ap242_entity_begin(sb, next_id)
-	strings.write_string(sb, "LINE('',")
-	step_ap242_write_ref(sb, cp)
-	strings.write_byte(sb, ',')
-	step_ap242_write_ref(sb, vec)
-	strings.write_string(sb, ");\n")
-	return id
-}
-
-// `#id = CIRCLE('',#axis2_placement,radius);`. `normal` is the circle plane normal and `ref_dir` the
-// direction of parameter 0, i.e. the point `center + radius * ref_dir`.
-@(private = "file")
-tbrep_step_circle_curve :: proc(
-	sb: ^strings.Builder,
-	next_id: ^u32,
-	center: [3]f64,
-	normal: [3]f64,
-	ref_dir: [3]f64,
-	radius: f64,
-) -> u32 {
-	ax := tbrep_step_axis2_placement(sb, next_id, center, normal, ref_dir)
-	id := next_id^
-	step_ap242_entity_begin(sb, next_id)
-	strings.write_string(sb, "CIRCLE('',")
-	step_ap242_write_ref(sb, ax)
-	strings.write_byte(sb, ',')
-	step_ap242_write_real(sb, radius)
-	strings.write_string(sb, ");\n")
-	return id
-}
-
-@(private = "file")
-tbrep_step_plane_surface :: proc(
-	sb: ^strings.Builder,
-	next_id: ^u32,
-	origin: [3]f64,
-	axis: [3]f64,
-	ref_dir: [3]f64,
-) -> u32 {
-	ax := tbrep_step_axis2_placement(sb, next_id, origin, axis, ref_dir)
-	id := next_id^
-	step_ap242_entity_begin(sb, next_id)
-	strings.write_string(sb, "PLANE('',")
-	step_ap242_write_ref(sb, ax)
-	strings.write_string(sb, ");\n")
-	return id
-}
-
-@(private = "file")
-tbrep_step_cylindrical_surface :: proc(
-	sb: ^strings.Builder,
-	next_id: ^u32,
-	origin: [3]f64,
-	axis: [3]f64,
-	ref_dir: [3]f64,
-	radius: f64,
-) -> u32 {
-	ax := tbrep_step_axis2_placement(sb, next_id, origin, axis, ref_dir)
-	id := next_id^
-	step_ap242_entity_begin(sb, next_id)
-	strings.write_string(sb, "CYLINDRICAL_SURFACE('',")
-	step_ap242_write_ref(sb, ax)
-	strings.write_byte(sb, ',')
-	step_ap242_write_real(sb, radius)
-	strings.write_string(sb, ");\n")
-	return id
-}
-
-@(private = "file")
-tbrep_step_spherical_surface :: proc(
-	sb: ^strings.Builder,
-	next_id: ^u32,
-	center: [3]f64,
-	axis: [3]f64,
-	ref_dir: [3]f64,
-	radius: f64,
-) -> u32 {
-	ax := tbrep_step_axis2_placement(sb, next_id, center, axis, ref_dir)
-	id := next_id^
-	step_ap242_entity_begin(sb, next_id)
-	strings.write_string(sb, "SPHERICAL_SURFACE('',")
-	step_ap242_write_ref(sb, ax)
-	strings.write_byte(sb, ',')
-	step_ap242_write_real(sb, radius)
-	strings.write_string(sb, ");\n")
-	return id
-}
-
-// ---- Topology entity writers ------------------------------------------------------------
-
-// Writes a `.T.` / `.F.` LOGICAL value.
-@(private = "file")
-tbrep_step_write_bool :: proc(sb: ^strings.Builder, v: bool) {
-	strings.write_string(sb, ".T." if v else ".F.")
-}
-
-// Writes `(#a,#b,...)`.
-@(private = "file")
-tbrep_step_write_ref_list :: proc(sb: ^strings.Builder, ids: []u32) {
-	strings.write_byte(sb, '(')
-	for id, i in ids {
-		if i > 0 {
-			strings.write_byte(sb, ',')
-		}
-		step_ap242_write_ref(sb, id)
-	}
-	strings.write_byte(sb, ')')
-}
-
-// `#id = EDGE_CURVE('',#v_start,#v_end,#curve,.S.);`
-@(private = "file")
-tbrep_step_edge_curve :: proc(
-	sb: ^strings.Builder,
-	next_id: ^u32,
-	v_start: u32,
-	v_end: u32,
-	curve: u32,
-	same_sense: bool,
-) -> u32 {
-	id := next_id^
-	step_ap242_entity_begin(sb, next_id)
-	strings.write_string(sb, "EDGE_CURVE('',")
-	step_ap242_write_ref(sb, v_start)
-	strings.write_byte(sb, ',')
-	step_ap242_write_ref(sb, v_end)
-	strings.write_byte(sb, ',')
-	step_ap242_write_ref(sb, curve)
-	strings.write_byte(sb, ',')
-	tbrep_step_write_bool(sb, same_sense)
-	strings.write_string(sb, ");\n")
-	return id
-}
-
-// `#id = ORIENTED_EDGE('',*,*,#edge,.S.);` — the derived `*` vertex slots are exactly the shape
-// face_loops.odin's zero-allocation ORIENTED_EDGE scanner accepts in place.
-@(private = "file")
-tbrep_step_oriented_edge :: proc(
-	sb: ^strings.Builder,
-	next_id: ^u32,
-	edge: u32,
-	orientation: bool,
-) -> u32 {
-	id := next_id^
-	step_ap242_entity_begin(sb, next_id)
-	strings.write_string(sb, "ORIENTED_EDGE('',*,*,")
-	step_ap242_write_ref(sb, edge)
-	strings.write_byte(sb, ',')
-	tbrep_step_write_bool(sb, orientation)
-	strings.write_string(sb, ");\n")
-	return id
-}
-
-// `#id = EDGE_LOOP('',(#oe,...));`
-@(private = "file")
-tbrep_step_edge_loop :: proc(sb: ^strings.Builder, next_id: ^u32, oriented_edges: []u32) -> u32 {
-	id := next_id^
-	step_ap242_entity_begin(sb, next_id)
-	strings.write_string(sb, "EDGE_LOOP('',")
-	tbrep_step_write_ref_list(sb, oriented_edges)
-	strings.write_string(sb, ");\n")
-	return id
-}
-
-// `#id = FACE_OUTER_BOUND('',#loop,.S.);` or `#id = FACE_BOUND('',#loop,.S.);`
-@(private = "file")
-tbrep_step_face_bound :: proc(
-	sb: ^strings.Builder,
-	next_id: ^u32,
-	loop: u32,
-	is_outer: bool,
-	orientation: bool,
-) -> u32 {
-	id := next_id^
-	step_ap242_entity_begin(sb, next_id)
-	strings.write_string(sb, "FACE_OUTER_BOUND(''," if is_outer else "FACE_BOUND('',")
-	step_ap242_write_ref(sb, loop)
-	strings.write_byte(sb, ',')
-	tbrep_step_write_bool(sb, orientation)
-	strings.write_string(sb, ");\n")
-	return id
-}
-
-// `#id = ADVANCED_FACE('',(#bound,...),#surface,.S.);`
-@(private = "file")
-tbrep_step_advanced_face :: proc(
-	sb: ^strings.Builder,
-	next_id: ^u32,
-	surface: u32,
-	bounds: []u32,
-	same_sense: bool,
-) -> u32 {
-	id := next_id^
-	step_ap242_entity_begin(sb, next_id)
-	strings.write_string(sb, "ADVANCED_FACE('',")
-	tbrep_step_write_ref_list(sb, bounds)
-	strings.write_byte(sb, ',')
-	step_ap242_write_ref(sb, surface)
-	strings.write_byte(sb, ',')
-	tbrep_step_write_bool(sb, same_sense)
-	strings.write_string(sb, ");\n")
-	return id
-}
-
-// `#id = CLOSED_SHELL('',(#face,...));`
-@(private = "file")
-tbrep_step_closed_shell :: proc(sb: ^strings.Builder, next_id: ^u32, faces: []u32) -> u32 {
-	id := next_id^
-	step_ap242_entity_begin(sb, next_id)
-	strings.write_string(sb, "CLOSED_SHELL('',")
-	tbrep_step_write_ref_list(sb, faces)
-	strings.write_string(sb, ");\n")
-	return id
-}
-
-// `#id = MANIFOLD_SOLID_BREP('name',#shell);`
-@(private = "file")
-tbrep_step_manifold_solid_brep :: proc(
-	sb: ^strings.Builder,
-	next_id: ^u32,
-	name: string,
-	shell: u32,
-) -> u32 {
-	id := next_id^
-	step_ap242_entity_begin(sb, next_id)
-	strings.write_string(sb, "MANIFOLD_SOLID_BREP(")
-	step_ap242_write_escaped(sb, name)
-	strings.write_byte(sb, ',')
-	step_ap242_write_ref(sb, shell)
-	strings.write_string(sb, ");\n")
-	return id
-}
-
-// ---- Document framing -------------------------------------------------------------------
-
-// ISO-10303-21 header + the shared AP242 product/unit preamble, leaving next_id at the first geometry
-// id. Returns false when the preamble block's fixed weight drifted, which turns into a visible failed
-// export instead of an overlapping id range.
-@(private = "file")
-tbrep_step_begin_document :: proc(sb: ^strings.Builder, name: string, next_id: ^u32) -> bool {
-	part := tbrep_step_part_name(name)
-	strings.write_string(sb, "ISO-10303-21;\n")
-	strings.write_string(sb, "HEADER;\n")
-	strings.write_string(sb, "FILE_DESCRIPTION(('hw_cad AP242 analytic brep'),'2;1');\n")
-	strings.write_string(sb, "FILE_NAME(")
-	strings.write_byte(sb, '\'')
-	step_ap242_write_escaped_body(sb, part)
-	strings.write_string(sb, ".step'")
-	strings.write_byte(sb, ',')
-	step_ap242_write_escaped(sb, STEP_AP242_TIMESTAMP)
-	strings.write_string(sb, ",(''),(''),'hw_cad','hw_cad_trimmed_brep_export','');\n")
-	strings.write_string(sb, "FILE_SCHEMA(('")
-	strings.write_string(sb, STEP_AP242_SCHEMA)
-	strings.write_string(sb, "'));\n")
-	strings.write_string(sb, "ENDSEC;\n")
-	strings.write_string(sb, "DATA;\n")
-	return step_ap242_write_preamble(sb, part, next_id)
-}
-
-// SHAPE_REPRESENTATION / SHAPE_DEFINITION_REPRESENTATION around the already-written geometric items,
-// then the DATA section closes. Without the representation the solid exists but no product shape
-// points at it, so CAD readers would import an empty part.
-@(private = "file")
-tbrep_step_end_document :: proc(sb: ^strings.Builder, next_id: ^u32, name: string, items: []u32) {
-	rep := next_id^
-	step_ap242_entity_begin(sb, next_id)
-	strings.write_string(sb, "SHAPE_REPRESENTATION(")
-	step_ap242_write_escaped(sb, tbrep_step_part_name(name))
-	strings.write_byte(sb, ',')
-	tbrep_step_write_ref_list(sb, items)
-	strings.write_byte(sb, ',')
-	step_ap242_write_ref(sb, STEP_AP242_GEOMETRIC_CONTEXT_ID)
-	strings.write_string(sb, ");\n")
-
-	step_ap242_entity_begin(sb, next_id)
-	strings.write_string(sb, "SHAPE_DEFINITION_REPRESENTATION(")
-	step_ap242_write_ref(sb, STEP_AP242_PRODUCT_DEFINITION_SHAPE_ID)
-	strings.write_byte(sb, ',')
-	step_ap242_write_ref(sb, rep)
-	strings.write_string(sb, ");\n")
-
-	strings.write_string(sb, "ENDSEC;\n")
-	strings.write_string(sb, "END-ISO-10303-21;\n")
 }

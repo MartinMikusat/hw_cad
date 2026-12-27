@@ -95,7 +95,7 @@ step_ab_positive :: proc(v: f64) -> bool {
 
 // Part name used for PRODUCT / MANIFOLD_SOLID_BREP: an empty caller name would emit an empty
 // identifier, which many readers reject.
-@(private = "file")
+@(private = "package")
 step_ab_part_name :: proc(name: string) -> string {
 	return name if len(name) > 0 else "hw_cad_part"
 }
@@ -103,7 +103,7 @@ step_ab_part_name :: proc(name: string) -> string {
 // ---- Primitive entity writers -----------------------------------------------------------
 
 // `#id = CARTESIAN_POINT('',(x,y,z));`
-@(private = "file")
+@(private = "package")
 step_ab_cartesian_point :: proc(sb: ^strings.Builder, next_id: ^u32, p: [3]f64) -> u32 {
 	id := next_id^
 	step_ap242_entity_begin(sb, next_id)
@@ -115,7 +115,7 @@ step_ab_cartesian_point :: proc(sb: ^strings.Builder, next_id: ^u32, p: [3]f64) 
 
 // `#id = DIRECTION('',(dx,dy,dz));`. The caller passes a unit vector: this repo's readers normalise
 // anyway, but ISO 10303-42 requires an orientation direction to be a unit vector.
-@(private = "file")
+@(private = "package")
 step_ab_direction :: proc(sb: ^strings.Builder, next_id: ^u32, d: [3]f64) -> u32 {
 	id := next_id^
 	step_ap242_entity_begin(sb, next_id)
@@ -127,7 +127,7 @@ step_ab_direction :: proc(sb: ^strings.Builder, next_id: ^u32, d: [3]f64) -> u32
 
 // `#id = AXIS2_PLACEMENT_3D('',#origin,#axis,#ref_direction);` — the four-argument form every
 // placement resolver in step_brep accepts (origin reference plus optional axis/reference refs).
-@(private = "file")
+@(private = "package")
 step_ab_axis2_placement :: proc(
 	sb: ^strings.Builder,
 	next_id: ^u32,
@@ -151,7 +151,7 @@ step_ab_axis2_placement :: proc(
 }
 
 // `#id = VERTEX_POINT('',#cartesian_point);`
-@(private = "file")
+@(private = "package")
 step_ab_vertex_point :: proc(sb: ^strings.Builder, next_id: ^u32, p: [3]f64) -> u32 {
 	cp := step_ab_cartesian_point(sb, next_id, p)
 	id := next_id^
@@ -163,7 +163,7 @@ step_ab_vertex_point :: proc(sb: ^strings.Builder, next_id: ^u32, p: [3]f64) -> 
 }
 
 // `#id = LINE('',#point,#VECTOR('',#dir,length));` — the exact bounded segment between p0 and p1.
-@(private = "file")
+@(private = "package")
 step_ab_line_curve :: proc(sb: ^strings.Builder, next_id: ^u32, p0: [3]f64, p1: [3]f64) -> u32 {
 	d := [3]f64{p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]}
 	l := math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
@@ -194,7 +194,7 @@ step_ab_line_curve :: proc(sb: ^strings.Builder, next_id: ^u32, p0: [3]f64, p1: 
 
 // `#id = CIRCLE('',#axis2_placement,radius);`. `normal` is the circle plane normal and `ref_dir` the
 // direction of parameter 0, i.e. the point `center + radius * ref_dir`.
-@(private = "file")
+@(private = "package")
 step_ab_circle_curve :: proc(
 	sb: ^strings.Builder,
 	next_id: ^u32,
@@ -215,7 +215,7 @@ step_ab_circle_curve :: proc(
 }
 
 // `#id = PLANE('',#axis2_placement);`
-@(private = "file")
+@(private = "package")
 step_ab_plane_surface :: proc(
 	sb: ^strings.Builder,
 	next_id: ^u32,
@@ -233,7 +233,7 @@ step_ab_plane_surface :: proc(
 }
 
 // `#id = CYLINDRICAL_SURFACE('',#axis2_placement,radius);`
-@(private = "file")
+@(private = "package")
 step_ab_cylindrical_surface :: proc(
 	sb: ^strings.Builder,
 	next_id: ^u32,
@@ -254,7 +254,7 @@ step_ab_cylindrical_surface :: proc(
 }
 
 // `#id = SPHERICAL_SURFACE('',#axis2_placement,radius);`
-@(private = "file")
+@(private = "package")
 step_ab_spherical_surface :: proc(
 	sb: ^strings.Builder,
 	next_id: ^u32,
@@ -277,13 +277,13 @@ step_ab_spherical_surface :: proc(
 // ---- Topology entity writers ------------------------------------------------------------
 
 // Writes a `.T.` / `.F.` LOGICAL value.
-@(private = "file")
+@(private = "package")
 step_ab_write_bool :: proc(sb: ^strings.Builder, v: bool) {
 	strings.write_string(sb, ".T." if v else ".F.")
 }
 
 // Writes `(#a,#b,...)`.
-@(private = "file")
+@(private = "package")
 step_ab_write_ref_list :: proc(sb: ^strings.Builder, ids: []u32) {
 	strings.write_byte(sb, '(')
 	for id, i in ids {
@@ -296,7 +296,7 @@ step_ab_write_ref_list :: proc(sb: ^strings.Builder, ids: []u32) {
 }
 
 // `#id = EDGE_CURVE('',#v_start,#v_end,#curve,.S.);`
-@(private = "file")
+@(private = "package")
 step_ab_edge_curve :: proc(
 	sb: ^strings.Builder,
 	next_id: ^u32,
@@ -321,7 +321,7 @@ step_ab_edge_curve :: proc(
 
 // `#id = ORIENTED_EDGE('',*,*,#edge,.S.);` — the derived `*` vertex slots are exactly the shape
 // face_loops.odin's zero-allocation ORIENTED_EDGE scanner accepts in place.
-@(private = "file")
+@(private = "package")
 step_ab_oriented_edge :: proc(
 	sb: ^strings.Builder,
 	next_id: ^u32,
@@ -339,7 +339,7 @@ step_ab_oriented_edge :: proc(
 }
 
 // `#id = EDGE_LOOP('',(#oe,...));`
-@(private = "file")
+@(private = "package")
 step_ab_edge_loop :: proc(sb: ^strings.Builder, next_id: ^u32, oriented_edges: []u32) -> u32 {
 	id := next_id^
 	step_ap242_entity_begin(sb, next_id)
@@ -350,7 +350,7 @@ step_ab_edge_loop :: proc(sb: ^strings.Builder, next_id: ^u32, oriented_edges: [
 }
 
 // `#id = FACE_OUTER_BOUND('',#loop,.S.);` or `#id = FACE_BOUND('',#loop,.S.);`
-@(private = "file")
+@(private = "package")
 step_ab_face_bound :: proc(
 	sb: ^strings.Builder,
 	next_id: ^u32,
@@ -369,7 +369,7 @@ step_ab_face_bound :: proc(
 }
 
 // `#id = ADVANCED_FACE('',(#bound,...),#surface,.S.);`
-@(private = "file")
+@(private = "package")
 step_ab_advanced_face :: proc(
 	sb: ^strings.Builder,
 	next_id: ^u32,
@@ -390,7 +390,7 @@ step_ab_advanced_face :: proc(
 }
 
 // `#id = CLOSED_SHELL('',(#face,...));`
-@(private = "file")
+@(private = "package")
 step_ab_closed_shell :: proc(sb: ^strings.Builder, next_id: ^u32, faces: []u32) -> u32 {
 	id := next_id^
 	step_ap242_entity_begin(sb, next_id)
@@ -401,7 +401,7 @@ step_ab_closed_shell :: proc(sb: ^strings.Builder, next_id: ^u32, faces: []u32) 
 }
 
 // `#id = MANIFOLD_SOLID_BREP('name',#shell);`
-@(private = "file")
+@(private = "package")
 step_ab_manifold_solid_brep :: proc(
 	sb: ^strings.Builder,
 	next_id: ^u32,
@@ -424,19 +424,29 @@ step_ab_manifold_solid_brep :: proc(
 // STEP_AP242_PREAMBLE_ENTITIES), leaving next_id at the first geometry id. Returns false when the
 // preamble block's fixed weight drifted, which turns into a visible failed export instead of an
 // overlapping id range.
-@(private = "file")
-step_ab_begin_document :: proc(sb: ^strings.Builder, name: string, next_id: ^u32) -> bool {
+@(private = "package")
+step_ab_begin_document :: proc(
+	sb: ^strings.Builder,
+	name: string,
+	next_id: ^u32,
+	file_desc := "hw_cad AP242 analytic brep",
+	originating_system := "hw_cad_step_ab_export",
+) -> bool {
 	part := step_ab_part_name(name)
 	strings.write_string(sb, "ISO-10303-21;\n")
 	strings.write_string(sb, "HEADER;\n")
-	strings.write_string(sb, "FILE_DESCRIPTION(('hw_cad AP242 analytic brep'),'2;1');\n")
+	strings.write_string(sb, "FILE_DESCRIPTION(('")
+	step_ap242_write_escaped_body(sb, file_desc)
+	strings.write_string(sb, "'),'2;1');\n")
 	strings.write_string(sb, "FILE_NAME(")
 	strings.write_byte(sb, '\'')
 	step_ap242_write_escaped_body(sb, part)
 	strings.write_string(sb, ".step'")
 	strings.write_byte(sb, ',')
 	step_ap242_write_escaped(sb, STEP_AP242_TIMESTAMP)
-	strings.write_string(sb, ",(''),(''),'hw_cad','hw_cad_step_ab_export','');\n")
+	strings.write_string(sb, ",(''),(''),'hw_cad',")
+	step_ap242_write_escaped(sb, originating_system)
+	strings.write_string(sb, ",'');\n")
 	strings.write_string(sb, "FILE_SCHEMA(('")
 	strings.write_string(sb, STEP_AP242_SCHEMA)
 	strings.write_string(sb, "'));\n")
@@ -448,7 +458,7 @@ step_ab_begin_document :: proc(sb: ^strings.Builder, name: string, next_id: ^u32
 // Emits SHAPE_REPRESENTATION / SHAPE_DEFINITION_REPRESENTATION around the already-written geometric
 // items, then closes the DATA section. Without the representation the solid exists but no product
 // shape points at it, so CAD readers would import an empty part.
-@(private = "file")
+@(private = "package")
 step_ab_end_document :: proc(sb: ^strings.Builder, next_id: ^u32, name: string, items: []u32) {
 	rep := next_id^
 	step_ap242_entity_begin(sb, next_id)
