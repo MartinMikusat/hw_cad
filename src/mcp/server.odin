@@ -1255,9 +1255,9 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"anyOf":[{"required":["spec"]},{"required":["path"]}]}}`,
 		`,`,
 		`{"name":"cad_export_analytic_step",`,
-		`"description":"Export a lossless ISO 10303-21 AP242 ADVANCED_FACE / MANIFOLD_SOLID_BREP STEP solid (no tessellation) for an analytic box, cylinder, sphere, or box-with-through-hole, optionally writing it to disk.",`,
+		`"description":"Export a lossless ISO 10303-21 AP242 ADVANCED_FACE / MANIFOLD_SOLID_BREP STEP solid (no tessellation) for an analytic box, cylinder, sphere, cone, frustum, torus, rounded-plate, chamfered-plate, or box-with-through-hole, optionally writing it to disk.",`,
 		`"inputSchema":{"type":"object","properties":{`,
-		`"shape":{"type":"string","enum":["box","cylinder","sphere","cone","frustum","torus","box-hole"],"description":"Analytic solid kind"},`,
+		`"shape":{"type":"string","enum":["box","cylinder","sphere","cone","frustum","torus","rounded-plate","chamfered-plate","box-hole"],"description":"Analytic solid kind"},`,
 		`"name":{"type":"string","description":"STEP part name (default hw_cad_brep)"},`,
 		`"out_step":{"type":"string","description":"Optional output .step file path"},`,
 		`"sx":{"type":"number","description":"Box X size in mm"},`,
@@ -1269,7 +1269,9 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"minor_r":{"type":"number","description":"Minor tube radius in mm (for torus; r is major radius)"},`,
 		`"hole_x":{"type":"number","description":"Through-hole X center in mm (for box-hole)"},`,
 		`"hole_y":{"type":"number","description":"Through-hole Y center in mm (for box-hole)"},`,
-		`"hole_r":{"type":"number","description":"Through-hole radius in mm (for box-hole)"}},`,
+		`"hole_r":{"type":"number","description":"Through-hole radius in mm (for box-hole)"},`,
+		`"corner_r":{"type":"number","description":"Corner fillet radius in mm (for rounded-plate)"},`,
+		`"chamfer":{"type":"number","description":"45-degree corner chamfer size in mm (for chamfered-plate)"}},`,
 		`"required":["shape"]}}`,
 		`,`,
 		`{"name":"cad_reverse_brep_step",`,
@@ -5322,8 +5324,39 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			step_txt, ok = brep.export_analytic_frustum_step(part_name, {0, 0, 0}, get_f64_arg(args, "r", 0), get_f64_arg(args, "r_top", 0), get_f64_arg(args, "h", 0), allocator)
 		case "torus":
 			step_txt, ok = brep.export_analytic_torus_step(part_name, {0, 0, 0}, get_f64_arg(args, "r", 0), get_f64_arg(args, "minor_r", 0), allocator)
+		case "rounded-plate": {
+			solid, bok := brep.tbrep_make_rounded_plate(
+				part_name,
+				{0, 0, 0},
+				get_f64_arg(args, "sx", 0),
+				get_f64_arg(args, "sy", 0),
+				get_f64_arg(args, "sz", 0),
+				get_f64_arg(args, "corner_r", 0),
+				12,
+				allocator,
+			)
+			if bok {
+				defer brep.tbrep_destroy(&solid)
+				step_txt, ok = brep.export_tbrep_solid_step(&solid, allocator)
+			}
+		}
+		case "chamfered-plate": {
+			solid, bok := brep.tbrep_make_chamfered_plate(
+				part_name,
+				{0, 0, 0},
+				get_f64_arg(args, "sx", 0),
+				get_f64_arg(args, "sy", 0),
+				get_f64_arg(args, "sz", 0),
+				get_f64_arg(args, "chamfer", 0),
+				allocator,
+			)
+			if bok {
+				defer brep.tbrep_destroy(&solid)
+				step_txt, ok = brep.export_tbrep_solid_step(&solid, allocator)
+			}
+		}
 		case:
-			return wrap(fmt.tprintf("unknown analytic shape '%s' (expected box|cylinder|sphere|cone|frustum|torus|box-hole)", shape), true, allocator)
+			return wrap(fmt.tprintf("unknown analytic shape '%s' (expected box|cylinder|sphere|cone|frustum|torus|rounded-plate|chamfered-plate|box-hole)", shape), true, allocator)
 		}
 		if !ok {
 			return wrap(fmt.tprintf("invalid geometry parameters for analytic shape '%s'", shape), true, allocator)
