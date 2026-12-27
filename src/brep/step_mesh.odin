@@ -826,7 +826,10 @@ tessellate_curved_analytic_face :: proc(
 	// for wide angular spans (e.g. full cylinder sleeve), insert interior grid points inside the loop.
 	emitted := 0
 	if du > 0.35 || (wrap_v && dv > 0.35) {
-		nu := clamp(int(math.ceil(du / (2.0 * math.PI) * f64(max(grid_res, 12) * 2))), 6, 48)
+		// Subtract a tiny epsilon before ceil so a full 2*PI seam-slit cylinder whose float
+		// span lands at 2*PI + 1e-15 matches the exact rim sample count from face_loops.odin.
+		ring_segs := clamp(max(grid_res, 8), 8, 24) * 2
+		nu := clamp(int(math.ceil(du / (2.0 * math.PI) * f64(ring_segs) - 1e-6)), 6, 48)
 		nv := clamp(grid_res, 2, 24)
 		if s.kind == .Sphere || s.kind == .Torus {
 			nv = clamp(int(math.ceil(dv / math.PI * f64(max(grid_res, 10)))), 4, 32)
