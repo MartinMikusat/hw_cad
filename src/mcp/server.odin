@@ -106,6 +106,9 @@ GEAR_MAX_TEETH :: 4096
 KIN_MAX_LINKS :: 64
 // URDF XML is only echoed inline while it stays small; larger documents are written to disk.
 URDF_INLINE_MAX_BYTES :: 4096
+// IK iteration ceiling: the solver re-evaluates forward kinematics several times per iteration, so a
+// hostile `max_iters` would otherwise buy an unbounded amount of work on one request.
+IK_MAX_ITERS :: 4096
 
 Tool_Def :: struct {
 	name:        string `json:"name"`,
@@ -693,7 +696,9 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`{"name":"cad_section_svg","description":"Slice an STL, OBJ, or 3MF mesh with a Z plane and write a Swiss-Grid 2D cross-section SVG sheet with ANSI 31 hatching, metric grid ticks, overall dimensions, and a title block, returning the loop count and section area.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},"out_svg":{"type":"string","description":"Output SVG path"},"z_mm":{"type":"number","description":"Slice plane height in mm (default: mid-Z of the mesh bounds)"},"title":{"type":"string","description":"Sheet title (default Cross-Section)"},"dark_theme":{"type":"boolean","description":"Swiss Grid dark theme (default true)"}},"required":["path","out_svg"]}},` +
 		`{"name":"cad_nurbs_primitive","description":"Build the exact rational NURBS surface of a sphere, cylinder, cone, or torus on a unit parameter domain and return its degrees, control net size, knot vectors, and rationality.","inputSchema":{"type":"object","properties":{"kind":{"type":"string","description":"sphere | cylinder | cone | torus"},"radius_mm":{"type":"number","description":"Sphere, cylinder, or torus mean radius in mm (> 0)"},"height_mm":{"type":"number","description":"Cylinder or cone height in mm (default 10)"},"minor_r_mm":{"type":"number","description":"Torus tube radius in mm (default radius_mm * 0.25)"},"half_angle_deg":{"type":"number","description":"Cone half angle in degrees (default 25, strictly between 0 and 90)"}},"required":["kind","radius_mm"]}},` +
 		`{"name":"cad_fk","description":"Solve forward kinematics for an ordered link/joint graph and report each link world pose as a position in mm plus a row-major 4x4 transform.","inputSchema":{"type":"object","properties":{"num_links":{"type":"integer","description":"Link count, 1..64 (exactly one incoming joint per link)"},"joints":{"type":"array","description":"Joint objects: name, kind (fixed|revolute|prismatic|cylindrical), parent_idx (-1 for world), child_idx, optional origin [x,y,z] mm, axis [x,y,z], angle_rad, offset_mm, limit_min, limit_max"}},"required":["num_links","joints"]}},` +
-		`{"name":"cad_urdf_export","description":"Export a link/joint graph as URDF XML, report its byte size, and optionally write it to a .urdf file.","inputSchema":{"type":"object","properties":{"robot_name":{"type":"string","description":"Robot name carried by the URDF robot element"},"link_names":{"type":"array","description":"Ordered link names, 1..64 entries"},"joints":{"type":"array","description":"Joint objects: name, kind (fixed|revolute|prismatic|cylindrical), parent_idx (-1 for world), child_idx, optional origin, axis, angle_rad, offset_mm, limit_min, limit_max"},"out_urdf":{"type":"string","description":"Optional output .urdf path"}},"required":["robot_name","link_names","joints"]}}` +
+		`{"name":"cad_urdf_export","description":"Export a link/joint graph as URDF XML, report its byte size, and optionally write it to a .urdf file.","inputSchema":{"type":"object","properties":{"robot_name":{"type":"string","description":"Robot name carried by the URDF robot element"},"link_names":{"type":"array","description":"Ordered link names, 1..64 entries"},"joints":{"type":"array","description":"Joint objects: name, kind (fixed|revolute|prismatic|cylindrical), parent_idx (-1 for world), child_idx, optional origin, axis, angle_rad, offset_mm, limit_min, limit_max"},"out_urdf":{"type":"string","description":"Optional output .urdf path"}},"required":["robot_name","link_names","joints"]}},` +
+		`{"name":"cad_ik","description":"Solve damped-least-squares position IK for one link of an ordered joint chain and report convergence, iterations, residual in mm, and the solved per-joint values.","inputSchema":{"type":"object","properties":{"num_links":{"type":"integer","description":"Link count, 1..64 (exactly one incoming joint per link)"},"joints":{"type":"array","description":"Joint objects: name, kind (fixed|revolute|prismatic|cylindrical), parent_idx (-1 for world), child_idx, optional origin [x,y,z] mm, axis [x,y,z], angle_rad, offset_mm, limit_min, limit_max"},"target_link_idx":{"type":"integer","description":"Link whose world position is driven to target_pos_mm, 0..num_links-1"},"target_pos_mm":{"type":"array","description":"Target world position [x, y, z] in mm"},"max_iters":{"type":"integer","description":"Solver iteration cap (default 128)"},"pos_tol_mm":{"type":"number","description":"Position tolerance in mm (default 1e-3)"},"damping":{"type":"number","description":"Levenberg-Marquardt damping lambda (default 1.0)"}},"required":["num_links","joints","target_link_idx","target_pos_mm"]}},` +
+		`{"name":"cad_chain_collision","description":"Pose every link mesh through forward kinematics and report the link pairs whose triangles actually clash, using an AABB broad phase and exact dual-BVH triangle SAT.","inputSchema":{"type":"object","properties":{"link_paths":{"type":"array","description":"1..64 link mesh paths (.stl|.obj|.3mf); an empty string marks a link with no mesh"},"joints":{"type":"array","description":"Joint objects: one incoming joint per link, same schema as cad_fk; an empty string link path marks a link with no geometry"},"ignore_adjacent":{"type":"boolean","description":"Skip link pairs joined by a joint (default true)"}},"required":["link_paths","joints"]}}` +
 	`]}`
 }
 
@@ -2441,6 +2446,151 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			strings.write_string(&sb, json_quote(xml, allocator))
 		}
 		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+	case "cad_ik":
+		num_links_raw := get_f64_arg(args, "num_links", 0)
+		// Validate the count in f64 space BEFORE narrowing so NaN/Inf never reach the cast.
+		if !f64_is_finite(num_links_raw) || num_links_raw < 1 || num_links_raw > f64(KIN_MAX_LINKS) || num_links_raw != math.floor(num_links_raw) {
+			return wrap(fmt.tprintf("invalid num_links %g (must be an integer in 1..%d)", num_links_raw, KIN_MAX_LINKS), true, allocator)
+		}
+		num_links := int(num_links_raw)
+		joints_raw, has_joints := args["joints"]
+		if !has_joints {
+			return wrap("missing required parameter 'joints'", true, allocator)
+		}
+		joints, joints_msg, joints_ok := mcp_parse_joints(joints_raw, allocator)
+		if !joints_ok {
+			return wrap(joints_msg, true, allocator)
+		}
+		defer delete(joints, allocator)
+		// The target index is bounded by the link count, so a mistaken index fails here instead of
+		// being reported as a kernel error after a full chain validation.
+		target_raw := get_f64_arg(args, "target_link_idx", -1)
+		if !f64_is_finite(target_raw) || target_raw < 0 || target_raw > f64(num_links - 1) || target_raw != math.floor(target_raw) {
+			return wrap(fmt.tprintf("invalid target_link_idx %g (must be an integer in 0..%d)", target_raw, num_links - 1), true, allocator)
+		}
+		target_link_idx := int(target_raw)
+		_, has_target_pos := args["target_pos_mm"]
+		if !has_target_pos {
+			return wrap("missing required parameter 'target_pos_mm'", true, allocator)
+		}
+		target_pos: [3]f64
+		if pos_msg := mcp_triple_arg(args, "target_pos_mm", &target_pos); len(pos_msg) > 0 {
+			return wrap(pos_msg, true, allocator)
+		}
+		// Optional solver knobs keep the kernel defaults when absent; a present but unusable value is
+		// rejected rather than silently replaced, so the caller learns its request was not honoured.
+		opts := brep.DEFAULT_IK_OPTIONS
+		if iters_v, has_iters := args["max_iters"]; has_iters {
+			n, num_ok := mcp_num_value(iters_v)
+			if !num_ok || !f64_is_finite(n) || n != math.floor(n) || n < 1 || n > f64(IK_MAX_ITERS) {
+				return wrap(fmt.tprintf("invalid max_iters (must be an integer in 1..%d)", IK_MAX_ITERS), true, allocator)
+			}
+			opts.max_iters = int(n)
+		}
+		if tol_v, has_tol := args["pos_tol_mm"]; has_tol {
+			n, num_ok := mcp_num_value(tol_v)
+			if !num_ok || !f64_is_finite(n) || n <= 0 {
+				return wrap("invalid pos_tol_mm (must be a finite number > 0)", true, allocator)
+			}
+			opts.pos_tol_mm = n
+		}
+		if damp_v, has_damp := args["damping"]; has_damp {
+			n, num_ok := mcp_num_value(damp_v)
+			if !num_ok || !f64_is_finite(n) || n <= 0 {
+				return wrap("invalid damping (must be a finite number > 0)", true, allocator)
+			}
+			opts.damping = n
+		}
+		res, ik_msg, ik_ok := brep.solve_kinematic_ik(num_links, joints, target_link_idx, target_pos, opts, allocator)
+		if !ik_ok {
+			return wrap(fmt.tprintf("kinematic IK failed: %s", ik_msg), true, allocator)
+		}
+		defer brep.ik_result_destroy(&res, allocator)
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"converged":`)
+		fmt.sbprintf(&sb, "%v", res.converged)
+		strings.write_string(&sb, `,"iters":`)
+		fmt.sbprintf(&sb, "%d", res.iters)
+		strings.write_string(&sb, `,"err_mm":`)
+		strings.write_string(&sb, json_f64_6(res.err_mm, allocator))
+		strings.write_string(&sb, `,"joint_values":[`)
+		for value, i in res.joint_values {
+			if i > 0 { strings.write_byte(&sb, ',') }
+			strings.write_string(&sb, json_f64_6(value, allocator))
+		}
+		strings.write_string(&sb, "]}")
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_chain_collision":
+		paths_raw, has_paths := args["link_paths"]
+		if !has_paths {
+			return wrap("missing required parameter 'link_paths'", true, allocator)
+		}
+		// Empty strings are legal here (a link may carry no geometry), so mcp_parse_string_array is
+		// not reused; only the 1..KIN_MAX_LINKS count window is shared.
+		paths_arr, paths_is_arr := paths_raw.(json.Array)
+		if !paths_is_arr {
+			return wrap("'link_paths' must be an array of strings", true, allocator)
+		}
+		if len(paths_arr) < 1 || len(paths_arr) > KIN_MAX_LINKS {
+			return wrap(fmt.tprintf("'link_paths' must hold 1..%d entries (got %d)", KIN_MAX_LINKS, len(paths_arr)), true, allocator)
+		}
+		joints_raw, has_joints := args["joints"]
+		if !has_joints {
+			return wrap("missing required parameter 'joints'", true, allocator)
+		}
+		joints, joints_msg, joints_ok := mcp_parse_joints(joints_raw, allocator)
+		if !joints_ok {
+			return wrap(joints_msg, true, allocator)
+		}
+		defer delete(joints, allocator)
+		ignore_adjacent := get_bool_arg(args, "ignore_adjacent", true)
+		link_count := len(paths_arr)
+		// The kernel wants one pointer per link, so the meshes live in one fixed-length slice and
+		// every loaded mesh is released by the deferred sweep, including on an early load failure.
+		link_ptrs := make([]^mesh.Tri_Mesh, link_count, allocator)
+		defer delete(link_ptrs, allocator)
+		link_meshes := make([]mesh.Tri_Mesh, link_count, allocator)
+		defer {
+			for &lm in link_meshes { mesh.mesh_destroy(&lm) }
+			delete(link_meshes, allocator)
+		}
+		for item, i in paths_arr {
+			link_path, is_str := item.(json.String)
+			if !is_str {
+				return wrap(fmt.tprintf("'link_paths'[%d] must be a string", i), true, allocator)
+			}
+			if len(link_path) == 0 { continue } // an empty path marks a link with no mesh
+			m, load_msg, load_ok := load_mesh_any(link_path, allocator)
+			if !load_ok {
+				return wrap(fmt.tprintf("'link_paths'[%d]: %s", i, load_msg), true, allocator)
+			}
+			link_meshes[i] = m
+			link_ptrs[i] = &link_meshes[i]
+		}
+		report, col_msg, col_ok := brep.check_kinematic_chain_collisions(link_ptrs, joints, ignore_adjacent, allocator)
+		if !col_ok {
+			return wrap(fmt.tprintf("kinematic chain collision check failed: %s", col_msg), true, allocator)
+		}
+		defer brep.chain_collision_report_destroy(&report, allocator)
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"checked_pairs":`)
+		fmt.sbprintf(&sb, "%d", report.checked_pairs)
+		strings.write_string(&sb, `,"collision_count":`)
+		fmt.sbprintf(&sb, "%d", len(report.colliding))
+		strings.write_string(&sb, `,"colliding":[`)
+		for pair, i in report.colliding {
+			if i > 0 { strings.write_byte(&sb, ',') }
+			strings.write_string(&sb, `{"link_a":`)
+			fmt.sbprintf(&sb, "%d", pair.link_a)
+			strings.write_string(&sb, `,"link_b":`)
+			fmt.sbprintf(&sb, "%d", pair.link_b)
+			strings.write_string(&sb, `,"intersect_tris":`)
+			fmt.sbprintf(&sb, "%d", pair.intersect_tris)
+			strings.write_byte(&sb, '}')
+		}
+		strings.write_string(&sb, "]}")
 		return wrap(strings.to_string(sb), false, allocator)
 	}
 

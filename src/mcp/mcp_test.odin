@@ -133,7 +133,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [40]string{
+	names := [42]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -174,6 +174,8 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_nurbs_primitive",
 		"cad_fk",
 		"cad_urdf_export",
+		"cad_ik",
+		"cad_chain_collision",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -1450,4 +1452,130 @@ test_mcp_urdf_export_tool :: proc(t: ^testing.T) {
 
 	missing_joints := handle_request(`{"jsonrpc":"2.0","id":213,"method":"tools/call","params":{"name":"cad_urdf_export","arguments":{"robot_name":"x","link_names":["a"]}}}`)
 	testing.expect(t, strings.contains(missing_joints, `"isError":true`), "cad_urdf_export must require joints")
+}
+
+// cad_ik must solve a 4-link planar arm for the 2R position (120, 60, 0) mm, report one value per
+// joint, and refuse a target link index outside the chain.
+@(test)
+test_mcp_ik_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	// L1 = 100 mm (elbow origin) plus L2 = 80 mm (wrist origin) make the wrist a 2R planar arm;
+	// |target| = 134.16 mm sits inside the 20..180 mm reach annulus.
+	arm := `{"jsonrpc":"2.0","id":221,"method":"tools/call","params":{"name":"cad_ik","arguments":{"num_links":4,"target_link_idx":3,"target_pos_mm":[120,60,0],"max_iters":512,"joints":[` +
+		`{"name":"base","kind":"fixed","parent_idx":-1,"child_idx":0},` +
+		`{"name":"shoulder","kind":"revolute","parent_idx":0,"child_idx":1,"axis":[0,0,1]},` +
+		`{"name":"elbow","kind":"revolute","parent_idx":1,"child_idx":2,"origin":[100,0,0],"axis":[0,0,1]},` +
+		`{"name":"wrist","kind":"revolute","parent_idx":2,"child_idx":3,"origin":[80,0,0],"axis":[0,0,1]}]}}}`
+
+	reply := handle_request(arm)
+	testing.expect(t, strings.contains(reply, `"id":221`), "cad_ik must preserve the id")
+	testing.expect(t, strings.contains(reply, `"isError":false`), reply)
+
+	payload := tool_text_json(t, reply)
+	testing.expect(t, tool_bool(payload, "converged"), reply)
+	testing.expectf(t, tool_num(payload, "err_mm") < 1e-2, "the solver must land within 1e-2 mm: %s", reply)
+	values, values_ok := payload["joint_values"].(json.Array)
+	testing.expect(t, values_ok, "cad_ik must emit a joint_values array")
+	if !values_ok || len(values) != 4 {
+		testing.expectf(t, false, "cad_ik must report one value per joint: %s", reply)
+		return
+	}
+	// A joint cannot move its own link origin, so the wrist value stays at its initial zero while the
+	// shoulder carries part of the reach.
+	testing.expectf(t, math.abs(value_num(values[3])) < 1e-9, "a position-independent joint must keep its value: %s", reply)
+	testing.expectf(t, math.abs(value_num(values[1])) > 1e-6, "the shoulder joint must carry part of the reach: %s", reply)
+
+	out_of_range := `{"jsonrpc":"2.0","id":222,"method":"tools/call","params":{"name":"cad_ik","arguments":{"num_links":4,"target_link_idx":4,"target_pos_mm":[120,60,0],"joints":[` +
+		`{"name":"base","kind":"fixed","parent_idx":-1,"child_idx":0},` +
+		`{"name":"shoulder","kind":"revolute","parent_idx":0,"child_idx":1,"axis":[0,0,1]},` +
+		`{"name":"elbow","kind":"revolute","parent_idx":1,"child_idx":2,"origin":[100,0,0],"axis":[0,0,1]},` +
+		`{"name":"wrist","kind":"revolute","parent_idx":2,"child_idx":3,"origin":[80,0,0],"axis":[0,0,1]}]}}}`
+	bad_reply := handle_request(out_of_range)
+	testing.expect(t, strings.contains(bad_reply, `"id":222`), "an out-of-range target must preserve the id")
+	testing.expect(t, strings.contains(bad_reply, `"isError":true`), "target_link_idx must be inside the chain")
+}
+
+// cad_chain_collision must find the one real link clash of a folded 3-link arm (its empty middle
+// link owns no geometry), report none once the chain is stretched straight, and reject a joint array
+// that does not supply one incoming joint per link.
+@(test)
+test_mcp_chain_collision_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	box_stl := "mcp_chain_tmp_box.stl"
+	defer os.remove(box_stl)
+
+	prim := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":231,"method":"tools/call","params":{"name":"cad_primitive","arguments":{"kind":"box","out":"`,
+		box_stl,
+		`","a":10,"b":8,"c":6}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(prim, `"isError":false`), prim)
+	if !os.exists(box_stl) {
+		testing.expect(t, false, "cad_primitive must write the chain collision test STL")
+		return
+	}
+
+	// Folded: a 45 deg shoulder turn rotates the third link's box straight into the base box, so the
+	// two surfaces cross transversally and the exact SAT phase must count clashing triangle pairs.
+	folded := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":232,"method":"tools/call","params":{"name":"cad_chain_collision","arguments":{"link_paths":["`,
+		box_stl,
+		`","","`,
+		box_stl,
+		`"],"joints":[`,
+		`{"name":"base","kind":"fixed","parent_idx":-1,"child_idx":0},`,
+		`{"name":"shoulder","kind":"revolute","parent_idx":0,"child_idx":1,"axis":[0,0,1],"angle_rad":0.7853981633974483},`,
+		`{"name":"slide","kind":"prismatic","parent_idx":1,"child_idx":2,"axis":[1,0,0]}]}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(folded, `"id":232`), "cad_chain_collision must preserve the id")
+	testing.expect(t, strings.contains(folded, `"isError":false`), folded)
+
+	payload := tool_text_json(t, folded)
+	testing.expect_value(t, tool_num(payload, "checked_pairs"), 1)
+	testing.expect_value(t, tool_num(payload, "collision_count"), 1)
+	hits, hits_ok := payload["colliding"].(json.Array)
+	testing.expect(t, hits_ok, "cad_chain_collision must emit a colliding array")
+	if !hits_ok || len(hits) != 1 {
+		testing.expectf(t, false, "the folded arm must report exactly one clashing pair: %s", folded)
+		return
+	}
+	hit, hit_ok := hits[0].(json.Object)
+	testing.expect(t, hit_ok, "every colliding entry must be an object")
+	if !hit_ok { return }
+	testing.expect_value(t, tool_num(hit, "link_a"), 0)
+	testing.expect_value(t, tool_num(hit, "link_b"), 2)
+	testing.expect(t, tool_num(hit, "intersect_tris") > 0, "a clashing pair must count its triangle hits")
+
+	// Stretched: the same chain straightens out and 200 mm of slide clears the broad phase, so the
+	// check must report zero collisions and no error.
+	stretched := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":233,"method":"tools/call","params":{"name":"cad_chain_collision","arguments":{"link_paths":["`,
+		box_stl,
+		`","","`,
+		box_stl,
+		`"],"joints":[`,
+		`{"name":"base","kind":"fixed","parent_idx":-1,"child_idx":0},`,
+		`{"name":"shoulder","kind":"revolute","parent_idx":0,"child_idx":1,"axis":[0,0,1]},`,
+		`{"name":"slide","kind":"prismatic","parent_idx":1,"child_idx":2,"axis":[1,0,0],"offset_mm":200}]}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(stretched, `"isError":false`), stretched)
+	stretched_payload := tool_text_json(t, stretched)
+	testing.expect_value(t, tool_num(stretched_payload, "collision_count"), 0)
+	clear_pairs, clear_ok := stretched_payload["colliding"].(json.Array)
+	testing.expect(t, clear_ok && len(clear_pairs) == 0, "a stretched arm must report no colliding pairs")
+
+	// One incoming joint per link is the kernel contract, so a short joint array is a typed error.
+	short_joints := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":234,"method":"tools/call","params":{"name":"cad_chain_collision","arguments":{"link_paths":["`,
+		box_stl,
+		`","","`,
+		box_stl,
+		`"],"joints":[`,
+		`{"name":"base","kind":"fixed","parent_idx":-1,"child_idx":0},`,
+		`{"name":"shoulder","kind":"revolute","parent_idx":0,"child_idx":1,"axis":[0,0,1]}]}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(short_joints, `"id":234`), "a joint count mismatch must preserve the id")
+	testing.expect(t, strings.contains(short_joints, `"isError":true`), "a joint count mismatch must be a tool error")
 }
