@@ -2,6 +2,7 @@ package mesh
 
 import "core:compress/deflate"
 import "core:fmt"
+import "core:math"
 import "core:os"
 import "core:strconv"
 import "core:strings"
@@ -19,6 +20,10 @@ THREEMF_ZIP_CD_FILE_HDR    :: u32(0x02014b50)
 THREEMF_ZIP64_EOCD_LOC     :: u32(0x07064b50)
 THREEMF_ZIP64_EOCD         :: u32(0x06064b50)
 MAX_THREEMF_MODEL_BYTES    :: 256 * 1024 * 1024
+// Hard element caps: the model payload is attacker-controlled, so counts are bounded before
+// any append so a tiny archive cannot drive unbounded allocation.
+MAX_THREEMF_VERTS          :: 16_000_000
+MAX_THREEMF_TRIS           :: 32_000_000
 
 @(private = "file")
 threemf_import_u64 :: proc(b: []byte, off: int) -> u64 {
@@ -66,7 +71,8 @@ threemf_find_model_via_cd :: proc(data: []byte) -> ThreeMf_CD_Entry {
 	// Check for ZIP64 End of Central Directory Locator right before EOCD.
 	if eocd >= 20 && threemf_import_u32(data, eocd - 20) == THREEMF_ZIP64_EOCD_LOC {
 		z64_off := threemf_import_u64(data, eocd - 12)
-		if z64_off + 56 <= u64(n) && threemf_import_u32(data, int(z64_off)) == THREEMF_ZIP64_EOCD {
+		// Reject via subtraction so an attacker-chosen u64 offset cannot wrap the bounds test.
+		if u64(n) >= 56 && z64_off <= u64(n) - 56 && threemf_import_u32(data, int(z64_off)) == THREEMF_ZIP64_EOCD {
 			cd_entries = threemf_import_u64(data, int(z64_off) + 32)
 			cd_size = threemf_import_u64(data, int(z64_off) + 40)
 			cd_off = threemf_import_u64(data, int(z64_off) + 48)
@@ -123,8 +129,23 @@ threemf_find_model_via_cd :: proc(data: []byte) -> ThreeMf_CD_Entry {
 			if usize > u64(MAX_THREEMF_MODEL_BYTES) {
 				return ThreeMf_CD_Entry{err_msg = fmt.tprintf("threemf_load_bytes: part %q declares %d bytes, exceeding safety limit", THREEMF_PART_MODEL, usize)}
 			}
-			if local_off + u64(THREEMF_LOCAL_HEADER_BYTES) > u64(n) || csize > u64(n) {
+			// Subtraction-only bounds so a hostile ZIP64 local offset cannot wrap past the check.
+			if u64(n) < u64(THREEMF_LOCAL_HEADER_BYTES) ||
+			   local_off > u64(n) - u64(THREEMF_LOCAL_HEADER_BYTES) ||
+			   csize > u64(n) - local_off {
 				return ThreeMf_CD_Entry{err_msg = fmt.tprintf("threemf_load_bytes: central directory entry for %q runs past archive end", THREEMF_PART_MODEL)}
+			}
+			// The local header must agree with the central directory on the compression method;
+			// a mismatch means one of the two records was rewritten and the payload is unusable.
+			if local_method := threemf_import_u16(data, int(local_off) + 8); local_method != method {
+				return ThreeMf_CD_Entry{err_msg = fmt.tprintf(
+					"threemf_load_bytes: part %q declares ZIP compression method %d (%s) in its central directory but %d (%s) in its local header; the archive is corrupt",
+					THREEMF_PART_MODEL,
+					method,
+					threemf_import_method_name(method),
+					local_method,
+					threemf_import_method_name(local_method),
+				)}
 			}
 			return ThreeMf_CD_Entry{
 				found     = true,
@@ -335,6 +356,27 @@ threemf_import_attr :: proc(attrs, want: string) -> (val: string, found: bool) {
 	return "", false
 }
 
+// Map a `<model unit="...">` attribute to a millimetre scale factor. Unknown units are rejected
+// rather than silently treated as millimetres, so a mis-scaled part never reaches the kernel.
+@(private = "file")
+threemf_import_unit_scale :: proc(unit: string) -> (scale: f64, ok: bool) {
+	switch {
+	case threemf_import_eq_ci(unit, "micron"):
+		return 0.001, true
+	case threemf_import_eq_ci(unit, "millimeter"):
+		return 1.0, true
+	case threemf_import_eq_ci(unit, "centimeter"):
+		return 10.0, true
+	case threemf_import_eq_ci(unit, "inch"):
+		return 25.4, true
+	case threemf_import_eq_ci(unit, "foot"):
+		return 304.8, true
+	case threemf_import_eq_ci(unit, "meter"):
+		return 1000.0, true
+	}
+	return 0, false
+}
+
 // Scratch state for one model-part parse: indexed vertices and triangle indices, both owned
 // by the caller and always backed by an explicit allocator.
 ThreeMf_Import_Scratch :: struct {
@@ -350,8 +392,9 @@ threemf_import_scratch_destroy :: proc(s: ^ThreeMf_Import_Scratch) {
 }
 
 // Parse the model part XML into indexed vertex/triangle scratch arrays.
-// Elements may appear in any order relative to each other; index validity is checked once the
-// whole part has been scanned. Returns a descriptive error instead of panicking on malformed
+// Vertex indices are object-local, so each `<object>` re-anchors a base offset that every
+// `<triangle>` reference is lifted by; `<vertex>`/`<triangle>` tags outside `<vertices>` /
+// `<triangles>` are ignored. Returns a descriptive error instead of panicking on malformed
 // input.
 @(private = "file")
 threemf_import_parse_model :: proc(
@@ -361,6 +404,13 @@ threemf_import_parse_model :: proc(
 	err_msg: string,
 	ok: bool,
 ) {
+	// Per-object parse state. 3MF vertex indices are local to the enclosing `<object>`, so every
+	// triangle reference is lifted by `obj_base_v` into the shared vertex array. `in_vertices` /
+	// `in_triangles` make stray `<vertex>` / `<triangle>` tags outside the mesh body inert.
+	obj_base_v := 0
+	in_vertices := false
+	in_triangles := false
+	unit_scale := f64(1.0) // `<model unit="millimeter">` is the 3MF default
 	i := 0
 	for i < len(xml) {
 		if xml[i] != '<' {
@@ -396,6 +446,20 @@ threemf_import_parse_model :: proc(
 			continue
 		}
 
+		// `<![CDATA[...]]>` can hide `<vertex ...>` look-alikes; skip the whole block wholesale.
+		if strings.has_prefix(xml[i:], "<![CDATA[") {
+			end := threemf_import_index_from(xml, i + 9, "]]>")
+			if end < 0 {
+				return fmt.tprintf(
+					"threemf_load_bytes: part %q has an unterminated CDATA section at payload byte %d",
+					THREEMF_PART_MODEL,
+					i,
+				), false
+			}
+			i = end + 3
+			continue
+		}
+
 		// Locate the end of this tag, ignoring `>` inside quoted attribute values.
 		j := i + 1
 		quote := byte(0)
@@ -424,8 +488,17 @@ threemf_import_parse_model :: proc(
 
 		body := xml[i + 1:j]
 		i = j + 1
-		if len(body) == 0 || body[0] == '/' || body[0] == '!' {
-			// Closing tag, declaration, or DOCTYPE: no geometry to collect.
+		if len(body) == 0 || body[0] == '!' {
+			// Declaration or DOCTYPE: no geometry to collect.
+			continue
+		}
+		if body[0] == '/' {
+			closing := threemf_import_local_name(strings.trim_space(body[1:]))
+			if threemf_import_eq_ci(closing, "vertices") {
+				in_vertices = false
+			} else if threemf_import_eq_ci(closing, "triangles") {
+				in_triangles = false
+			}
 			continue
 		}
 
@@ -437,71 +510,170 @@ threemf_import_parse_model :: proc(
 		attrs := body[name_end:]
 
 		switch {
+		case threemf_import_eq_ci(name, "model"):
+			// `<model unit="inch" ...>`: parse the declared length unit once. An unknown unit is a
+			// typed error so geometry is never silently interpreted as millimetres.
+			if raw_unit, has_unit := threemf_import_attr(attrs, "unit"); has_unit {
+				scale, unit_ok := threemf_import_unit_scale(raw_unit)
+				if !unit_ok {
+					return fmt.tprintf(
+						"threemf_load_bytes: part %q declares the unsupported model unit %q; supported units are micron, millimeter, centimeter, inch, foot and meter",
+						THREEMF_PART_MODEL,
+						raw_unit,
+					), false
+				}
+				unit_scale = scale
+			}
+
+		case threemf_import_eq_ci(name, "object"):
+			// Every `<object>` owns its own vertex numbering: re-anchor the base at the current
+			// shared vertex count so the triangles below lift into absolute indices.
+			obj_base_v = len(s.verts)
+			in_vertices = false
+			in_triangles = false
+
+		case threemf_import_eq_ci(name, "vertices"):
+			in_vertices = true
+			in_triangles = false
+			obj_base_v = len(s.verts)
+
+		case threemf_import_eq_ci(name, "triangles"):
+			in_triangles = true
+			in_vertices = false
+
 		case threemf_import_eq_ci(name, "vertex"):
-			xs, okx := threemf_import_attr(attrs, "x")
-			ys, oky := threemf_import_attr(attrs, "y")
-			zs, okz := threemf_import_attr(attrs, "z")
-			if !okx || !oky || !okz {
-				return fmt.tprintf(
-					"threemf_load_bytes: part %q: vertex #%d is missing a coordinate attribute (need x, y and z)",
-					THREEMF_PART_MODEL,
-					len(s.verts),
-				), false
+			if in_vertices {
+				v_idx := len(s.verts)
+				if v_idx >= MAX_THREEMF_VERTS {
+					return fmt.tprintf(
+						"threemf_load_bytes: part %q declares more than the %d supported <vertex> elements",
+						THREEMF_PART_MODEL,
+						MAX_THREEMF_VERTS,
+					), false
+				}
+				xs, okx := threemf_import_attr(attrs, "x")
+				ys, oky := threemf_import_attr(attrs, "y")
+				zs, okz := threemf_import_attr(attrs, "z")
+				if !okx || !oky || !okz {
+					return fmt.tprintf(
+						"threemf_load_bytes: part %q: vertex #%d is missing a coordinate attribute (need x, y and z)",
+						THREEMF_PART_MODEL,
+						v_idx,
+					), false
+				}
+				vx, px := strconv.parse_f32(xs)
+				vy, py := strconv.parse_f32(ys)
+				vz, pz := strconv.parse_f32(zs)
+				if !px || !py || !pz {
+					return fmt.tprintf(
+						"threemf_load_bytes: part %q: vertex #%d has a non-numeric coordinate (x=%q y=%q z=%q)",
+						THREEMF_PART_MODEL,
+						v_idx,
+						xs,
+						ys,
+						zs,
+					), false
+				}
+				// NaN/Inf would poison bounds, volume and every downstream kernel operation.
+				if math.is_nan(f64(vx)) || math.is_inf(f64(vx), 0) ||
+				   math.is_nan(f64(vy)) || math.is_inf(f64(vy), 0) ||
+				   math.is_nan(f64(vz)) || math.is_inf(f64(vz), 0) {
+					return fmt.tprintf(
+						"threemf_load_bytes: part %q: vertex #%d has a non-finite coordinate (x=%v y=%v z=%v); 3MF coordinates must be finite",
+						THREEMF_PART_MODEL,
+						v_idx,
+						vx,
+						vy,
+						vz,
+					), false
+				}
+				// Unit scaling happens once after the scan, so a `<model>` unit attribute is
+				// honoured even if it is written after the first `<vertex>`.
+				append(&s.verts, [3]f32{vx, vy, vz})
 			}
-			vx, px := strconv.parse_f32(xs)
-			vy, py := strconv.parse_f32(ys)
-			vz, pz := strconv.parse_f32(zs)
-			if !px || !py || !pz {
-				return fmt.tprintf(
-					"threemf_load_bytes: part %q: vertex #%d has a non-numeric coordinate (x=%q y=%q z=%q)",
-					THREEMF_PART_MODEL,
-					len(s.verts),
-					xs,
-					ys,
-					zs,
-				), false
-			}
-			append(&s.verts, [3]f32{vx, vy, vz})
 
 		case threemf_import_eq_ci(name, "triangle"):
-			v1s, ok1 := threemf_import_attr(attrs, "v1")
-			v2s, ok2 := threemf_import_attr(attrs, "v2")
-			v3s, ok3 := threemf_import_attr(attrs, "v3")
-			if !ok1 || !ok2 || !ok3 {
-				return fmt.tprintf(
-					"threemf_load_bytes: part %q: triangle #%d is missing a vertex reference (need v1, v2 and v3)",
-					THREEMF_PART_MODEL,
-					len(s.tris),
-				), false
+			if in_triangles {
+				t_idx := len(s.tris)
+				if t_idx >= MAX_THREEMF_TRIS {
+					return fmt.tprintf(
+						"threemf_load_bytes: part %q declares more than the %d supported <triangle> elements",
+						THREEMF_PART_MODEL,
+						MAX_THREEMF_TRIS,
+					), false
+				}
+				v1s, ok1 := threemf_import_attr(attrs, "v1")
+				v2s, ok2 := threemf_import_attr(attrs, "v2")
+				v3s, ok3 := threemf_import_attr(attrs, "v3")
+				if !ok1 || !ok2 || !ok3 {
+					return fmt.tprintf(
+						"threemf_load_bytes: part %q: triangle #%d is missing a vertex reference (need v1, v2 and v3)",
+						THREEMF_PART_MODEL,
+						t_idx,
+					), false
+				}
+				v1, pi1 := strconv.parse_int(v1s, 10)
+				v2, pi2 := strconv.parse_int(v2s, 10)
+				v3, pi3 := strconv.parse_int(v3s, 10)
+				if !pi1 || !pi2 || !pi3 {
+					return fmt.tprintf(
+						"threemf_load_bytes: part %q: triangle #%d has a non-integer vertex reference (v1=%q v2=%q v3=%q)",
+						THREEMF_PART_MODEL,
+						t_idx,
+						v1s,
+						v2s,
+						v3s,
+					), false
+				}
+				if v1 < 0 || v2 < 0 || v3 < 0 {
+					return fmt.tprintf(
+						"threemf_load_bytes: part %q: triangle #%d uses a negative vertex index (v1=%d v2=%d v3=%d); 3MF indices are 0-based and non-negative",
+						THREEMF_PART_MODEL,
+						t_idx,
+						v1,
+						v2,
+						v3,
+					), false
+				}
+				// Indices are local to the enclosing `<object>`: lift them into the shared array.
+				i1 := obj_base_v + v1
+				i2 := obj_base_v + v2
+				i3 := obj_base_v + v3
+				obj_v_end := len(s.verts)
+				if obj_v_end > obj_base_v && (i1 >= obj_v_end || i2 >= obj_v_end || i3 >= obj_v_end) {
+					return fmt.tprintf(
+						"threemf_load_bytes: part %q: triangle #%d references object-local vertices (v1=%d v2=%d v3=%d) but that object only defines %d vertices",
+						THREEMF_PART_MODEL,
+						t_idx,
+						v1,
+						v2,
+						v3,
+						obj_v_end - obj_base_v,
+					), false
+				}
+				// Degenerate triangles (a repeated index) have no area; dropping them keeps
+				// zero-length edges out of the half-edge and simplifier passes.
+				if i1 != i2 && i2 != i3 && i1 != i3 {
+					append(&s.tris, [3]int{i1, i2, i3})
+				}
 			}
-			v1, pi1 := strconv.parse_int(v1s, 10)
-			v2, pi2 := strconv.parse_int(v2s, 10)
-			v3, pi3 := strconv.parse_int(v3s, 10)
-			if !pi1 || !pi2 || !pi3 {
-				return fmt.tprintf(
-					"threemf_load_bytes: part %q: triangle #%d has a non-integer vertex reference (v1=%q v2=%q v3=%q)",
-					THREEMF_PART_MODEL,
-					len(s.tris),
-					v1s,
-					v2s,
-					v3s,
-				), false
-			}
-			if v1 < 0 || v2 < 0 || v3 < 0 {
-				return fmt.tprintf(
-					"threemf_load_bytes: part %q: triangle #%d uses a negative vertex index (v1=%d v2=%d v3=%d); 3MF indices are 0-based and non-negative",
-					THREEMF_PART_MODEL,
-					len(s.tris),
-					v1,
-					v2,
-					v3,
-				), false
-			}
-			append(&s.tris, [3]int{v1, v2, v3})
 
 		case:
-			// `<mesh>`, `<vertices>`, `<triangles>`, `<object>`, `<build>`, `<metadata>`, ...:
-			// structural elements carry no geometry of their own.
+			// `<mesh>`, `<build>`, `<components>`, `<metadata>`, ...: structural elements carry
+			// no geometry of their own.
+		}
+	}
+
+	// Apply the `<model unit="...">` scale once the whole part has been scanned, so the result is
+	// independent of where the unit attribute appeared in the payload.
+	if unit_scale != 1.0 {
+		for v_idx := 0; v_idx < len(s.verts); v_idx += 1 {
+			v := s.verts[v_idx]
+			s.verts[v_idx] = [3]f32{
+				f32(f64(v[0]) * unit_scale),
+				f32(f64(v[1]) * unit_scale),
+				f32(f64(v[2]) * unit_scale),
+			}
 		}
 	}
 
@@ -696,7 +868,11 @@ threemf_load_bytes :: proc(
 
 	model_xml: string
 	if model_method == THREEMF_ZIP_METHOD_DEFLATE {
-		inflated = make([dynamic]byte, 0, model_usize, context.allocator)
+		// The declared uncompressed size comes from an untrusted header, so never eagerly reserve
+		// it (up to 256 MB); pre-allocate a bounded estimate and let `model_usize` stay the hard
+		// inflate cap enforced by deflate.decompress_raw.
+		prealloc := min(model_usize, max(4096, model_csize * 32))
+		inflated = make([dynamic]byte, 0, prealloc, context.allocator)
 		d_err := deflate.decompress_raw(&inflated, data[model_data_off:model_data_off + model_csize], model_usize)
 		if d_err != nil {
 			return {}, fmt.tprintf(
@@ -713,6 +889,9 @@ threemf_load_bytes :: proc(
 				model_usize,
 			), false
 		}
+		// `string([]byte)` is a zero-copy header view, so `model_xml` aliases `inflated`; the
+		// owning `inflated` buffer is freed by the `defer delete(inflated)` above only after
+		// parsing has finished.
 		model_xml = string(inflated[:])
 	} else {
 		model_xml = string(data[model_data_off:model_data_off + model_csize])

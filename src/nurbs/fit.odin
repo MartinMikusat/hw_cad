@@ -8,6 +8,23 @@ import "core:math"
 // Role: Polynomial B-spline interpolation and endpoint-constrained fitting.
 // Wiring: basis_eval supplies the local basis. Callers own the returned Curve or Surface.
 
+// NaN and +-Inf coordinates poison every chord length and basis product, so they
+// are rejected at the API boundary instead of surfacing as garbage control nets.
+@(private = "file")
+fit_is_finite :: proc(x: f64) -> bool {
+	return !(math.is_nan(x) || math.is_inf(x, 0))
+}
+
+@(private = "file")
+fit_pts_finite :: proc(pts: [][3]f64) -> bool {
+	for p in pts {
+		if !fit_is_finite(p[0]) || !fit_is_finite(p[1]) || !fit_is_finite(p[2]) {
+			return false
+		}
+	}
+	return true
+}
+
 // Average normalized chord lengths over parallel lines. A collapsed line
 // contributes no parameter information (Piegl & Tiller A9.3).
 @(private = "file")
@@ -29,6 +46,10 @@ fit_parameters :: proc(
 		}
 		if dist[last] == 0 {
 			continue
+		}
+		// A non-finite accumulated length cannot be normalized; reject the input.
+		if !fit_is_finite(dist[last]) {
+			return .Invalid_Knots
 		}
 		for i in 1 ..< last {
 			params[i] += dist[i] / dist[last]
@@ -54,6 +75,20 @@ fit_solve :: proc(
 	rhs: [][3]f64,
 	step, line_step, lines: int,
 ) -> Basis_Error {
+	// Scale the pivot threshold to the matrix magnitude: a fixed absolute
+	// epsilon rejects legitimate tiny-scale systems and accepts huge ones.
+	max_abs := 0.0
+	for i in 0 ..< n*n {
+		v := math.abs(a[i])
+		if !fit_is_finite(v) {
+			return .Degenerate_Span
+		}
+		max_abs = max(max_abs, v)
+	}
+	if !(max_abs > 0) {
+		return .Degenerate_Span
+	}
+	pivot_tol := max_abs * 1e-14
 	for k in 0 ..< n {
 		pivot := k
 		for i in k + 1 ..< n {
@@ -61,7 +96,7 @@ fit_solve :: proc(
 				pivot = i
 			}
 		}
-		if !(math.abs(a[pivot*n + k]) > 1e-14) {
+		if !(math.abs(a[pivot*n + k]) > pivot_tol) {
 			return .Degenerate_Span
 		}
 		if pivot != k {
@@ -96,6 +131,16 @@ fit_solve :: proc(
 				x -= rhs[base + j*step] * a[i*n + j]
 			}
 			rhs[base + i*step] = x / a[i*n + i]
+		}
+	}
+	// Overflow or a lost pivot column shows up only here; never return it as data.
+	for line in 0 ..< lines {
+		base := line * line_step
+		for i in 0 ..< n {
+			p3 := rhs[base + i*step]
+			if !fit_is_finite(p3[0]) || !fit_is_finite(p3[1]) || !fit_is_finite(p3[2]) {
+				return .Degenerate_Span
+			}
 		}
 	}
 	return .None
@@ -151,6 +196,9 @@ curve_interpolate_global :: proc(
 	if n < 2 {
 		return {}, .Invalid_Knots
 	}
+	if !fit_pts_finite(pts) {
+		return {}, .Invalid_Knots
+	}
 	tmp := context.temp_allocator
 	params := make([]f64, n, tmp)
 	defer delete(params, tmp)
@@ -186,12 +234,24 @@ curve_fit_least_squares :: proc(
 	if len(pts) <= num_ctrl {
 		return {}, .Invalid_Knots
 	}
+	if !fit_pts_finite(pts) {
+		return {}, .Invalid_Knots
+	}
 	tmp := context.temp_allocator
 	params := make([]f64, len(pts), tmp)
 	defer delete(params, tmp)
 	err = fit_parameters(pts, params, 1, 0, 1)
 	if err != .None {
 		return {}, err
+	}
+	// U is fit on the whole sample set, so it must be usable as a knot source.
+	for i in 0 ..< len(params) {
+		if !fit_is_finite(params[i]) {
+			return {}, .Invalid_Knots
+		}
+		if i > 0 && !(params[i] > params[i - 1]) {
+			return {}, .Degenerate_Span
+		}
 	}
 	c = Curve{
 		degree = p,
@@ -267,6 +327,9 @@ surface_interpolate_grid :: proc(
 	nv := len(grid[0])
 	for row in grid {
 		if len(row) != nv {
+			return {}, .Invalid_Knots
+		}
+		if !fit_pts_finite(row) {
 			return {}, .Invalid_Knots
 		}
 	}

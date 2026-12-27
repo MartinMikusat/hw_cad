@@ -28,9 +28,102 @@ surface_net :: proc(
 	return s
 }
 
+// Angular tolerance for full-circle and arc-count detection in sweeps.
+@(private = "file")
+TWO_PI_EPS :: 1e-12
+
 @(private = "file")
 profile_weight :: proc(c: ^Curve, i: int) -> f64 {
 	return c.weights[i] if len(c.weights) != 0 else 1.0
+}
+
+// Reject non-finite control points and non-positive/non-finite weights before
+// they poison downstream kernel arithmetic.
+@(private = "file")
+validate_curve_geometry :: proc(c: ^Curve) -> Basis_Error {
+	for pt in c.ctrl {
+		for x in pt {
+			if !(abs(x) <= max(f64)) {
+				return .Degenerate_Span
+			}
+		}
+	}
+	for w in c.weights {
+		if !(w > 0 && w <= max(f64)) {
+			return .Degenerate_Span
+		}
+	}
+	return .None
+}
+
+@(private = "file")
+sq_dist :: proc(a, b: [3]f64) -> f64 {
+	d := a - b
+	return la.dot(d, d)
+}
+
+// True when `b` runs opposite to `a`: reversing it keeps ruled/Coons faces
+// from twisting into bow-ties. Degenerate profiles keep the given order.
+@(private = "file")
+curve_orientation_reversed :: proc(a, b: ^Curve) -> bool {
+	if len(a.ctrl) < 2 || len(b.ctrl) < 2 {
+		return false
+	}
+	na, nb := len(a.ctrl) - 1, len(b.ctrl) - 1
+	d_same := sq_dist(a.ctrl[0], b.ctrl[0]) + sq_dist(a.ctrl[na], b.ctrl[nb])
+	d_rev := sq_dist(a.ctrl[0], b.ctrl[nb]) + sq_dist(a.ctrl[na], b.ctrl[0])
+	return d_rev < d_same * (1.0 - 1e-12)
+}
+
+// Flip control points, weights, and mirror the knot vector in place.
+@(private = "file")
+curve_reverse_in_place :: proc(c: ^Curve) {
+	if len(c.ctrl) == 0 {
+		return
+	}
+	m := len(c.ctrl) - 1
+	for i in 0 ..< len(c.ctrl) / 2 {
+		c.ctrl[i], c.ctrl[m - i] = c.ctrl[m - i], c.ctrl[i]
+	}
+	if len(c.weights) == len(c.ctrl) {
+		for i in 0 ..< len(c.weights) / 2 {
+			c.weights[i], c.weights[m - i] = c.weights[m - i], c.weights[i]
+		}
+	}
+	if len(c.knots) == 0 {
+		return
+	}
+	k0, k1 := c.knots[c.degree], c.knots[len(c.ctrl)]
+	last := len(c.knots) - 1
+	for i in 0 ..< len(c.knots) / 2 {
+		lo := k0 + k1 - c.knots[last - i]
+		hi := k0 + k1 - c.knots[i]
+		c.knots[i] = lo
+		c.knots[last - i] = hi
+	}
+	if len(c.knots) % 2 == 1 {
+		mid := len(c.knots) / 2
+		c.knots[mid] = k0 + k1 - c.knots[mid]
+	}
+}
+
+// Allocate an independent reversed copy so caller-owned curves stay untouched.
+@(private = "file")
+curve_reversed :: proc(c: ^Curve, allocator := context.allocator) -> Curve {
+	result := Curve{
+		degree    = c.degree,
+		knots     = make([]f64, len(c.knots), allocator),
+		ctrl      = make([][3]f64, len(c.ctrl), allocator),
+		allocator = allocator,
+	}
+	if len(c.weights) != 0 {
+		result.weights = make([]f64, len(c.weights), allocator)
+	}
+	copy(result.knots, c.knots)
+	copy(result.ctrl, c.ctrl)
+	copy(result.weights, c.weights)
+	curve_reverse_in_place(&result)
+	return result
 }
 
 @(private = "file")
@@ -70,6 +163,7 @@ surface_extrude :: proc(
 	allocator := context.allocator,
 ) -> (s: Surface, err: Basis_Error) {
 	validate_curve_data(profile) or_return
+	validate_curve_geometry(profile) or_return
 	unit := surface_direction(dir) or_return
 	if distance == 0 || !(abs(distance) <= max(f64)) {
 		return {}, .Degenerate_Span
@@ -87,7 +181,12 @@ refine_profile :: proc(
 ) -> (result: Curve, err: Basis_Error) {
 	result = c^
 	result.allocator = {}
-	for src in ([2]^Curve{other, c}) {
+	// Exact-product refinement only needs the second source to promote both
+	// profiles to Bezier segments; plain knot matching stops after the first.
+	passes := 2 if bezier else 1
+	sources := [2]^Curve{other, c}
+	for pass in 0 ..< passes {
+		src := sources[pass]
 		for i := src.degree + 1; i < len(src.ctrl); {
 			u := src.knots[i]
 			j := i + 1
@@ -110,9 +209,6 @@ refine_profile :: proc(
 				result = next
 			}
 		}
-		if !bezier {
-			break
-		}
 	}
 	return
 }
@@ -133,16 +229,24 @@ same_profile_knots :: proc(a, b: ^Curve) -> bool {
 surface_ruled :: proc(c0, c1: ^Curve, allocator := context.allocator) -> (s: Surface, err: Basis_Error) {
 	validate_curve_data(c0) or_return
 	validate_curve_data(c1) or_return
+	validate_curve_geometry(c0) or_return
+	validate_curve_geometry(c1) or_return
 	if c0.degree != c1.degree {
 		return {}, .Invalid_Degree
+	}
+	// Identical knot vectors need no refinement, whatever the domain is.
+	if same_profile_knots(c0, c1) {
+		if !curve_orientation_reversed(c0, c1) {
+			return linear_surface(c0, c1, {}, allocator), .None
+		}
+		rev := curve_reversed(c1, allocator)
+		defer curve_destroy(&rev)
+		return linear_surface(c0, &rev, {}, allocator), .None
 	}
 	for c in ([2]^Curve{c0, c1}) {
 		if c.knots[c.degree] != 0 || c.knots[len(c.ctrl)] != 1 {
 			return {}, .Invalid_Knots
 		}
-	}
-	if same_profile_knots(c0, c1) {
-		return linear_surface(c0, c1, {}, allocator), .None
 	}
 	a := refine_profile(c0, c1, false, allocator) or_return
 	defer curve_destroy(&a)
@@ -150,6 +254,9 @@ surface_ruled :: proc(c0, c1: ^Curve, allocator := context.allocator) -> (s: Sur
 	defer curve_destroy(&b)
 	if !same_profile_knots(&a, &b) {
 		return {}, .Invalid_Knots
+	}
+	if curve_orientation_reversed(&a, &b) {
+		curve_reverse_in_place(&b)
 	}
 	return linear_surface(&a, &b, {}, allocator), .None
 }
@@ -163,6 +270,7 @@ surface_revolve :: proc(
 	allocator := context.allocator,
 ) -> (s: Surface, err: Basis_Error) {
 	validate_curve_data(profile) or_return
+	validate_curve_geometry(profile) or_return
 	axis := surface_direction(axis_dir) or_return
 	angle := abs(sweep_rad)
 	if !(angle > 0 && angle <= 2 * math.PI) {
@@ -173,7 +281,8 @@ surface_revolve :: proc(
 			return {}, .Degenerate_Span
 		}
 	}
-	arcs := max(1, int(math.ceil(angle / (math.PI / 2))))
+	arcs := max(1, int(math.ceil(angle / (math.PI / 2) - TWO_PI_EPS)))
+	full_circle := abs(angle - 2 * math.PI) <= TWO_PI_EPS
 	half_step := sweep_rad / f64(2 * arcs)
 	mid_weight := math.cos(half_step)
 	s = surface_net(2, profile.degree, 2 * arcs + 1, len(profile.ctrl), true, allocator)
@@ -185,21 +294,49 @@ surface_revolve :: proc(
 	for i in s.nu ..< len(s.knots_u) {
 		s.knots_u[i] = 1
 	}
+	// Frame per profile point: the center/radial pair only depends on `j`, so
+	// hoist it out of the `nu` sweep instead of recomputing dot/cross products.
+	nv := len(profile.ctrl)
+	centers := make([][3]f64, nv, allocator)
+	defer delete(centers, allocator)
+	radials := make([][3]f64, nv, allocator)
+	defer delete(radials, allocator)
+	tangents := make([][3]f64, nv, allocator)
+	defer delete(tangents, allocator)
+	point_weights := make([]f64, nv, allocator)
+	defer delete(point_weights, allocator)
+	for pt, j in profile.ctrl {
+		centers[j] = axis_origin + axis * la.dot(pt - axis_origin, axis)
+		radials[j] = pt - centers[j]
+		tangents[j] = la.cross(axis, radials[j])
+		point_weights[j] = profile_weight(profile, j)
+	}
 	for i in 0 ..< s.nu {
 		theta := f64(i) * half_step
 		w := mid_weight if i % 2 == 1 else 1.0
 		x, y := math.cos(theta) / w, math.sin(theta) / w
-		for pt, j in profile.ctrl {
+		seam := full_circle && i == s.nu - 1
+		for j in 0 ..< nv {
 			idx := i * s.nv + j
-			s.weights[idx] = w * profile_weight(profile, j)
-			if i == 0 || (i == s.nu - 1 && angle == 2 * math.PI) {
-				s.ctrl[idx] = pt
+			s.weights[idx] = w * point_weights[j]
+			if seam {
+				// Full-turn seam must reproduce the profile exactly.
+				s.ctrl[idx] = profile.ctrl[j]
 				continue
 			}
-			center := axis_origin + axis * la.dot(pt - axis_origin, axis)
-			radial := pt - center
-			s.ctrl[idx] = center + x * radial + y * la.cross(axis, radial)
+			s.ctrl[idx] = centers[j] + x * radials[j] + y * tangents[j]
 		}
+	}
+	polynomial := true
+	for wv in s.weights {
+		if wv != 1.0 {
+			polynomial = false
+			break
+		}
+	}
+	if polynomial {
+		delete(s.weights, allocator)
+		s.weights = nil
 	}
 	return
 }
@@ -257,6 +394,9 @@ coons_axis :: proc(
 	defer curve_destroy(&y)
 	p, q := x.degree, y.degree
 	d := p + q + 1
+	if d > MAX_DEGREE {
+		return {}, .Invalid_Degree
+	}
 	spans := (len(x.ctrl) - 1) / p
 	if len(x.ctrl) != spans * p + 1 || len(y.ctrl) != spans * q + 1 {
 		return {}, .Invalid_Knots
@@ -327,6 +467,7 @@ surface_coons_bilinear :: proc(
 	rational := false
 	for c in edges {
 		validate_curve_data(c) or_return
+		validate_curve_geometry(c) or_return
 		if c.degree < 1 {
 			return {}, .Invalid_Degree
 		}
@@ -345,15 +486,27 @@ surface_coons_bilinear :: proc(
 		}
 	}
 	CORNER_TOL :: 1e-4
+	// Scale the closure tolerance with model extent so large parts are not
+	// rejected while tiny parts keep a meaningful absolute slop.
+	extent := 0.0
+	for c in edges {
+		for pt in c.ctrl {
+			for x in pt {
+				extent = max(extent, abs(x))
+			}
+		}
+	}
+	tol := max(CORNER_TOL, 1e-7 * extent)
 	corners: [2][2][3]f64
 	for i in 0 ..< 2 {
 		for j in 0 ..< 2 {
 			p := coons_sample(edges[j], f64(i)) or_return
 			q := coons_sample(edges[2 + i], f64(j)) or_return
-			if !(la.length(p - q) <= CORNER_TOL) {
+			if !(la.length(p - q) <= tol) {
 				return {}, .Invalid_Knots
 			}
-			corners[i][j] = (p + q) * 0.5
+			// Take the U-curve corner directly so U boundaries interpolate exactly.
+			corners[i][j] = p
 		}
 	}
 	if !exact {

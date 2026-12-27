@@ -149,3 +149,97 @@ test_fit_validation_and_cleanup :: proc(t: ^testing.T) {
 	_, collapsed_err := surface_interpolate_grid(grid[:])
 	testing.expect_value(t, collapsed_err, Basis_Error.Degenerate_Span)
 }
+
+@(test)
+test_fit_rejects_non_finite_input :: proc(t: ^testing.T) {
+	context.temp_allocator = context.allocator
+	// NaN and either infinity must be refused before they reach chord-length or
+	// basis accumulation, where they would silently poison the whole net.
+	nan := f64(math.nan_f32())
+	inf := f64(math.inf_f32(+1))
+	neg_inf := f64(math.inf_f32(-1))
+	bad_pts := [3][3]f64{{nan, 0, 0}, {0, inf, 0}, {0, 0, neg_inf}}
+	base := [6][3]f64{{0, 0, 0}, {1, 0, 0}, {2, 1, 0}, {3, 1, 0}, {4, 0, 1}, {5, 1, 1}}
+	row := [3][3]f64{{0, 0, 0}, {1, 0, 0}, {2, 1, 0}}
+	for bad in bad_pts {
+		pts := base
+		pts[2] = bad
+		_, interp_err := curve_interpolate_global(pts[:])
+		testing.expect_value(t, interp_err, Basis_Error.Invalid_Knots)
+		_, fit_err := curve_fit_least_squares(pts[:], 4)
+		testing.expect_value(t, fit_err, Basis_Error.Invalid_Knots)
+		data := [3][3][3]f64{row, row, row}
+		data[1][1] = bad
+		grid := [3][][3]f64{data[0][:], data[1][:], data[2][:]}
+		_, grid_err := surface_interpolate_grid(grid[:])
+		testing.expect_value(t, grid_err, Basis_Error.Invalid_Knots)
+	}
+}
+
+@(test)
+test_fit_tiny_scale_interpolation :: proc(t: ^testing.T) {
+	context.temp_allocator = context.allocator
+	// Micrometre-scale geometry must solve exactly like unit geometry: a pivot
+	// threshold taken from the matrix magnitude keeps the relative accuracy.
+	scale := 1e-9
+	pts: [6][3]f64
+	for i in 0 ..< len(pts) {
+		p := fit_test_cubic(f64(i) / f64(len(pts) - 1))
+		pts[i] = {p[0] * scale, p[1] * scale, p[2] * scale}
+	}
+	c, interp_err := curve_interpolate_global(pts[:])
+	testing.expect_value(t, interp_err, Basis_Error.None)
+	defer curve_destroy(&c)
+	testing.expect_value(t, c.degree, 3)
+	// Curve interpolates pts[i] at its chord-length parameter (not uniform i/(n-1)).
+	chords: [6]f64
+	for i in 1 ..< len(pts) {
+		chords[i] = chords[i - 1] + fit_test_distance(pts[i], pts[i - 1])
+	}
+	for expected, i in pts {
+		u := chords[i] / chords[len(pts) - 1]
+		actual, eval_err := curve_eval(&c, u)
+		testing.expect_value(t, eval_err, Basis_Error.None)
+		testing.expect(t, fit_test_distance(actual, expected) / scale < 1e-9)
+	}
+	samples: [20][3]f64
+	for i in 0 ..< len(samples) {
+		u := f64(i) / f64(len(samples) - 1)
+		p := fit_test_cubic(u)
+		samples[i] = {p[0] * scale, p[1] * scale, p[2] * scale}
+	}
+	ls, ls_err := curve_fit_least_squares(samples[:], 8)
+	testing.expect_value(t, ls_err, Basis_Error.None)
+	defer curve_destroy(&ls)
+	schords: [20]f64
+	for i in 1 ..< len(samples) {
+		schords[i] = schords[i - 1] + fit_test_distance(samples[i], samples[i - 1])
+	}
+	samples_unit: [20][3]f64
+	for i in 0 ..< len(samples_unit) {
+		samples_unit[i] = fit_test_cubic(f64(i) / f64(len(samples_unit) - 1))
+	}
+	ls_unit, lsu_err := curve_fit_least_squares(samples_unit[:], 8)
+	testing.expect_value(t, lsu_err, Basis_Error.None)
+	defer curve_destroy(&ls_unit)
+	for i in 0 ..< len(samples) {
+		u := schords[i] / schords[len(samples) - 1]
+		actual, eval_err := curve_eval(&ls, u)
+		ref, ref_err := curve_eval(&ls_unit, u)
+		testing.expect_value(t, eval_err, Basis_Error.None)
+		testing.expect_value(t, ref_err, Basis_Error.None)
+		testing.expectf(t, fit_test_distance(actual, ref * scale) / scale < 1e-9, "scale mismatch i=%d err=%e", i, fit_test_distance(actual, ref * scale) / scale)
+	}
+}
+
+@(test)
+test_fit_duplicate_point_degenerate_span :: proc(t: ^testing.T) {
+	context.temp_allocator = context.allocator
+	// A repeated interior sample yields a zero-length chord, so the averaged
+	// parameters stop increasing strictly and the system is rejected.
+	pts := [6][3]f64{{0, 0, 0}, {1, 0, 0}, {2, 1, 0}, {2, 1, 0}, {4, 0, 1}, {5, 1, 1}}
+	_, interp_err := curve_interpolate_global(pts[:])
+	testing.expect_value(t, interp_err, Basis_Error.Degenerate_Span)
+	_, fit_err := curve_fit_least_squares(pts[:], 4)
+	testing.expect_value(t, fit_err, Basis_Error.Degenerate_Span)
+}

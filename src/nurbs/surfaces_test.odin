@@ -172,3 +172,153 @@ test_surface_coons_bilinear_dome :: proc(t: ^testing.T) {
 	defer surface_destroy(&bad)
 	testing.expect_value(t, bad_err, Basis_Error.Invalid_Knots)
 }
+
+@(test)
+test_surface_ruled_identical_non_unit_domain :: proc(t: ^testing.T) {
+	knots := [?]f64{0.2, 0.2, 0.8, 0.8}
+	a := [?][3]f64{{0, 0, 0}, {4, 0, 0}}
+	b := [?][3]f64{{0, 2, 0}, {4, 2, 0}}
+	c0 := Curve{degree = 1, knots = knots[:], ctrl = a[:]}
+	c1 := Curve{degree = 1, knots = knots[:], ctrl = b[:]}
+	s, err := surface_ruled(&c0, &c1)
+	defer surface_destroy(&s)
+	testing.expect_value(t, err, Basis_Error.None)
+	if err != .None {
+		return
+	}
+	// Identical domains outside [0, 1] take the trivial fast path.
+	for i in 0 ..= 8 {
+		u := 0.2 + 0.6 * f64(i) / 8
+		frac := (u - 0.2) / 0.6
+		want := [3]f64{4 * frac, 1, 0}
+		got := construction_point(t, &s, u, 0.5)
+		testing.expect(t, la.length(got - want) < 1e-12)
+	}
+	// Differing domains still require normalisation and must be rejected.
+	unit_knots := [?]f64{0, 0, 1, 1}
+	d := Curve{degree = 1, knots = unit_knots[:], ctrl = b[:]}
+	bad, bad_err := surface_ruled(&c0, &d)
+	defer surface_destroy(&bad)
+	testing.expect_value(t, bad_err, Basis_Error.Invalid_Knots)
+}
+
+@(test)
+test_surface_ruled_reversed_second_curve :: proc(t: ^testing.T) {
+	knots := [?]f64{0, 0, 1, 1}
+	a := [?][3]f64{{0, 0, 0}, {4, 0, 0}}
+	b := [?][3]f64{{4, 2, 0}, {0, 2, 0}} // stored opposite to `a`
+	c0 := Curve{degree = 1, knots = knots[:], ctrl = a[:]}
+	c1 := Curve{degree = 1, knots = knots[:], ctrl = b[:]}
+	s, err := surface_ruled(&c0, &c1)
+	defer surface_destroy(&s)
+	testing.expect_value(t, err, Basis_Error.None)
+	if err != .None {
+		return
+	}
+	// No bow-tie: matching ends pair up with matching ends.
+	testing.expect(t, la.length(construction_point(t, &s, 0, 0)) < 1e-12)
+	testing.expect(t, la.length(construction_point(t, &s, 0, 1) - [3]f64{0, 2, 0}) < 1e-12)
+	testing.expect(t, la.length(construction_point(t, &s, 1, 0) - [3]f64{4, 0, 0}) < 1e-12)
+	testing.expect(t, la.length(construction_point(t, &s, 0.5, 0.5) - [3]f64{2, 1, 0}) < 1e-12)
+	// The borrowed curve is never mutated.
+	testing.expect(t, la.length(b[0] - [3]f64{4, 2, 0}) == 0)
+
+	// Same through the refinement path, where an interior knot forces matching.
+	mid_knots := [?]f64{0, 0, 0.5, 1, 1}
+	reversed_mid := [?][3]f64{{4, 2, 0}, {2, 2, 0}, {0, 2, 0}}
+	cm := Curve{degree = 1, knots = mid_knots[:], ctrl = reversed_mid[:]}
+	r, r_err := surface_ruled(&c0, &cm)
+	defer surface_destroy(&r)
+	testing.expect_value(t, r_err, Basis_Error.None)
+	if r_err != .None {
+		return
+	}
+	testing.expect(t, la.length(construction_point(t, &r, 0, 1) - [3]f64{0, 2, 0}) < 1e-12)
+	testing.expect(t, la.length(construction_point(t, &r, 1, 0) - [3]f64{4, 0, 0}) < 1e-12)
+}
+
+@(test)
+test_surface_coons_non_finite_and_corner_validation :: proc(t: ^testing.T) {
+	linear := [?]f64{0, 0, 1, 1}
+	quad := [?]f64{0, 0, 0, 1, 1, 1}
+	bottom := [?][3]f64{{0, 0, 0}, {2, 0, 0}, {4, 0, 0}}
+	top := [?][3]f64{{0, 3, 0}, {2, 3, 0}, {4, 3, 0}}
+	left := [?][3]f64{{0, 0, 0}, {0, 1.5, 0}, {0, 3, 0}}
+	right := [?][3]f64{{4, 0, 0}, {4, 3, 0}}
+	u0 := Curve{degree = 2, knots = quad[:], ctrl = bottom[:]}
+	u1 := Curve{degree = 2, knots = quad[:], ctrl = top[:]}
+	v0 := Curve{degree = 2, knots = quad[:], ctrl = left[:]}
+	v1 := Curve{degree = 1, knots = linear[:], ctrl = right[:]}
+
+	// A properly closed loop still constructs.
+	ok, ok_err := surface_coons_bilinear(&u0, &u1, &v0, &v1)
+	defer surface_destroy(&ok)
+	testing.expect_value(t, ok_err, Basis_Error.None)
+
+	// Non-finite control points are rejected instead of leaking into the net.
+	scale := f64(len(quad))
+	unbounded := math.exp(scale * 1000) // +Inf
+	undefined := unbounded - unbounded // NaN
+	inf_top := [?][3]f64{{0, 3, 0}, {2, unbounded, 0}, {4, 3, 0}}
+	inf_u1 := Curve{degree = 2, knots = quad[:], ctrl = inf_top[:]}
+	_, inf_err := surface_coons_bilinear(&u0, &inf_u1, &v0, &v1)
+	testing.expect_value(t, inf_err, Basis_Error.Degenerate_Span)
+
+	nan_left := [?][3]f64{{0, 0, 0}, {0, undefined, 0}, {0, 3, 0}}
+	nan_v0 := Curve{degree = 2, knots = quad[:], ctrl = nan_left[:]}
+	_, nan_err := surface_coons_bilinear(&u0, &u1, &nan_v0, &v1)
+	testing.expect_value(t, nan_err, Basis_Error.Degenerate_Span)
+
+	// Weights must stay finite and strictly positive.
+	negative_weights := [?]f64{1, -0.5, 1}
+	negative_v0 := Curve{degree = 2, knots = quad[:], ctrl = left[:], weights = negative_weights[:]}
+	_, neg_err := surface_coons_bilinear(&u0, &u1, &negative_v0, &v1)
+	testing.expect_value(t, neg_err, Basis_Error.Degenerate_Span)
+
+	zero_weights := [?]f64{1, 0, 1}
+	zero_v0 := Curve{degree = 2, knots = quad[:], ctrl = left[:], weights = zero_weights[:]}
+	_, zero_err := surface_coons_bilinear(&u0, &u1, &zero_v0, &v1)
+	testing.expect_value(t, zero_err, Basis_Error.Degenerate_Span)
+
+	// The other surface builders reject the same garbage geometry.
+	_, ex_err := surface_extrude(&inf_u1, {0, 0, 1}, 5)
+	testing.expect_value(t, ex_err, Basis_Error.Degenerate_Span)
+	_, ru_err := surface_ruled(&u0, &inf_u1)
+	testing.expect_value(t, ru_err, Basis_Error.Degenerate_Span)
+	_, rv_err := surface_revolve(&nan_v0, {}, {0, 0, 1}, math.PI)
+	testing.expect_value(t, rv_err, Basis_Error.Degenerate_Span)
+
+	// Corner mismatch beyond the extent-scaled tolerance is still an error.
+	open_right := [?][3]f64{{4, 0, 0}, {4, 3, 0.01}}
+	open_v1 := Curve{degree = 1, knots = linear[:], ctrl = open_right[:]}
+	_, open_err := surface_coons_bilinear(&u0, &u1, &v0, &open_v1)
+	testing.expect_value(t, open_err, Basis_Error.Invalid_Knots)
+}
+
+@(test)
+test_surface_revolve_full_circle_tolerance :: proc(t: ^testing.T) {
+	knots := [?]f64{0, 0, 1, 1}
+	pts := [?][3]f64{{6, 0, 0}, {6, 0, 9}}
+	line := Curve{degree = 1, knots = knots[:], ctrl = pts[:]}
+	// A sweep a hair short of a full turn is still a full circle.
+	full, err := surface_revolve(&line, {}, {0, 0, 1}, 2 * math.PI - 1e-13)
+	defer surface_destroy(&full)
+	testing.expect_value(t, err, Basis_Error.None)
+	if err != .None {
+		return
+	}
+	testing.expect_value(t, full.nu, 9)
+	for j in 0 ..= 16 {
+		v := f64(j) / 16
+		start := construction_point(t, &full, 0, v)
+		end := construction_point(t, &full, 1, v)
+		testing.expect(t, la.length(end - start) < 1e-12)
+	}
+	// Arc counting tolerates a hair above a quarter turn: one arc, not two.
+	quarter, quarter_err := surface_revolve(&line, {}, {0, 0, 1}, math.PI / 2 + 1e-13)
+	defer surface_destroy(&quarter)
+	testing.expect_value(t, quarter_err, Basis_Error.None)
+	if quarter_err == .None {
+		testing.expect_value(t, quarter.nu, 3)
+	}
+}
