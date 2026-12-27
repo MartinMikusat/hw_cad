@@ -133,7 +133,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [44]string{
+	names := [46]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -178,6 +178,8 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_chain_collision",
 		"cad_bolt_plate",
 		"cad_grid_plate",
+		"cad_enclosure",
+		"cad_dfm_scorecard_svg",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -1682,4 +1684,102 @@ test_mcp_grid_plate_tool :: proc(t: ^testing.T) {
 	}, context.temp_allocator))
 	testing.expect(t, strings.contains(outside, `"id":245`), "an out-of-bounds pattern must preserve the id")
 	testing.expect(t, strings.contains(outside, `"isError":true`), "a hole outside the plate boundary must be rejected")
+}
+
+// cad_enclosure must turn an 80 x 60 x 25 mm shell with four bored corner standoffs into a
+// watertight STL, and must refuse an output path that is not an STL.
+@(test)
+test_mcp_enclosure_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	enc_stl := "mcp_enclosure_tmp.stl"
+	defer os.remove(enc_stl)
+
+	reply := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":246,"method":"tools/call","params":{"name":"cad_enclosure","arguments":{"outer_w_mm":80,"outer_d_mm":60,"outer_h_mm":25,"wall_mm":2.5,"floor_mm":3,"corner_r_mm":4,"standoff_r_mm":3,"standoff_h_mm":10,"standoff_bore_r_mm":1.2,"standoff_inset_mm":5,"out_stl":"`,
+		enc_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(reply, `"id":246`), "cad_enclosure must preserve the id")
+	testing.expect(t, strings.contains(reply, `"isError":false`), reply)
+
+	payload := tool_text_json(t, reply)
+	testing.expect_value(t, tool_str(payload, "out_stl"), enc_stl)
+	testing.expect(t, tool_bool(payload, "watertight"), reply)
+	testing.expect(t, tool_num(payload, "triangles") > 0, "cad_enclosure must report a triangle count")
+	vol := tool_num(payload, "volume_mm3")
+	testing.expectf(t, vol > 0, "the enclosure volume must be positive (got %g)", vol)
+	// A hollow 80 x 60 x 25 shell can never reach the bare outer box volume, even with the four
+	// standoffs counted; it still has to stay well above zero (asserted first).
+	bare := 80.0 * 60.0 * 25.0
+	testing.expectf(t, vol < bare, "enclosure volume %g mm^3 must stay below the bare outer box %g", vol, bare)
+	testing.expect(t, os.exists(enc_stl), "cad_enclosure must write out_stl")
+
+	bad_ext := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":247,"method":"tools/call","params":{"name":"cad_enclosure","arguments":{"outer_w_mm":80,"outer_d_mm":60,"outer_h_mm":25,"wall_mm":2.5,"floor_mm":3,"out_stl":"`,
+		"mcp_enclosure_tmp.txt",
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(bad_ext, `"id":247`), "a non-STL suffix must preserve the id")
+	testing.expect(t, strings.contains(bad_ext, `"isError":true`), "out_stl must be required to end in .stl")
+}
+
+// cad_dfm_scorecard_svg must run the full four-process sweep on a generated box and write a sheet
+// carrying every process verdict, plus reject an output path that is not an SVG.
+@(test)
+test_mcp_dfm_scorecard_svg_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	box_stl := "mcp_dfm_scorecard_tmp_box.stl"
+	card_svg := "mcp_dfm_scorecard_tmp.svg"
+	defer os.remove(box_stl)
+	defer os.remove(card_svg)
+
+	// The source mesh comes from cad_primitive so no binary fixture needs to be checked in.
+	prim := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":248,"method":"tools/call","params":{"name":"cad_primitive","arguments":{"kind":"box","out":"`,
+		box_stl,
+		`","a":20,"b":16,"c":12}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(prim, `"isError":false`), prim)
+	if !os.exists(box_stl) {
+		testing.expect(t, false, "cad_primitive must write the DFM scorecard test STL")
+		return
+	}
+
+	reply := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":249,"method":"tools/call","params":{"name":"cad_dfm_scorecard_svg","arguments":{"path":"`,
+		box_stl,
+		`","out_svg":"`,
+		card_svg,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(reply, `"id":249`), "cad_dfm_scorecard_svg must preserve the id")
+	testing.expect(t, strings.contains(reply, `"isError":false`), reply)
+
+	payload := tool_text_json(t, reply)
+	testing.expect_value(t, tool_str(payload, "out_svg"), card_svg)
+	testing.expect(t, tool_num(payload, "triangles") > 0, "cad_dfm_scorecard_svg must report a triangle count")
+	testing.expect(t, tool_bool(payload, "watertight"), reply)
+	testing.expect(t, os.exists(card_svg), "cad_dfm_scorecard_svg must write out_svg")
+
+	svg_bytes, svg_err := os.read_entire_file_from_path(card_svg, context.temp_allocator)
+	if svg_err != nil {
+		testing.expectf(t, false, "the DFM scorecard SVG must be readable: %v", svg_err)
+		return
+	}
+	svg_text := string(svg_bytes)
+	testing.expect(t, strings.has_prefix(svg_text, "<svg"), "the scorecard must be an SVG document")
+	// All four process verdict cells must be present, otherwise the sheet answers nothing.
+	for label in ([4]string{"PRINTING", "MOLDING", "CNC", "SHEET"}) {
+		testing.expectf(t, strings.contains(svg_text, label), "the scorecard must carry the %s verdict cell", label)
+	}
+
+	bad_ext := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":250,"method":"tools/call","params":{"name":"cad_dfm_scorecard_svg","arguments":{"path":"`,
+		box_stl,
+		`","out_svg":"mcp_dfm_scorecard_tmp.txt"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(bad_ext, `"id":250`), "a non-SVG suffix must preserve the id")
+	testing.expect(t, strings.contains(bad_ext, `"isError":true`), "out_svg must be required to end in .svg")
 }

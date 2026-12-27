@@ -728,7 +728,29 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"corner_r_mm":{"type":"number","description":"Optional corner fillet radius in mm (default 0, clamped below half the short side)"},` +
 		`"segs":{"type":"integer","description":"Circle and corner segments, clamped to 8..128 (default 24)"},` +
 		`"out_stl":{"type":"string","description":"Output binary STL path"}},` +
-		`"required":["outer_w_mm","outer_h_mm","thickness_mm","cols","rows","pitch_x_mm","pitch_y_mm","hole_r_mm","out_stl"]}}` +
+		`"required":["outer_w_mm","outer_h_mm","thickness_mm","cols","rows","pitch_x_mm","pitch_y_mm","hole_r_mm","out_stl"]}},` +
+		`{"name":"cad_enclosure",` +
+		`"description":"Generate a watertight single-manifold electronics project enclosure base (optional rounded corners and four corner standoffs) as binary STL and report triangle count, watertightness, volume, and surface area.",` +
+		`"inputSchema":{"type":"object","properties":{` +
+		`"outer_w_mm":{"type":"number","description":"Outer X extent in mm (> 0)"},` +
+		`"outer_d_mm":{"type":"number","description":"Outer Y extent in mm (> 0)"},` +
+		`"outer_h_mm":{"type":"number","description":"Outer Z extent in mm (> floor_mm)"},` +
+		`"wall_mm":{"type":"number","description":"Side wall thickness in mm (> 0, with 2 * wall < outer_w and outer_d)"},` +
+		`"floor_mm":{"type":"number","description":"Bottom floor thickness in mm (> 0 and < outer_h_mm)"},` +
+		`"corner_r_mm":{"type":"number","description":"Optional outer corner radius in mm (default 0, clamped below half the short side)"},` +
+		`"standoff_r_mm":{"type":"number","description":"Optional corner standoff radius in mm (default 0 = no standoffs)"},` +
+		`"standoff_h_mm":{"type":"number","description":"Standoff height above the cavity floor in mm (default 0, must fit inside outer_h_mm - floor_mm)"},` +
+		`"standoff_bore_r_mm":{"type":"number","description":"Optional blind pilot bore radius in mm (default 0, must be strictly below standoff_r_mm)"},` +
+		`"standoff_inset_mm":{"type":"number","description":"Standoff inset from the inner wall edge in mm (default 0, must be >= standoff_r_mm)"},` +
+		`"segs":{"type":"integer","description":"Corner and circle segments, clamped to 8..128 (default 24)"},` +
+		`"out_stl":{"type":"string","description":"Output binary STL path"}},` +
+		`"required":["outer_w_mm","outer_d_mm","outer_h_mm","wall_mm","floor_mm","out_stl"]}},` +
+		`{"name":"cad_dfm_scorecard_svg",` +
+		`"description":"Run all four native DFM processes plus the v1 metric and wall-thickness passes on one mesh and write a Swiss-Grid DFM scorecard SVG sheet with per-process verdicts, thickness range, overhang, and bed contact.",` +
+		`"inputSchema":{"type":"object","properties":{` +
+		`"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},` +
+		`"out_svg":{"type":"string","description":"Output SVG path"}},` +
+		`"required":["path","out_svg"]}}` +
 	`]}`
 }
 
@@ -2781,6 +2803,170 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		strings.write_string(&sb, json_f64_3(m.volume_mm3, allocator))
 		strings.write_string(&sb, `,"surface_area_mm2":`)
 		strings.write_string(&sb, json_f64_3(m.surface_area_mm2, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_enclosure":
+		out_stl := get_str_arg(args, "out_stl")
+		if len(out_stl) == 0 { return wrap("missing required parameter 'out_stl'", true, allocator) }
+		if !strings.has_suffix(strings.to_lower(out_stl, context.temp_allocator), ".stl") {
+			return wrap(fmt.tprintf("out_stl must end in .stl, got '%s'", out_stl), true, allocator)
+		}
+		// Every dimension is finite-checked in f64 space before it reaches the kernel, which then
+		// re-validates the topology constraints (floor < height, 2 * wall < outer, standoff fit).
+		outer_w := get_f64_arg(args, "outer_w_mm", 0.0)
+		if !f64_is_finite(outer_w) || !(outer_w > 0) {
+			return wrap(fmt.tprintf("invalid outer_w_mm %g (must be finite and > 0 mm)", outer_w), true, allocator)
+		}
+		outer_d := get_f64_arg(args, "outer_d_mm", 0.0)
+		if !f64_is_finite(outer_d) || !(outer_d > 0) {
+			return wrap(fmt.tprintf("invalid outer_d_mm %g (must be finite and > 0 mm)", outer_d), true, allocator)
+		}
+		outer_h := get_f64_arg(args, "outer_h_mm", 0.0)
+		if !f64_is_finite(outer_h) || !(outer_h > 0) {
+			return wrap(fmt.tprintf("invalid outer_h_mm %g (must be finite and > 0 mm)", outer_h), true, allocator)
+		}
+		wall := get_f64_arg(args, "wall_mm", 0.0)
+		if !f64_is_finite(wall) || !(wall > 0) {
+			return wrap(fmt.tprintf("invalid wall_mm %g (must be finite and > 0 mm)", wall), true, allocator)
+		}
+		floor := get_f64_arg(args, "floor_mm", 0.0)
+		if !f64_is_finite(floor) || !(floor > 0) {
+			return wrap(fmt.tprintf("invalid floor_mm %g (must be finite and > 0 mm)", floor), true, allocator)
+		}
+		corner_r := get_f64_arg(args, "corner_r_mm", 0.0)
+		if !f64_is_finite(corner_r) || corner_r < 0 {
+			return wrap(fmt.tprintf("invalid corner_r_mm %g (must be finite and >= 0 mm)", corner_r), true, allocator)
+		}
+		standoff_r := get_f64_arg(args, "standoff_r_mm", 0.0)
+		if !f64_is_finite(standoff_r) || standoff_r < 0 {
+			return wrap(fmt.tprintf("invalid standoff_r_mm %g (must be finite and >= 0 mm)", standoff_r), true, allocator)
+		}
+		standoff_h := get_f64_arg(args, "standoff_h_mm", 0.0)
+		if !f64_is_finite(standoff_h) || standoff_h < 0 {
+			return wrap(fmt.tprintf("invalid standoff_h_mm %g (must be finite and >= 0 mm)", standoff_h), true, allocator)
+		}
+		standoff_bore_r := get_f64_arg(args, "standoff_bore_r_mm", 0.0)
+		if !f64_is_finite(standoff_bore_r) || standoff_bore_r < 0 {
+			return wrap(fmt.tprintf("invalid standoff_bore_r_mm %g (must be finite and >= 0 mm)", standoff_bore_r), true, allocator)
+		}
+		standoff_inset := get_f64_arg(args, "standoff_inset_mm", 0.0)
+		if !f64_is_finite(standoff_inset) || standoff_inset < 0 {
+			return wrap(fmt.tprintf("invalid standoff_inset_mm %g (must be finite and >= 0 mm)", standoff_inset), true, allocator)
+		}
+		segs_req := get_f64_arg(args, "segs", f64(brep.PLATE_DEFAULT_SEGS))
+		if !f64_is_finite(segs_req) {
+			return wrap(fmt.tprintf("invalid segs %g (must be finite)", segs_req), true, allocator)
+		}
+		segs := int(clamp(segs_req, f64(brep.PLATE_MIN_SEGS), f64(brep.PLATE_MAX_SEGS)))
+		spec := brep.Enclosure_Spec{
+			outer_w_mm         = outer_w,
+			outer_d_mm         = outer_d,
+			outer_h_mm         = outer_h,
+			wall_mm            = wall,
+			floor_mm           = floor,
+			corner_r_mm        = corner_r,
+			standoff_r_mm      = standoff_r,
+			standoff_h_mm      = standoff_h,
+			standoff_bore_r_mm = standoff_bore_r,
+			standoff_inset_mm  = standoff_inset,
+			segs               = segs,
+		}
+		m, enc_msg, enc_ok := brep.make_enclosure_base_mesh(spec, context.temp_allocator)
+		if !enc_ok { return wrap(enc_msg, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		bin := mesh.stl_encode_binary(&m, "hw_cad enclosure", context.temp_allocator)
+		if werr := os.write_entire_file_from_bytes(out_stl, bin); werr != nil {
+			return wrap(fmt.tprintf("write failed for '%s': %v", out_stl, werr), true, allocator)
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"out_stl":`)
+		strings.write_string(&sb, json_quote(out_stl, allocator))
+		fmt.sbprintf(&sb, `,"triangles":%d,"watertight":%v,"volume_mm3":`, m.tri_count, m.watertight)
+		strings.write_string(&sb, json_f64_3(m.volume_mm3, allocator))
+		strings.write_string(&sb, `,"surface_area_mm2":`)
+		strings.write_string(&sb, json_f64_3(m.surface_area_mm2, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_dfm_scorecard_svg":
+		path := get_str_arg(args, "path")
+		out_svg := get_str_arg(args, "out_svg")
+		if len(path) == 0 || len(out_svg) == 0 {
+			return wrap("missing required parameter (path, out_svg)", true, allocator)
+		}
+		if guard := tool_file_check(path); len(guard) > 0 { return wrap(guard, true, allocator) }
+		if !strings.has_suffix(strings.to_lower(out_svg, context.temp_allocator), ".svg") {
+			return wrap(fmt.tprintf("out_svg must end in .svg, got '%s'", out_svg), true, allocator)
+		}
+		// The mesh and the BVH live in the general heap because the DFM sweep below reads them from
+		// four worker threads; a per-thread temp arena would race on the first allocation.
+		m, load_msg, ok := load_mesh_any(path, context.allocator, true)
+		if !ok { return wrap(load_msg, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		b := mesh.bvh_build(&m, context.allocator)
+		defer mesh.bvh_destroy(&b)
+		// check_all fans the four process checks out across worker threads, so the report bundle must
+		// own a thread-safe allocator: never context.temp_allocator here.
+		ar := dfm.check_all(&m, &b, dfm.DEFAULT_CONFIG, 0, context.allocator)
+		defer dfm.all_reports_destroy(&ar)
+		v1_report, v1 := dfm.check_v1_metrics(&m, &b, .CNC, dfm.DEFAULT_CONFIG, dfm.DEFAULT_V1_CONFIG, context.allocator)
+		defer dfm.destroy_v1_report(&v1_report)
+		ts := dfm.sample_wall_thickness_stats(&m, &b, dfm.DEFAULT_CONFIG.max_thickness_rays, context.allocator)
+		defer if len(ts.samples) > 0 { delete(ts.samples, context.allocator) }
+
+		// A card fails on any error finding, warns on any warning, and otherwise passes; the detail
+		// line is the first finding message so the sheet explains itself.
+		card_status :: proc(r: ^dfm.Report) -> render.DFM_Scorecard_Status {
+			for f in r.findings {
+				if f.severity == .Error { return .Fail }
+			}
+			for f in r.findings {
+				if f.severity == .Warning { return .Warn }
+			}
+			return .Pass
+		}
+		card_detail :: proc(r: ^dfm.Report) -> string {
+			if len(r.findings) == 0 { return "No issues detected" }
+			return r.findings[0].message
+		}
+		_, base := os.split_path(path)
+		finding_total: int
+		reps := [4]^dfm.Report{&ar.printing, &ar.molding, &ar.cnc, &ar.sheet}
+		for rep in reps {
+			finding_total += len(rep.findings)
+		}
+		sc := render.DFM_Scorecard_Data{
+			part_name        = base,
+			tri_count        = m.tri_count,
+			watertight       = m.watertight,
+			volume_mm3       = m.volume_mm3,
+			thickness_min_mm = f64(ts.min_mm),
+			thickness_med_mm = f64(ts.med_mm),
+			thickness_p95_mm = f64(ts.p95_mm),
+			overhang_ratio   = v1.overhang_area_ratio,
+			bed_area_mm2     = v1.bed_contact_area_mm2,
+			processes = {
+				{name = "PRINTING", status = card_status(&ar.printing), finding_count = len(ar.printing.findings), detail = card_detail(&ar.printing)},
+				{name = "MOLDING",  status = card_status(&ar.molding),  finding_count = len(ar.molding.findings),  detail = card_detail(&ar.molding)},
+				{name = "CNC",      status = card_status(&ar.cnc),      finding_count = len(ar.cnc.findings),      detail = card_detail(&ar.cnc)},
+				{name = "SHEET",    status = card_status(&ar.sheet),    finding_count = len(ar.sheet.findings),    detail = card_detail(&ar.sheet)},
+			},
+		}
+		if !render.write_dfm_scorecard_svg(out_svg, sc) {
+			return wrap(fmt.tprintf("DFM scorecard SVG export failed: '%s' -> '%s'", path, out_svg), true, allocator)
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"out_svg":`)
+		strings.write_string(&sb, json_quote(out_svg, allocator))
+		fmt.sbprintf(&sb, `,"triangles":%d,"watertight":%v,"finding_count":%d,"thickness_min_mm":`, m.tri_count, m.watertight, finding_total)
+		strings.write_string(&sb, json_f64_3(f64(ts.min_mm), allocator))
+		strings.write_string(&sb, `,"thickness_med_mm":`)
+		strings.write_string(&sb, json_f64_3(f64(ts.med_mm), allocator))
+		strings.write_string(&sb, `,"thickness_p95_mm":`)
+		strings.write_string(&sb, json_f64_3(f64(ts.p95_mm), allocator))
+		strings.write_string(&sb, `,"bed_area_mm2":`)
+		strings.write_string(&sb, json_f64_3(v1.bed_contact_area_mm2, allocator))
 		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
 	}
