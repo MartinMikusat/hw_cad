@@ -133,7 +133,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [42]string{
+	names := [44]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -176,6 +176,8 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_urdf_export",
 		"cad_ik",
 		"cad_chain_collision",
+		"cad_bolt_plate",
+		"cad_grid_plate",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -1578,4 +1580,106 @@ test_mcp_chain_collision_tool :: proc(t: ^testing.T) {
 	}, context.temp_allocator))
 	testing.expect(t, strings.contains(short_joints, `"id":234`), "a joint count mismatch must preserve the id")
 	testing.expect(t, strings.contains(short_joints, `"isError":true`), "a joint count mismatch must be a tool error")
+}
+
+// cad_bolt_plate must turn a real NEMA 17 mounting plate (filleted corners, four M3 clearance holes
+// on a 45 degree rotated square pattern, and a 22.2 mm pilot bore) into a watertight STL, and must
+// reject a non-STL output path as well as a hole pattern whose holes overlap each other.
+@(test)
+test_mcp_bolt_plate_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	plate_stl := "mcp_bolt_plate_tmp.stl"
+	defer os.remove(plate_stl)
+
+	// bolt_circle_r_mm is 15.5 * sqrt(2) mm: the four holes land on the corners of the standard
+	// NEMA 17 screw square once the 45 degree start angle rotates them onto the plate diagonals.
+	reply := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":241,"method":"tools/call","params":{"name":"cad_bolt_plate","arguments":{"outer_w_mm":42.3,"outer_h_mm":42.3,"thickness_mm":5,"corner_r_mm":2,"bolt_circle_r_mm":21.920310216782994,"hole_count":4,"hole_r_mm":1.65,"center_bore_r_mm":11.1,"start_angle_deg":45,"out_stl":"`,
+		plate_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(reply, `"id":241`), "cad_bolt_plate must preserve the id")
+	testing.expect(t, strings.contains(reply, `"isError":false`), reply)
+
+	payload := tool_text_json(t, reply)
+	testing.expect_value(t, tool_str(payload, "out_stl"), plate_stl)
+	testing.expect(t, tool_bool(payload, "watertight"), reply)
+	testing.expect(t, tool_num(payload, "triangles") > 0, "cad_bolt_plate must report a triangle count")
+	testing.expect(t, tool_num(payload, "surface_area_mm2") > 0, "cad_bolt_plate must report a surface area")
+	vol := tool_num(payload, "volume_mm3")
+	testing.expectf(t, vol > 0, "the plate volume must be positive (got %g)", vol)
+	testing.expect(t, os.exists(plate_stl), "cad_bolt_plate must write out_stl")
+
+	// Subtract the 4 rounded corners (R=2 mm) plus the pilot bore and 4 M3 holes; allow 1% for polygonal arcs.
+	prism := 42.3 * 42.3 * 5.0
+	corners := 4.0 * 2.0 * 2.0 * (1.0 - math.PI / 4.0) * 5.0
+	holed := math.PI * 11.1 * 11.1 * 5.0 + 4.0 * math.PI * 1.65 * 1.65 * 5.0
+	expected := prism - corners - holed
+	testing.expectf(t, math.abs(vol / expected - 1.0) < 0.01,
+		"plate volume %g mm^3 must match analytic %g mm^3 within 1%%",
+		vol, expected)
+
+	bad_ext := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":242,"method":"tools/call","params":{"name":"cad_bolt_plate","arguments":{"outer_w_mm":42.3,"outer_h_mm":42.3,"thickness_mm":5,"bolt_circle_r_mm":21.920310216782994,"hole_count":4,"hole_r_mm":1.65,"out_stl":"`,
+		plate_stl,
+		`.txt"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(bad_ext, `"id":242`), "a non-STL suffix must preserve the id")
+	testing.expect(t, strings.contains(bad_ext, `"isError":true`), "out_stl must be required to end in .stl")
+
+	// Eight holes on a 2 mm circle put neighbouring centres 1.53 mm apart, well inside one hole
+	// diameter, so the kernel must refuse the overlapping pattern instead of emitting a broken solid.
+	overlap := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":243,"method":"tools/call","params":{"name":"cad_bolt_plate","arguments":{"outer_w_mm":42.3,"outer_h_mm":42.3,"thickness_mm":5,"bolt_circle_r_mm":2,"hole_count":8,"hole_r_mm":1.65,"out_stl":"`,
+		plate_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(overlap, `"id":243`), "an overlapping pattern must preserve the id")
+	testing.expect(t, strings.contains(overlap, `"isError":true`), "overlapping bolt holes must be rejected")
+}
+
+// cad_grid_plate must turn a 3 x 2 grid plate into a watertight STL and must reject a pattern whose
+// holes would run past the plate boundary.
+@(test)
+test_mcp_grid_plate_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	plate_stl := "mcp_grid_plate_tmp.stl"
+	defer os.remove(plate_stl)
+
+	reply := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":244,"method":"tools/call","params":{"name":"cad_grid_plate","arguments":{"outer_w_mm":100,"outer_h_mm":60,"thickness_mm":6,"cols":3,"rows":2,"pitch_x_mm":25,"pitch_y_mm":20,"hole_r_mm":4,"out_stl":"`,
+		plate_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(reply, `"id":244`), "cad_grid_plate must preserve the id")
+	testing.expect(t, strings.contains(reply, `"isError":false`), reply)
+
+	payload := tool_text_json(t, reply)
+	testing.expect_value(t, tool_str(payload, "out_stl"), plate_stl)
+	testing.expect(t, tool_bool(payload, "watertight"), reply)
+	testing.expect(t, tool_num(payload, "triangles") > 0, "cad_grid_plate must report a triangle count")
+	testing.expect(t, tool_num(payload, "surface_area_mm2") > 0, "cad_grid_plate must report a surface area")
+	vol := tool_num(payload, "volume_mm3")
+	testing.expectf(t, vol > 0, "the plate volume must be positive (got %g)", vol)
+	testing.expect(t, os.exists(plate_stl), "cad_grid_plate must write out_stl")
+
+	// The 100 x 60 x 6 mm prism loses six 8 mm diameter holes, so the solid stays just below the
+	// bare prism while remaining far above the prism minus every hole.
+	prism := 100.0 * 60.0 * 6.0
+	holed := 6.0 * math.PI * 4.0 * 4.0 * 6.0
+	testing.expectf(t, vol < prism && vol > prism - holed,
+		"grid plate volume %g mm^3 must sit below the bare prism %g and above prism minus every hole %g",
+		vol, prism, prism - holed)
+
+	// A 50 mm column pitch on a 100 mm wide plate pushes the outer hole centres onto the edges, so
+	// the pattern must be refused rather than clipped.
+	outside := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":245,"method":"tools/call","params":{"name":"cad_grid_plate","arguments":{"outer_w_mm":100,"outer_h_mm":60,"thickness_mm":6,"cols":3,"rows":2,"pitch_x_mm":50,"pitch_y_mm":20,"hole_r_mm":4,"out_stl":"`,
+		plate_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(outside, `"id":245`), "an out-of-bounds pattern must preserve the id")
+	testing.expect(t, strings.contains(outside, `"isError":true`), "a hole outside the plate boundary must be rejected")
 }

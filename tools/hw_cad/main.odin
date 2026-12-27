@@ -1,6 +1,7 @@
 package hw_cad_cli
 
 import "core:fmt"
+import "core:math"
 import "core:os"
 import "core:strconv"
 import "core:strings"
@@ -19,7 +20,7 @@ import "hwcad:step_brep"
 import p21 "hwcad:step_p21"
 
 // Role: Unified native hw_cad CLI (zero Python).
-// Wiring: Dispatches info, dfm, batch-dfm, step-to-stl, nurbs-info, asm-tree, eval, interference, snapshot, convert, primitive, and mcp.
+// Wiring: Dispatches info, dfm, batch-dfm, step-to-stl, nurbs-info, asm-tree, eval, interference, snapshot, convert, primitive, bolt-plate, grid-plate, and mcp.
 
 print_usage :: proc() {
 	fmt.println("hw_cad — Apple Silicon-native CAD CLI (Odin)")
@@ -48,6 +49,8 @@ print_usage :: proc() {
 	fmt.println("  hw_cad orient <in.stl|in.obj|in.3mf> [--overhang-deg DEG]")
 	fmt.println("  hw_cad fastener <M3|M4|M5|M6|M8|M10|M12|M16> <nut|washer|head> <out.stl>")
 	fmt.println("  hw_cad sheet-bracket <width> <leg_a> <leg_b> <t> <R_in> <out.stl> [--k K] [--dxf flat.dxf]")
+	fmt.println("  hw_cad bolt-plate <w> <h> <t> <bc_r> <count> <hole_r> <out.stl> [--corner R] [--bore R] [--start-deg D] [--segs N]")
+	fmt.println("  hw_cad grid-plate <w> <h> <t> <cols> <rows> <pitch_x> <pitch_y> <hole_r> <out.stl> [--corner R] [--segs N]")
 	fmt.println("  hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>")
 	fmt.println("  hw_cad repair <in.stl|in.obj> [out.stl]")
 	fmt.println("  hw_cad mass <in.stl|in.obj> [--material pla|petg|abs|pa12|al6061|steel|brass|ti]")
@@ -1189,6 +1192,107 @@ cmd_sheet_bracket :: proc(args: []string) -> int {
 	return 0
 }
 
+// plate_set_f64 parses `token` as an f64 into `dst`. A rejected token names the
+// offending argument so a typo never silently models a 0 mm feature.
+plate_set_f64 :: proc(token, label: string, dst: ^f64) -> bool {
+	v, ok := strconv.parse_f64(token)
+	if !ok {
+		fmt.eprintln("error:", label, "must be a number, got", token)
+		return false
+	}
+	dst^ = v
+	return true
+}
+
+// plate_set_int is the integer counterpart of plate_set_f64.
+plate_set_int :: proc(token, label: string, dst: ^int) -> bool {
+	v, ok := strconv.parse_int(token)
+	if !ok {
+		fmt.eprintln("error:", label, "must be an integer, got", token)
+		return false
+	}
+	dst^ = v
+	return true
+}
+
+cmd_bolt_plate :: proc(args: []string) -> int {
+	if len(args) < 7 { fmt.eprintln("usage: hw_cad bolt-plate <w> <h> <t> <bc_r> <count> <hole_r> <out.stl> [--corner R] [--bore R] [--start-deg D] [--segs N]"); return 2 }
+	spec := brep.Bolt_Circle_Plate_Spec{}
+	if !plate_set_f64(args[0], "outer width w", &spec.outer_w_mm) { return 2 }
+	if !plate_set_f64(args[1], "outer height h", &spec.outer_h_mm) { return 2 }
+	if !plate_set_f64(args[2], "thickness t", &spec.thickness_mm) { return 2 }
+	if !plate_set_f64(args[3], "bolt circle radius bc_r", &spec.bolt_circle_r_mm) { return 2 }
+	if !plate_set_int(args[4], "hole count", &spec.hole_count) { return 2 }
+	if !plate_set_f64(args[5], "hole radius hole_r", &spec.hole_r_mm) { return 2 }
+	start_deg := 0.0
+	for i := 7; i + 1 < len(args); i += 1 {
+		switch args[i] {
+		case "--corner":
+			if !plate_set_f64(args[i + 1], "--corner", &spec.corner_r_mm) { return 2 }
+			i += 1
+		case "--bore":
+			if !plate_set_f64(args[i + 1], "--bore", &spec.center_bore_r_mm) { return 2 }
+			i += 1
+		case "--start-deg":
+			if !plate_set_f64(args[i + 1], "--start-deg", &start_deg) { return 2 }
+			i += 1
+		case "--segs":
+			if !plate_set_int(args[i + 1], "--segs", &spec.segs) { return 2 }
+			i += 1
+		case:
+			fmt.eprintln("error: unknown bolt-plate option:", args[i])
+			return 2
+		}
+	}
+	spec.start_angle_rad = start_deg * math.PI / 180.0
+	m, err_msg, ok := brep.make_bolt_circle_plate_mesh(spec)
+	if !ok { fmt.eprintln("error:", err_msg); return 1 }
+	defer mesh.mesh_destroy(&m)
+	bin := mesh.stl_encode_binary(&m)
+	defer delete(bin)
+	if werr := os.write_entire_file_from_bytes(args[6], bin); werr != nil { fmt.eprintln("error:", werr); return 1 }
+	fmt.printf("bolt-plate: %s | %.1fx%.1fx%.1f bc_r=%.2f n=%d -> tris=%d wt=%v vol=%.2f mm^3\n",
+		args[6], spec.outer_w_mm, spec.outer_h_mm, spec.thickness_mm, spec.bolt_circle_r_mm, spec.hole_count,
+		m.tri_count, m.watertight, m.volume_mm3)
+	return 0
+}
+
+cmd_grid_plate :: proc(args: []string) -> int {
+	if len(args) < 9 { fmt.eprintln("usage: hw_cad grid-plate <w> <h> <t> <cols> <rows> <pitch_x> <pitch_y> <hole_r> <out.stl> [--corner R] [--segs N]"); return 2 }
+	spec := brep.Grid_Plate_Spec{}
+	if !plate_set_f64(args[0], "outer width w", &spec.outer_w_mm) { return 2 }
+	if !plate_set_f64(args[1], "outer height h", &spec.outer_h_mm) { return 2 }
+	if !plate_set_f64(args[2], "thickness t", &spec.thickness_mm) { return 2 }
+	if !plate_set_int(args[3], "cols", &spec.cols) { return 2 }
+	if !plate_set_int(args[4], "rows", &spec.rows) { return 2 }
+	if !plate_set_f64(args[5], "pitch_x", &spec.pitch_x_mm) { return 2 }
+	if !plate_set_f64(args[6], "pitch_y", &spec.pitch_y_mm) { return 2 }
+	if !plate_set_f64(args[7], "hole radius hole_r", &spec.hole_r_mm) { return 2 }
+	for i := 9; i + 1 < len(args); i += 1 {
+		switch args[i] {
+		case "--corner":
+			if !plate_set_f64(args[i + 1], "--corner", &spec.corner_r_mm) { return 2 }
+			i += 1
+		case "--segs":
+			if !plate_set_int(args[i + 1], "--segs", &spec.segs) { return 2 }
+			i += 1
+		case:
+			fmt.eprintln("error: unknown grid-plate option:", args[i])
+			return 2
+		}
+	}
+	m, err_msg, ok := brep.make_grid_plate_mesh(spec)
+	if !ok { fmt.eprintln("error:", err_msg); return 1 }
+	defer mesh.mesh_destroy(&m)
+	bin := mesh.stl_encode_binary(&m)
+	defer delete(bin)
+	if werr := os.write_entire_file_from_bytes(args[8], bin); werr != nil { fmt.eprintln("error:", werr); return 1 }
+	fmt.printf("grid-plate: %s | %.1fx%.1fx%.1f %dx%d pitch=%.2fx%.2f -> tris=%d wt=%v vol=%.2f mm^3\n",
+		args[8], spec.outer_w_mm, spec.outer_h_mm, spec.thickness_mm, spec.cols, spec.rows,
+		spec.pitch_x_mm, spec.pitch_y_mm, m.tri_count, m.watertight, m.volume_mm3)
+	return 0
+}
+
 cmd_export_3mf :: proc(args: []string) -> int {
 	if len(args) < 2 { fmt.eprintln("usage: hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]"); return 2 }
 	part_name := "hw_cad_part"
@@ -1379,6 +1483,10 @@ main :: proc() {
 		code = cmd_fastener(os.args[2:])
 	case "sheet-bracket":
 		code = cmd_sheet_bracket(os.args[2:])
+	case "bolt-plate":
+		code = cmd_bolt_plate(os.args[2:])
+	case "grid-plate":
+		code = cmd_grid_plate(os.args[2:])
 	case "csg":
 		code = cmd_csg(os.args[2:])
 	case "repair":

@@ -123,13 +123,13 @@ main :: proc() {
 		fmt.printf("%-34s %8d %6v %7.2f %7.2f %7.2f %7.2f %7.2f %7.2f %7.2f\n",
 			base, m.tri_count, m.watertight, load_ms, bvh_ms, thk_ms, ms[0], ms[1], ms[2], ms[3])
 
-		// Also accumulate 4T check_all vs 1T check_all delta.
+		// Also accumulate 4T check_all vs 1T check_all delta (use thread-safe context.allocator!).
 		t_4t := time.now()
-		ar := dfm.check_all(&m, &b, dfm.DEFAULT_CONFIG, 4, context.temp_allocator)
+		ar := dfm.check_all(&m, &b, dfm.DEFAULT_CONFIG, 4, context.allocator)
 		d_4t := time.duration_milliseconds(time.since(t_4t))
 		dfm.all_reports_destroy(&ar)
 		t_1t := time.now()
-		ar1 := dfm.check_all(&m, &b, dfm.DEFAULT_CONFIG, 1, context.temp_allocator)
+		ar1 := dfm.check_all(&m, &b, dfm.DEFAULT_CONFIG, 1, context.allocator)
 		d_1t := time.duration_milliseconds(time.since(t_1t))
 		dfm.all_reports_destroy(&ar1)
 		append(&all_1t_times, d_1t)

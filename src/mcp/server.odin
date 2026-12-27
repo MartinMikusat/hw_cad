@@ -698,7 +698,37 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`{"name":"cad_fk","description":"Solve forward kinematics for an ordered link/joint graph and report each link world pose as a position in mm plus a row-major 4x4 transform.","inputSchema":{"type":"object","properties":{"num_links":{"type":"integer","description":"Link count, 1..64 (exactly one incoming joint per link)"},"joints":{"type":"array","description":"Joint objects: name, kind (fixed|revolute|prismatic|cylindrical), parent_idx (-1 for world), child_idx, optional origin [x,y,z] mm, axis [x,y,z], angle_rad, offset_mm, limit_min, limit_max"}},"required":["num_links","joints"]}},` +
 		`{"name":"cad_urdf_export","description":"Export a link/joint graph as URDF XML, report its byte size, and optionally write it to a .urdf file.","inputSchema":{"type":"object","properties":{"robot_name":{"type":"string","description":"Robot name carried by the URDF robot element"},"link_names":{"type":"array","description":"Ordered link names, 1..64 entries"},"joints":{"type":"array","description":"Joint objects: name, kind (fixed|revolute|prismatic|cylindrical), parent_idx (-1 for world), child_idx, optional origin, axis, angle_rad, offset_mm, limit_min, limit_max"},"out_urdf":{"type":"string","description":"Optional output .urdf path"}},"required":["robot_name","link_names","joints"]}},` +
 		`{"name":"cad_ik","description":"Solve damped-least-squares position IK for one link of an ordered joint chain and report convergence, iterations, residual in mm, and the solved per-joint values.","inputSchema":{"type":"object","properties":{"num_links":{"type":"integer","description":"Link count, 1..64 (exactly one incoming joint per link)"},"joints":{"type":"array","description":"Joint objects: name, kind (fixed|revolute|prismatic|cylindrical), parent_idx (-1 for world), child_idx, optional origin [x,y,z] mm, axis [x,y,z], angle_rad, offset_mm, limit_min, limit_max"},"target_link_idx":{"type":"integer","description":"Link whose world position is driven to target_pos_mm, 0..num_links-1"},"target_pos_mm":{"type":"array","description":"Target world position [x, y, z] in mm"},"max_iters":{"type":"integer","description":"Solver iteration cap (default 128)"},"pos_tol_mm":{"type":"number","description":"Position tolerance in mm (default 1e-3)"},"damping":{"type":"number","description":"Levenberg-Marquardt damping lambda (default 1.0)"}},"required":["num_links","joints","target_link_idx","target_pos_mm"]}},` +
-		`{"name":"cad_chain_collision","description":"Pose every link mesh through forward kinematics and report the link pairs whose triangles actually clash, using an AABB broad phase and exact dual-BVH triangle SAT.","inputSchema":{"type":"object","properties":{"link_paths":{"type":"array","description":"1..64 link mesh paths (.stl|.obj|.3mf); an empty string marks a link with no mesh"},"joints":{"type":"array","description":"Joint objects: one incoming joint per link, same schema as cad_fk; an empty string link path marks a link with no geometry"},"ignore_adjacent":{"type":"boolean","description":"Skip link pairs joined by a joint (default true)"}},"required":["link_paths","joints"]}}` +
+		`{"name":"cad_chain_collision","description":"Pose every link mesh through forward kinematics and report the link pairs whose triangles actually clash, using an AABB broad phase and exact dual-BVH triangle SAT.","inputSchema":{"type":"object","properties":{"link_paths":{"type":"array","description":"1..64 link mesh paths (.stl|.obj|.3mf); an empty string marks a link with no mesh"},"joints":{"type":"array","description":"Joint objects: one incoming joint per link, same schema as cad_fk; an empty string link path marks a link with no geometry"},"ignore_adjacent":{"type":"boolean","description":"Skip link pairs joined by a joint (default true)"}},"required":["link_paths","joints"]}},` +
+		`{"name":"cad_bolt_plate",` +
+		`"description":"Generate a watertight bolt-circle mounting plate (optional filleted corners and center bore) as binary STL and report triangle count, watertightness, volume, and surface area.",` +
+		`"inputSchema":{"type":"object","properties":{` +
+		`"outer_w_mm":{"type":"number","description":"Plate width in mm (> 0)"},` +
+		`"outer_h_mm":{"type":"number","description":"Plate height in mm (> 0)"},` +
+		`"thickness_mm":{"type":"number","description":"Plate thickness in mm (> 0)"},` +
+		`"bolt_circle_r_mm":{"type":"number","description":"Bolt-circle radius in mm (> 0)"},` +
+		`"hole_count":{"type":"integer","description":"Bolt holes on the circle, 0..64"},` +
+		`"hole_r_mm":{"type":"number","description":"Bolt hole radius in mm (> 0)"},` +
+		`"corner_r_mm":{"type":"number","description":"Optional corner fillet radius in mm (default 0, clamped below half the short side)"},` +
+		`"center_bore_r_mm":{"type":"number","description":"Optional center bore radius in mm (default 0 = no bore)"},` +
+		`"start_angle_deg":{"type":"number","description":"Bolt-circle start angle in degrees (default 0)"},` +
+		`"segs":{"type":"integer","description":"Circle and corner segments, clamped to 8..128 (default 24)"},` +
+		`"out_stl":{"type":"string","description":"Output binary STL path"}},` +
+		`"required":["outer_w_mm","outer_h_mm","thickness_mm","bolt_circle_r_mm","hole_count","hole_r_mm","out_stl"]}},` +
+		`{"name":"cad_grid_plate",` +
+		`"description":"Generate a watertight rectangular mounting plate whose holes form a centered cols x rows grid as binary STL and report triangle count, watertightness, volume, and surface area.",` +
+		`"inputSchema":{"type":"object","properties":{` +
+		`"outer_w_mm":{"type":"number","description":"Plate width in mm (> 0)"},` +
+		`"outer_h_mm":{"type":"number","description":"Plate height in mm (> 0)"},` +
+		`"thickness_mm":{"type":"number","description":"Plate thickness in mm (> 0)"},` +
+		`"cols":{"type":"integer","description":"Hole columns, 1..32"},` +
+		`"rows":{"type":"integer","description":"Hole rows, 1..32"},` +
+		`"pitch_x_mm":{"type":"number","description":"Column pitch in mm (> 2 * hole_r_mm)"},` +
+		`"pitch_y_mm":{"type":"number","description":"Row pitch in mm (> 2 * hole_r_mm)"},` +
+		`"hole_r_mm":{"type":"number","description":"Hole radius in mm (> 0)"},` +
+		`"corner_r_mm":{"type":"number","description":"Optional corner fillet radius in mm (default 0, clamped below half the short side)"},` +
+		`"segs":{"type":"integer","description":"Circle and corner segments, clamped to 8..128 (default 24)"},` +
+		`"out_stl":{"type":"string","description":"Output binary STL path"}},` +
+		`"required":["outer_w_mm","outer_h_mm","thickness_mm","cols","rows","pitch_x_mm","pitch_y_mm","hole_r_mm","out_stl"]}}` +
 	`]}`
 }
 
@@ -863,7 +893,7 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		m, load_msg, ok := mesh.stl_load_file(path, context.temp_allocator, true)
 		if !ok { return wrap(load_msg, true, allocator) }
 		b := mesh.bvh_build(&m, context.temp_allocator)
-		ar := dfm.check_all(&m, &b, dfm.DEFAULT_CONFIG, 0, context.temp_allocator)
+		ar := dfm.check_all(&m, &b, dfm.DEFAULT_CONFIG, 0, context.allocator)
 		defer dfm.all_reports_destroy(&ar)
 		names := [4]string{"printing", "molding", "cnc", "sheet"}
 		reps := [4]^dfm.Report{&ar.printing, &ar.molding, &ar.cnc, &ar.sheet}
@@ -2591,6 +2621,167 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			strings.write_byte(&sb, '}')
 		}
 		strings.write_string(&sb, "]}")
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_bolt_plate":
+		out_stl := get_str_arg(args, "out_stl")
+		if len(out_stl) == 0 { return wrap("missing required parameter 'out_stl'", true, allocator) }
+		if !strings.has_suffix(strings.to_lower(out_stl, context.temp_allocator), ".stl") {
+			return wrap(fmt.tprintf("out_stl must end in .stl, got '%s'", out_stl), true, allocator)
+		}
+		outer_w := get_f64_arg(args, "outer_w_mm", 0.0)
+		outer_h := get_f64_arg(args, "outer_h_mm", 0.0)
+		thickness := get_f64_arg(args, "thickness_mm", 0.0)
+		if !f64_is_finite(outer_w) || !(outer_w > 0) {
+			return wrap(fmt.tprintf("invalid outer_w_mm %g (must be finite and > 0 mm)", outer_w), true, allocator)
+		}
+		if !f64_is_finite(outer_h) || !(outer_h > 0) {
+			return wrap(fmt.tprintf("invalid outer_h_mm %g (must be finite and > 0 mm)", outer_h), true, allocator)
+		}
+		if !f64_is_finite(thickness) || !(thickness > 0) {
+			return wrap(fmt.tprintf("invalid thickness_mm %g (must be finite and > 0 mm)", thickness), true, allocator)
+		}
+		// The hole count is validated in f64 space BEFORE narrowing, so NaN/Inf/huge requests can never
+		// saturate the int cast.
+		hole_count_req := get_f64_arg(args, "hole_count", 0.0)
+		if !f64_is_finite(hole_count_req) || hole_count_req < 0 || hole_count_req > f64(brep.PLATE_MAX_BOLTS) {
+			return wrap(fmt.tprintf(
+				"invalid hole_count %g (must be finite and in 0..%d)", hole_count_req, brep.PLATE_MAX_BOLTS), true, allocator)
+		}
+		hole_count := int(hole_count_req)
+		hole_r := get_f64_arg(args, "hole_r_mm", 0.0)
+		if !f64_is_finite(hole_r) || hole_r < 0 || (hole_count > 0 && !(hole_r > 0)) {
+			return wrap(fmt.tprintf(
+				"invalid hole_r_mm %g (must be finite and > 0 mm when hole_count > 0)", hole_r), true, allocator)
+		}
+		bolt_circle_r := get_f64_arg(args, "bolt_circle_r_mm", 0.0)
+		if !f64_is_finite(bolt_circle_r) || bolt_circle_r < 0 || (hole_count > 0 && !(bolt_circle_r > 0)) {
+			return wrap(fmt.tprintf(
+				"invalid bolt_circle_r_mm %g (must be finite and > 0 mm when hole_count > 0)", bolt_circle_r), true, allocator)
+		}
+		corner_r := get_f64_arg(args, "corner_r_mm", 0.0)
+		if !f64_is_finite(corner_r) || corner_r < 0 {
+			return wrap(fmt.tprintf("invalid corner_r_mm %g (must be finite and >= 0 mm)", corner_r), true, allocator)
+		}
+		center_bore := get_f64_arg(args, "center_bore_r_mm", 0.0)
+		if !f64_is_finite(center_bore) || center_bore < 0 {
+			return wrap(fmt.tprintf("invalid center_bore_r_mm %g (must be finite and >= 0 mm)", center_bore), true, allocator)
+		}
+		start_angle_deg := get_f64_arg(args, "start_angle_deg", 0.0)
+		if !f64_is_finite(start_angle_deg) {
+			return wrap(fmt.tprintf("invalid start_angle_deg %g (must be finite)", start_angle_deg), true, allocator)
+		}
+		segs_req := get_f64_arg(args, "segs", f64(brep.PLATE_DEFAULT_SEGS))
+		if !f64_is_finite(segs_req) {
+			return wrap(fmt.tprintf("invalid segs %g (must be finite)", segs_req), true, allocator)
+		}
+		segs := int(clamp(segs_req, f64(brep.PLATE_MIN_SEGS), f64(brep.PLATE_MAX_SEGS)))
+		spec := brep.Bolt_Circle_Plate_Spec{
+			outer_w_mm       = outer_w,
+			outer_h_mm       = outer_h,
+			thickness_mm     = thickness,
+			corner_r_mm      = corner_r,
+			bolt_circle_r_mm = bolt_circle_r,
+			hole_count       = hole_count,
+			hole_r_mm        = hole_r,
+			center_bore_r_mm = center_bore,
+			start_angle_rad  = start_angle_deg * math.PI / 180.0,
+			segs             = segs,
+		}
+		m, plate_msg, plate_ok := brep.make_bolt_circle_plate_mesh(spec, context.temp_allocator)
+		if !plate_ok { return wrap(plate_msg, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		bin := mesh.stl_encode_binary(&m, "hw_cad bolt plate", context.temp_allocator)
+		if werr := os.write_entire_file_from_bytes(out_stl, bin); werr != nil {
+			return wrap(fmt.tprintf("write failed for '%s': %v", out_stl, werr), true, allocator)
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"out_stl":`)
+		strings.write_string(&sb, json_quote(out_stl, allocator))
+		fmt.sbprintf(&sb, `,"triangles":%d,"watertight":%v,"volume_mm3":`, m.tri_count, m.watertight)
+		strings.write_string(&sb, json_f64_3(m.volume_mm3, allocator))
+		strings.write_string(&sb, `,"surface_area_mm2":`)
+		strings.write_string(&sb, json_f64_3(m.surface_area_mm2, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_grid_plate":
+		out_stl := get_str_arg(args, "out_stl")
+		if len(out_stl) == 0 { return wrap("missing required parameter 'out_stl'", true, allocator) }
+		if !strings.has_suffix(strings.to_lower(out_stl, context.temp_allocator), ".stl") {
+			return wrap(fmt.tprintf("out_stl must end in .stl, got '%s'", out_stl), true, allocator)
+		}
+		outer_w := get_f64_arg(args, "outer_w_mm", 0.0)
+		outer_h := get_f64_arg(args, "outer_h_mm", 0.0)
+		thickness := get_f64_arg(args, "thickness_mm", 0.0)
+		if !f64_is_finite(outer_w) || !(outer_w > 0) {
+			return wrap(fmt.tprintf("invalid outer_w_mm %g (must be finite and > 0 mm)", outer_w), true, allocator)
+		}
+		if !f64_is_finite(outer_h) || !(outer_h > 0) {
+			return wrap(fmt.tprintf("invalid outer_h_mm %g (must be finite and > 0 mm)", outer_h), true, allocator)
+		}
+		if !f64_is_finite(thickness) || !(thickness > 0) {
+			return wrap(fmt.tprintf("invalid thickness_mm %g (must be finite and > 0 mm)", thickness), true, allocator)
+		}
+		// Column and row counts are range-checked in f64 space BEFORE narrowing to int.
+		cols_req := get_f64_arg(args, "cols", 0.0)
+		if !f64_is_finite(cols_req) || cols_req < 1 || cols_req > f64(brep.PLATE_MAX_GRID) {
+			return wrap(fmt.tprintf("invalid cols %g (must be finite and in 1..%d)", cols_req, brep.PLATE_MAX_GRID), true, allocator)
+		}
+		rows_req := get_f64_arg(args, "rows", 0.0)
+		if !f64_is_finite(rows_req) || rows_req < 1 || rows_req > f64(brep.PLATE_MAX_GRID) {
+			return wrap(fmt.tprintf("invalid rows %g (must be finite and in 1..%d)", rows_req, brep.PLATE_MAX_GRID), true, allocator)
+		}
+		cols := int(cols_req)
+		rows := int(rows_req)
+		pitch_x := get_f64_arg(args, "pitch_x_mm", 0.0)
+		if !f64_is_finite(pitch_x) || !(pitch_x > 0) {
+			return wrap(fmt.tprintf("invalid pitch_x_mm %g (must be finite and > 0 mm)", pitch_x), true, allocator)
+		}
+		pitch_y := get_f64_arg(args, "pitch_y_mm", 0.0)
+		if !f64_is_finite(pitch_y) || !(pitch_y > 0) {
+			return wrap(fmt.tprintf("invalid pitch_y_mm %g (must be finite and > 0 mm)", pitch_y), true, allocator)
+		}
+		hole_r := get_f64_arg(args, "hole_r_mm", 0.0)
+		if !f64_is_finite(hole_r) || !(hole_r > 0) {
+			return wrap(fmt.tprintf("invalid hole_r_mm %g (must be finite and > 0 mm)", hole_r), true, allocator)
+		}
+		corner_r := get_f64_arg(args, "corner_r_mm", 0.0)
+		if !f64_is_finite(corner_r) || corner_r < 0 {
+			return wrap(fmt.tprintf("invalid corner_r_mm %g (must be finite and >= 0 mm)", corner_r), true, allocator)
+		}
+		segs_req := get_f64_arg(args, "segs", f64(brep.PLATE_DEFAULT_SEGS))
+		if !f64_is_finite(segs_req) {
+			return wrap(fmt.tprintf("invalid segs %g (must be finite)", segs_req), true, allocator)
+		}
+		segs := int(clamp(segs_req, f64(brep.PLATE_MIN_SEGS), f64(brep.PLATE_MAX_SEGS)))
+		spec := brep.Grid_Plate_Spec{
+			outer_w_mm   = outer_w,
+			outer_h_mm   = outer_h,
+			thickness_mm = thickness,
+			corner_r_mm  = corner_r,
+			cols         = cols,
+			rows         = rows,
+			pitch_x_mm   = pitch_x,
+			pitch_y_mm   = pitch_y,
+			hole_r_mm    = hole_r,
+			segs         = segs,
+		}
+		m, plate_msg, plate_ok := brep.make_grid_plate_mesh(spec, context.temp_allocator)
+		if !plate_ok { return wrap(plate_msg, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		bin := mesh.stl_encode_binary(&m, "hw_cad grid plate", context.temp_allocator)
+		if werr := os.write_entire_file_from_bytes(out_stl, bin); werr != nil {
+			return wrap(fmt.tprintf("write failed for '%s': %v", out_stl, werr), true, allocator)
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"out_stl":`)
+		strings.write_string(&sb, json_quote(out_stl, allocator))
+		fmt.sbprintf(&sb, `,"triangles":%d,"watertight":%v,"volume_mm3":`, m.tri_count, m.watertight)
+		strings.write_string(&sb, json_f64_3(m.volume_mm3, allocator))
+		strings.write_string(&sb, `,"surface_area_mm2":`)
+		strings.write_string(&sb, json_f64_3(m.surface_area_mm2, allocator))
+		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
 	}
 
