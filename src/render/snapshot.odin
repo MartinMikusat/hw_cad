@@ -34,8 +34,8 @@ DEFAULT_SNAPSHOT :: Snapshot_Config{
 	fov_deg          = 35.0,
 	mode             = .Studio,
 	overhang_max_deg = 45.0,
-	base_rgb         = {0.82, 0.81, 0.78},
-	bg_rgb           = {0.11, 0.12, 0.14},
+	base_rgb         = {0.72, 0.71, 0.68},
+	bg_rgb           = {0.016, 0.019, 0.024},
 }
 
 v3_dot :: proc(a, b: [3]f32) -> f32 { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2] }

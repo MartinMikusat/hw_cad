@@ -16,5 +16,6 @@ hw-odin test src/nurbs "${FLAGS[@]}"
 hw-odin test src/step_brep "${FLAGS[@]}"
 hw-odin test src/brep "${FLAGS[@]}"
 hw-odin test src/render "${FLAGS[@]}"
+hw-odin test src/mcp "${FLAGS[@]}"
 
 echo "all tests passed"

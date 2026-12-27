@@ -10,6 +10,7 @@ import "hwcad:dfm"
 import "hwcad:hwcad_text"
 import "hwcad:hwcb"
 import "hwcad:ir"
+import "hwcad:mcp"
 import "hwcad:mesh"
 import "hwcad:render"
 import "hwcad:step_brep"
@@ -23,12 +24,14 @@ print_usage :: proc() {
 	fmt.println("usage:")
 	fmt.println("  hw_cad info <file.step|file.stl|file.hwcad|file.hwcb>")
 	fmt.println("  hw_cad dfm <file.stl> [--process printing|molding|cnc|sheet]")
+	fmt.println("  hw_cad interference <a.stl> <b.stl> [--dx N] [--dy N] [--dz N]")
 	fmt.println("  hw_cad snapshot <file.stl> <out.png> [--width N] [--height N] [--mode studio|normal|overhang] [--az DEG] [--el DEG]")
 	fmt.println("  hw_cad convert <in.hwcad|in.hwcb> <out.hwcb|out.hwcad>")
 	fmt.println("  hw_cad primitive box <sx> <sy> <sz> <out.stl>")
 	fmt.println("  hw_cad primitive cylinder <r> <h> <out.stl>")
 	fmt.println("  hw_cad primitive sphere <r> <out.stl>")
 	fmt.println("  hw_cad primitive torus <R> <r> <out.stl>")
+	fmt.println("  hw_cad mcp   (run stdio JSON-RPC 2.0 MCP server)")
 }
 
 cmd_info :: proc(path: string) -> int {
@@ -148,6 +151,40 @@ cmd_dfm :: proc(args: []string) -> int {
 		fmt.printf("  [%v] %s: %s\n", f.severity, f.code, f.message)
 	}
 	return 0 if rep.ok else 1
+}
+
+cmd_interference :: proc(args: []string) -> int {
+	if len(args) < 2 {
+		fmt.eprintln("usage: hw_cad interference <a.stl> <b.stl> [--dx N] [--dy N] [--dz N]")
+		return 2
+	}
+	path_a := args[0]
+	path_b := args[1]
+	offset := [3]f32{0, 0, 0}
+	for i := 2; i + 1 < len(args); i += 1 {
+		switch args[i] {
+		case "--dx": v, _ := strconv.parse_f32(args[i + 1]); offset[0] = v; i += 1
+		case "--dy": v, _ := strconv.parse_f32(args[i + 1]); offset[1] = v; i += 1
+		case "--dz": v, _ := strconv.parse_f32(args[i + 1]); offset[2] = v; i += 1
+		}
+	}
+	t0 := time.now()
+	ma, msga, oka := mesh.stl_load_file(path_a, context.allocator, false)
+	if !oka { fmt.eprintln("error:", msga); return 1 }
+	defer mesh.mesh_destroy(&ma)
+	mb, msgb, okb := mesh.stl_load_file(path_b, context.allocator, false)
+	if !okb { fmt.eprintln("error:", msgb); return 1 }
+	defer mesh.mesh_destroy(&mb)
+	ba := mesh.bvh_build(&ma)
+	defer mesh.bvh_destroy(&ba)
+	bb := mesh.bvh_build(&mb)
+	defer mesh.bvh_destroy(&bb)
+	res := mesh.bvh_interference(&ba, &ma, &bb, &mb, offset, 128)
+	defer mesh.interference_destroy(&res)
+	ms := time.duration_milliseconds(time.since(t0))
+	fmt.printf("Interference: intersects=%v pairs=%d (offset=%.2f,%.2f,%.2f, %.2f ms)\n",
+		res.intersects, len(res.pairs), offset[0], offset[1], offset[2], ms)
+	return 0 if !res.intersects else 1
 }
 
 cmd_snapshot :: proc(args: []string) -> int {
@@ -315,6 +352,10 @@ main :: proc() {
 		code = cmd_info(os.args[2])
 	case "dfm":
 		code = cmd_dfm(os.args[2:])
+	case "interference":
+		code = cmd_interference(os.args[2:])
+	case "mcp":
+		mcp.serve_stdio()
 	case "snapshot":
 		code = cmd_snapshot(os.args[2:])
 	case "convert":
