@@ -232,7 +232,7 @@ render_section_svg :: proc(
 		scale = 1.0
 	}
 	gw, gh := span_x * scale, span_y * scale
-	cx := min(plot_left + 48.0 + gw * 0.5, plot_right - gw * 0.5)
+	cx := (plot_left + 48.0 + plot_right) * 0.5
 	cy := plot_top + (avail_h - 36.0) * 0.5
 	place := Section_SVG_View{
 		cx    = cx,
@@ -281,11 +281,13 @@ render_section_svg :: proc(
 		theme.frame,
 	)
 
-	// Metric grid ticks, snapped to 1-2-5 decades of the model, not the page.
+	// Metric grid ticks, snapped to 1-2-5 decades of the model, filling the plot field.
 	step := section_svg_nice_step(44.0 / scale)
+	gx_lo := mid_x + (plot_left - cx) / scale
+	gx_hi := mid_x + (plot_right - cx) / scale
 	n := 0
-	gx := math.floor(bx0 / step) * step
-	for gx <= bx1 && n < 160 {
+	gx := math.ceil(gx_lo / step) * step
+	for gx <= gx_hi && n < 160 {
 		px := place.cx + (gx - mid_x) * scale
 		if px >= plot_left - 0.5 && px <= plot_right + 0.5 {
 			fmt.sbprintf(
@@ -301,9 +303,11 @@ render_section_svg :: proc(
 		gx += step
 		n += 1
 	}
+	gy_lo := mid_y + (cy - plot_bottom) / scale
+	gy_hi := mid_y + (cy - plot_top) / scale
 	n = 0
-	gy := math.floor(by0 / step) * step
-	for gy <= by1 && n < 160 {
+	gy := math.ceil(gy_lo / step) * step
+	for gy <= gy_hi && n < 160 {
 		py := place.cy - (gy - mid_y) * scale
 		if py >= plot_top - 0.5 && py <= plot_bottom + 0.5 {
 			fmt.sbprintf(
@@ -351,7 +355,7 @@ render_section_svg :: proc(
 	)
 	section_svg_dimension(
 		&sb,
-		{plot_left + 48.0, plot_bottom - 10.0},
+		{place.cx - gw * 0.5, plot_bottom - 10.0},
 		gw,
 		span_x,
 		0,
