@@ -129,6 +129,20 @@ SKETCH_MAX_CONSTRAINTS :: 1024
 // Mesh-heal weld tolerance default, matching brep.heal_mesh_gaps so the tool and kernel agree.
 HEAL_DEFAULT_TOL_MM :: 0.05
 
+// Feature-recognition angle windows. Coplanar flood-fill is meaningless at 0 degrees and swallows
+// every facet past ~45, while the cylinder strip test needs a band strictly inside (0, 90) degrees.
+FEATURE_DEFAULT_PLANAR_DEG :: 2.0
+FEATURE_MIN_PLANAR_DEG     :: 0.1
+FEATURE_MAX_PLANAR_DEG     :: 45.0
+FEATURE_DEFAULT_SMOOTH_DEG :: 30.0
+FEATURE_MIN_SMOOTH_DEG     :: 1.0
+FEATURE_MAX_SMOOTH_DEG     :: 85.0
+// Per-feature report cap: an unbounded `max_features` would make the reply proportional to a
+// mistyped integer, so it is clamped in f64 space BEFORE narrowing to int.
+FEATURE_DEFAULT_MAX :: 64
+FEATURE_MIN_MAX     :: 1
+FEATURE_MAX_MAX     :: 512
+
 Tool_Def :: struct {
 	name:        string `json:"name"`,
 	description: string `json:"description"`,
@@ -797,6 +811,66 @@ mcp_write_f64_array :: proc(sb: ^strings.Builder, vals: []f64) {
 	strings.write_byte(sb, ']')
 }
 
+// Writes one [x, y, z] triple as a JSON number array (a parameter is addressable, so `v[:]` is a
+// valid slice of the caller's values).
+mcp_write_f64_triple :: proc(sb: ^strings.Builder, v: [3]f64) {
+	t := v
+	mcp_write_f64_array(sb, t[:])
+}
+
+// Wire names for brep.Rec_Feature_Kind (lower snake case, stable for machine clients).
+mcp_rec_feature_kind_name :: proc(k: brep.Rec_Feature_Kind) -> string {
+	switch k {
+	case .Plane:
+		return "plane"
+	case .Cylinder_Hole:
+		return "cylinder_hole"
+	case .Cylinder_Boss:
+		return "cylinder_boss"
+	case .Unknown:
+		return "unknown"
+	}
+	return "unknown"
+}
+
+// Wire names for nurbs.SSI_Sphere_Sphere_Kind.
+mcp_ssi_sphere_kind_name :: proc(k: nurbs.SSI_Sphere_Sphere_Kind) -> string {
+	switch k {
+	case .None:
+		return "none"
+	case .Point:
+		return "point"
+	case .Circle:
+		return "circle"
+	case .Coincident:
+		return "coincident"
+	}
+	return "none"
+}
+
+// Wire names for nurbs.SSI_Conic_Kind.
+mcp_ssi_conic_kind_name :: proc(k: nurbs.SSI_Conic_Kind) -> string {
+	switch k {
+	case .None:
+		return "none"
+	case .Point:
+		return "point"
+	case .One_Line:
+		return "one_line"
+	case .Two_Lines:
+		return "two_lines"
+	case .Circle:
+		return "circle"
+	case .Ellipse:
+		return "ellipse"
+	case .Parabola:
+		return "parabola"
+	case .Hyperbola:
+		return "hyperbola"
+	}
+	return "none"
+}
+
 tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 	parts := [?]string{
 		`{"tools":[`,
@@ -930,7 +1004,29 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},`,
 		`"tol_mm":{"type":"number","description":"Weld search tolerance in mm (default 0.05, must be finite and >= 0)"},`,
 		`"out_stl":{"type":"string","description":"Optional healed output STL path (must end in .stl)"}},`,
-		`"required":["path"]}}`,
+		`"required":["path"]}},`,
+		`{"name":"cad_recognize_features",`,
+		`"description":"Recognize topological features on an STL, OBJ, or 3MF mesh: flood-fill coplanar faces as planes and fit smooth strips as cylindrical holes or bosses, reporting per-feature area, fitted radius, axial depth, normal, centroid, and a human-readable label.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},`,
+		`"planar_deg":{"type":"number","description":"Coplanar face normal tolerance in degrees, clamped to 0.1..45 (default 2.0)"},`,
+		`"smooth_deg":{"type":"number","description":"Cylinder strip normal tolerance in degrees, clamped to 1..85 (default 30.0)"},`,
+		`"max_features":{"type":"integer","description":"Max features to list, clamped to 1..512 (default 64)"}},`,
+		`"required":["path"]}},`,
+		`{"name":"cad_ssi_exact",`,
+		`"description":"Classify an exact analytic surface-surface intersection: sphere/sphere (none, point, circle, or coincident) or plane/cone (none, point, one_line, two_lines, circle, ellipse, parabola, hyperbola), returning the resulting centre, radius, and conic semi-axes.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"kind":{"type":"string","description":"sphere_sphere | plane_cone"},`,
+		`"center_a":{"type":"array","description":"Sphere A centre [x, y, z] in mm"},`,
+		`"radius_a":{"type":"number","description":"Sphere A radius in mm (> 0)"},`,
+		`"center_b":{"type":"array","description":"Sphere B centre [x, y, z] in mm"},`,
+		`"radius_b":{"type":"number","description":"Sphere B radius in mm (> 0)"},`,
+		`"plane_origin":{"type":"array","description":"Plane origin [x, y, z] in mm"},`,
+		`"plane_normal":{"type":"array","description":"Plane normal [x, y, z]"},`,
+		`"cone_apex":{"type":"array","description":"Cone apex [x, y, z] in mm"},`,
+		`"cone_axis":{"type":"array","description":"Cone axis [x, y, z]"},`,
+		`"cone_half_angle_deg":{"type":"number","description":"Cone half angle in degrees, strictly between 0 and 90"}},`,
+		`"required":["kind"]}}`,
 		`]}`,
 	}
 	return strings.concatenate(parts[:], allocator)
@@ -3621,6 +3717,142 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		fmt.sbprintf(&sb, `,"healed":%v,"out_stl":`, heal.healed)
 		strings.write_string(&sb, json_quote(out_stl, allocator))
 		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_recognize_features":
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		planar_deg := get_f64_arg(args, "planar_deg", FEATURE_DEFAULT_PLANAR_DEG)
+		if !f64_is_finite(planar_deg) {
+			return wrap(fmt.tprintf("invalid planar_deg %g (must be finite)", planar_deg), true, allocator)
+		}
+		planar_deg = clamp(planar_deg, FEATURE_MIN_PLANAR_DEG, FEATURE_MAX_PLANAR_DEG)
+		smooth_deg := get_f64_arg(args, "smooth_deg", FEATURE_DEFAULT_SMOOTH_DEG)
+		if !f64_is_finite(smooth_deg) {
+			return wrap(fmt.tprintf("invalid smooth_deg %g (must be finite)", smooth_deg), true, allocator)
+		}
+		smooth_deg = clamp(smooth_deg, FEATURE_MIN_SMOOTH_DEG, FEATURE_MAX_SMOOTH_DEG)
+		// The cap is narrowed only after the finite check so NaN/Inf can never reach the int cast.
+		max_raw := get_f64_arg(args, "max_features", f64(FEATURE_DEFAULT_MAX))
+		if !f64_is_finite(max_raw) {
+			return wrap(fmt.tprintf("invalid max_features %g (must be finite)", max_raw), true, allocator)
+		}
+		max_features := int(clamp(max_raw, f64(FEATURE_MIN_MAX), f64(FEATURE_MAX_MAX)))
+		m, load_msg, ok := load_mesh_any(path, context.temp_allocator, false)
+		if !ok { return wrap(load_msg, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		fr := brep.recognize_mesh_features(&m, planar_deg, smooth_deg, context.allocator)
+		defer brep.feature_recognition_destroy(&fr)
+		planes, holes, bosses := 0, 0, 0
+		for f in fr.features {
+			switch f.kind {
+			case .Plane:         planes += 1
+			case .Cylinder_Hole: holes += 1
+			case .Cylinder_Boss: bosses += 1
+			case .Unknown:
+			}
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_byte(&sb, '{')
+		fmt.sbprintf(&sb, `"total_features":%d,"planes":%d,"holes":%d,"bosses":%d,"features":[`,
+			len(fr.features), planes, holes, bosses)
+		emitted := 0
+		for f in fr.features {
+			if emitted >= max_features { break }
+			if emitted > 0 { strings.write_byte(&sb, ',') }
+			emitted += 1
+			strings.write_string(&sb, `{"kind":`)
+			strings.write_string(&sb, json_quote(mcp_rec_feature_kind_name(f.kind), allocator))
+			strings.write_string(&sb, `,"area_mm2":`)
+			strings.write_string(&sb, json_f64_3(f.area_mm2, allocator))
+			strings.write_string(&sb, `,"radius_mm":`)
+			strings.write_string(&sb, json_f64_3(f.radius, allocator))
+			strings.write_string(&sb, `,"depth_mm":`)
+			strings.write_string(&sb, json_f64_3(f.depth, allocator))
+			strings.write_string(&sb, `,"normal":`)
+			mcp_write_f64_triple(&sb, f.normal)
+			strings.write_string(&sb, `,"centroid":`)
+			mcp_write_f64_triple(&sb, f.centroid)
+			strings.write_string(&sb, `,"label":`)
+			strings.write_string(&sb, json_quote(brep.format_rec_feature(f, allocator), allocator))
+			strings.write_byte(&sb, '}')
+		}
+		strings.write_string(&sb, `]}`)
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_ssi_exact":
+		kind_name := get_str_arg(args, "kind")
+		if len(kind_name) == 0 {
+			return wrap("missing required parameter 'kind' (sphere_sphere|plane_cone)", true, allocator)
+		}
+		sb := strings.builder_make(allocator)
+		switch kind_name {
+		case "sphere_sphere":
+			a: nurbs.SSI_Sphere
+			b: nurbs.SSI_Sphere
+			if msg := mcp_triple_arg(args, "center_a", &a.center); len(msg) > 0 { return wrap(msg, true, allocator) }
+			if msg := mcp_triple_arg(args, "center_b", &b.center); len(msg) > 0 { return wrap(msg, true, allocator) }
+			a.radius = get_f64_arg(args, "radius_a")
+			b.radius = get_f64_arg(args, "radius_b")
+			if !f64_is_finite(a.radius) || !(a.radius > 0) {
+				return wrap(fmt.tprintf("invalid radius_a %g (must be finite and > 0)", a.radius), true, allocator)
+			}
+			if !f64_is_finite(b.radius) || !(b.radius > 0) {
+				return wrap(fmt.tprintf("invalid radius_b %g (must be finite and > 0)", b.radius), true, allocator)
+			}
+			k, circle, point := nurbs.intersect_sphere_sphere(a, b)
+			strings.write_byte(&sb, '{')
+			strings.write_string(&sb, `"kind":`)
+			strings.write_string(&sb, json_quote(mcp_ssi_sphere_kind_name(k), allocator))
+			strings.write_string(&sb, `,"center":`)
+			mcp_write_f64_triple(&sb, circle.center)
+			strings.write_string(&sb, `,"normal":`)
+			mcp_write_f64_triple(&sb, circle.normal)
+			strings.write_string(&sb, `,"radius":`)
+			strings.write_string(&sb, json_f64_6(circle.radius, allocator))
+			strings.write_string(&sb, `,"point":`)
+			mcp_write_f64_triple(&sb, point)
+			strings.write_byte(&sb, '}')
+		case "plane_cone":
+			plane: nurbs.SSI_Plane
+			cone: nurbs.SSI_Cone
+			if msg := mcp_triple_arg(args, "plane_origin", &plane.origin); len(msg) > 0 { return wrap(msg, true, allocator) }
+			if msg := mcp_triple_arg(args, "plane_normal", &plane.normal); len(msg) > 0 { return wrap(msg, true, allocator) }
+			if msg := mcp_triple_arg(args, "cone_apex", &cone.apex); len(msg) > 0 { return wrap(msg, true, allocator) }
+			if msg := mcp_triple_arg(args, "cone_axis", &cone.axis); len(msg) > 0 { return wrap(msg, true, allocator) }
+			half_deg := get_f64_arg(args, "cone_half_angle_deg")
+			if !f64_is_finite(half_deg) || !(half_deg > 0) || !(half_deg < 90) {
+				return wrap(
+					fmt.tprintf("invalid cone_half_angle_deg %g (must be finite and strictly between 0 and 90)", half_deg),
+					true, allocator,
+				)
+			}
+			cone.half_angle_rad = half_deg * math.PI / 180.0
+			res := nurbs.intersect_plane_cone(plane, cone)
+			// A perpendicular cut sets both the circle and the (degenerate) ellipse; an oblique cut
+			// sets only the ellipse, so the centre comes from whichever representation is filled in.
+			center := res.ellipse.center
+			semi_a, semi_b := 0.0, 0.0
+			if res.kind == .Circle || res.kind == .Ellipse {
+				semi_a = res.ellipse.semi_a
+				semi_b = res.ellipse.semi_b
+			}
+			if res.kind == .Circle { center = res.circle.center }
+			strings.write_byte(&sb, '{')
+			strings.write_string(&sb, `"kind":`)
+			strings.write_string(&sb, json_quote(mcp_ssi_conic_kind_name(res.kind), allocator))
+			strings.write_string(&sb, `,"center":`)
+			mcp_write_f64_triple(&sb, center)
+			strings.write_string(&sb, `,"radius":`)
+			strings.write_string(&sb, json_f64_6(res.circle.radius, allocator))
+			strings.write_string(&sb, `,"semi_a":`)
+			strings.write_string(&sb, json_f64_6(semi_a, allocator))
+			strings.write_string(&sb, `,"semi_b":`)
+			strings.write_string(&sb, json_f64_6(semi_b, allocator))
+			strings.write_byte(&sb, '}')
+		case:
+			return wrap(fmt.tprintf("unknown kind '%s' (expected sphere_sphere|plane_cone)", kind_name), true, allocator)
+		}
 		return wrap(strings.to_string(sb), false, allocator)
 	}
 

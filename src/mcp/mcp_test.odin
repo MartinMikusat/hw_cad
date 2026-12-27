@@ -133,7 +133,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [50]string{
+	names := [52]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -184,6 +184,8 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_nurbs_skin",
 		"cad_solve_sketch",
 		"cad_heal_mesh",
+		"cad_recognize_features",
+		"cad_ssi_exact",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -2002,3 +2004,105 @@ test_mcp_heal_mesh_tool :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(neg, `"id":259`), "a negative tol_mm must preserve the id")
 	testing.expect(t, strings.contains(neg, `"isError":true`), "a negative tol_mm must be refused")
 }
+
+// cad_recognize_features must segment a real NEMA 17 bolt plate into planar faces and cylindrical
+// holes, and must fail cleanly when the mesh path does not exist.
+@(test)
+test_mcp_recognize_features_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	plate_stl := "mcp_recognize_features_tmp.stl"
+	defer os.remove(plate_stl)
+
+	// Four M3 clearance holes on the standard NEMA 17 screw square plus a 22.2 mm pilot bore give at
+	// least five cylindrical features, and the plate's top and bottom faces are two planar ones.
+	plate := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":260,"method":"tools/call","params":{"name":"cad_bolt_plate","arguments":{"outer_w_mm":42.3,"outer_h_mm":42.3,"thickness_mm":5,"corner_r_mm":2,"bolt_circle_r_mm":21.920310216782994,"hole_count":4,"hole_r_mm":1.65,"center_bore_r_mm":11.1,"start_angle_deg":45,"out_stl":"`,
+		plate_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(plate, `"isError":false`), plate)
+	if !os.exists(plate_stl) {
+		testing.expect(t, false, "cad_bolt_plate must write the recognition test STL")
+		return
+	}
+
+	reply := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":261,"method":"tools/call","params":{"name":"cad_recognize_features","arguments":{"path":"`,
+		plate_stl,
+		`","planar_deg":2.0,"smooth_deg":30.0,"max_features":64}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(reply, `"id":261`), "cad_recognize_features must preserve the id")
+	testing.expect(t, strings.contains(reply, `"isError":false`), reply)
+
+	payload := tool_text_json(t, reply)
+	holes := int(tool_num(payload, "holes"))
+	planes := int(tool_num(payload, "planes"))
+	total := int(tool_num(payload, "total_features"))
+	testing.expectf(t, holes >= 5, "the plate must yield at least five cylinder holes (got %d)", holes)
+	testing.expectf(t, planes >= 2, "the plate must yield at least two planes (got %d)", planes)
+	testing.expectf(t, total >= 7, "the plate must yield at least seven features (got %d)", total)
+
+	// The listed features are capped by max_features and must each carry a kind plus a label.
+	features, features_ok := payload["features"].(json.Array)
+	testing.expect(t, features_ok, "cad_recognize_features must emit a features array")
+	if features_ok && len(features) > 0 {
+		first, first_ok := features[0].(json.Object)
+		testing.expect(t, first_ok, "feature entries must be objects")
+		if first_ok {
+			testing.expect(t, len(tool_str(first, "kind")) > 0, "a recognized feature must carry a kind")
+			testing.expect(t, len(tool_str(first, "label")) > 0, "a recognized feature must carry a label")
+		}
+	}
+
+	missing := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":262,"method":"tools/call","params":{"name":"cad_recognize_features","arguments":{"path":"`,
+		MISSING_STL,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(missing, `"id":262`), "a missing mesh must preserve the id")
+	testing.expect(t, strings.contains(missing, `"isError":true`), "a missing mesh must be a tool error")
+}
+
+// cad_ssi_exact must classify analytic intersections exactly: two R=5 spheres six millimetres apart
+// meet in a radius-4 circle centred at (3, 0, 0), and a horizontal plane cuts a 30 degree cone in a
+// circle of radius 2*tan(30); an unknown kind is refused instead of guessed.
+@(test)
+test_mcp_ssi_exact_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	spheres := handle_request(`{"jsonrpc":"2.0","id":263,"method":"tools/call","params":{"name":"cad_ssi_exact","arguments":{"kind":"sphere_sphere","center_a":[0,0,0],"radius_a":5,"center_b":[6,0,0],"radius_b":5}}}`)
+	testing.expect(t, strings.contains(spheres, `"id":263`), "cad_ssi_exact must preserve the id")
+	testing.expect(t, strings.contains(spheres, `"isError":false`), spheres)
+
+	sp := tool_text_json(t, spheres)
+	testing.expect_value(t, tool_str(sp, "kind"), "circle")
+	radius := tool_num(sp, "radius")
+	testing.expectf(t, math.abs(radius - 4.0) < 1e-6, "the section circle radius must be 4.0 (got %g)", radius)
+	center, center_ok := sp["center"].(json.Array)
+	testing.expect(t, center_ok && len(center) == 3, "sphere_sphere must report a 3-element centre")
+	if center_ok && len(center) == 3 {
+		testing.expectf(t, math.abs(value_num(center[0]) - 3.0) < 1e-6,
+			"the circle centre x must be 3.0 (got %g)", value_num(center[0]))
+		testing.expectf(t, math.abs(value_num(center[1])) < 1e-6,
+			"the circle centre y must be 0.0 (got %g)", value_num(center[1]))
+		testing.expectf(t, math.abs(value_num(center[2])) < 1e-6,
+			"the circle centre z must be 0.0 (got %g)", value_num(center[2]))
+	}
+
+	cones := handle_request(`{"jsonrpc":"2.0","id":264,"method":"tools/call","params":{"name":"cad_ssi_exact","arguments":{"kind":"plane_cone","plane_origin":[0,0,2],"plane_normal":[0,0,1],"cone_apex":[0,0,0],"cone_axis":[0,0,1],"cone_half_angle_deg":30}}}`)
+	testing.expect(t, strings.contains(cones, `"id":264`), "plane_cone must preserve the id")
+	testing.expect(t, strings.contains(cones, `"isError":false`), cones)
+
+	cp := tool_text_json(t, cones)
+	testing.expect_value(t, tool_str(cp, "kind"), "circle")
+	cone_radius := tool_num(cp, "radius")
+	want_radius := 2.0 * math.tan(30.0 * math.PI / 180.0)
+	testing.expectf(t, math.abs(cone_radius - want_radius) < 1e-6,
+		"the cone section radius must be %g mm (got %g)", want_radius, cone_radius)
+
+	unknown := handle_request(`{"jsonrpc":"2.0","id":265,"method":"tools/call","params":{"name":"cad_ssi_exact","arguments":{"kind":"torus_torus"}}}`)
+	testing.expect(t, strings.contains(unknown, `"id":265`), "an unknown kind must preserve the id")
+	testing.expect(t, strings.contains(unknown, `"isError":true`), "an unknown kind must be refused")
+}
+
