@@ -102,6 +102,33 @@ Total 203-STL sweep wall time (incl. disk load, BVH build, unshared per-process 
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | `gpu_dfm_classify` (MSL threadgroup reduce) | 225,706 | 26,944 (560.3 mm²) | 8,904 | 2,580 (447.7 mm²) | **0.09 ms** | exact (`bed_area` 447.7 = 447.7 mm²) |
 
+### 4d. 609-File Real STEP Tessellation Sweep (981.7 MB, 261,838 `ADVANCED_FACE`s)
+
+| Milestone | Files OK / Empty / Err | Faces Tessellated | Skipped | Hit Rate | Triangles | Time (s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Wave P–V (pole-lune sphere fix) | 606 / 3 / 0 | 261,543 / 261,838 | 295 | 99.89% | 16.26M | — |
+| Wave 6 (`face_loops` closed B-spline) | 606 / 3 / 0 | 261,667 / 261,838 | 171 | 99.93% | 16.27M | — |
+| Wave 9 (Newton endpoints) | 606 / 3 / 0 | 261,693 / 261,838 | 145 | 99.94% | 15.70M | — |
+| Wave X + 10 (conformal B-spline + torus) | 606 / 3 / 0 | 261,753 / 261,838 | 85 | 99.97% | 15.97M | — |
+| Wave 12 + 14 (`rect_clip` + meridian-slit) | 606 / 3 / 0 | 261,818 / 261,838 | 20 | 99.99% | 15.95M | 31.9 |
+| **Wave AE (`OFFSET`/`EXTRUSION`/`REVOLUTION` + seam-slit cone)** | **606 / 3 / 0** | **261,825 / 261,838** | **13** | **100.00%** | **15.86M** | **27.6** |
+
+602 of 609 files (98.9%) tessellate with zero skipped faces. The remaining 13 skipped faces are degenerate or mis-exported source geometry across 7 files (10 from the same broken KiCad SMD pin cylinder in 5 PCB STEPs, 2 planar slivers in `BTT E3 SKR MINI V3.0.step`, and 1 of 60,543 faces in `V0.2R1 Master Assembly v63.step`).
+
+### 4e. Post-Wave-16 `dfm_bench` Re-Run (203 STLs, after `temp_allocator` race fix)
+
+| Check | Median (ms) | p95 (ms) | Max (ms) |
+| --- | ---: | ---: | ---: |
+| `thickness` (shared) | 34.77 | 142.05 | 236.46 |
+| `cnc` | 7.44 | 72.20 | 129.42 |
+| `sheet` | 0.00 | 0.01 | 0.03 |
+| `molding` | 7.80 | 63.80 | 145.35 |
+| `printing` | 0.03 | 0.12 | 6.84 |
+| `all-1T` | 40.97 | 155.64 | 296.58 |
+| `all-4T` | 40.62 | 149.11 | 310.87 |
+
+Note: total wall time **47.0 s**, `exit 0` (previously SIGSEGV due to concurrent `context.temp_allocator` passed to `dfm.check_all`). Absolute times reflect concurrent host load; compare `all-1T` vs `all-4T` on an idle host (load < 2.0).
+
 ## 5. Next Verification Step (Idle-Host Re-run)
 
 Once the host load drops below ~2.0, re-run an interleaved idle-host baseline for both `profile_phase0.py` and `dfm_bench.py` (including `wall_cleat.step`, `dirigera_holder.step`, and `cr_box_assembly.step`) to tighten wall-time confidence intervals (median ± IQR) for Phase 1 A/B comparisons.

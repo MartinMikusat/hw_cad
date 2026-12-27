@@ -1,0 +1,509 @@
+package render
+
+import "core:fmt"
+import "core:math"
+import "core:os"
+import "core:strings"
+
+// Role: Swiss-Grid Dark DFM scorecard sheet — one 800 x 460 card that answers
+// "can this part be made?" at a glance: a 2x2 process verdict grid plus a
+// footer strip with wall thickness, overhang and bed contact.
+// Wiring: deliberately decoupled from `dfm`: the node takes plain input structs
+// declared right here, so the render layer keeps zero geometry/diagnostic
+// dependencies and any caller can fill the cards from its own findings.
+
+DFM_REPORT_SVG_WIDTH :: 800
+DFM_REPORT_SVG_HEIGHT :: 460
+
+// Swiss Grid Dark ink, identical to `SECTION_SVG_DARK` so a sheet set exported
+// together reads as one family.
+DFM_REPORT_BG :: "#0b0e13"
+DFM_REPORT_PANEL :: "#11161f"
+DFM_REPORT_FRAME :: "#2a323f"
+DFM_REPORT_TEXT :: "#e5e7eb"
+DFM_REPORT_MUTED :: "#8b94a3"
+DFM_REPORT_ACCENT :: "#f59e0b"
+
+// Verdict chips: emerald / amber / rose, chosen to stay distinguishable in
+// greyscale as well (their lightness is monotone with severity).
+DFM_REPORT_PASS :: "#10b981"
+DFM_REPORT_FAIL :: "#ef4444"
+
+DFM_REPORT_DEFAULT_PART :: "Unnamed Part"
+
+// Rune budgets keep a runaway label from overrunning its box; the truncation is
+// applied after escaping, so an entity is never cut in half.
+DFM_REPORT_PART_MAX_RUNES :: 44
+DFM_REPORT_NAME_MAX_RUNES :: 20
+DFM_REPORT_DETAIL_MAX_RUNES :: 58
+
+DFM_Scorecard_Status :: enum u8 {
+	Pass,
+	Warn,
+	Fail,
+}
+
+DFM_Process_Card :: struct {
+	name:          string, // "PRINTING", "MOLDING", "CNC", "SHEET"
+	status:        DFM_Scorecard_Status,
+	finding_count: int,
+	detail:        string, // concise 1-line summary
+}
+
+DFM_Scorecard_Data :: struct {
+	part_name:        string,
+	tri_count:        int,
+	watertight:       bool,
+	volume_mm3:       f64,
+	thickness_min_mm: f64,
+	thickness_med_mm: f64,
+	thickness_p95_mm: f64,
+	overhang_ratio:   f64, // 0..1
+	bed_area_mm2:     f64,
+	processes:        [4]DFM_Process_Card,
+}
+
+dfm_report_finite :: proc(v: f64, fallback: f64) -> f64 {
+	if math.is_nan(v) || math.is_inf(v, 0) {
+		return fallback
+	}
+	return v
+}
+
+// A metric that cannot be negative (volume, thickness, area) becomes `fallback`
+// when it is non-finite and `0` when it is merely out of range.
+dfm_report_non_negative :: proc(v: f64) -> f64 {
+	value := dfm_report_finite(v, 0)
+	if !(value > 0) {
+		return 0
+	}
+	return value
+}
+
+// Escape the five XML metacharacters so a part name such as `<tag>&"name"`
+// cannot break the sheet. C0 controls, DEL/C1 (0x7F..0x9F) and XML
+// noncharacters (*FFFE / *FFFF in any plane) are dropped rather than emitted.
+dfm_report_escape :: proc(sb: ^strings.Builder, value: string, max_runes: int) {
+	if max_runes <= 0 {
+		return
+	}
+	written := 0
+	for ch in value {
+		if written >= max_runes {
+			break
+		}
+		emit := true
+		switch ch {
+		case '&':
+			strings.write_string(sb, "&amp;")
+		case '<':
+			strings.write_string(sb, "&lt;")
+		case '>':
+			strings.write_string(sb, "&gt;")
+		case '"':
+			strings.write_string(sb, "&quot;")
+		case '\'':
+			strings.write_string(sb, "&apos;")
+		case:
+			if ch >= ' ' && ch <= 0x10FFFF && (ch & 0xFFFF) < 0xFFFE && !(ch >= 0x7F && ch <= 0x9F) {
+				strings.write_rune(sb, ch)
+			} else {
+				emit = false
+			}
+		}
+		if emit {
+			written += 1
+		}
+	}
+}
+
+dfm_report_status_label :: proc(status: DFM_Scorecard_Status) -> string {
+	switch status {
+	case .Pass:
+		return "PASS"
+	case .Warn:
+		return "WARN"
+	case .Fail:
+		return "FAIL"
+	}
+	return "WARN"
+}
+
+dfm_report_status_color :: proc(status: DFM_Scorecard_Status) -> string {
+	switch status {
+	case .Pass:
+		return DFM_REPORT_PASS
+	case .Warn:
+		return DFM_REPORT_ACCENT
+	case .Fail:
+		return DFM_REPORT_FAIL
+	}
+	return DFM_REPORT_ACCENT
+}
+
+// One process verdict cell: name, colour-coded badge, finding count and the
+// escaped one-line detail.
+dfm_report_card :: proc(sb: ^strings.Builder, card: DFM_Process_Card, x: f64, y: f64, w: f64, h: f64) {
+	status_color := dfm_report_status_color(card.status)
+	fmt.sbprintf(
+		sb,
+		`<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" fill="%s" stroke="%s" stroke-width="1"/>`,
+		x,
+		y,
+		w,
+		h,
+		DFM_REPORT_PANEL,
+		DFM_REPORT_FRAME,
+	)
+
+	// Process name.
+	fmt.sbprintf(
+		sb,
+		`<text x="%.2f" y="%.2f" font-size="12" font-weight="700" letter-spacing="1.8" fill="%s">`,
+		x + 16.0,
+		y + 30.0,
+		DFM_REPORT_TEXT,
+	)
+	if len(card.name) > 0 {
+		dfm_report_escape(sb, card.name, DFM_REPORT_NAME_MAX_RUNES)
+	} else {
+		strings.write_string(sb, "PROCESS")
+	}
+	strings.write_string(sb, "</text>")
+
+	// Verdict chip: solid fill so the status survives greyscale and thumbnail
+	// scaling, with the label knocked out in the sheet background ink.
+	badge_w, badge_h := 76.0, 22.0
+	badge_x := x + w - badge_w - 16.0
+	badge_y := y + 16.0
+	fmt.sbprintf(
+		sb,
+		`<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" rx="3" fill="%s" stroke="none"/>`,
+		badge_x,
+		badge_y,
+		badge_w,
+		badge_h,
+		status_color,
+	)
+	fmt.sbprintf(
+		sb,
+		`<text x="%.2f" y="%.2f" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1.2" fill="%s">%s</text>`,
+		badge_x + badge_w * 0.5,
+		badge_y + 15.0,
+		DFM_REPORT_BG,
+		dfm_report_status_label(card.status),
+	)
+
+	findings := card.finding_count
+	if findings < 0 {
+		findings = 0
+	}
+	fmt.sbprintf(
+		sb,
+		`<text x="%.2f" y="%.2f" font-size="9" letter-spacing="1.4" fill="%s">%d FINDINGS</text>`,
+		x + 16.0,
+		y + 58.0,
+		DFM_REPORT_MUTED,
+		findings,
+	)
+
+	// Hairline rule separates the verdict block from the free-text detail.
+	fmt.sbprintf(
+		sb,
+		`<line x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f" stroke="%s" stroke-width="1"/>`,
+		x + 16.0,
+		y + 70.0,
+		x + w - 16.0,
+		y + 70.0,
+		DFM_REPORT_FRAME,
+	)
+
+	fmt.sbprintf(sb, `<text x="%.2f" y="%.2f" font-size="9" fill="%s">`, x + 16.0, y + 100.0, DFM_REPORT_TEXT)
+	if len(card.detail) > 0 {
+		dfm_report_escape(sb, card.detail, DFM_REPORT_DETAIL_MAX_RUNES)
+	} else {
+		strings.write_string(sb, "NO FINDINGS RECORDED")
+	}
+	strings.write_string(sb, "</text>")
+}
+
+// Footer: wall-thickness range bar (min / med / p95), overhang meter and bed
+// contact readout, all on one baseline.
+dfm_report_footer :: proc(
+	sb: ^strings.Builder,
+	t_min, t_med, t_p95, overhang, bed_area: f64,
+	bar_y: f64,
+	w: f64,
+	margin: f64,
+) {
+	bar_h := 52.0
+	fmt.sbprintf(
+		sb,
+		`<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" fill="%s" stroke="%s" stroke-width="1"/>`,
+		margin,
+		bar_y,
+		w - 2.0 * margin,
+		bar_h,
+		DFM_REPORT_PANEL,
+		DFM_REPORT_FRAME,
+	)
+	for divider_x in ([2]f64{336.0, 560.0}) {
+		fmt.sbprintf(
+			sb,
+			`<line x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f" stroke="%s" stroke-width="1"/>`,
+			divider_x,
+			bar_y + 10.0,
+			divider_x,
+			bar_y + bar_h - 10.0,
+			DFM_REPORT_FRAME,
+		)
+	}
+
+	// Wall thickness: the track spans 0..p95 so the ticks sit where the numbers
+	// suggest, and the min..p95 band reads as the bulk of the wall stock.
+	th_x0, th_x1 := 44.0, 324.0
+	th_w := th_x1 - th_x0
+	track_y := bar_y + 20.0
+	fmt.sbprintf(
+		sb,
+		`<text x="%.2f" y="%.2f" font-size="8" letter-spacing="1.5" fill="%s">WALL THICKNESS (MM)</text>`,
+		th_x0,
+		bar_y + 16.0,
+		DFM_REPORT_MUTED,
+	)
+	fmt.sbprintf(
+		sb,
+		`<rect x="%.2f" y="%.2f" width="%.2f" height="8" fill="%s" stroke="none"/>`,
+		th_x0,
+		track_y,
+		th_w,
+		DFM_REPORT_BG,
+	)
+
+	th_span := max(t_p95, max(t_med, t_min))
+	if !(th_span > 0) {
+		th_span = 1.0
+	}
+	frac_min := clamp(t_min / th_span, 0.0, 1.0)
+	frac_med := clamp(t_med / th_span, 0.0, 1.0)
+	frac_p95 := clamp(t_p95 / th_span, 0.0, 1.0)
+	band_x0 := th_x0 + min(frac_min, frac_p95) * th_w
+	band_x1 := th_x0 + max(frac_min, frac_p95) * th_w
+	fmt.sbprintf(
+		sb,
+		`<rect x="%.2f" y="%.2f" width="%.2f" height="8" fill="%s" fill-opacity="0.30" stroke="none"/>`,
+		band_x0,
+		track_y,
+		max(band_x1 - band_x0, 0.0),
+		DFM_REPORT_ACCENT,
+	)
+	for frac in ([3]f64{frac_min, frac_med, frac_p95}) {
+		tick_x := th_x0 + frac * th_w
+		fmt.sbprintf(
+			sb,
+			`<line x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f" stroke="%s" stroke-width="1.5"/>`,
+			tick_x,
+			bar_y + 18.0,
+			tick_x,
+			bar_y + 30.0,
+			DFM_REPORT_TEXT,
+		)
+	}
+	fmt.sbprintf(
+		sb,
+		`<text x="%.2f" y="%.2f" font-size="8" fill="%s">MIN %.2f</text>`,
+		th_x0,
+		bar_y + 42.0,
+		DFM_REPORT_MUTED,
+		t_min,
+	)
+	fmt.sbprintf(
+		sb,
+		`<text x="%.2f" y="%.2f" text-anchor="middle" font-size="8" fill="%s">MED %.2f</text>`,
+		th_x0 + th_w * 0.5,
+		bar_y + 42.0,
+		DFM_REPORT_MUTED,
+		t_med,
+	)
+	fmt.sbprintf(
+		sb,
+		`<text x="%.2f" y="%.2f" text-anchor="end" font-size="8" fill="%s">P95 %.2f</text>`,
+		th_x1,
+		bar_y + 42.0,
+		DFM_REPORT_MUTED,
+		t_p95,
+	)
+
+	// Overhang: share of the surface past the 45 degree support limit.
+	oh_x0, oh_x1 := 356.0, 548.0
+	oh_w := oh_x1 - oh_x0
+	fmt.sbprintf(
+		sb,
+		`<text x="%.2f" y="%.2f" font-size="8" letter-spacing="1.5" fill="%s">OVERHANG</text>`,
+		oh_x0,
+		bar_y + 16.0,
+		DFM_REPORT_MUTED,
+	)
+	fmt.sbprintf(
+		sb,
+		`<rect x="%.2f" y="%.2f" width="%.2f" height="8" fill="%s" stroke="none"/>`,
+		oh_x0,
+		track_y,
+		oh_w,
+		DFM_REPORT_BG,
+	)
+	oh_color := DFM_REPORT_PASS
+	if overhang > 0.5 {
+		oh_color = DFM_REPORT_FAIL
+	} else if overhang > 0.3 {
+		oh_color = DFM_REPORT_ACCENT
+	}
+	fmt.sbprintf(
+		sb,
+		`<rect x="%.2f" y="%.2f" width="%.2f" height="8" fill="%s" stroke="none"/>`,
+		oh_x0,
+		track_y,
+		oh_w * overhang,
+		oh_color,
+	)
+	fmt.sbprintf(
+		sb,
+		`<text x="%.2f" y="%.2f" font-size="8" fill="%s">%.1f%% OVER 45&#176;</text>`,
+		oh_x0,
+		bar_y + 42.0,
+		oh_color,
+		overhang * 100.0,
+	)
+
+	// Bed contact area: the single number that decides if the part needs
+	// supports, a raft or a re-orientation before the first layer.
+	bed_x := 580.0
+	fmt.sbprintf(
+		sb,
+		`<text x="%.2f" y="%.2f" font-size="8" letter-spacing="1.5" fill="%s">BED CONTACT</text>`,
+		bed_x,
+		bar_y + 16.0,
+		DFM_REPORT_MUTED,
+	)
+	fmt.sbprintf(
+		sb,
+		`<text x="%.2f" y="%.2f" font-size="14" font-weight="700" fill="%s">%.1f MM&#178;</text>`,
+		bed_x,
+		bar_y + 38.0,
+		DFM_REPORT_ACCENT,
+		bed_area,
+	)
+}
+
+// Caller owns the returned SVG string (`delete(svg, allocator)`).
+render_dfm_scorecard_svg :: proc(
+	data: DFM_Scorecard_Data,
+	allocator := context.allocator,
+) -> (svg: string, ok: bool) {
+	w := f64(DFM_REPORT_SVG_WIDTH)
+	h := f64(DFM_REPORT_SVG_HEIGHT)
+	margin := 32.0
+
+	part_name := data.part_name
+	if len(part_name) == 0 {
+		part_name = DFM_REPORT_DEFAULT_PART
+	}
+
+	// Every metric is sanitised before it reaches `%.2f`: a NaN or Inf would
+	// otherwise be printed verbatim and poison any downstream parser.
+	tri := data.tri_count
+	if tri < 0 {
+		tri = 0
+	}
+	volume := dfm_report_non_negative(data.volume_mm3)
+	t_min := dfm_report_non_negative(data.thickness_min_mm)
+	t_med := dfm_report_non_negative(data.thickness_med_mm)
+	t_p95 := dfm_report_non_negative(data.thickness_p95_mm)
+	overhang := clamp(dfm_report_finite(data.overhang_ratio, 0), 0.0, 1.0)
+	bed_area := dfm_report_non_negative(data.bed_area_mm2)
+
+	sb := strings.builder_make_len_cap(0, 8192, allocator)
+	fmt.sbprintf(
+		&sb,
+		`<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="%d" height="%d" viewBox="0 0 %.1f %.1f" font-family="Helvetica,Arial,sans-serif" font-size="10">`,
+		DFM_REPORT_SVG_WIDTH,
+		DFM_REPORT_SVG_HEIGHT,
+		w,
+		h,
+	)
+	fmt.sbprintf(&sb, `<rect width="%.1f" height="%.1f" fill="%s" stroke="none"/>`, w, h, DFM_REPORT_BG)
+
+	// Header: part identity on the left, sheet tag on the right, one metadata
+	// line underneath so the verdict grid starts from a known baseline.
+	fmt.sbprintf(
+		&sb,
+		`<text x="%.2f" y="%.2f" text-anchor="end" font-size="9" letter-spacing="2" fill="%s">DFM SCORECARD &#183; SWISS GRID</text>`,
+		w - margin,
+		28.0,
+		DFM_REPORT_ACCENT,
+	)
+	fmt.sbprintf(
+		&sb,
+		`<text x="%.2f" y="%.2f" font-size="24" font-weight="700" letter-spacing="0.5" fill="%s">`,
+		margin,
+		42.0,
+		DFM_REPORT_TEXT,
+	)
+	dfm_report_escape(&sb, part_name, DFM_REPORT_PART_MAX_RUNES)
+	strings.write_string(&sb, "</text>")
+	fmt.sbprintf(
+		&sb,
+		`<text x="%.2f" y="%.2f" font-size="9" letter-spacing="1.2" fill="%s">%d TRIANGLES &#183; %s &#183; VOLUME %.1f MM&#179;</text>`,
+		margin,
+		62.0,
+		DFM_REPORT_MUTED,
+		tri,
+		data.watertight ? "WATERTIGHT" : "OPEN MESH",
+		volume,
+	)
+	fmt.sbprintf(
+		&sb,
+		`<line x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f" stroke="%s" stroke-width="1"/>`,
+		margin,
+		76.0,
+		w - margin,
+		76.0,
+		DFM_REPORT_FRAME,
+	)
+
+	// 2x2 process verdict grid.
+	card_w, card_h, gap := 360.0, 132.0, 12.0
+	for i in 0..<4 {
+		col := i % 2
+		row := i / 2
+		card_x := margin + f64(col) * (card_w + 16.0)
+		card_y := 88.0 + f64(row) * (card_h + gap)
+		dfm_report_card(&sb, data.processes[i], card_x, card_y, card_w, card_h)
+	}
+
+	dfm_report_footer(&sb, t_min, t_med, t_p95, overhang, bed_area, 376.0, w, margin)
+
+	fmt.sbprintf(
+		&sb,
+		`<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" fill="none" stroke="%s" stroke-width="1"/>`,
+		8.0,
+		8.0,
+		w - 16.0,
+		h - 16.0,
+		DFM_REPORT_FRAME,
+	)
+	strings.write_string(&sb, "</svg>\n")
+	return strings.to_string(sb), true
+}
+
+write_dfm_scorecard_svg :: proc(
+	path: string,
+	data: DFM_Scorecard_Data,
+) -> bool {
+	doc, ok := render_dfm_scorecard_svg(data)
+	if !ok {
+		return false
+	}
+	defer delete(doc)
+	return os.write_entire_file_from_string(path, doc) == nil
+}
