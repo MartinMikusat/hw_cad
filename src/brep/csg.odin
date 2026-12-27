@@ -726,10 +726,24 @@ csg_triangulate :: proc(
 			r0 = pts[ring[root]]
 		} else {
 			// A convex face with subdivisions on every side needs an interior apex.
+			// Verify the centroid fan stays non-inverted before accepting it so concave
+			// rings never silently emit self-overlapping geometry.
 			for id in ring {
 				r0 += pts[id]
 			}
 			r0 = csg_snap(r0 / f64(size))
+			star_ok := true
+			for i in 0 ..< size {
+				a := pts[ring[i]]
+				b := pts[ring[(i + 1) % size]]
+				if csg_dot(csg_cross(a - r0, b - r0), p.normal) < -eps {
+					star_ok = false
+					break
+				}
+			}
+			if !star_ok {
+				continue
+			}
 			root, first, end = 0, 0, size
 		}
 		for i in first ..< end {
@@ -1024,12 +1038,14 @@ csg_boolean_with_provenance :: proc(
 
 // Translate in place. Translation preserves normals, signed volume and edge incidence.
 csg_translate_mesh :: proc(m: ^mesh.Tri_Mesh, delta: [3]f32) {
-	for i in 0 ..< len(m.vx) {
+	nv := min(len(m.vx), min(len(m.vy), len(m.vz)))
+	for i in 0 ..< nv {
 		m.vx[i] += delta[0]
 		m.vy[i] += delta[1]
 		m.vz[i] += delta[2]
 	}
-	for i in 0 ..< m.tri_count {
+	nc := min(m.tri_count, min(len(m.cx), min(len(m.cy), len(m.cz))))
+	for i in 0 ..< nc {
 		m.cx[i] += delta[0]
 		m.cy[i] += delta[1]
 		m.cz[i] += delta[2]

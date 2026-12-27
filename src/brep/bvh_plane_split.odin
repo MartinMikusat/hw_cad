@@ -798,7 +798,7 @@ split_mesh_by_plane :: proc(
 		return {}, false
 	}
 	nl := bps_len(normal)
-	if nl <= 0 {
+	if !bps_finite(nl) || nl <= 0 {
 		return {}, false
 	}
 	n := bps_scale(normal, 1.0 / nl)
@@ -899,20 +899,27 @@ split_mesh_by_plane :: proc(
 			if d[ei] == d[ej] {
 				cross_pt[k] = p[ei]
 			} else {
-				cross_pt[k] = bps_lerp(p[ei], p[ej], d[ei] / (d[ei] - d[ej]))
+				s := clamp(d[ei] / (d[ei] - d[ej]), 0.0, 1.0)
+				cross_pt[k] = bps_lerp(p[ei], p[ej], s)
 			}
 		}
 
 		np := bps_clip_tri(p, d, cross_pt, true, &pos_poly)
 		if np >= 3 {
 			for k in 1 ..< np - 1 {
-				append(&pos_tris, [3][3]f64{pos_poly[0], pos_poly[k], pos_poly[k + 1]})
+				t0, t1, t2 := pos_poly[0], pos_poly[k], pos_poly[k + 1]
+				if bps_len(bps_cross(bps_sub(t1, t0), bps_sub(t2, t0))) > BPS_AREA_TOL {
+					append(&pos_tris, [3][3]f64{t0, t1, t2})
+				}
 			}
 		}
 		nn := bps_clip_tri(p, d, cross_pt, false, &neg_poly)
 		if nn >= 3 {
 			for k in 1 ..< nn - 1 {
-				append(&neg_tris, [3][3]f64{neg_poly[0], neg_poly[k], neg_poly[k + 1]})
+				t0, t1, t2 := neg_poly[0], neg_poly[k], neg_poly[k + 1]
+				if bps_len(bps_cross(bps_sub(t1, t0), bps_sub(t2, t0))) > BPS_AREA_TOL {
+					append(&neg_tris, [3][3]f64{t0, t1, t2})
+				}
 			}
 		}
 
@@ -966,6 +973,7 @@ split_mesh_by_plane :: proc(
 	// -----------------------------------------------------------------------------------------
 	loops := make([dynamic]BPS_Loop, 0, 8, allocator)
 	nseg := len(segs)
+	cap_ok := true
 	if nseg > 0 {
 		used := make([]bool, nseg, allocator)
 		cells := make([]BPS_Cell, nseg, allocator)
@@ -1013,6 +1021,7 @@ split_mesh_by_plane :: proc(
 				lp.area = bps_loop_area(lp.pts[:])
 				append(&loops, lp)
 			} else {
+				cap_ok = false
 				delete(lp.pts)
 			}
 		}
@@ -1038,6 +1047,7 @@ split_mesh_by_plane :: proc(
 		// containment test and can pick the wrong parent when loops touch.
 		probe, have_probe := bps_hole_probe(loops[li].pts[:])
 		if !have_probe {
+			cap_ok = false
 			continue
 		}
 		for lj in 0 ..< n_loops {
@@ -1052,12 +1062,14 @@ split_mesh_by_plane :: proc(
 				best = lj
 			}
 		}
+		if best < 0 {
+			cap_ok = false
+		}
 		hole_parent[li] = best
 	}
 	res.cap_loops = n_loops
 
 	cap_tris := make([dynamic][3][3]f64, 0, 32, allocator)
-	cap_ok := true
 	for oi in 0 ..< n_loops {
 		if loops[oi].area <= BPS_AREA_TOL {
 			continue

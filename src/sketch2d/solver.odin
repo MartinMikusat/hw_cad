@@ -178,17 +178,20 @@ validate_constraint :: proc(c: Solver_Constraint, np, nl, nc: int) -> string {
 		if !all_finite(c.value, c.value2) { return "solver: Fixed_Point target is not finite" }
 	case .Coincident:
 		if !in_range(c.p0, np) || !in_range(c.p1, np) { return "solver: Coincident point index out of range" }
+		if c.p0 == c.p1 { return "solver: Coincident of a point with itself" }
 	case .Horizontal, .Vertical:
 		if !in_range(c.line0, nl) { return "solver: Horizontal/Vertical line index out of range" }
 	case .Distance_PP:
 		if !in_range(c.p0, np) || !in_range(c.p1, np) { return "solver: Distance_PP point index out of range" }
 		if !all_finite(c.value) { return "solver: Distance_PP distance is not finite" }
 		if c.value < 0 { return "solver: Distance_PP distance must be non-negative" }
+		if c.p0 == c.p1 { return "solver: Distance_PP of a point with itself" }
 	case .Parallel, .Perpendicular, .Equal_Length, .Angle:
 		if !in_range(c.line0, nl) || !in_range(c.line1, nl) {
 			return "solver: two-line constraint line index out of range"
 		}
 		if !all_finite(c.value) { return "solver: two-line constraint value is not finite" }
+		if c.line0 == c.line1 { return "solver: two-line constraint references the same line twice" }
 	case .Radius:
 		if !in_range(c.circle0, nc) { return "solver: Radius circle index out of range" }
 		if !all_finite(c.value) { return "solver: Radius value is not finite" }
@@ -207,9 +210,12 @@ validate_constraint :: proc(c: Solver_Constraint, np, nl, nc: int) -> string {
 			return "solver: Tangent_CC circle index out of range"
 		}
 		if !all_finite(c.value) { return "solver: Tangent_CC value is not finite" }
+		if c.circle0 == c.circle1 { return "solver: Tangent_CC references the same circle twice" }
 	case .Midpoint:
 		if !in_range(c.p0, np) { return "solver: Midpoint point index out of range" }
 		if !in_range(c.line0, nl) { return "solver: Midpoint line index out of range" }
+	case:
+		return "solver: unknown constraint kind"
 	}
 	return ""
 }
@@ -406,11 +412,15 @@ eval_system :: proc(e: ^Eval_Ctx, cons: []Solver_Constraint) -> int {
 			bx, by, _ := line_dir(e, c.line1)
 			crs := ax * by - ay * bx
 			dt := ax * bx + ay * by
-			// Wrap the angular difference into [-PI, PI] so targets near +-PI do not jump across
-			// the branch cut and drive the solver to the wrong orientation.
-			diff := math.atan2(crs, dt) - c.value
-			for diff > math.PI { diff -= 2.0 * math.PI }
-			for diff < -math.PI { diff += 2.0 * math.PI }
+			// Wrap in O(1) so huge angle targets can never spin the solver or lose precision.
+			two_pi := 2.0 * math.PI
+			target := c.value - two_pi * math.round(c.value / two_pi)
+			diff := math.atan2(crs, dt) - target
+			if diff > math.PI {
+				diff -= two_pi
+			} else if diff < -math.PI {
+				diff += two_pi
+			}
 			e.res[row] = diff
 			// theta = atan2(crs, dot): dtheta/dcrs = dot/|..|^2, dtheta/ddot = -crs/|..|^2.
 			sq := crs * crs + dt * dt
@@ -832,9 +842,14 @@ solver_solve :: proc(
 				for j := 0; j < nc; j += 1 {
 					if cr := cvar[j]; cr >= 0 {
 						tr[j] = rs[j] + step[cr]
-						if !(tr[j] >= RADIUS_MIN) { tr[j] = RADIUS_MIN }
 					}
-					if !mm_finite(tr[j]) { finite = false }
+					if !mm_finite(tr[j]) {
+						finite = false
+						continue
+					}
+					if cr := cvar[j]; cr >= 0 && tr[j] < RADIUS_MIN {
+						tr[j] = RADIUS_MIN
+					}
 				}
 				if !finite {
 					lambda = min(lambda * 10.0, LAMBDA_MAX)

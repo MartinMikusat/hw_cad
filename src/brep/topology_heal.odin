@@ -244,7 +244,7 @@ diagnose_mesh_gaps :: proc(
 	if m == nil {
 		return res
 	}
-	nv := len(m.vx)
+	nv := min(len(m.vx), min(len(m.vy), len(m.vz)))
 	tc := m.tri_count
 	if tc <= 0 {
 		tc = len(m.idx) / 3
@@ -441,8 +441,8 @@ heal_mesh_gaps :: proc(
 	if m == nil {
 		return res, "heal_mesh_gaps: mesh pointer is nil", false
 	}
-	if math.is_nan(tol_mm) || math.is_inf(tol_mm, 0) || tol_mm < 0.0 {
-		return res, "heal_mesh_gaps: tol_mm must be finite and non-negative", false
+	if math.is_nan(tol_mm) || math.is_inf(tol_mm, 0) || tol_mm < 0.0 || math.is_inf(tol_mm * tol_mm, 0) {
+		return res, "heal_mesh_gaps: tol_mm must be finite, non-negative, and square-safe", false
 	}
 	// Diagnostic radius, deliberately decoupled from the weld radius: welding snaps
 	// vertices onto the 0.001 mm identity grid, so residual seams can reach a small
@@ -453,7 +453,7 @@ heal_mesh_gaps :: proc(
 	search := max(tol_mm, TH_MIN_CELL) * 4.0
 	res.before = diagnose_mesh_gaps(m, search, alloc)
 
-	nv := len(m.vx)
+	nv := min(len(m.vx), min(len(m.vy), len(m.vz)))
 	tc := m.tri_count
 	if tc <= 0 {
 		tc = len(m.idx) / 3
@@ -594,7 +594,7 @@ heal_mesh_gaps :: proc(
 							continue
 						}
 						for j := head; j >= 0; j = nexts[j] {
-							if j == i {
+							if j <= i {
 								continue
 							}
 							pj := [3]f64{f64(m.vx[j]), f64(m.vy[j]), f64(m.vz[j])}
@@ -685,9 +685,15 @@ heal_mesh_gaps :: proc(
 	if n_tris == 0 {
 		res.mesh_data = mesh.Tri_Mesh{allocator = alloc}
 	} else {
-		res.mesh_data = mesh.mesh_from_triangles(tris[:n_tris], alloc, true)
+		// Skip the redundant mesh_check_watertight pass inside mesh_from_triangles; diagnose_mesh_gaps
+		// below runs the exact edge census and populates res.after.watertight.
+		res.mesh_data = mesh.mesh_from_triangles(tris[:n_tris], alloc, false)
 	}
 	res.after = diagnose_mesh_gaps(&res.mesh_data, search, alloc)
-	res.healed = res.after.watertight || res.after.open_edges < res.before.open_edges
+	res.mesh_data.watertight = res.after.watertight
+	res.healed = res.after.watertight ||
+		(res.mesh_data.tri_count > 0 &&
+		 res.after.open_edges < res.before.open_edges &&
+		 res.after.non_manifold_edges <= res.before.non_manifold_edges)
 	return res, "", true
 }
