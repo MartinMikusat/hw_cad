@@ -2749,3 +2749,39 @@ test_mcp_bearing_housing_and_spool_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, int(tool_num(spool_payload, "genus")), 1)
 }
 
+// Wave 52: the U-clevis / double-ear yoke must reach MCP end to end. It exports as the exact
+// 12-face AP242 shell (10 PLANE + 2 coaxial pin bores) and round-trips through cad_brep_dfm as
+// two identical 10 mm pin bores (pin_r 5).
+@(test)
+test_mcp_u_clevis_roundtrip :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	clevis_step := fmt.tprintf("/tmp/hwcad_mcp_u_clevis_%d.step", os.get_pid())
+	defer os.remove(clevis_step)
+
+	export_req := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":454,"method":"tools/call","params":{{"name":"cad_export_mech_step","arguments":{{"shape":"u-clevis","width":30,"depth":40,"base_h":8,"ear_h":24,"wall_t":6,"pin_r":5,"out_step":"%s"}}}}}}`,
+		clevis_step,
+	)
+	export_reply := handle_request(export_req)
+	testing.expect(t, strings.contains(export_reply, `"id":454`), "u-clevis export must preserve the id")
+	testing.expect(t, strings.contains(export_reply, `"isError":false`), export_reply)
+	export_payload := tool_text_json(t, export_reply)
+	testing.expect_value(t, int(tool_num(export_payload, "advanced_face_count")), 12)
+	testing.expect(t, os.exists(clevis_step), "u-clevis STEP must be written")
+
+	dfm_req := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":455,"method":"tools/call","params":{{"name":"cad_brep_dfm","arguments":{{"path":"%s"}}}}}}`,
+		clevis_step,
+	)
+	dfm_reply := handle_request(dfm_req)
+	testing.expect(t, strings.contains(dfm_reply, `"isError":false`), dfm_reply)
+	dfm_payload := tool_text_json(t, dfm_reply)
+	testing.expect(t, tool_bool(dfm_payload, "ok"), "the u-clevis brep DFM report must be ok")
+	testing.expect_value(t, int(tool_num(dfm_payload, "hole_count")), 2)
+	testing.expect(t, math.abs(tool_num(dfm_payload, "min_hole_diam_mm") - 10.0) <= 1e-3,
+		"the u-clevis smallest hole must be the 10 mm pin bore")
+	testing.expect(t, math.abs(tool_num(dfm_payload, "max_hole_diam_mm") - 10.0) <= 1e-3,
+		"the u-clevis largest hole must also be the 10 mm pin bore")
+}
+

@@ -1302,9 +1302,9 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"required":["path"]}}`,
 		`,`,
 		`{"name":"cad_export_mech_step",`,
-		`"description":"Export a lossless ISO 10303-21 AP242 ADVANCED_FACE STEP solid for a mechanical analytic part (tube, flange-bushing, l-bracket, u-channel, pocket-plate, counterbore-plate, tslot-plate, stair-block, dovetail-plate, rib-plate, rect-tube, hex-prism, hex-standoff, stepped-shaft, slotted-plate, c-channel, angle-gusset, hollow-sphere, multi-slot-plate, bolt-circle-plate, mounting-plate, pipe-flange, bolted-flange-hub, bearing-housing, or flange-spool), optionally writing it to disk.",`,
+		`"description":"Export a lossless ISO 10303-21 AP242 ADVANCED_FACE STEP solid for a mechanical analytic part (tube, flange-bushing, l-bracket, u-channel, pocket-plate, counterbore-plate, tslot-plate, stair-block, dovetail-plate, rib-plate, rect-tube, hex-prism, hex-standoff, stepped-shaft, slotted-plate, c-channel, angle-gusset, hollow-sphere, multi-slot-plate, bolt-circle-plate, mounting-plate, pipe-flange, bolted-flange-hub, bearing-housing, flange-spool, or u-clevis), optionally writing it to disk.",`,
 		`"inputSchema":{"type":"object","properties":{`,
-		`"shape":{"type":"string","enum":["tube","flange-bushing","l-bracket","u-channel","pocket-plate","counterbore-plate","tslot-plate","stair-block","dovetail-plate","rib-plate","rect-tube","hex-prism","hex-standoff","stepped-shaft","slotted-plate","c-channel","angle-gusset","hollow-sphere","multi-slot-plate","bolt-circle-plate","mounting-plate","pipe-flange","bolted-flange-hub","bearing-housing","flange-spool"],"description":"Mechanical solid kind"},`,
+		`"shape":{"type":"string","enum":["tube","flange-bushing","l-bracket","u-channel","pocket-plate","counterbore-plate","tslot-plate","stair-block","dovetail-plate","rib-plate","rect-tube","hex-prism","hex-standoff","stepped-shaft","slotted-plate","c-channel","angle-gusset","hollow-sphere","multi-slot-plate","bolt-circle-plate","mounting-plate","pipe-flange","bolted-flange-hub","bearing-housing","flange-spool","u-clevis"],"description":"Mechanical solid kind"},`,
 		`"name":{"type":"string","description":"STEP part name (default hw_cad_mech)"},`,
 		`"out_step":{"type":"string","description":"Optional output .step file path"},`,
 		`"outer_r":{"type":"number","description":"Tube or hollow-sphere outer radius in mm"},`,
@@ -1325,7 +1325,7 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"boss_h":{"type":"number","description":"Flange-bushing boss height in mm"},`,
 		`"hub_r":{"type":"number","description":"Bolted-flange-hub hub radius in mm"},`,
 		`"hub_h":{"type":"number","description":"Bolted-flange-hub hub height in mm"},`,
-		`"width":{"type":"number","description":"L-bracket width or U-channel width in mm"},`,
+		`"width":{"type":"number","description":"L-bracket width, U-channel width, or U-clevis width along X in mm"},`,
 		`"leg_x":{"type":"number","description":"L-bracket horizontal leg length in mm"},`,
 		`"leg_z":{"type":"number","description":"L-bracket vertical leg length in mm"},`,
 		`"t":{"type":"number","description":"Bracket or channel wall thickness in mm"},`,
@@ -1345,6 +1345,10 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"cb_r":{"type":"number","description":"Counterbore upper bore radius in mm"},`,
 		`"cb_depth":{"type":"number","description":"Counterbore upper depth in mm"},`,
 		`"corner_r":{"type":"number","description":"Mounting-plate corner radius in mm"},`,
+		`"depth":{"type":"number","description":"U-clevis ear-wall depth along Y in mm"},`,
+		`"ear_h":{"type":"number","description":"U-clevis ear-wall height above the base in mm"},`,
+		`"wall_t":{"type":"number","description":"U-clevis ear-wall thickness in mm"},`,
+		`"pin_r":{"type":"number","description":"U-clevis pin bore radius in mm"},`,
 		`"inset":{"type":"number","description":"Mounting-plate hole inset from the plate edge in mm"},`,
 		`"bolt_count":{"type":"integer","description":"Bolt-circle-plate or pipe-flange bolt hole count"},`,
 		`"pcd_r":{"type":"number","description":"Bolt-circle-plate or pipe-flange bolt pitch-circle radius in mm"},`,
@@ -1363,7 +1367,7 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"top_w":{"type":"number","description":"Dovetail-plate slot mouth width in mm"},`,
 		`"bot_w":{"type":"number","description":"Dovetail-plate slot floor width in mm"},`,
 		`"slot_depth":{"type":"number","description":"Dovetail-plate slot depth in mm"},`,
-		`"base_h":{"type":"number","description":"Rib-plate base slab height in mm"},`,
+		`"base_h":{"type":"number","description":"Rib-plate base slab height or U-clevis base slab height in mm"},`,
 		`"rib_t":{"type":"number","description":"Rib-plate rib thickness in mm"},`,
 		`"rib_h":{"type":"number","description":"Rib-plate rib height above the base in mm"},`,
 		`"r1":{"type":"number","description":"Stepped-shaft stage-1 radius in mm"},`,
@@ -1389,7 +1393,7 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`{"name":"cad_tbrep_euler_check",`,
 		`"description":"Bridge a trimmed analytic B-Rep solid to the oriented half-edge mesh and report its Euler characteristic, genus (for closed connected manifolds), vertex/edge/face counts, and validity, returning JSON.",`,
 		`"inputSchema":{"type":"object","properties":{`,
-		`"shape":{"type":"string","enum":["box","cylinder","tube","flange-bushing","l-bracket","u-channel","pocket-plate","chamfered-plate","rounded-plate","tslot-plate","stair-block","dovetail-plate","rib-plate","rect-tube","hex-prism","hex-standoff","stepped-shaft","slotted-plate","c-channel","angle-gusset","hollow-sphere","multi-slot-plate","bolt-circle-plate","mounting-plate","pipe-flange","bolted-flange-hub","bearing-housing","flange-spool"],"description":"Solid kind to build and check (including stepped-shaft, slotted-plate, c-channel, angle-gusset, hollow-sphere, multi-slot-plate, bolt-circle-plate, mounting-plate, pipe-flange, bolted-flange-hub, bearing-housing, and flange-spool)"},`,
+		`"shape":{"type":"string","enum":["box","cylinder","tube","flange-bushing","l-bracket","u-channel","pocket-plate","chamfered-plate","rounded-plate","tslot-plate","stair-block","dovetail-plate","rib-plate","rect-tube","hex-prism","hex-standoff","stepped-shaft","slotted-plate","c-channel","angle-gusset","hollow-sphere","multi-slot-plate","bolt-circle-plate","mounting-plate","pipe-flange","bolted-flange-hub","bearing-housing","flange-spool","u-clevis"],"description":"Solid kind to build and check (including stepped-shaft, slotted-plate, c-channel, angle-gusset, hollow-sphere, multi-slot-plate, bolt-circle-plate, mounting-plate, pipe-flange, bolted-flange-hub, bearing-housing, flange-spool, and u-clevis)"},`,
 		`"name":{"type":"string","description":"Solid name (default hw_cad_euler)"},`,
 		`"grid_res":{"type":"integer","description":"Tessellation grid resolution for the half-edge bridge (default 32)"},`,
 		`"sx":{"type":"number","description":"Box, plate, slotted-plate, or rect-tube X size in mm"},`,
@@ -1414,7 +1418,7 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"boss_h":{"type":"number","description":"Flange-bushing boss height in mm"},`,
 		`"hub_r":{"type":"number","description":"Bolted-flange-hub hub radius in mm"},`,
 		`"hub_h":{"type":"number","description":"Bolted-flange-hub hub height in mm"},`,
-		`"width":{"type":"number","description":"L-bracket, U-channel, T-slot plate, or stair-block width in mm"},`,
+		`"width":{"type":"number","description":"L-bracket, U-channel, T-slot plate, stair-block, or U-clevis width in mm"},`,
 		`"leg_x":{"type":"number","description":"L-bracket horizontal leg length in mm"},`,
 		`"leg_z":{"type":"number","description":"L-bracket vertical leg length in mm"},`,
 		`"t":{"type":"number","description":"Bracket or channel wall thickness in mm"},`,
@@ -1432,6 +1436,10 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"bolt_r":{"type":"number","description":"Bolt-circle-plate or pipe-flange bolt hole radius in mm"},`,
 		`"center_bore_r":{"type":"number","description":"Bolt-circle-plate or mounting-plate center bore radius in mm"},`,
 		`"chamfer":{"type":"number","description":"Chamfered-plate 45-degree corner chamfer size in mm"},`,
+		`"depth":{"type":"number","description":"U-clevis ear-wall depth along Y in mm"},`,
+		`"ear_h":{"type":"number","description":"U-clevis ear-wall height above the base in mm"},`,
+		`"wall_t":{"type":"number","description":"U-clevis ear-wall thickness in mm"},`,
+		`"pin_r":{"type":"number","description":"U-clevis pin bore radius in mm"},`,
 		`"mouth_w":{"type":"number","description":"T-slot plate mouth width in mm"},`,
 		`"neck_h":{"type":"number","description":"T-slot plate neck height in mm"},`,
 		`"slot_w":{"type":"number","description":"T-slot plate undercut slot width or slotted-plate slot X width in mm"},`,
@@ -1445,7 +1453,7 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"top_w":{"type":"number","description":"Dovetail-plate slot mouth width in mm"},`,
 		`"bot_w":{"type":"number","description":"Dovetail-plate slot floor width in mm"},`,
 		`"slot_depth":{"type":"number","description":"Dovetail-plate slot depth in mm"},`,
-		`"base_h":{"type":"number","description":"Rib-plate base slab height in mm"},`,
+		`"base_h":{"type":"number","description":"Rib-plate base slab height or U-clevis base slab height in mm"},`,
 		`"rib_t":{"type":"number","description":"Rib-plate rib thickness in mm"},`,
 		`"rib_h":{"type":"number","description":"Rib-plate rib height above the base in mm"},`,
 		`"r1":{"type":"number","description":"Stepped-shaft stage-1 radius in mm"},`,
@@ -6317,8 +6325,22 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 				return wrap(fmt.tprintf("%s: %s", shape, make_err), true, allocator)
 			}
 		}
+		case "u-clevis": {
+			make_err := ""
+			solid, make_err, ok = brep.tbrep_make_clevis(part_name, {0, 0, 0},
+				get_f64_arg(args, "width", 0),
+				get_f64_arg(args, "depth", 0),
+				get_f64_arg(args, "base_h", 0),
+				get_f64_arg(args, "ear_h", 0),
+				get_f64_arg(args, "wall_t", 0),
+				get_f64_arg(args, "pin_r", 0),
+				32, allocator)
+			if !ok && len(make_err) > 0 {
+				return wrap(fmt.tprintf("%s: %s", shape, make_err), true, allocator)
+			}
+		}
 		case:
-			return wrap(fmt.tprintf("unknown mechanical shape '%s' (expected tube|flange-bushing|l-bracket|u-channel|pocket-plate|counterbore-plate|tslot-plate|stair-block|dovetail-plate|rib-plate|rect-tube|hex-prism|hex-standoff|stepped-shaft|slotted-plate|c-channel|angle-gusset|hollow-sphere|multi-slot-plate|bolt-circle-plate|mounting-plate|pipe-flange|bolted-flange-hub|bearing-housing|flange-spool)", shape), true, allocator)
+			return wrap(fmt.tprintf("unknown mechanical shape '%s' (expected tube|flange-bushing|l-bracket|u-channel|pocket-plate|counterbore-plate|tslot-plate|stair-block|dovetail-plate|rib-plate|rect-tube|hex-prism|hex-standoff|stepped-shaft|slotted-plate|c-channel|angle-gusset|hollow-sphere|multi-slot-plate|bolt-circle-plate|mounting-plate|pipe-flange|bolted-flange-hub|bearing-housing|flange-spool|u-clevis)", shape), true, allocator)
 		}
 		if !ok {
 			return wrap(fmt.tprintf("invalid geometry parameters for mechanical shape '%s'", shape), true, allocator)
@@ -6616,8 +6638,17 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 				get_f64_arg(args, "flange_h", 0),
 				get_f64_arg(args, "barrel_h", 0),
 				segs, allocator)
+		case "u-clevis":
+			solid, make_err, ok = brep.tbrep_make_clevis(part_name, {0, 0, 0},
+				get_f64_arg(args, "width", 0),
+				get_f64_arg(args, "depth", 0),
+				get_f64_arg(args, "base_h", 0),
+				get_f64_arg(args, "ear_h", 0),
+				get_f64_arg(args, "wall_t", 0),
+				get_f64_arg(args, "pin_r", 0),
+				segs, allocator)
 		case:
-			return wrap(fmt.tprintf("unknown shape '%s' (expected box|cylinder|tube|flange-bushing|l-bracket|u-channel|pocket-plate|chamfered-plate|rounded-plate|tslot-plate|stair-block|dovetail-plate|rib-plate|rect-tube|hex-prism|hex-standoff|stepped-shaft|slotted-plate|c-channel|angle-gusset|hollow-sphere|multi-slot-plate|bolt-circle-plate|mounting-plate|pipe-flange|bolted-flange-hub|bearing-housing|flange-spool)", shape), true, allocator)
+			return wrap(fmt.tprintf("unknown shape '%s' (expected box|cylinder|tube|flange-bushing|l-bracket|u-channel|pocket-plate|chamfered-plate|rounded-plate|tslot-plate|stair-block|dovetail-plate|rib-plate|rect-tube|hex-prism|hex-standoff|stepped-shaft|slotted-plate|c-channel|angle-gusset|hollow-sphere|multi-slot-plate|bolt-circle-plate|mounting-plate|pipe-flange|bolted-flange-hub|bearing-housing|flange-spool|u-clevis)", shape), true, allocator)
 		}
 		if !ok {
 			if len(make_err) > 0 {
