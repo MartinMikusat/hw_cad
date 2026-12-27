@@ -1253,6 +1253,22 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"out_dxf":{"type":"string","description":"Optional output .dxf file path"},`,
 		`"layer":{"type":"string","description":"DXF layer name (default SKETCH)"}},`,
 		`"anyOf":[{"required":["spec"]},{"required":["path"]}]}}`,
+		`,`,
+		`{"name":"cad_export_analytic_step",`,
+		`"description":"Export a lossless ISO 10303-21 AP242 ADVANCED_FACE / MANIFOLD_SOLID_BREP STEP solid (no tessellation) for an analytic box, cylinder, sphere, or box-with-through-hole, optionally writing it to disk.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"shape":{"type":"string","enum":["box","cylinder","sphere","box-hole"],"description":"Analytic solid kind"},`,
+		`"name":{"type":"string","description":"STEP part name (default hw_cad_brep)"},`,
+		`"out_step":{"type":"string","description":"Optional output .step file path"},`,
+		`"sx":{"type":"number","description":"Box X size in mm"},`,
+		`"sy":{"type":"number","description":"Box Y size in mm"},`,
+		`"sz":{"type":"number","description":"Box Z size in mm"},`,
+		`"r":{"type":"number","description":"Cylinder or sphere radius in mm"},`,
+		`"h":{"type":"number","description":"Cylinder height in mm"},`,
+		`"hole_x":{"type":"number","description":"Through-hole X center in mm (for box-hole)"},`,
+		`"hole_y":{"type":"number","description":"Through-hole Y center in mm (for box-hole)"},`,
+		`"hole_r":{"type":"number","description":"Through-hole radius in mm (for box-hole)"}},`,
+		`"required":["shape"]}}`,
 		`]}`,
 	}
 	return strings.concatenate(parts[:], allocator)
@@ -5271,6 +5287,44 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		strings.write_string(&sb, json_quote(out_dxf, allocator))
 		strings.write_string(&sb, `,"dxf_preview":`)
 		strings.write_string(&sb, json_quote(preview, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_export_analytic_step":
+		shape := get_str_arg(args, "shape")
+		part_name := get_str_arg(args, "name")
+		if len(part_name) == 0 { part_name = "hw_cad_brep" }
+		out_step := get_str_arg(args, "out_step")
+		step_txt := ""
+		ok := false
+		switch shape {
+		case "box":
+			step_txt, ok = brep.export_analytic_box_step(part_name, {0, 0, 0}, {get_f64_arg(args, "sx", 0), get_f64_arg(args, "sy", 0), get_f64_arg(args, "sz", 0)}, allocator)
+		case "cylinder":
+			step_txt, ok = brep.export_analytic_cylinder_step(part_name, {0, 0, 0}, get_f64_arg(args, "r", 0), get_f64_arg(args, "h", 0), allocator)
+		case "sphere":
+			step_txt, ok = brep.export_analytic_sphere_step(part_name, {0, 0, 0}, get_f64_arg(args, "r", 0), allocator)
+		case "box-hole":
+			step_txt, ok = brep.export_analytic_box_with_hole_step(part_name, {0, 0, 0}, {get_f64_arg(args, "sx", 0), get_f64_arg(args, "sy", 0), get_f64_arg(args, "sz", 0)}, {get_f64_arg(args, "hole_x", 0), get_f64_arg(args, "hole_y", 0)}, get_f64_arg(args, "hole_r", 0), allocator)
+		case:
+			return wrap(fmt.tprintf("unknown analytic shape '%s' (expected box|cylinder|sphere|box-hole)", shape), true, allocator)
+		}
+		if !ok {
+			return wrap(fmt.tprintf("invalid geometry parameters for analytic shape '%s'", shape), true, allocator)
+		}
+		defer delete(step_txt, allocator)
+		if len(out_step) > 0 {
+			werr, wok := brep.write_analytic_step_file(out_step, step_txt)
+			if !wok {
+				return wrap(werr, true, allocator)
+			}
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"shape":`)
+		strings.write_string(&sb, json_quote(shape, allocator))
+		fmt.sbprintf(&sb, `,"bytes":%d,"advanced_face_count":%d,"out_step":`,
+			len(step_txt), strings.count(step_txt, "ADVANCED_FACE"))
+		strings.write_string(&sb, json_quote(out_step, allocator))
 		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
 	}

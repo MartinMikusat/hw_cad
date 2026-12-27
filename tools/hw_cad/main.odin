@@ -34,6 +34,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad pmi <file.step>")
 	fmt.println("  hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--glb out.glb] [--3mf out.3mf] [--step out.step] [--svg out.svg] [--hwcb out.hwcb]")
 	fmt.println("  hw_cad export-step <in.stl> <out.step> [--name PART]")
+	fmt.println("  hw_cad export-brep <box|cylinder|sphere|box-hole> <out.step> [params...] [--name PART]")
 	fmt.println("  hw_cad export-glb <in.stl|in.obj> <out.glb> [--flat]")
 	fmt.println("  hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]")
 	fmt.println("  hw_cad gear <teeth> <module_mm> <width_mm> <bore_r_mm> <out.stl>")
@@ -2731,6 +2732,92 @@ cmd_export_step :: proc(args: []string) -> int {
 	return 0
 }
 
+cmd_export_brep :: proc(args: []string) -> int {
+	if len(args) < 3 {
+		fmt.eprintln("usage: hw_cad export-brep <box sx sy sz | cylinder r h | sphere r | box-hole sx sy sz hx hy hr> <out.step> [--name PART]")
+		return 2
+	}
+	shape := args[0]
+	part_name := "hw_cad_brep"
+	clean := make([dynamic]string, 0, len(args) - 1, context.temp_allocator)
+	for i := 1; i < len(args); i += 1 {
+		if args[i] == "--name" && i + 1 < len(args) {
+			part_name = args[i + 1]
+			i += 1
+			continue
+		}
+		append(&clean, args[i])
+	}
+	parse_arg :: proc(s: string) -> (v: f64, ok: bool) {
+		val, pok := strconv.parse_f64(s)
+		return val, pok && !math.is_nan(val) && !math.is_inf(val, 0)
+	}
+	step_txt := ""
+	ok := false
+	out_path := ""
+	switch shape {
+	case "box":
+		if len(clean) != 4 {
+			fmt.eprintln("usage: hw_cad export-brep box <sx> <sy> <sz> <out.step> [--name PART]")
+			return 2
+		}
+		sx, ok1 := parse_arg(clean[0])
+		sy, ok2 := parse_arg(clean[1])
+		sz, ok3 := parse_arg(clean[2])
+		out_path = clean[3]
+		if !ok1 || !ok2 || !ok3 { fmt.eprintln("error: box dimensions must be finite numbers"); return 2 }
+		step_txt, ok = brep.export_analytic_box_step(part_name, {0, 0, 0}, {sx, sy, sz})
+	case "cylinder":
+		if len(clean) != 3 {
+			fmt.eprintln("usage: hw_cad export-brep cylinder <r> <h> <out.step> [--name PART]")
+			return 2
+		}
+		r, ok1 := parse_arg(clean[0])
+		h, ok2 := parse_arg(clean[1])
+		out_path = clean[2]
+		if !ok1 || !ok2 { fmt.eprintln("error: cylinder dimensions must be finite numbers"); return 2 }
+		step_txt, ok = brep.export_analytic_cylinder_step(part_name, {0, 0, 0}, r, h)
+	case "sphere":
+		if len(clean) != 2 {
+			fmt.eprintln("usage: hw_cad export-brep sphere <r> <out.step> [--name PART]")
+			return 2
+		}
+		r, ok1 := parse_arg(clean[0])
+		out_path = clean[1]
+		if !ok1 { fmt.eprintln("error: sphere radius must be a finite number"); return 2 }
+		step_txt, ok = brep.export_analytic_sphere_step(part_name, {0, 0, 0}, r)
+	case "box-hole":
+		if len(clean) != 7 {
+			fmt.eprintln("usage: hw_cad export-brep box-hole <sx> <sy> <sz> <hx> <hy> <hr> <out.step> [--name PART]")
+			return 2
+		}
+		sx, ok1 := parse_arg(clean[0])
+		sy, ok2 := parse_arg(clean[1])
+		sz, ok3 := parse_arg(clean[2])
+		hx, ok4 := parse_arg(clean[3])
+		hy, ok5 := parse_arg(clean[4])
+		hr, ok6 := parse_arg(clean[5])
+		out_path = clean[6]
+		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 { fmt.eprintln("error: box-hole parameters must be finite numbers"); return 2 }
+		step_txt, ok = brep.export_analytic_box_with_hole_step(part_name, {0, 0, 0}, {sx, sy, sz}, {hx, hy}, hr)
+	case:
+		fmt.eprintln("error: unknown export-brep shape (expected box|cylinder|sphere|box-hole):", shape)
+		return 2
+	}
+	if !ok {
+		fmt.eprintln("error: analytic AP242 B-rep export rejected invalid geometry parameters")
+		return 1
+	}
+	defer delete(step_txt)
+	werr, wok := brep.write_analytic_step_file(out_path, step_txt)
+	if !wok {
+		fmt.eprintln("error:", werr)
+		return 1
+	}
+	fmt.printf("Wrote AP242 ADVANCED_FACE STEP (%s): %s (%d bytes)\n", shape, out_path, len(step_txt))
+	return 0
+}
+
 cmd_eval :: proc(args: []string) -> int {
 	if len(args) < 1 { fmt.eprintln("usage: hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--glb out.glb] [--3mf out.3mf] [--step out.step] [--svg out.svg] [--hwcb out.hwcb]"); return 2 }
 	stl_out, obj_out, glb_out, tmf_out, hwcb_out, step_out, svg_out := "", "", "", "", "", "", ""
@@ -2824,6 +2911,8 @@ main :: proc() {
 		code = cmd_eval(os.args[2:])
 	case "export-step":
 		code = cmd_export_step(os.args[2:])
+	case "export-brep":
+		code = cmd_export_brep(os.args[2:])
 	case "export-glb":
 		code = cmd_export_glb(os.args[2:])
 	case "export-3mf":
