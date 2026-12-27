@@ -88,7 +88,7 @@ We avoid duplicating the hardest geometry math unnecessarily by using:
 4. **Native DFM, BVH, ray-casting, and tessellation:** SoA mesh buffers, parallel CPU + Metal compute kernels for undercut, wall-thickness, draft, overhang, interference, and clearance checks.
 5. **Direct Metal viewport & offscreen snapshots:** Instant-launch native macOS rendering with unified memory and zero browser/Chromium/Three.js overhead.
 6. **Incremental native B-rep/NURBS kernel:** Start with analytic primitives and surfaces (planes, cylinders, cones, spheres, tori), sketches, extrusions, revolves, and analytic booleans, then add general NURBS evaluation, surface-surface intersection, trimming, fillets/chamfers, shells/offsets, and STEP AP242 I/O—verified continuously against `OCCT` as the oracle.
-7. **Deterministic benchmark & parity harness from day one:** Interleaved A/B runs (median ± IQR), 1T instructions retired, peak RSS, and geometric/STEP parity suites modeled on `hw_printer/slicer/scripts/ab-bench.py` and `orca-ab-audit.py`.
+7. **Deterministic benchmark & parity harness from day one:** Native Odin interleaved A/B runner (median ± IQR), 1T instructions retired, peak RSS, and geometric/STEP parity suites modeled on the methodology of `hw_printer/slicer/scripts/ab-bench.py` and `orca-ab-audit.py` (**zero Python** in `hw_cad` itself).
 
 ## 5. What We Are Not Doing (and Why)
 
@@ -113,7 +113,7 @@ We avoid duplicating the hardest geometry math unnecessarily by using:
 - **Exit gate:** Ranked bottleneck table and locked v0 IR spec.
 
 ### Phase 1 — Native Shell, Viewport, 2D & Mesh/DFM Pipeline
-- Set up Odin build/test/dev/bench scripts (`build.sh`, `test.sh`, `ab-bench.py` style harness).
+- Set up Odin build/test/dev/bench scripts (`build.sh`, `test.sh`, native Odin A/B harness).
 - Stand up native daemon, CLI, MCP server, and `CAMetalLayer` + `hw_odin_rune` viewer.
 - Wire `hw_polygon` for 2D profiles, booleans, offsets, DXF export, and triangulation.
 - Implement native STL/3MF/GLB I/O, BVH, collision/interference, and parallel/Metal DFM checks.

@@ -20,5 +20,5 @@
 - [ ] Implement native STL/3MF/GLB I/O, BVH, collision/interference, and parallel CPU + Metal DFM checks (`cnc`, `sheet`, `molding`, `printing`) targeting >= 10x speedup over `docs/baselines.md`.
 - [ ] Stand up native CLI, daemon/MCP server, and `CAMetalLayer` + `hw_odin_rune` viewer.
 - [ ] Add optional dev-only `OCCT` C shim behind a build flag for immediate STEP viewing.
-- [x] Set up multi-domain CAD test corpus (`tests/corpus/manifest.json`, `scripts/fetch-corpus.sh`, `scripts/corpus-check.py`, `docs/test-suite.md`) — 611 validated STEP files (1.09 GB) + 530 SMLib fixtures + 11 torture specs + 5 planetary-gearbox meshes.
+- [x] Set up multi-domain CAD test corpus (`tests/corpus/manifest.json`, `tools/fetch_corpus`, `tools/corpus_check`, `scripts/fetch-corpus.sh`, `scripts/corpus-check.sh`, `docs/test-suite.md`) — 100% Odin (zero Python), 609 validated STEP files (981.7 MB) + 530 SMLib fixtures + 11 torture specs + 5 planetary-gearbox meshes.
 - [ ] Build executable differential test runner (primitives, booleans, fillets, shells, assemblies, DFM, STEP round-trips) once Phase 1 Odin core lands.

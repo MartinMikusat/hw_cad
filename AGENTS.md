@@ -8,6 +8,7 @@ Read [docs/plan.md](docs/plan.md) before proposing architectural changes.
 
 - **Target:** Apple Silicon (macOS ARM64) first. Use Metal, unified memory, NEON/ARM64 kernels, and explicit arenas/SoA layouts directly. Do not add WASM, WebGPU, browser, or cross-platform abstraction layers.
 - **Runtime:** Odin, Metal, minimal Objective-C (`AppKit`/`CAMetalLayer`), and optional ARM64 assembly for hot inner loops. Do not embed Python, Node.js, Electron, or Chromium in the shipped runtime.
+- **Zero Python anywhere:** Do not write **any** Python in `hw_cad` — including small scripts, corpus tools, validators, benchmarks, and test harnesses. Write all project code and tooling in **Odin** (minimal POSIX `bash` only as thin build/run wrappers).
 - **External solvers:** Keep specialized non-CAD engines (KiCad DRC/ERC, CalculiX, Netgen, MuJoCo, Blender) out-of-process behind clean optional adapters if/when needed. Do not rewrite them inside `hw_cad`.
 - **Test oracle:** OpenCascade (`OCCT`) and `text-to-cad` are permitted strictly as offline differential test oracles and benchmark baselines, never as required runtime dependencies of native `hw_cad` features (except during temporary Phase 1 bridge work behind a narrow C shim if explicitly adopted).
 
