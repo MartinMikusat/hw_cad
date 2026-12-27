@@ -47,6 +47,44 @@ DEFAULT_V1_CONFIG :: V1_Config{
 	printing_min_bed_area_mm2    = 25.0,
 }
 
+// v1_sanitize_config replaces non-finite / out-of-range thresholds with their documented
+// defaults. A NaN threshold silently disables a check (every comparison is false) and an angle
+// above the flat-dihedral bound would invert the bend window, so the scan must never see them.
+v1_sanitize_config :: proc(v: V1_Config) -> V1_Config {
+	out := v
+	if v1_non_finite(out.cnc_sharp_concave_deg) || out.cnc_sharp_concave_deg < 0 || out.cnc_sharp_concave_deg > 180 {
+		out.cnc_sharp_concave_deg = DEFAULT_V1_CONFIG.cnc_sharp_concave_deg
+	}
+	if v1_non_finite(out.cnc_min_internal_radius_mm) || out.cnc_min_internal_radius_mm < 0 {
+		out.cnc_min_internal_radius_mm = DEFAULT_V1_CONFIG.cnc_min_internal_radius_mm
+	}
+	if v1_non_finite(out.cnc_max_depth_to_width) || out.cnc_max_depth_to_width <= 0 {
+		out.cnc_max_depth_to_width = DEFAULT_V1_CONFIG.cnc_max_depth_to_width
+	}
+	if v1_non_finite(out.sheet_thickness_tol_mm) || out.sheet_thickness_tol_mm < 0 {
+		out.sheet_thickness_tol_mm = DEFAULT_V1_CONFIG.sheet_thickness_tol_mm
+	}
+	if v1_non_finite(out.sheet_min_thickness_mm) || out.sheet_min_thickness_mm < 0 {
+		out.sheet_min_thickness_mm = DEFAULT_V1_CONFIG.sheet_min_thickness_mm
+	}
+	if v1_non_finite(out.sheet_max_thickness_mm) || out.sheet_max_thickness_mm <= 0 {
+		out.sheet_max_thickness_mm = DEFAULT_V1_CONFIG.sheet_max_thickness_mm
+	}
+	if out.sheet_max_thickness_mm < out.sheet_min_thickness_mm {
+		out.sheet_min_thickness_mm, out.sheet_max_thickness_mm = out.sheet_max_thickness_mm, out.sheet_min_thickness_mm
+	}
+	if v1_non_finite(out.sheet_bend_min_deg) || out.sheet_bend_min_deg < 0 || out.sheet_bend_min_deg > V1_FLAT_DIHEDRAL_DEG {
+		out.sheet_bend_min_deg = DEFAULT_V1_CONFIG.sheet_bend_min_deg
+	}
+	if v1_non_finite(out.molding_max_aspect_ratio) || out.molding_max_aspect_ratio <= 0 {
+		out.molding_max_aspect_ratio = DEFAULT_V1_CONFIG.molding_max_aspect_ratio
+	}
+	if v1_non_finite(out.printing_min_bed_area_mm2) || out.printing_min_bed_area_mm2 < 0 {
+		out.printing_min_bed_area_mm2 = DEFAULT_V1_CONFIG.printing_min_bed_area_mm2
+	}
+	return out
+}
+
 V1_Metrics :: struct {
 	sharp_concave_edges:        int,
 	bend_edge_count:            int,
@@ -212,7 +250,7 @@ v1_sample_sheet_thickness :: proc(
 	b: ^mesh.BVH,
 	out: ^[dynamic]V1_Thickness_Sample,
 ) -> (nominal: f64, min_mm: f64, max_mm: f64, p95_mm: f64) {
-	if b == nil || m.tri_count == 0 {
+	if out == nil || b == nil || m == nil || m.tri_count <= 0 {
 		return 0, 0, 0, 0
 	}
 	// Every sample reads tri_area/nx/ny/nz/cx/cy/cz[t]; bail out instead of reading past a
@@ -308,6 +346,14 @@ check_v1_metrics :: proc(
 	v1 := DEFAULT_V1_CONFIG,
 	allocator := context.allocator,
 ) -> (report: Report, metrics: V1_Metrics) {
+	// A nil mesh (failed build, empty assembly) must report "nothing checked" instead of
+	// dereferencing the pointer to seed the report header.
+	if m == nil {
+		report.process = process
+		report.allocator = allocator
+		report.ok = true
+		return report, metrics
+	}
 	report = Report{
 		process    = process,
 		watertight = m.watertight,
@@ -316,14 +362,26 @@ check_v1_metrics :: proc(
 		allocator  = allocator,
 		ok         = true,
 	}
-	if m.tri_count == 0 {
+	if m.tri_count <= 0 {
 		return report, metrics
 	}
+
+	// Every threshold is used in a comparison, so sanitize once up front instead of letting a
+	// NaN/negative config value disarm a check.
+	thr := v1_sanitize_config(v1)
 
 	ext := [3]f32{
 		m.bounds_max[0] - m.bounds_min[0],
 		m.bounds_max[1] - m.bounds_min[1],
 		m.bounds_max[2] - m.bounds_min[2],
+	}
+	// An inverted or poisoned bounding box would push NaN through the aspect / depth ratios and
+	// the bed-contact band; clamp each extent to a usable non-negative value first.
+	for i in 0 ..< 3 {
+		e := ext[i]
+		if v1_non_finite(f64(e)) || e < 0 {
+			ext[i] = 0
+		}
 	}
 	diag := math.sqrt(f64(ext[0]) * f64(ext[0]) + f64(ext[1]) * f64(ext[1]) + f64(ext[2]) * f64(ext[2]))
 
@@ -342,10 +400,16 @@ check_v1_metrics :: proc(
 
 	total_area: f64 = 0
 	for t := 0; t < tri_n; t += 1 {
-		total_area += f64(m.tri_area[t])
+		// A single NaN/Inf triangle area would poison the sum and then the area ratios.
+		a := f64(m.tri_area[t])
+		if v1_non_finite(a) || a <= 0 { continue }
+		total_area += a
 	}
-	if total_area <= 0 {
-		total_area = m.surface_area_mm2
+	if v1_non_finite(total_area) || total_area <= 0 {
+		total_area = f64(m.surface_area_mm2)
+		if v1_non_finite(total_area) || total_area < 0 {
+			total_area = 0
+		}
 	}
 
 	// --- Bounding-box aspect ratio and CNC depth/width ratio ---
@@ -358,21 +422,32 @@ check_v1_metrics :: proc(
 	// --- Half-edge scan: sharp concave edges (CNC) and bend edges (Sheet) ---
 	// The scan must be contiguous (`t += 1`): a stride would drop the partner triangle of a
 	// shared edge and silently lose concave/bend edges on meshes above V1_MAX_EDGE_TRIS.
-	scan_tris := min(tri_n, V1_MAX_EDGE_TRIS)
+	// Indices and vertex positions are read for every scanned triangle; cap the scan by all
+	// three arrays so a stale/partial mesh is skipped rather than read out of bounds.
+	idx_tris := len(m.idx) / 3
+	vtx_n := min(len(m.vx), min(len(m.vy), len(m.vz)))
+	scan_tris := min(tri_n, min(V1_MAX_EDGE_TRIS, idx_tris))
+	if scan_tris < 0 {
+		scan_tris = 0
+	}
 	// Every scanned triangle contributes at most 3 distinct edges; pre-size so the map does
 	// not rehash while the half-edge scan runs.
 	edge_map := make(map[V1_Edge]V1_Edge_Ref, max(scan_tris * 3 + 16, 16), allocator)
 	defer delete(edge_map)
 
+	// Trig thresholds hoisted out of the scan: the dihedral angle is compared as a normal dot
+	// product (monotonically decreasing in the angle), so no acos runs per shared edge.
+	cos_sharp_concave := math.cos(clamp(thr.cnc_sharp_concave_deg, 0.0, 180.0) * math.PI / 180.0)
+	cos_bend_min := math.cos(clamp(thr.sheet_bend_min_deg, 0.0, 180.0) * math.PI / 180.0)
+	cos_flat_dihedral := math.cos(V1_FLAT_DIHEDRAL_DEG * math.PI / 180.0)
+
+	min_sharp_concave_dot := 1.0
 	max_sharp_concave_deg := 0.0
 	for t := 0; t < scan_tris; t += 1 {
-		if t * 3 + 2 >= len(m.idx) {
-			break
-		}
 		i0 := m.idx[t * 3 + 0]
 		i1 := m.idx[t * 3 + 1]
 		i2 := m.idx[t * 3 + 2]
-		if int(max(i0, max(i1, i2))) >= len(m.vx) {
+		if int(max(i0, max(i1, i2))) >= vtx_n {
 			continue
 		}
 		p := [3]V1_QPt{
@@ -407,7 +482,10 @@ check_v1_metrics :: proc(
 			n0 := [3]f64{f64(m.nx[t0]), f64(m.ny[t0]), f64(m.nz[t0])}
 			n1 := [3]f64{f64(m.nx[t1]), f64(m.ny[t1]), f64(m.nz[t1])}
 			dot_n := n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2]
-			dihedral_deg := math.acos(clamp(dot_n, -1.0, 1.0)) * 180.0 / math.PI
+			if v1_non_finite(dot_n) {
+				continue
+			}
+			dot_n = clamp(dot_n, -1.0, 1.0)
 
 			// Concave interior edge: the neighboring centroid lies on the positive
 			// (outward-normal) side of this triangle's plane, and vice versa.
@@ -420,17 +498,27 @@ check_v1_metrics :: proc(
 			side1 := -(d0[0] * n1[0] + d0[1] * n1[1] + d0[2] * n1[2])
 			concave := side0 > concave_eps && side1 > concave_eps
 
-			if concave && dihedral_deg >= v1.cnc_sharp_concave_deg {
+			// dot_n falls monotonically as the dihedral angle grows, so the angle tests are
+			// plain dot comparisons; the steepest angle is recovered once after the scan.
+			if concave && dot_n <= cos_sharp_concave {
 				metrics.sharp_concave_edges += 1
-				if dihedral_deg > max_sharp_concave_deg {
-					max_sharp_concave_deg = dihedral_deg
+				if dot_n < min_sharp_concave_dot {
+					min_sharp_concave_dot = dot_n
 				}
 			}
 			// Sheet metal bends are real bends in the convex AND the concave direction, so the
 			// count deliberately does not filter on `concave` (only the dihedral window).
-			if dihedral_deg >= v1.sheet_bend_min_deg && dihedral_deg <= V1_FLAT_DIHEDRAL_DEG {
+			if dot_n <= cos_bend_min && dot_n >= cos_flat_dihedral {
 				metrics.bend_edge_count += 1
 			}
+		}
+	}
+
+	// Steepest sharp concave dihedral, recovered from the extremal dot product (acos once).
+	if metrics.sharp_concave_edges > 0 {
+		max_sharp_concave_deg = math.acos(clamp(min_sharp_concave_dot, -1.0, 1.0)) * 180.0 / math.PI
+		if v1_non_finite(max_sharp_concave_deg) || max_sharp_concave_deg < 0 {
+			max_sharp_concave_deg = 0
 		}
 	}
 
@@ -453,22 +541,34 @@ check_v1_metrics :: proc(
 
 	// --- Planar area ratio, bed contact area, overhang area ratio ---
 	// Match dfm.odin / metal_gpu.odin convention: overhang_max_deg measured from vertical.
-	overhang_thresh := -math.sin(f64(cfg.overhang_max_deg) * math.PI / 180.0)
-	bed_z_limit := f64(m.bounds_min[2]) + V1_BED_CONTACT_Z_MM
+	// The angle is validated once here (non-finite / outside [0,90] falls back to the default)
+	// so sin() cannot feed a NaN threshold into the per-triangle comparison.
+	overhang_deg := f64(cfg.overhang_max_deg)
+	if v1_non_finite(overhang_deg) || overhang_deg < 0 || overhang_deg > 90 {
+		overhang_deg = f64(DEFAULT_CONFIG.overhang_max_deg)
+	}
+	overhang_thresh := -math.sin(overhang_deg * math.PI / 180.0)
+	// A poisoned bounds_min.z would make every face "near the bed" or none; only trust a finite
+	// bed plane, otherwise skip the contact band entirely.
+	bed_z := f64(m.bounds_min[2])
+	have_bed_plane := !v1_non_finite(bed_z)
+	bed_z_limit := bed_z + V1_BED_CONTACT_Z_MM
 	aligned_area: f64 = 0
 	overhang_area: f64 = 0
 	for t := 0; t < tri_n; t += 1 {
 		area := f64(m.tri_area[t])
-		if area <= 0 { continue }
+		if v1_non_finite(area) || area <= 0 { continue }
 		ax := math.abs(f64(m.nx[t]))
 		ay := math.abs(f64(m.ny[t]))
 		az := math.abs(f64(m.nz[t]))
+		if v1_non_finite(ax) || v1_non_finite(ay) || v1_non_finite(az) { continue }
 		if max(ax, max(ay, az)) >= V1_AXIS_ALIGN_TOL {
 			aligned_area += area
 		}
 		nz := f64(m.nz[t])
 		cz := f64(m.cz[t])
-		if nz < V1_BED_NORMAL_Z_MAX && cz <= bed_z_limit {
+		if v1_non_finite(nz) || v1_non_finite(cz) { continue }
+		if have_bed_plane && nz < V1_BED_NORMAL_Z_MAX && cz <= bed_z_limit {
 			metrics.bed_contact_area_mm2 += area
 			continue // bed-supported faces are contact, not overhangs
 		}
@@ -482,61 +582,62 @@ check_v1_metrics :: proc(
 	}
 
 	// --- Findings for the requested process ---
-	findings := make([dynamic]Finding, allocator)
+	// At most three findings are emitted for any process; reserve so the buffer never grows.
+	findings := make([dynamic]Finding, 0, 3, allocator)
 	switch process {
 	case .CNC:
 		if metrics.sharp_concave_edges > 0 {
 			v1_add_finding(&findings, allocator, .Warning, "cnc.sharp_concave_corner",
-				max_sharp_concave_deg, v1.cnc_sharp_concave_deg,
+				max_sharp_concave_deg, thr.cnc_sharp_concave_deg,
 				"%d sharp concave interior edge(s), steepest %.1f deg (limit %.1f deg); add internal corner fillets or use a smaller-radius cutter",
-				metrics.sharp_concave_edges, max_sharp_concave_deg, v1.cnc_sharp_concave_deg)
-			if v1.cnc_min_internal_radius_mm > 0 {
+				metrics.sharp_concave_edges, max_sharp_concave_deg, thr.cnc_sharp_concave_deg)
+			if thr.cnc_min_internal_radius_mm > 0 {
 				v1_add_finding(&findings, allocator, .Warning, "cnc.internal_radius",
-					0.0, v1.cnc_min_internal_radius_mm,
+					0.0, thr.cnc_min_internal_radius_mm,
 					"sharp internal edges imply a corner radius of 0.0 mm, below the R%.1f mm endmill minimum; model internal fillets >= R%.1f mm or switch to a ball/bull-nose cutter",
-					v1.cnc_min_internal_radius_mm, v1.cnc_min_internal_radius_mm)
+					thr.cnc_min_internal_radius_mm, thr.cnc_min_internal_radius_mm)
 			}
 		}
-		if depth_to_width > v1.cnc_max_depth_to_width {
+		if depth_to_width > thr.cnc_max_depth_to_width {
 			v1_add_finding(&findings, allocator, .Warning, "cnc.depth_to_width",
-				depth_to_width, v1.cnc_max_depth_to_width,
+				depth_to_width, thr.cnc_max_depth_to_width,
 				"part z-extent / min XY-extent is %.2f (limit %.2f; z %.1f mm, min XY %.1f mm); reduce pocket depth, widen the opening, or allow stepped/ball-nose tool access",
-				depth_to_width, v1.cnc_max_depth_to_width, f64(ext[2]), min_xy)
+				depth_to_width, thr.cnc_max_depth_to_width, f64(ext[2]), min_xy)
 		}
 
 	case .Sheet:
 		if metrics.bend_edge_count > 0 || metrics.sheet_nominal_thickness_mm > 0 {
 			nom := metrics.sheet_nominal_thickness_mm
-			if nom > 0 && nom < v1.sheet_min_thickness_mm {
+			if nom > 0 && nom < thr.sheet_min_thickness_mm {
 				v1_add_finding(&findings, allocator, .Warning, "sheet.thickness_min",
-					nom, v1.sheet_min_thickness_mm,
+					nom, thr.sheet_min_thickness_mm,
 					"sheet nominal thickness %.2f mm is below the %.2f mm minimum; thicken the sheet or choose a thinner-gauge process",
-					nom, v1.sheet_min_thickness_mm)
+					nom, thr.sheet_min_thickness_mm)
 			}
-			if nom > v1.sheet_max_thickness_mm {
+			if nom > thr.sheet_max_thickness_mm {
 				v1_add_finding(&findings, allocator, .Warning, "sheet.thickness_max",
-					nom, v1.sheet_max_thickness_mm,
+					nom, thr.sheet_max_thickness_mm,
 					"sheet nominal thickness %.2f mm exceeds the %.2f mm bendable maximum; reduce thickness, add relief cuts, or machine instead of bending",
-					nom, v1.sheet_max_thickness_mm)
+					nom, thr.sheet_max_thickness_mm)
 			}
 		}
 
 	case .Molding:
 		// A flat / near-degenerate part has no meaningful aspect ratio (max_ext / 1e-3 would
 		// report 100_000x), so only warn when the minimum extent is physically resolvable.
-		if min_ext >= V1_MIN_ASPECT_EXTENT_MM && metrics.bbox_aspect_ratio > v1.molding_max_aspect_ratio {
+		if min_ext >= V1_MIN_ASPECT_EXTENT_MM && metrics.bbox_aspect_ratio > thr.molding_max_aspect_ratio {
 			v1_add_finding(&findings, allocator, .Warning, "molding.aspect_ratio",
-				metrics.bbox_aspect_ratio, v1.molding_max_aspect_ratio,
+				metrics.bbox_aspect_ratio, thr.molding_max_aspect_ratio,
 				"part aspect ratio %.2f exceeds %.2f (extent %.1f mm / min extent %.1f mm); shorten the thin deep feature or split the part to improve moldability",
-				metrics.bbox_aspect_ratio, v1.molding_max_aspect_ratio, max_ext, min_ext)
+				metrics.bbox_aspect_ratio, thr.molding_max_aspect_ratio, max_ext, min_ext)
 		}
 
 	case .Printing:
-		if metrics.bed_contact_area_mm2 < v1.printing_min_bed_area_mm2 {
+		if metrics.bed_contact_area_mm2 < thr.printing_min_bed_area_mm2 {
 			v1_add_finding(&findings, allocator, .Warning, "printing.bed_contact",
-				metrics.bed_contact_area_mm2, v1.printing_min_bed_area_mm2,
+				metrics.bed_contact_area_mm2, thr.printing_min_bed_area_mm2,
 				"first-layer bed contact area %.2f mm^2 is below %.2f mm^2; add a brim/raft, orient a larger flat face onto the bed, or split the part",
-				metrics.bed_contact_area_mm2, v1.printing_min_bed_area_mm2)
+				metrics.bed_contact_area_mm2, thr.printing_min_bed_area_mm2)
 		}
 	}
 

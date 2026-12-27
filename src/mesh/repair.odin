@@ -81,8 +81,19 @@ repair_welded_of :: proc(remap: []u32, i: u32, vc: int) -> (wc: u32, ok: bool) {
 	return w, true
 }
 
-// Double-precision triangle area (mm^2) from the mesh positions.
+// Double-precision triangle area (mm^2) from the mesh positions. Returns 0 for a nil mesh,
+// a short SoA table, or out-of-range corners so callers never read past the arrays.
 repair_tri_area :: proc(m: ^Tri_Mesh, i0, i1, i2: u32) -> f64 {
+	if m == nil {
+		return 0.0
+	}
+	vc := len(m.vx)
+	if !repair_idx_in_range(i0, vc) || !repair_idx_in_range(i1, vc) || !repair_idx_in_range(i2, vc) {
+		return 0.0
+	}
+	if len(m.vy) < vc || len(m.vz) < vc {
+		return 0.0
+	}
 	ax, ay, az := f64(m.vx[i0]), f64(m.vy[i0]), f64(m.vz[i0])
 	bx, by, bz := f64(m.vx[i1]), f64(m.vy[i1]), f64(m.vz[i1])
 	cx, cy, cz := f64(m.vx[i2]), f64(m.vy[i2]), f64(m.vz[i2])
@@ -105,16 +116,27 @@ repair_weld_indices :: proc(
 	remap: []u32,
 	unique: int,
 ) {
-	vc := len(m.vx)
 	unique = 0
-	remap = make([]u32, vc, allocator)
+	if m == nil {
+		return remap, unique
+	}
+	vc := len(m.vx)
 	if vc == 0 {
 		return remap, unique
 	}
+	remap = make([]u32, vc, allocator)
+	// The returned table is always `len(m.vx)` long so callers can index it by source vertex;
+	// a short `vy`/`vz` pair marks the tail unweldable rather than reading out of bounds.
+	ny := len(m.vy)
+	nz := len(m.vz)
 	inv := repair_quant_inv(quant_mm)
 	key_to_new := make(map[Repair_Key]u32, vc, allocator)
 	next: u32 = 0
 	for i := 0; i < vc; i += 1 {
+		if i >= ny || i >= nz {
+			remap[i] = REPAIR_INVALID_INDEX
+			continue
+		}
 		// Reject NaN/±Inf and grid saturation before rounding: rounding garbage used to mint
 		// bogus welded classes and put an out-of-range f64 -> i64 cast on the fast path.
 		if !repair_coord_weldable(m.vx[i], inv) ||
@@ -137,9 +159,20 @@ repair_weld_indices :: proc(
 }
 
 repair_uf_find :: proc(parent: []u32, x: u32) -> u32 {
+	// Ids come from welded classes and face slots, but a malformed caller id used to read past
+	// the table; clamping here keeps the pass total instead of faulting.
+	if len(parent) == 0 || int(x) >= len(parent) {
+		return x
+	}
 	root := x
+	steps := 0
 	for parent[root] != root {
 		root = parent[root]
+		// A cycle means a corrupt table: bail out instead of spinning forever.
+		steps += 1
+		if steps > len(parent) {
+			return x
+		}
 	}
 	// Path compression (iterative, no recursion).
 	y := x
@@ -154,6 +187,13 @@ repair_uf_find :: proc(parent: []u32, x: u32) -> u32 {
 // Union by size keeps find() shallow on dense non-manifold fans; ties resolve on the lower
 // root index so the resulting components stay deterministic.
 repair_uf_union :: proc(parent: []u32, size: []u32, a, b: u32) {
+	// `parent` and `size` are indexed in lockstep, so both must cover the id space.
+	if len(parent) == 0 || len(size) != len(parent) {
+		return
+	}
+	if int(a) >= len(parent) || int(b) >= len(parent) {
+		return
+	}
 	ra := repair_uf_find(parent, a)
 	rb := repair_uf_find(parent, b)
 	if ra == rb {
@@ -338,7 +378,9 @@ mesh_weld_vertices :: proc(
 	}
 
 	// Survivor pass: invalid/collapsed triangles are dropped, and coincident duplicates are
-	// rejected with a 12-byte sorted welded-triple key (min, mid, max).
+	// rejected with a 12-byte sorted welded-triple key (min, mid, max). The sort makes a
+	// reversed duplicate collide with its twin too. First-wins is deliberate: cancelling the
+	// pair would punch a hole in an otherwise closed shell.
 	seen := make(map[[3]u32]struct{}, tc, context.temp_allocator)
 	defer delete(seen)
 	triples := make([dynamic][3]u32, 0, tc, context.temp_allocator)
@@ -465,7 +507,9 @@ mesh_analyze_topology :: proc(
 		} else {
 			area = repair_tri_area(m, i0, i1, i2)
 		}
-		if area <= 1e-12 {
+		// `!(area > tol)` instead of `area <= tol` so a NaN area (poisoned cached value or a
+		// degenerate cross product) counts as degenerate instead of slipping through.
+		if !(area > 1e-12) {
 			degenerate += 1
 		}
 		append(&welded, a, b, c)
@@ -522,15 +566,23 @@ mesh_analyze_topology :: proc(
 }
 
 // Reverses triangle orientation in place and refreshes derived geometry (normals, volume).
+// Reordering `idx` needs no allocation, so the flip still happens when the mesh has no
+// allocator; only the derived-array refresh is skipped in that case.
 mesh_flip_winding :: proc(m: ^Tri_Mesh) {
-	if m == nil || m.allocator.procedure == nil {
+	if m == nil {
 		return
 	}
 	tc := len(m.idx) / 3
+	if tc == 0 {
+		return
+	}
 	for t := 0; t < tc; t += 1 {
 		tmp := m.idx[t * 3 + 1]
 		m.idx[t * 3 + 1] = m.idx[t * 3 + 2]
 		m.idx[t * 3 + 2] = tmp
+	}
+	if m.allocator.procedure == nil {
+		return
 	}
 	repair_free_derived(m)
 	mesh_compute_derived(m)
@@ -576,9 +628,18 @@ mesh_ensure_outward_winding :: proc(m: ^Tri_Mesh) -> bool {
 		repair_uf_union(parent, size, b, c)
 	}
 
-	// Signed volume x6 accumulated per shell, shifted to the first vertex to keep f64
-	// cancellation low far from the origin.
-	ox, oy, oz := f64(m.vx[0]), f64(m.vy[0]), f64(m.vz[0])
+	// Signed volume x6 accumulated per shell, shifted to a reference vertex to keep f64
+	// cancellation low far from the origin. The reference must be a *weldable* vertex: taking
+	// vx[0] blindly let one NaN/Inf import vertex poison every shell sum, so nothing ever
+	// flipped. Falls back to (0,0,0) when no vertex is weldable (then no triangle is counted).
+	ox, oy, oz: f64
+	for i := 0; i < vc; i += 1 {
+		if _, weldable := repair_welded_of(remap, u32(i), vc); !weldable {
+			continue
+		}
+		ox, oy, oz = f64(m.vx[i]), f64(m.vy[i]), f64(m.vz[i])
+		break
+	}
 	for t := 0; t < tc; t += 1 {
 		i0 := m.idx[t * 3 + 0]
 		i1 := m.idx[t * 3 + 1]

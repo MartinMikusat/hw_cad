@@ -22,6 +22,11 @@ GT2_PULLEY_MIN_PTS_PER_TOOTH :: 4
 GT2_PULLEY_MAX_PTS_PER_TOOTH :: 24
 GT2_PULLEY_DEFAULT_FLANGE_ADD_MM :: 1.5
 
+// hw_polygon caps one closed loop at 65536 vertices. The tooth grid is bounded
+// far below that by the teeth * pts_per_tooth clamps, but the guard keeps a
+// future limit raise from silently truncating or overflowing the outline.
+GT2_PULLEY_MAX_POLY_VERTS :: 65536
+
 // GT2 addendum slack: the belt rides on the pitch line, so the tooth tip sits
 // 0.254 * pitch / 2 inside the pitch radius (0.254 mm at the 2 mm pitch).
 GT2_PULLEY_TIP_INSET :: 0.254
@@ -113,18 +118,34 @@ gt2_pulley_tooth_loop :: proc(
 	outer_r, root_r: f64,
 	allocator := context.temp_allocator,
 ) -> [][2]f64 {
+	// Defensive: the tooth fraction table is indexed by pts_per_tooth, so a
+	// degenerate request must not reach the division below.
+	if teeth < 1 || pts_per_tooth < 1 {
+		return make([][2]f64, 0, allocator)
+	}
 	n := teeth * pts_per_tooth
 	loop := make([][2]f64, n, allocator)
 	span := outer_r - root_r
 	pitch_angle := 2.0 * math.PI / f64(teeth)
 	inv_pts := 1.0 / f64(pts_per_tooth)
+
+	// The radius depends only on the position inside one period, so the tooth
+	// profile is resolved once per period instead of once per tooth.
+	radii := make([]f64, pts_per_tooth, allocator)
+	defer delete(radii, allocator)
+	for j in 0 ..< pts_per_tooth {
+		radii[j] = root_r + span * gt2_pulley_tooth_fraction(f64(j) * inv_pts)
+	}
+
+	base := 0
 	for tooth in 0 ..< teeth {
+		tooth_f := f64(tooth)
 		for j in 0 ..< pts_per_tooth {
-			t := f64(j) * inv_pts
-			r := root_r + span * gt2_pulley_tooth_fraction(t)
-			theta := pitch_angle * (f64(tooth) + t)
-			loop[tooth * pts_per_tooth + j] = [2]f64{r * math.cos(theta), r * math.sin(theta)}
+			r := radii[j]
+			theta := pitch_angle * (tooth_f + f64(j) * inv_pts)
+			loop[base + j] = [2]f64{r * math.cos(theta), r * math.sin(theta)}
 		}
+		base += pts_per_tooth
 	}
 	return loop
 }
@@ -147,10 +168,14 @@ gt2_pulley_samples_to_f32 :: proc(
 // counter-clockwise loops are positive, clockwise ones negative.
 gt2_pulley_loop_area :: proc(loop: [][2]f32) -> f64 {
 	n := len(loop)
+	if n < 3 {
+		return 0
+	}
 	acc: f64 = 0
-	for j in 0 ..< n {
-		k := (j + 1) % n
-		acc += f64(loop[j][0]) * f64(loop[k][1]) - f64(loop[k][0]) * f64(loop[j][1])
+	prev := loop[n - 1]
+	for p in loop {
+		acc += f64(prev[0]) * f64(p[1]) - f64(p[0]) * f64(prev[1])
+		prev = p
 	}
 	return acc * 0.5
 }
@@ -272,13 +297,31 @@ make_gt2_pulley_mesh :: proc(
 	if !(outer_r > 0) || !(root_r > 0) {
 		return {}, "GT2 pulley tooth_depth_mm cuts past the tooth tip, lower tooth_depth_mm so the root radius stays positive", false
 	}
+	// The tip radius comes from teeth * pitch, so a legal pitch can still
+	// describe a pulley far past the plate size cap: check the real diameter.
+	if 2.0 * outer_r > PLATE_MAX_DIM_MM {
+		return {}, "GT2 pulley teeth * pitch_mm puts the tip diameter past the plate size cap, lower teeth or pitch_mm", false
+	}
 	if spec.bore_r_mm >= root_r {
 		return {}, "GT2 pulley bore_r_mm must fit strictly inside the root radius, lower bore_r_mm or raise teeth/pitch_mm", false
+	}
+	if spec.belt_width_mm < PLATE_MIN_THICK_MM {
+		return {}, "GT2 pulley belt_width_mm is under the minimum plate thickness, raise belt_width_mm to the real belt face width", false
+	}
+	if spec.flange_t_mm > 0 && spec.flange_t_mm < PLATE_MIN_THICK_MM {
+		return {}, "GT2 pulley flange_t_mm is under the minimum plate thickness, raise flange_t_mm or set it to 0 for a plain pulley", false
 	}
 
 	pts_per_tooth := gt2_pulley_pts_per_tooth(spec.pts_per_tooth)
 	flange_t := spec.flange_t_mm
 	total_h := spec.belt_width_mm + 2.0 * flange_t
+	if total_h > PLATE_MAX_DIM_MM {
+		return {}, "GT2 pulley belt_width_mm + 2 * flange_t_mm exceeds the plate size cap, lower belt_width_mm or flange_t_mm", false
+	}
+	n := spec.teeth * pts_per_tooth
+	if n > GT2_PULLEY_MAX_POLY_VERTS {
+		return {}, "GT2 pulley outline exceeds the 65536 vertex polygon cap, lower teeth or pts_per_tooth", false
+	}
 	temp := context.temp_allocator
 
 	if !(flange_t > 0) {
@@ -290,27 +333,38 @@ make_gt2_pulley_mesh :: proc(
 		plain_loops := make([dynamic][][2]f64, 0, 2, temp)
 		defer delete(plain_loops)
 		append(&plain_loops, profile)
+		// Odin defers are block scoped, so the bore ring must be released at
+		// procedure scope: freeing it inside the `if` would hand
+		// plate_mesh_from_loops a dangling loop.
+		bore_ring: [][2]f64
 		if spec.bore_r_mm > 0 {
-			bore_ring := plate_circle_loop([2]f64{}, spec.bore_r_mm, plate_segs(4 * pts_per_tooth), true, temp)
-			defer delete(bore_ring, temp)
+			bore_ring = plate_circle_loop([2]f64{}, spec.bore_r_mm, plate_segs(4 * pts_per_tooth), true, temp)
 			append(&plain_loops, bore_ring)
 		}
+		defer delete(bore_ring, temp)
 		return plate_mesh_from_loops(plain_loops[:], spec.belt_width_mm, allocator)
 	}
 
 	// Flanged pulley: every rim shares the tooth grid so the step annuli can be
 	// stitched index-to-index, which is what keeps the stack a single manifold.
-	n := spec.teeth * pts_per_tooth
 	flange_r := outer_r + gt2_pulley_flange_add(spec)
+	if 2.0 * flange_r > PLATE_MAX_DIM_MM {
+		return {}, "GT2 pulley flange diameter exceeds the plate size cap, lower flange_add_mm or use fewer teeth", false
+	}
+	if !(flange_r > outer_r) {
+		return {}, "GT2 pulley flange_add_mm leaves no overhang past the tooth tip, raise flange_add_mm or set flange_t_mm to 0", false
+	}
 	tooth_f64 := gt2_pulley_tooth_loop(spec.teeth, pts_per_tooth, outer_r, root_r, temp)
 	defer delete(tooth_f64, temp)
 	flange_f64 := plate_circle_loop([2]f64{}, flange_r, n, false, temp)
 	defer delete(flange_f64, temp)
+	// These releases stay at procedure scope: a `defer` inside the `if` below
+	// would free the bore rims before the facet stack reads them.
 	bore_f64: [][2]f64
 	if spec.bore_r_mm > 0 {
 		bore_f64 = plate_circle_loop([2]f64{}, spec.bore_r_mm, n, false, temp)
-		defer delete(bore_f64, temp)
 	}
+	defer delete(bore_f64, temp)
 
 	tooth := gt2_pulley_samples_to_f32(tooth_f64, temp)
 	defer delete(tooth, temp)
@@ -319,8 +373,8 @@ make_gt2_pulley_mesh :: proc(
 	bore: [][2]f32
 	if spec.bore_r_mm > 0 {
 		bore = gt2_pulley_samples_to_f32(bore_f64, temp)
-		defer delete(bore, temp)
 	}
+	defer delete(bore, temp)
 
 	z_step_bot := flange_t
 	z_step_top := flange_t + spec.belt_width_mm

@@ -10,6 +10,40 @@ import poly "polygon:"
 // Role: Build indexed solids from parallel sections or transported path frames.
 // Wiring: Share snapped ring indices across caps and walls, then publish valid solids.
 
+// Bounds keep one hostile or accidental call from exhausting memory: rings and
+// stations both scale the index buffer, so they are capped before any `make`.
+SECTION_MAX_RING :: 1 << 12
+SECTION_MAX_VERTICES :: 1 << 18
+
+section_finite3 :: proc(v: [3]f64) -> bool {
+	for x in v {
+		if math.is_nan(x) || math.is_inf(x, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// Signed doubled area in grid units. Used to keep a snapped ring CCW without
+// rounding through mm and without trusting a degenerate ring to have a sign.
+section_ring_area2 :: proc(ring: poly.Path64) -> i128 {
+	n := len(ring)
+	area: i128
+	for p, i in ring {
+		q := ring[(i+1)%n]
+		area += i128(p.x) * i128(q.y) - i128(q.x) * i128(p.y)
+	}
+	return area
+}
+
+// Cyclic reversal that pins index 0, so the seam vertex keeps its position.
+section_reverse_ring :: proc(ring: poly.Path64) {
+	for i := 1; i < len(ring) - i; i += 1 {
+		j := len(ring) - i
+		ring[i], ring[j] = ring[j], ring[i]
+	}
+}
+
 section_profile :: proc(points: [][2]f64, scale: i64) -> poly.Path64 {
 	if len(points) < 3 || scale <= 0 {
 		return nil
@@ -32,10 +66,7 @@ section_profile :: proc(points: [][2]f64, scale: i64) -> poly.Path64 {
 		return nil
 	}
 	if area < 0 {
-		for i := 1; i < len(ring) - i; i += 1 {
-			j := len(ring) - i
-			ring[i], ring[j] = ring[j], ring[i]
-		}
+		section_reverse_ring(ring)
 	}
 	return ring
 }
@@ -50,6 +81,9 @@ section_between :: proc(a, p, b: poly.Point64) -> bool {
 // the incident triangle, including when two sides of one triangle need splits.
 section_cap :: proc(ring: poly.Path64, scale: i64, dst: []u32, base: u32, reverse: bool) -> bool {
 	n := len(ring)
+	if n < 3 || len(dst) < 3*(n-2) {
+		return false
+	}
 	corners := make([dynamic]poly.Point64, 0, n, context.temp_allocator)
 	index := make(map[poly.Point64]int, n, context.temp_allocator)
 	for p, i in ring {
@@ -113,6 +147,11 @@ section_cap :: proc(ring: poly.Path64, scale: i64, dst: []u32, base: u32, revers
 			return false
 		}
 	}
+	// Boundary splits restore exactly the omitted samples, so any other count
+	// would leave `dst` partly unwritten and only surface as a closure failure.
+	if len(tris) != n - 2 {
+		return false
+	}
 	for tri, i in tris {
 		for v, j in tri {
 			dst[3*i + (2-j if reverse else j)] = base + u32(v)
@@ -126,7 +165,7 @@ section_mesh :: proc(
 ) -> (m: mesh.Tri_Mesh, ok: bool) {
 	count, n := len(vertices), len(first)
 	// Every ring must be the same length, otherwise the wall strides below alias.
-	if n < 3 || count < n || count % n != 0 {
+	if n < 3 || count < n || count % n != 0 || n > SECTION_MAX_RING || count > SECTION_MAX_VERTICES {
 		return {}, false
 	}
 	spans := count / n if closed else count / n - 1
@@ -166,6 +205,13 @@ section_mesh :: proc(
 	m.vy = make([]f32, count, allocator)
 	m.vz = make([]f32, count, allocator)
 	for p, i in vertices {
+		// Non-finite mm output would reach the normals and the volume as NaN, so
+		// reject it here instead of publishing a mesh that only fails later.
+		x, y, z := f64(p[0]), f64(p[1]), f64(p[2])
+		if !section_finite3({x, y, z}) {
+			mesh.mesh_destroy(&m)
+			return {}, false
+		}
 		m.vx[i], m.vy[i], m.vz[i] = p[0], p[1], p[2]
 	}
 	mesh.mesh_compute_derived(&m)
@@ -221,6 +267,11 @@ loft_resample :: proc(ring: poly.Path64, n: int, scale: i64) -> poly.Path64 {
 		at += 1
 		a, b := ring[i], ring[(i+1)%m]
 		adds := per_edge[i]
+		// The per-edge split must fit the remaining grid exactly; a shortfall
+		// would leave zero samples behind and skew the parameterization.
+		if adds < 0 || adds > n - at {
+			return nil
+		}
 		for k in 0 ..< adds {
 			t := f64(k+1) / f64(adds+1)
 			x := f64(a.x) + t * f64(b.x-a.x)
@@ -237,6 +288,21 @@ loft_resample :: proc(ring: poly.Path64, n: int, scale: i64) -> poly.Path64 {
 	out := make(poly.Path64, n, context.temp_allocator)
 	for p, i in points {
 		out[i] = {x = sketch2d.mm_to_grid(p[0], scale), y = sketch2d.mm_to_grid(p[1], scale)}
+	}
+	for p, i in out {
+		// Two samples snapped onto one grid point make a degenerate wall quad;
+		// report an unusable section instead of emitting a non-manifold wall.
+		if p == out[(i+1)%n] {
+			return nil
+		}
+	}
+	area := section_ring_area2(out)
+	if area == 0 {
+		return nil
+	}
+	// Snapping can flip a sliver edge, so re-assert the CCW winding the caps assume.
+	if area < 0 {
+		section_reverse_ring(out)
 	}
 	return out
 }
@@ -290,15 +356,21 @@ loft_profiles_mesh :: proc(
 			n = max(n, len(loop), 32)
 		}
 	}
+	// Bound the vertex budget before allocating: n * sections drives the ring,
+	// vertex and index buffers at once, so a dense caller must fail here.
+	if n > SECTION_MAX_RING || n*len(profiles_xy) > SECTION_MAX_VERTICES {
+		return {}, 0, {kind = .Param_Out_Of_Range, message = "loft sections are too dense, reduce the points per section or the number of profiles"}
+	}
 	vertices := make([][3]f32, n*len(profiles_xy), context.temp_allocator)
 	first, prev: poly.Path64
 	for loop, i in profiles_xy {
 		ring := section_profile(loop, scale)
-		if len(ring) > 0 {
-			ring = loft_resample(ring, n, scale)
-		}
 		if len(ring) < 3 {
 			return {}, 0, {kind = .Sketch_Open_Profile, message = "use loft sections with three distinct points and nonzero area on the grid"}
+		}
+		ring = loft_resample(ring, n, scale)
+		if len(ring) == 0 {
+			return {}, 0, {kind = .Topology_Invalid, message = "loft section cannot be resampled to the shared vertex count, it collapses onto the grid, space its points further apart"}
 		}
 		if len(ring) != n {
 			return {}, 0, {kind = .Topology_Invalid, message = "loft sections must resample to a shared vertex count, check for zero-length or duplicated section edges"}
@@ -340,12 +412,17 @@ rmf_reflect :: proc(v, normal: [3]f64) -> [3]f64 {
 }
 
 rmf_finite :: proc(v: [3]f64) -> bool {
-	for x in v {
-		if math.is_nan(x) || math.is_inf(x, 0) {
-			return false
-		}
+	return section_finite3(v) && csg_dot(v, v) > 1e-18
+}
+
+// Stable axis perpendicular to `t`: seeds a frame and recovers one when the
+// double reflection cancels to nothing (for example axis parallel to tangent).
+rmf_perp_seed :: proc(t: [3]f64) -> [3]f64 {
+	seed := [3]f64{1, 0, 0}
+	if math.abs(t[0]) > 0.9 {
+		seed = {0, 1, 0}
 	}
-	return csg_dot(v, v) > 1e-18
+	return rmf_unit(seed - t * csg_dot(seed, t))
 }
 
 // Wang et al. double reflection. The chord reflects both the old tangent
@@ -355,8 +432,13 @@ rmf_transport :: proc(axis, t0, t1, chord: [3]f64) -> [3]f64 {
 	next := rmf_reflect(reflected, t1 - rmf_reflect(t0, chord))
 	perp := next - t1 * csg_dot(next, t1)
 	// A near-cancelling reflection leaves a tiny vector whose direction is noise.
-	if !rmf_finite(perp) || csg_dot(perp, perp) < 1e-18 {
+	if !rmf_finite(perp) {
 		perp = axis - t1 * csg_dot(axis, t1)
+	}
+	if !rmf_finite(perp) {
+		// The incoming axis is itself parallel to the new tangent, so the
+		// projection above has no direction left: reseed from a stable basis.
+		perp = rmf_perp_seed(t1)
 	}
 	return rmf_unit(perp)
 }
@@ -369,9 +451,21 @@ sweep_profile_along_path_mesh :: proc(
 	if count < (3 if closed_path else 2) || scale <= 0 {
 		return {}, 0, {kind = .Param_Out_Of_Range, message = "sweep needs a positive grid scale and two stations, or three for a closed path"}
 	}
+	for station in path_3d {
+		if !section_finite3(station) {
+			return {}, 0, {kind = .Param_Out_Of_Range, message = "supply finite sweep stations"}
+		}
+	}
+	if count > SECTION_MAX_VERTICES {
+		return {}, 0, {kind = .Param_Out_Of_Range, message = "sweep path has too many stations"}
+	}
 	ring := section_profile(profile_2d, scale)
 	if len(ring) < 3 {
 		return {}, 0, {kind = .Sketch_Open_Profile, message = "use a sweep profile with three distinct points and nonzero area on the grid"}
+	}
+	// Both the ring and the station count multiply the vertex and index buffers.
+	if len(ring) > SECTION_MAX_RING || len(ring)*count > SECTION_MAX_VERTICES {
+		return {}, 0, {kind = .Param_Out_Of_Range, message = "sweep profile is too dense for its path, reduce the section points or the stations"}
 	}
 	segments := count if closed_path else count - 1
 	dirs := make([][3]f64, segments, context.temp_allocator)
@@ -384,6 +478,10 @@ sweep_profile_along_path_mesh :: proc(
 		}
 		dirs[i] = chord / length
 		dist[i+1] = dist[i] + length
+		// Arc length drives the seam correction and its scale; keep it finite.
+		if !(dist[i+1] > dist[i]) || math.is_inf(dist[i+1], 0) {
+			return {}, 0, {kind = .Param_Out_Of_Range, message = "sweep path arc length is not representable, rescale the station coordinates"}
+		}
 	}
 	tangents := make([][3]f64, count, context.temp_allocator)
 	axes := make([][3]f64, count, context.temp_allocator)
@@ -393,17 +491,19 @@ sweep_profile_along_path_mesh :: proc(
 		} else if !closed_path && i == count-1 {
 			tangents[i] = dirs[segments-1]
 		} else {
-			tangents[i] = rmf_unit(dirs[(i+segments-1)%segments] + dirs[i])
+			// Nearly opposite neighbours cancel the mitre direction down to
+			// rounding noise, which would silently twist every later station.
+			turn := dirs[(i+segments-1)%segments] + dirs[i]
+			if math.sqrt(csg_dot(turn, turn)) < 1e-6 {
+				return {}, 0, {kind = .Topology_Invalid, message = fmt.tprintf("sweep path folds back at station %d, round the reversal into a small arc", i)}
+			}
+			tangents[i] = rmf_unit(turn)
 		}
 		if tangents[i] == ([3]f64{}) {
 			return {}, 0, {kind = .Topology_Invalid, message = "round the sweep path where it reverses direction"}
 		}
 		if i == 0 {
-			seed := [3]f64{1, 0, 0}
-			if math.abs(tangents[0][0]) > 0.9 {
-				seed = {0, 1, 0}
-			}
-			axes[0] = rmf_unit(seed - tangents[0] * csg_dot(seed, tangents[0]))
+			axes[0] = rmf_perp_seed(tangents[0])
 		} else {
 			axes[i] = rmf_transport(axes[i-1], tangents[i-1], tangents[i], path_3d[i] - path_3d[i-1])
 		}

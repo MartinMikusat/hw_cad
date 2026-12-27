@@ -9,6 +9,16 @@ import poly "polygon:"
 // Role: Sweep grid-snapped profiles into closed, oriented triangle meshes.
 // Wiring: Publish features and semantic faces only after validating the mesh.
 
+// Hard caps mirror the hw_polygon practical limits. They bound the temp-arena
+// footprint, the u32 index space, and the f32 coordinate range so hostile or
+// corrupt profiles fail with a typed error instead of overflowing a buffer.
+FEATURES_MAX_LOOPS :: 256
+FEATURES_MAX_LOOP_VERTS :: 4096
+FEATURES_MAX_COORD_MM :: 1.0e7
+FEATURES_MAX_STEPS :: 4096
+FEATURES_MAX_VERTS :: 1 << 21
+FEATURES_MAX_TRIS :: 1 << 22
+
 profile_record_faces :: proc(doc: ^ir.Document, fid: ir.Feature_Id, walls: int, capped: bool) {
 	body := ir.derive_entity_id(fid, ir.ROLE_BODY, 0, 0)
 	ir.document_record_provenance(doc, fid, .Created, .Body, body, nil, ir.ROLE_BODY)
@@ -35,6 +45,9 @@ profile_caps :: proc(paths: poly.Paths64, scale: i64) -> (poly.Paths64, bool) {
 			return nil, false
 		}
 		area := sketch2d.paths_area_mm2(poly.Paths64{tri}, scale)
+		if math.is_nan(area) || math.is_inf(area, 0) {
+			return nil, false
+		}
 		if area == 0 {
 			continue // drop collinear sliver emitted after grid snapping
 		}
@@ -50,11 +63,11 @@ profile_caps :: proc(paths: poly.Paths64, scale: i64) -> (poly.Paths64, bool) {
 }
 
 profile_mesh_valid :: proc(m: ^mesh.Tri_Mesh) -> bool {
-	if !m.watertight || !(m.volume_mm3 > 0) {
+	if !m.watertight || !(m.volume_mm3 > 0) || math.is_nan(m.volume_mm3) || math.is_inf(m.volume_mm3, 0) {
 		return false
 	}
 	for area in m.tri_area {
-		if !(area > 0) {
+		if !(area > 0) || math.is_inf(area, 0) {
 			return false
 		}
 	}
@@ -75,17 +88,33 @@ extrude_profile_mesh :: proc(
 	allocator := context.allocator,
 ) -> (m: mesh.Tri_Mesh, fid: ir.Feature_Id, err: ir.Eval_Error) {
 	scale := tol.polygon_scale_inv
-	if !(height_mm > 0) || math.is_inf(height_mm, 0) || scale <= 0 || math.is_nan(z0_mm) || math.is_inf(z0_mm, 0) {
+	if math.is_nan(height_mm) || !(height_mm > 0) || math.is_inf(height_mm, 0) || scale <= 0 || math.is_nan(z0_mm) || math.is_inf(z0_mm, 0) {
 		return {}, 0, ir.Eval_Error{
 			kind = .Param_Out_Of_Range, measured = height_mm,
 			message = "extrude requires a finite positive height, a finite base plane, and a positive grid scale",
 		}
 	}
+	// Resolve both cap planes up front: a height that overflows the f32
+	// coordinate range would otherwise emit infinite vertices.
+	z1 := z0_mm + height_mm
+	if math.is_nan(z1) || math.is_inf(z1, 0) || math.abs(z0_mm) > FEATURES_MAX_COORD_MM || math.abs(z1) > FEATURES_MAX_COORD_MM {
+		return {}, 0, ir.Eval_Error{
+			kind = .Param_Out_Of_Range, measured = z1,
+			message = "extrusion planes must stay inside the supported ±1e7 mm modeling range",
+		}
+	}
+	if len(loops_mm) == 0 || len(loops_mm) > FEATURES_MAX_LOOPS {
+		return {}, 0, ir.Eval_Error{
+			kind = .Param_Out_Of_Range, measured = f64(len(loops_mm)),
+			message = "supply between 1 and 256 extrusion loops",
+		}
+	}
 	scaled_loops := make(poly.Paths64, len(loops_mm), context.temp_allocator)
 	for loop, i in loops_mm {
-		if len(loop) < 3 {
+		if len(loop) < 3 || len(loop) > FEATURES_MAX_LOOP_VERTS {
 			return {}, 0, ir.Eval_Error{
-				kind = .Sketch_Open_Profile, message = "supply at least three points per extrusion loop",
+				kind = .Sketch_Open_Profile, measured = f64(len(loop)),
+				message = "supply between 3 and 4096 points per extrusion loop",
 			}
 		}
 		for p in loop {
@@ -95,12 +124,29 @@ extrude_profile_mesh :: proc(
 					message = "extrusion loop coordinates must be finite",
 				}
 			}
+			if math.abs(p[0]) > FEATURES_MAX_COORD_MM || math.abs(p[1]) > FEATURES_MAX_COORD_MM {
+				return {}, 0, ir.Eval_Error{
+					kind = .Param_Out_Of_Range, measured = p[0],
+					message = "extrusion loop coordinates must stay inside the supported ±1e7 mm range",
+				}
+			}
 		}
 		scaled_loops[i] = sketch2d.loop_to_path64(loop, scale, context.temp_allocator)
 	}
 	paths, ok := poly.boolean(.Union, .Even_Odd, scaled_loops, nil, context.temp_allocator)
+	if !ok || len(paths) == 0 {
+		return {}, 0, ir.Eval_Error{
+			kind = .Topology_Invalid, message = "use closed extrusion loops with nonzero filled area",
+		}
+	}
+	if len(paths) > FEATURES_MAX_LOOPS {
+		return {}, 0, ir.Eval_Error{
+			kind = .Topology_Invalid, measured = f64(len(paths)),
+			message = "extrusion union produced more loops than supported, simplify the profile",
+		}
+	}
 	area := sketch2d.paths_area_mm2(paths, scale)
-	if !ok || area == 0 {
+	if area == 0 || math.is_nan(area) || math.is_inf(area, 0) {
 		return {}, 0, ir.Eval_Error{
 			kind = .Topology_Invalid, message = "use closed extrusion loops with nonzero filled area",
 		}
@@ -114,12 +160,25 @@ extrude_profile_mesh :: proc(
 
 	walls, max_loop := 0, 0
 	for path in paths {
+		if len(path) < 3 || len(path) > FEATURES_MAX_LOOP_VERTS {
+			return {}, 0, ir.Eval_Error{
+				kind = .Topology_Invalid, measured = f64(len(path)),
+				message = "each extrusion loop must keep between 3 and 4096 vertices after the grid union",
+			}
+		}
 		walls += len(path)
 		max_loop = max(max_loop, len(path))
 	}
+	// Bound the transient triangle arena: 2*(caps+walls) triangles are staged
+	// before mesh_from_triangles copies them.
+	if i64(len(caps)) + i64(walls) > i64(FEATURES_MAX_TRIS / 4) {
+		return {}, 0, ir.Eval_Error{
+			kind = .Param_Out_Of_Range, measured = f64(walls),
+			message = "extrusion exceeds the supported triangle budget, simplify the profile loops",
+		}
+	}
 	Triangle :: [3][3]f32
 	tris := make([dynamic]Triangle, 0, 2 * (len(caps) + walls), context.temp_allocator)
-	z1 := z0_mm + height_mm
 	for tri in caps {
 		bottom, top: Triangle
 		for p, i in tri {
@@ -154,7 +213,7 @@ extrude_profile_mesh :: proc(
 	}
 	m = mesh.mesh_from_triangles(tris[:], allocator, true)
 	expected := math.abs(area) * height_mm
-	if !profile_mesh_valid(&m) || math.abs(m.volume_mm3 - expected) > expected * 1e-5 {
+	if math.is_nan(expected) || math.is_inf(expected, 0) || !profile_mesh_valid(&m) || math.abs(m.volume_mm3 - expected) > expected * 1e-5 {
 		mesh.mesh_destroy(&m)
 		return {}, 0, ir.Eval_Error{
 			kind = .Topology_Invalid, message = "extrusion failed closure or volume checks, check thin walls and grid precision",
@@ -174,14 +233,15 @@ revolve_profile_mesh :: proc(
 	allocator := context.allocator,
 ) -> (m: mesh.Tri_Mesh, fid: ir.Feature_Id, err: ir.Eval_Error) {
 	scale := tol.polygon_scale_inv
-	if !(angle_deg > 0 && angle_deg <= 360) || scale <= 0 || !(tol.chordal_mm > 0) {
+	if math.is_nan(angle_deg) || !(angle_deg > 0 && angle_deg <= 360) || scale <= 0 || math.is_nan(tol.chordal_mm) || !(tol.chordal_mm > 0) || math.is_inf(tol.chordal_mm, 0) {
 		return {}, 0, ir.Eval_Error{
 			kind = .Param_Out_Of_Range, message = "revolve requires an angle in (0, 360] and positive grid and chord settings",
 		}
 	}
-	if len(profile_rz) < 3 {
+	if len(profile_rz) < 3 || len(profile_rz) > FEATURES_MAX_LOOP_VERTS {
 		return {}, 0, ir.Eval_Error{
-			kind = .Sketch_Open_Profile, message = "supply at least three points for the revolution profile",
+			kind = .Sketch_Open_Profile, measured = f64(len(profile_rz)),
+			message = "supply between 3 and 4096 points for the revolution profile",
 		}
 	}
 	// Snap axis contacts using the configured linear tolerance so profiles that
@@ -194,6 +254,11 @@ revolve_profile_mesh :: proc(
 				kind = .Param_Out_Of_Range, measured = p[0], message = "revolution profile coordinates must be finite with radii >= 0",
 			}
 		}
+		if p[0] > FEATURES_MAX_COORD_MM || math.abs(p[1]) > FEATURES_MAX_COORD_MM {
+			return {}, 0, ir.Eval_Error{
+				kind = .Param_Out_Of_Range, measured = p[0], message = "revolution profile coordinates must stay inside the supported ±1e7 mm range",
+			}
+		}
 		r := f64(0) if p[0] <= axis_snap else p[0]
 		raw[i] = poly.Point64{x = sketch2d.mm_to_grid(r, scale), y = sketch2d.mm_to_grid(p[1], scale)}
 	}
@@ -204,6 +269,16 @@ revolve_profile_mesh :: proc(
 		}
 	}
 	path := paths[0]
+	// A profile that crosses the axis would mirror into the negative-radius half
+	// plane and produce inside-out cells, so reject it before building rings.
+	for p in path {
+		if p.x < 0 {
+			return {}, 0, ir.Eval_Error{
+				kind = .Topology_Invalid, measured = f64(p.x),
+				message = "revolution profile must stay on or above the rotation axis (radius >= 0)",
+			}
+		}
+	}
 	// Analytic Pappus volume in (r, z): V = 2*pi*A*r_c*(angle/360), with the
 	// shoelace area A and the radial centroid r_c of the snapped profile.
 	sum_cross, sum_r: f64
@@ -239,12 +314,40 @@ revolve_profile_mesh :: proc(
 			max_r = max(max_r, sketch2d.grid_to_mm(p.x, scale))
 		}
 	}
-	// With at least 64 steps per turn, sin(step)/step exceeds 0.998.
-	per_turn := max(64, circle_segments_for_chord(max_r, tol.chordal_mm))
-	steps := max(1, int(math.ceil(f64(per_turn) * angle_deg / 360.0)))
+	if rings == 0 {
+		return {}, 0, ir.Eval_Error{
+			kind = .Topology_Invalid, message = "revolution profile lies on the axis, so the sweep encloses no volume",
+		}
+	}
+	// With at least 64 steps per turn, sin(step)/step exceeds 0.998. Clamp the
+	// chordal count so a tiny chord tolerance cannot ask for an unbounded ring.
+	per_turn := min(max(64, circle_segments_for_chord(max_r, tol.chordal_mm)), FEATURES_MAX_STEPS)
+	steps := min(max(1, int(math.ceil(f64(per_turn) * angle_deg / 360.0))), FEATURES_MAX_STEPS)
 	samples := steps if full else steps + 1
-	vc := rings * samples + len(path) - rings
-	tc := 2 * (rings * steps + len(caps))
+	// Count wall triangles exactly before allocating: an edge between two
+	// off-axis points emits two triangles per step, an edge touching a pole one.
+	// The earlier rings*steps estimate undercounted pole-heavy profiles and
+	// overflowed the index buffer.
+	wall_tris := 0
+	for p, i in path {
+		q := path[(i + 1) % len(path)]
+		n := 0
+		if p.x > 0 && q.x > 0 {
+			n = 2
+		} else if p.x > 0 || q.x > 0 {
+			n = 1
+		}
+		wall_tris += n
+	}
+	vc64 := i64(rings) * i64(samples) + i64(len(path) - rings)
+	tc64 := i64(wall_tris) * i64(steps) + 2 * i64(len(caps))
+	if vc64 <= 0 || tc64 <= 0 || vc64 > i64(FEATURES_MAX_VERTS) || tc64 > i64(FEATURES_MAX_TRIS) {
+		return {}, 0, ir.Eval_Error{
+			kind = .Param_Out_Of_Range, measured = f64(vc64),
+			message = "revolution mesh would exceed the supported vertex or triangle budget, coarsen the chord tolerance or simplify the profile",
+		}
+	}
+	vc, tc := int(vc64), int(tc64)
 	m.allocator = allocator
 	m.vx = make([]f32, vc, allocator)
 	m.vy = make([]f32, vc, allocator)
@@ -255,10 +358,32 @@ revolve_profile_mesh :: proc(
 		theta := angle_deg * (math.PI / 180.0) * f64(i) / f64(steps)
 		dir = {math.cos(theta), math.sin(theta)}
 	}
+	// Index every profile point once; a repeated point would alias two rings onto
+	// the same base index and tear the seam, so duplicate vertices are rejected.
 	base := make(map[poly.Point64]u32, len(path), context.temp_allocator)
+	{
+		offset := 0
+		for p in path {
+			if p in base {
+				mesh.mesh_destroy(&m)
+				return {}, 0, ir.Eval_Error{
+					kind = .Topology_Invalid,
+					message = "revolution profile repeats a vertex, supply one simple loop without duplicate points",
+				}
+			}
+			base[p] = u32(offset)
+			offset += 1 if p.x == 0 else samples
+		}
+		if offset != vc {
+			mesh.mesh_destroy(&m)
+			return {}, 0, ir.Eval_Error{
+				kind = .Topology_Invalid, measured = f64(offset),
+				message = "revolution vertex accounting mismatch, check the profile for degenerate axis contacts",
+			}
+		}
+	}
 	v := 0
 	for p in path {
-		base[p] = u32(v)
 		r := sketch2d.grid_to_mm(p.x, scale)
 		z := f32(sketch2d.grid_to_mm(p.y, scale))
 		count := 1 if p.x == 0 else samples
@@ -309,6 +434,16 @@ revolve_profile_mesh :: proc(
 		}
 		k += 6
 	}
+	// The pre-pass counted every emitted triangle; a mismatch would leave
+	// uninitialized index slots that mesh_from_triangles would read as vertex 0.
+	if k != 3 * tc {
+		mesh.mesh_destroy(&m)
+		return {}, 0, ir.Eval_Error{
+			kind = .Topology_Invalid, measured = f64(k),
+			message = "revolution emitted an unexpected triangle count, check the profile for degenerate axis contacts",
+		}
+	}
+	m.idx = m.idx[:k]
 	mesh.mesh_compute_derived(&m)
 	_ = mesh.mesh_check_watertight(&m)
 	volume := m.volume_mm3
