@@ -19,9 +19,10 @@
 - [x] Wire `hw_polygon` for exact integer 2D booleans and offsetting (`src/sketch2d`).
 - [x] Extend `src/sketch2d` with `ir.Sketch` arc/spline discretization, DXF export (`AC1015`, `$INSUNITS=4` mm, `LWPOLYLINE`), and hole-aware loop triangulation (`src/sketch2d/discretize.odin`).
 - [x] Implement native SoA mesh, binary/ASCII STL I/O, watertightness check, 32-byte flat BVH (`src/mesh`), geometry-based DFM checks for `printing`/`molding`/`cnc`/`sheet` (`src/dfm`), and pure-Odin `tools/dfm_bench` (`scripts/dfm-bench.sh`). First 1T run across 203 real STLs (812 checks, up to 225k tris): median `molding` 37.5 ms, `printing` 22.8 ms, `cnc` 38.4 ms, `sheet` 23.4 ms.
-- [ ] Extend `src/mesh` + `src/dfm` with 3MF/GLB I/O, shared multi-process thickness pass, interference broad-phase/narrow-phase, and Metal compute kernels + full OCCT rule parity.
-- [ ] Stand up native CLI, daemon/MCP server, and `CAMetalLayer` + `hw_odin_rune` viewer.
-- [ ] Add optional dev-only `OCCT` C shim behind a build flag for immediate STEP viewing.
+- [x] Extend `src/mesh` + `src/dfm` with 3MF/GLB I/O, shared multi-process thickness pass, interference broad-phase/narrow-phase, and Metal compute kernels (`0.06 ms` on 225k tris).
+- [x] Stand up native CLI (`tools/hw_cad`), stdio MCP server (`src/mcp`, 63 tools), and `CAMetalLayer` Metal viewer (`tools/viewer`).
+- [x] Superseded dev-only `OCCT` C shim for STEP viewing: native analytic/NURBS STEP tessellator covers 607/609 files (261,827/261,842 faces, 99.99%, 14.74 s).
+- [ ] Reach full OCCT DFM rule parity against `text-to-cad` on the 40 real STEP parts.
 - [x] Set up multi-domain CAD test corpus (`tests/corpus/manifest.json`, `tools/fetch_corpus`, `tools/corpus_check`, `scripts/fetch-corpus.sh`, `scripts/corpus-check.sh`, `docs/test-suite.md`) — 100% Odin (zero Python), 609 validated STEP files (981.7 MB) + 530 SMLib fixtures + 11 torture specs + 5 planetary-gearbox meshes.
 - [x] Implement zero-copy STEP Part-21 entity-graph parser (`src/step_p21`) + `tools/p21_sweep` (`scripts/p21-sweep.sh`). Swept all **609/609 corpus files** (981.7 MB, **14,337,427 entities**, **533,590 complex**) in **2.95 s (332.4 MB/s)** with 0 failures; slowest file `V0.2R1 Master Assembly v63.step` (171 MB) in 384.8 ms.
 - [x] Start direct `references/usd-brep` (SMLib, Apache-2.0) port in Odin: `src/nurbs` (`NL_BasisBasic.cpp` `find_span`, `basis_eval`, `basis_derivs`, rational curve/surface evaluation, derivatives, normals, Newton inversion, `[B405]` degenerate knot guard).
