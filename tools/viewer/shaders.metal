@@ -148,3 +148,42 @@ fragment float4 grid_fs(
     }
     return float4(col, alpha);
 }
+
+// === Selection highlight & caliper overlay ===
+struct OverlayVertex {
+    packed_float3 pos;
+    packed_float4 color;
+};
+
+struct OverlayVaryings {
+    float4 clip_pos [[position]];
+    float4 color;
+    float3 world_pos;
+};
+
+vertex OverlayVaryings overlay_vs(
+    const device OverlayVertex* verts [[buffer(0)]],
+    constant Uniforms& u              [[buffer(1)]],
+    uint vid                          [[vertex_id]])
+{
+    float3 p = float3(verts[vid].pos);
+    OverlayVaryings out;
+    float4 clip = u.mvp * float4(p, 1.0);
+    // Metal NDC depth is [0, 1]; bias slightly toward the camera so coplanar
+    // selection triangles never z-fight the base mesh.
+    clip.z = max(0.0, clip.z - 0.0002 * clip.w);
+    out.clip_pos = clip;
+    out.color = verts[vid].color;
+    out.world_pos = p;
+    return out;
+}
+
+fragment float4 overlay_fs(
+    OverlayVaryings in   [[stage_in]],
+    constant Uniforms& u [[buffer(1)]])
+{
+    if (u.clip_params.y > 0.5 && in.world_pos.z > u.clip_params.x) {
+        discard_fragment();
+    }
+    return in.color;
+}
