@@ -52,6 +52,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad bolt-plate <w> <h> <t> <bc_r> <count> <hole_r> <out.stl> [--corner R] [--bore R] [--start-deg D] [--segs N]")
 	fmt.println("  hw_cad grid-plate <w> <h> <t> <cols> <rows> <pitch_x> <pitch_y> <hole_r> <out.stl> [--corner R] [--segs N]")
 	fmt.println("  hw_cad enclosure <w> <d> <h> <wall> <floor> <out.stl> [--corner R] [--standoff-r R] [--standoff-h H] [--bore-r R] [--inset M] [--segs N]")
+	fmt.println("  hw_cad gt2-pulley <teeth> <belt_w> <bore_r> <out.stl> [--pitch P] [--flange-t T] [--flange-add A]")
 	fmt.println("  hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>")
 	fmt.println("  hw_cad repair <in.stl|in.obj> [out.stl]")
 	fmt.println("  hw_cad mass <in.stl|in.obj> [--material pla|petg|abs|pa12|al6061|steel|brass|ti]")
@@ -533,6 +534,50 @@ cmd_enclosure :: proc(args: []string) -> int {
 	}
 	fmt.printf("enclosure: %s | %.1fx%.1fx%.1f wall=%.2f floor=%.2f -> tris=%d wt=%v vol=%.2f mm^3\n",
 		out_path, spec.outer_w_mm, spec.outer_d_mm, spec.outer_h_mm, spec.wall_mm, spec.floor_mm, m.tri_count, m.watertight, m.volume_mm3)
+	return 0
+}
+
+cmd_gt2_pulley :: proc(args: []string) -> int {
+	if len(args) < 4 {
+		fmt.eprintln("usage: hw_cad gt2-pulley <teeth> <belt_w> <bore_r> <out.stl> [--pitch P] [--flange-t T] [--flange-add A]")
+		return 2
+	}
+	spec := brep.GT2_Pulley_Spec{pitch_mm = 2.0, tooth_depth_mm = 0.75, pts_per_tooth = 8}
+	if !plate_set_int(args[0], "teeth", &spec.teeth) ||
+	   !plate_set_f64(args[1], "belt_w", &spec.belt_width_mm) ||
+	   !plate_set_f64(args[2], "bore_r", &spec.bore_r_mm) {
+		return 2
+	}
+	out_path := args[3]
+	for i := 4; i < len(args); i += 1 {
+		switch args[i] {
+		case "--pitch":
+			if i + 1 >= len(args) { fmt.eprintln("error: --pitch requires a value"); return 2 }
+			i += 1
+			if !plate_set_f64(args[i], "--pitch", &spec.pitch_mm) { return 2 }
+		case "--flange-t":
+			if i + 1 >= len(args) { fmt.eprintln("error: --flange-t requires a value"); return 2 }
+			i += 1
+			if !plate_set_f64(args[i], "--flange-t", &spec.flange_t_mm) { return 2 }
+		case "--flange-add":
+			if i + 1 >= len(args) { fmt.eprintln("error: --flange-add requires a value"); return 2 }
+			i += 1
+			if !plate_set_f64(args[i], "--flange-add", &spec.flange_add_mm) { return 2 }
+		case:
+			fmt.eprintln("error: unknown option:", args[i])
+			return 2
+		}
+	}
+	m, err_msg, ok := brep.make_gt2_pulley_mesh(spec)
+	if !ok { fmt.eprintln("error:", err_msg); return 1 }
+	defer mesh.mesh_destroy(&m)
+	buf := mesh.stl_encode_binary(&m, "hw_cad_gt2_pulley", context.temp_allocator)
+	if os.write_entire_file_from_bytes(out_path, buf) != nil {
+		fmt.eprintln("error: failed to write STL:", out_path)
+		return 1
+	}
+	fmt.printf("gt2-pulley: %s | %dT pitch=%.2f w=%.2f bore_r=%.2f flange_t=%.2f -> tris=%d wt=%v vol=%.2f mm^3\n",
+		out_path, spec.teeth, spec.pitch_mm, spec.belt_width_mm, spec.bore_r_mm, spec.flange_t_mm, m.tri_count, m.watertight, m.volume_mm3)
 	return 0
 }
 
@@ -1593,6 +1638,8 @@ main :: proc() {
 		code = cmd_grid_plate(os.args[2:])
 	case "enclosure":
 		code = cmd_enclosure(os.args[2:])
+	case "gt2-pulley":
+		code = cmd_gt2_pulley(os.args[2:])
 	case "csg":
 		code = cmd_csg(os.args[2:])
 	case "repair":
