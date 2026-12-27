@@ -20,7 +20,7 @@ import "hwcad:step_brep"
 import p21 "hwcad:step_p21"
 
 // Role: Unified native hw_cad CLI (zero Python).
-// Wiring: Dispatches info, dfm, batch-dfm, step-to-stl, nurbs-info, asm-tree, eval, interference, snapshot, convert, primitive, bolt-plate, grid-plate, heal, split, reverse, solve-sketch, extrude-sketch, gcode-sketch, revolve-sketch, diff, and mcp.
+// Wiring: Dispatches info, dfm, batch-dfm, step-to-stl, nurbs-info, asm-tree, eval, interference, snapshot, convert, primitive, bolt-plate, grid-plate, heal, split, reverse, solve-sketch, extrude-sketch, gcode-sketch, dxf-sketch, dxf-gcode, revolve-sketch, diff, and mcp.
 
 print_usage :: proc() {
 	fmt.println("hw_cad — Apple Silicon-native CAD CLI (Odin)")
@@ -42,6 +42,8 @@ print_usage :: proc() {
 	fmt.println("  hw_cad simplify <in.stl|in.obj|in.3mf> <out.stl> [--target N] [--cell MM]")
 	fmt.println("  hw_cad print-est <in.stl|in.obj|in.3mf> [--layer-height MM] [--infill R] [--perimeters N] [--gcode out.gcode]")
 	fmt.println("  hw_cad dxf-extrude <in.dxf> <height_mm> <out.stl>")
+	fmt.println("  hw_cad dxf-sketch <spec.txt> <out.dxf> [--tol E] [--layer NAME]")
+	fmt.println("  hw_cad dxf-gcode <in.dxf> <out.nc> [--depth MM] [--step MM] [--feed-xy F] [--feed-z F] [--rpm R] [--safe-z Z] [--arc-segs N]")
 	fmt.println("  hw_cad extrude-sketch <spec.txt> <height_mm> <out.stl|out.obj|out.step> [--tol E] [--chord MM]")
 	fmt.println("  hw_cad gcode-sketch <spec.txt> <out.nc> [--depth MM] [--step MM] [--feed-xy F] [--feed-z F] [--rpm R] [--safe-z Z] [--tol E]")
 	fmt.println("  hw_cad revolve-sketch <spec.txt> <out.stl|out.obj|out.step> [--angle DEG] [--segs N] [--tol E]")
@@ -61,11 +63,11 @@ print_usage :: proc() {
 	fmt.println("  hw_cad split <in.stl|in.obj|in.3mf> --origin x,y,z --normal nx,ny,nz [--pos pos.stl] [--neg neg.stl] [--eps E]")
 	fmt.println("  hw_cad reverse <in.stl|in.obj|in.3mf> <out.hwcad> [--name N] [--pad MM] [--no-params]")
 	fmt.println("  hw_cad solve-sketch <spec.txt> [--svg out.svg] [--tol E] [--max-iters N]")
-	fmt.println("  hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>")
+	fmt.println("  hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl> [--bvh] [--eps E]")
 	fmt.println("  hw_cad repair <in.stl|in.obj> [out.stl]")
 	fmt.println("  hw_cad mass <in.stl|in.obj> [--material pla|petg|abs|pa12|al6061|steel|brass|ti]")
 	fmt.println("  hw_cad drawing <in.stl|in.obj> <out.svg> [--title T] [--part P]")
-	fmt.println("  hw_cad slice <in.stl|in.obj|in.3mf> --z MM [--dxf out.dxf] [--svg out.svg] | --layer-height MM")
+	fmt.println("  hw_cad slice <in.stl|in.obj|in.3mf> --z MM [--dxf out.dxf] [--svg out.svg] [--gcode out.nc] | --layer-height MM")
 	fmt.println("  hw_cad interference <a.stl> <b.stl> [--dx N] [--dy N] [--dz N]")
 	fmt.println("  hw_cad snapshot <file.stl> <out.png> [--width N] [--height N] [--mode studio|normal|overhang] [--az DEG] [--el DEG]")
 	fmt.println("  hw_cad convert <in.hwcad|in.hwcb> <out.hwcb|out.hwcad>")
