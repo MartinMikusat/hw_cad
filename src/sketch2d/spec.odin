@@ -25,6 +25,8 @@ import "core:strconv"
 //   radius <circle> <val>       on_line <p> <line>             on_circle <p> <circle>
 //   tangent_lc <line> <circle>  tangent_cc <c0> <c1> [internal]
 //   midpoint <p> <line>
+//   concentric <c0> <c1>        collinear <l0> <l1>
+//   tangent_cc_internal <c0> <c1>                           tangent_cc_external <c0> <c1>
 //
 // `angle` is authored in degrees and stored in radians (Solver_Constraint.value is radians).
 // `tangent_cc` defaults to external tangency (value = 1.0) and the `internal` flag selects
@@ -32,6 +34,11 @@ import "core:strconv"
 // equations instead of flipping the point's `fixed` flag, so `dof = free_vars - constraint_eqs`
 // stays exact; on a point already declared `point ... fixed` the coordinates must agree instead
 // of silently adding a dead row.
+//
+// The high-level directives are pure sugar over the exact primitives and add no new solver
+// term: `concentric <c0> <c1>` is `.Coincident` on the two centre points, `collinear <l0> <l1>`
+// is `.Parallel` plus `.Point_On_Line` of `l1.p0` on `l0`, and `tangent_cc_internal` /
+// `tangent_cc_external` are the option-free spellings of `tangent_cc ... internal|external`.
 
 // Degrees -> radians for the `angle` directive; the solver works in radians.
 SKETCH_SPEC_DEG_TO_RAD :: math.PI / 180.0
@@ -479,10 +486,68 @@ parse_sketch_spec :: proc(
 			if lerr.message != "" { return lerr, false }
 			spec_add_constraint(sys, Solver_Constraint{kind = .Midpoint, p0 = p, line0 = l})
 
+		// `concentric <c0> <c1>`: the shared centre is `.Coincident` on the two centre points, so
+		// the solver sees an existing primitive instead of a circle-only duplicate. Circles that
+		// already share one centre point are the same constraint trivially, so nothing is emitted
+		// (a second row would only inflate the equation count).
+		case "concentric":
+			if n_tok != 3 {
+				return spec_error(line, allocator, "`concentric` takes `concentric <c0> <c1>`, got %d field(s)", n_tok)
+			}
+			c0, e0 := spec_entity(&names, toks[1], head, .Circle, line, allocator)
+			if e0.message != "" { return e0, false }
+			c1, e1 := spec_entity(&names, toks[2], head, .Circle, line, allocator)
+			if e1.message != "" { return e1, false }
+			if c0 == c1 {
+				return spec_error(
+					line, allocator,
+					"`concentric` needs two distinct circles, but both names are the same circle '%s' — pass the two circle names that must share a centre",
+					toks[1])
+			}
+			centre0 := sys.circles[c0].center
+			centre1 := sys.circles[c1].center
+			if centre0 != centre1 {
+				spec_add_constraint(sys, Solver_Constraint{kind = .Coincident, p0 = centre0, p1 = centre1})
+			}
+
+		// `collinear <l0> <l1>`: parallel directions (`.Parallel`) plus `l1.p0` sitting on `l0`
+		// (`.Point_On_Line`), which together say "same infinite supporting line" using only
+		// existing primitives. `.Parallel` alone would also accept two offset parallel lines.
+		case "collinear":
+			if n_tok != 3 {
+				return spec_error(line, allocator, "`collinear` takes `collinear <l0> <l1>`, got %d field(s)", n_tok)
+			}
+			l0, e0 := spec_entity(&names, toks[1], head, .Line, line, allocator)
+			if e0.message != "" { return e0, false }
+			l1, e1 := spec_entity(&names, toks[2], head, .Line, line, allocator)
+			if e1.message != "" { return e1, false }
+			if l0 == l1 {
+				return spec_error(
+					line, allocator,
+					"`collinear` needs two distinct lines, but both names are the same line '%s' — pass the two line names that must lie on one supporting line",
+					toks[1])
+			}
+			spec_add_constraint(sys, Solver_Constraint{kind = .Parallel, line0 = l0, line1 = l1})
+			spec_add_constraint(sys, Solver_Constraint{kind = .Point_On_Line, p0 = sys.lines[l1].p0, line0 = l0})
+
+		// Option-free spellings of `tangent_cc <c0> <c1> internal|external`, so a spec can read
+		// `tangent_cc_internal bore shaft` without the trailing flag; same `.Tangent_CC` value.
+		case "tangent_cc_internal", "tangent_cc_external":
+			if n_tok != 3 {
+				return spec_error(line, allocator, "`%s` takes `%s <c0> <c1>`, got %d field(s)", head, head, n_tok)
+			}
+			c0, e0 := spec_entity(&names, toks[1], head, .Circle, line, allocator)
+			if e0.message != "" { return e0, false }
+			c1, e1 := spec_entity(&names, toks[2], head, .Circle, line, allocator)
+			if e1.message != "" { return e1, false }
+			value := 1.0
+			if head == "tangent_cc_internal" { value = -1.0 }
+			spec_add_constraint(sys, Solver_Constraint{kind = .Tangent_CC, circle0 = c0, circle1 = c1, value = value})
+
 		case:
 			return spec_error(
 				line, allocator,
-				"unknown directive '%s': expected one of point|line|circle|fixed|coincident|horizontal|vertical|distance|parallel|perpendicular|equal|angle|radius|on_line|on_circle|tangent_lc|tangent_cc|midpoint",
+				"unknown directive '%s': expected one of point|line|circle|fixed|coincident|horizontal|vertical|distance|parallel|perpendicular|equal|angle|radius|on_line|on_circle|tangent_lc|tangent_cc|tangent_cc_internal|tangent_cc_external|concentric|collinear|midpoint",
 				head)
 		}
 	}
