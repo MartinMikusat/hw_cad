@@ -1,0 +1,479 @@
+package brep
+
+import "core:math"
+import "core:mem"
+import "hwcad:mesh"
+
+// Role: Relocatable, oriented half-edge topology with one outer loop per face.
+// Wiring: Euler construction and grid-welded Tri_Mesh import share the same rings.
+
+HE_NONE :: max(u32)
+
+HE_Vertex :: struct {
+	pos:      [3]f64,
+	halfedge: u32,
+}
+
+HE_Half_Edge :: struct {
+	vertex: u32, // Origin. The next half-edge supplies the destination.
+	twin:   u32,
+	next:   u32,
+	prev:   u32,
+	edge:   u32,
+	loop:   u32,
+}
+
+HE_Edge :: struct {
+	halfedge: u32,
+}
+
+HE_Loop :: struct {
+	halfedge: u32,
+	face:     u32,
+	is_outer: bool,
+}
+
+HE_Face :: struct {
+	outer_loop:   u32,
+	plane_normal: [3]f64,
+	area:         f64,
+}
+
+HE_BRep :: struct {
+	verts:     [dynamic]HE_Vertex,
+	halfedges: [dynamic]HE_Half_Edge,
+	edges:     [dynamic]HE_Edge,
+	loops:     [dynamic]HE_Loop,
+	faces:     [dynamic]HE_Face,
+	allocator: mem.Allocator,
+}
+
+HE_Validation :: struct {
+	valid:              bool,
+	euler_chi:          int,
+	boundary_halfedges: int,
+	non_manifold_edges: int,
+	twin_mismatch:      int,
+	loop_broken:        int,
+	genus_hint:         int,
+}
+
+he_init :: proc(b: ^HE_BRep, allocator := context.allocator) {
+	b^ = HE_BRep{
+		verts     = make([dynamic]HE_Vertex, allocator),
+		halfedges = make([dynamic]HE_Half_Edge, allocator),
+		edges     = make([dynamic]HE_Edge, allocator),
+		loops     = make([dynamic]HE_Loop, allocator),
+		faces     = make([dynamic]HE_Face, allocator),
+		allocator = allocator,
+	}
+}
+
+he_destroy :: proc(b: ^HE_BRep) {
+	delete(b.verts)
+	delete(b.halfedges)
+	delete(b.edges)
+	delete(b.loops)
+	delete(b.faces)
+	b^ = {}
+}
+
+he_clear :: proc(b: ^HE_BRep) {
+	clear(&b.verts)
+	clear(&b.halfedges)
+	clear(&b.edges)
+	clear(&b.loops)
+	clear(&b.faces)
+}
+
+he_add_face :: proc(b: ^HE_BRep, first: u32) -> (f, l: u32) {
+	f, l = u32(len(b.faces)), u32(len(b.loops))
+	append(&b.faces, HE_Face{outer_loop = l})
+	append(&b.loops, HE_Loop{first, f, true})
+	return
+}
+
+he_mvfs :: proc(b: ^HE_BRep, pos: [3]f64) -> (v, f, l: u32) {
+	v = u32(len(b.verts))
+	append(&b.verts, HE_Vertex{pos, HE_NONE})
+	f, l = he_add_face(b, HE_NONE)
+	return
+}
+
+he_link :: proc(b: ^HE_BRep, left, right: u32) {
+	b.halfedges[left].next = right
+	b.halfedges[right].prev = left
+}
+
+he_pair :: proc(b: ^HE_BRep, a, z, l: u32) -> (e, h, k: u32) {
+	e, h = u32(len(b.edges)), u32(len(b.halfedges))
+	k = h + 1
+	append(&b.edges, HE_Edge{h})
+	append(&b.halfedges, HE_Half_Edge{a, k, k, k, e, l})
+	append(&b.halfedges, HE_Half_Edge{z, h, h, h, e, l})
+	return
+}
+
+// Check the complete ring before edits. For repeated vertices use the first corner.
+he_ring :: proc(b: ^HE_BRep, l: u32, target := HE_NONE) -> (count: int, corner: u32) {
+	if int(l) >= len(b.loops) {
+		return 0, HE_NONE
+	}
+	first := b.loops[l].halfedge
+	h := first
+	corner = HE_NONE
+	for count < len(b.halfedges) {
+		if int(h) >= len(b.halfedges) {
+			break
+		}
+		x := b.halfedges[h]
+		if x.loop != l || int(x.vertex) >= len(b.verts) ||
+		   int(x.next) >= len(b.halfedges) || b.halfedges[x.next].prev != h {
+			break
+		}
+		if x.vertex == target && corner == HE_NONE {
+			corner = h
+		}
+		count += 1
+		h = x.next
+		if h == first {
+			return
+		}
+	}
+	return 0, HE_NONE
+}
+
+he_cross :: proc(a, b: [3]f64) -> [3]f64 {
+	return {a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]}
+}
+
+// Reassign the split ring and sum oriented triangles relative to its first corner.
+he_refresh :: proc(b: ^HE_BRep, l: u32) {
+	first := b.loops[l].halfedge
+	base := b.verts[b.halfedges[first].vertex].pos
+	sum: [3]f64
+	h := first
+	for {
+		b.halfedges[h].loop = l
+		p := b.verts[b.halfedges[h].vertex].pos
+		h = b.halfedges[h].next
+		q := b.verts[b.halfedges[h].vertex].pos
+		sum += he_cross(p - base, q - base)
+		if h == first {
+			break
+		}
+	}
+	size := math.sqrt(sum[0]*sum[0] + sum[1]*sum[1] + sum[2]*sum[2])
+	face := &b.faces[b.loops[l].face]
+	face.area = size * 0.5
+	face.plane_normal = {}
+	if size > 0 {
+		face.plane_normal = sum / size
+	}
+}
+
+he_mev :: proc(
+	b: ^HE_BRep, loop_idx: u32, v_from: u32, pos_new: [3]f64,
+) -> (v_new, e, he_out, he_in: u32, ok: bool) {
+	if int(loop_idx) >= len(b.loops) || int(v_from) >= len(b.verts) {
+		return HE_NONE, HE_NONE, HE_NONE, HE_NONE, false
+	}
+	empty := b.loops[loop_idx].halfedge == HE_NONE
+	_, at := he_ring(b, loop_idx, v_from)
+	if empty {
+		// MVFS appends isolated vertices and empty loops in matching order.
+		rank := 0
+		for x in b.loops[:loop_idx] {
+			if x.halfedge == HE_NONE {
+				rank += 1
+			}
+		}
+		for v in b.verts[:v_from] {
+			if v.halfedge == HE_NONE {
+				rank -= 1
+			}
+		}
+		if rank != 0 || b.verts[v_from].halfedge != HE_NONE {
+			return HE_NONE, HE_NONE, HE_NONE, HE_NONE, false
+		}
+	} else if at == HE_NONE {
+		return HE_NONE, HE_NONE, HE_NONE, HE_NONE, false
+	}
+	v_new = u32(len(b.verts))
+	e, he_out, he_in = he_pair(b, v_from, v_new, loop_idx)
+	append(&b.verts, HE_Vertex{pos_new, he_in})
+	if empty {
+		b.verts[v_from].halfedge = he_out
+		b.loops[loop_idx].halfedge = he_out
+	} else {
+		// Insert a retraced spike. Its two contributions to face area cancel.
+		he_link(b, b.halfedges[at].prev, he_out)
+		he_link(b, he_in, at)
+	}
+	ok = true
+	return
+}
+
+he_mef :: proc(
+	b: ^HE_BRep, loop_idx: u32, v1, v2: u32,
+) -> (f_new, l_new, e_new: u32, ok: bool) {
+	_, a := he_ring(b, loop_idx, v1)
+	_, z := he_ring(b, loop_idx, v2)
+	if a == HE_NONE || z == HE_NONE || a == z ||
+	   b.halfedges[a].next == z || b.halfedges[z].next == a {
+		return HE_NONE, HE_NONE, HE_NONE, false
+	}
+	pa, pz := b.halfedges[a].prev, b.halfedges[z].prev
+	f_new, l_new = he_add_face(b, z)
+	b.loops[loop_idx].halfedge = a
+	forward, reverse: u32
+	e_new, forward, reverse = he_pair(b, v1, v2, loop_idx)
+	he_link(b, pa, forward)
+	he_link(b, forward, z)
+	he_link(b, pz, reverse)
+	he_link(b, reverse, a)
+	he_refresh(b, loop_idx)
+	he_refresh(b, l_new)
+	ok = true
+	return
+}
+
+he_make_box :: proc(b: ^HE_BRep, sx, sy, sz: f64, origin: [3]f64 = {}) -> bool {
+	dims := [3]f64{sx, sy, sz}
+	for d, i in dims {
+		if !(d > 0 && origin[i] + d > origin[i]) || math.is_inf(origin[i] + d, 0) {
+			return false
+		}
+	}
+	he_clear(b)
+	base := [4][3]f64{{}, {sx, 0, 0}, {sx, sy, 0}, {0, sy, 0}}
+	_, _, l := he_mvfs(b, origin)
+	for i in 1 ..< 4 {
+		_, _, _, _, made := he_mev(b, l, u32(i - 1), origin + base[i])
+		if !made {
+			return false
+		}
+	}
+	// Keep the counterclockwise ring for the lid. The new bottom faces down.
+	_, _, _, closed := he_mef(b, l, 0, 3)
+	if !closed {
+		return false
+	}
+	for p, i in base {
+		_, _, _, _, made := he_mev(b, l, u32(i), origin + p + [3]f64{0, 0, sz})
+		if !made {
+			return false
+		}
+	}
+	for i in 0 ..< 4 {
+		_, _, _, split := he_mef(b, l, 4 + u32((i + 1) % 4), 4 + u32(i))
+		if !split {
+			return false
+		}
+	}
+	report := he_validate(b)
+	return report.valid && report.euler_chi == 2
+}
+
+// Success means import produced faces. Open and non-manifold input stays inspectable.
+he_from_mesh :: proc(
+	b: ^HE_BRep, m: ^mesh.Tri_Mesh, quant_inv := 1000.0,
+) -> (ok: bool, open_edges: int, non_manifold: int) {
+	if m == nil || !(quant_inv > 0) || math.is_inf(quant_inv, 0) ||
+	   len(m.vx) != len(m.vy) || len(m.vx) != len(m.vz) ||
+	   len(m.idx) % 3 != 0 || len(m.idx) >= int(HE_NONE) {
+		return
+	}
+	for idx in m.idx {
+		if int(idx) >= len(m.vx) || !mesh.repair_coord_weldable(m.vx[idx], quant_inv) ||
+		   !mesh.repair_coord_weldable(m.vy[idx], quant_inv) ||
+		   !mesh.repair_coord_weldable(m.vz[idx], quant_inv) {
+			return
+		}
+	}
+	he_clear(b)
+	vertices := make(map[mesh.Repair_Key]u32, b.allocator)
+	defer delete(vertices)
+	edges := make(map[[2]u32]u32, b.allocator)
+	defer delete(edges)
+	for t := 0; t < len(m.idx); t += 3 {
+		keys: [3]mesh.Repair_Key
+		points: [3][3]f64
+		for j in 0 ..< 3 {
+			idx := m.idx[t + j]
+			keys[j] = mesh.repair_quantize(m.vx[idx], m.vy[idx], m.vz[idx], quant_inv)
+			for value, axis in keys[j] {
+				points[j][axis] = f64(value) / quant_inv
+			}
+		}
+		if he_cross(points[1] - points[0], points[2] - points[0]) == ([3]f64{}) {
+			continue
+		}
+		first := u32(len(b.halfedges))
+		_, l := he_add_face(b, first)
+		ids: [3]u32
+		for key, j in keys {
+			id, found := vertices[key]
+			if !found {
+				id = u32(len(b.verts))
+				vertices[key] = id
+				append(&b.verts, HE_Vertex{points[j], first + u32(j)})
+			}
+			ids[j] = id
+		}
+		for v, j in ids {
+			w := ids[(j + 1) % 3]
+			key := [2]u32{min(v, w), max(v, w)}
+			h := first + u32(j)
+			e, found := edges[key]
+			twin := HE_NONE
+			if !found {
+				e = u32(len(b.edges))
+				edges[key] = e
+				append(&b.edges, HE_Edge{h})
+			} else {
+				other := b.edges[e].halfedge
+				if b.halfedges[other].vertex == w && b.halfedges[other].twin == HE_NONE {
+					twin = other
+					b.halfedges[other].twin = h
+				}
+			}
+			next := first + u32((j + 1) % 3)
+			prev := first + u32((j + 2) % 3)
+			append(&b.halfedges, HE_Half_Edge{v, twin, next, prev, e, l})
+		}
+		he_refresh(b, l)
+	}
+	report := he_validate(b)
+	return len(b.faces) > 0, report.boundary_halfedges, report.non_manifold_edges
+}
+
+he_face_vertices :: proc(
+	b: ^HE_BRep, face_idx: u32, allocator := context.temp_allocator,
+) -> [][3]f64 {
+	if int(face_idx) >= len(b.faces) {
+		return nil
+	}
+	l := b.faces[face_idx].outer_loop
+	n, _ := he_ring(b, l)
+	if n == 0 {
+		return nil
+	}
+	points := make([][3]f64, n, allocator)
+	h := b.loops[l].halfedge
+	for &p in points {
+		p = b.verts[b.halfedges[h].vertex].pos
+		h = b.halfedges[h].next
+	}
+	return points
+}
+
+he_vertex_valence :: proc(b: ^HE_BRep, v_idx: u32) -> int {
+	if int(v_idx) >= len(b.verts) {
+		return 0
+	}
+	// Count incident edges once, including incoming boundary edges.
+	n := 0
+	for edge in b.edges {
+		h := b.halfedges[edge.halfedge]
+		if h.vertex == v_idx || b.halfedges[h.next].vertex == v_idx {
+			n += 1
+		}
+	}
+	return n
+}
+
+he_validate :: proc(b: ^HE_BRep) -> HE_Validation {
+	r := HE_Validation{euler_chi = len(b.verts) - len(b.edges) + len(b.faces)}
+	total := 0
+	for l, i in b.loops {
+		n, _ := he_ring(b, u32(i))
+		total += n
+		if n < 3 || !l.is_outer || int(l.face) >= len(b.faces) ||
+		   b.faces[l.face].outer_loop != u32(i) {
+			r.loop_broken += 1
+		}
+	}
+	if total != len(b.halfedges) || len(b.loops) != len(b.faces) {
+		r.loop_broken += 1
+	}
+	uses := make([]int, len(b.edges), b.allocator)
+	defer delete(uses, b.allocator)
+	degree := make([]int, len(b.verts), b.allocator)
+	defer delete(degree, b.allocator)
+	for h, i in b.halfedges {
+		if int(h.edge) >= len(b.edges) || int(h.vertex) >= len(b.verts) ||
+		   int(h.next) >= len(b.halfedges) {
+			r.loop_broken += 1
+			continue
+		}
+		uses[h.edge] += 1
+		degree[h.vertex] += 1
+		dest := b.halfedges[h.next].vertex
+		if dest == h.vertex || int(dest) >= len(b.verts) {
+			r.loop_broken += 1
+		}
+		if h.twin == HE_NONE {
+			r.boundary_halfedges += 1
+			continue
+		}
+		if int(h.twin) >= len(b.halfedges) {
+			r.twin_mismatch += 1
+			continue
+		}
+		k := b.halfedges[h.twin]
+		if k.twin != u32(i) || k.edge != h.edge || k.vertex != dest ||
+		   int(k.next) >= len(b.halfedges) || b.halfedges[k.next].vertex != h.vertex {
+			r.twin_mismatch += 1
+		}
+	}
+	for edge, i in b.edges {
+		if uses[i] > 2 {
+			r.non_manifold_edges += 1
+		}
+		if uses[i] == 0 || int(edge.halfedge) >= len(b.halfedges) ||
+		   b.halfedges[edge.halfedge].edge != u32(i) {
+			r.loop_broken += 1
+		} else if uses[i] == 2 && b.halfedges[edge.halfedge].twin == HE_NONE {
+			r.twin_mismatch += 1
+		}
+	}
+	if len(b.faces) == 0 || r.loop_broken + r.twin_mismatch +
+	   r.boundary_halfedges + r.non_manifold_edges != 0 {
+		return r
+	}
+
+	// Each closed vertex must have exactly one fan, even when all twins match.
+	parent := make([]u32, len(b.verts), b.allocator)
+	defer delete(parent, b.allocator)
+	sizes := make([]u32, len(b.verts), b.allocator)
+	defer delete(sizes, b.allocator)
+	for v, i in b.verts {
+		parent[i], sizes[i] = u32(i), 1
+		h := v.halfedge
+		if int(h) >= len(b.halfedges) || b.halfedges[h].vertex != u32(i) {
+			r.loop_broken += 1
+			continue
+		}
+		for j in 0 ..< degree[i] {
+			h = b.halfedges[b.halfedges[h].twin].next
+			if (h == v.halfedge) != (j + 1 == degree[i]) {
+				r.loop_broken += 1
+				break
+			}
+		}
+	}
+	for edge in b.edges {
+		h := b.halfedges[edge.halfedge]
+		mesh.repair_uf_union(parent, sizes, h.vertex, b.halfedges[h.next].vertex)
+	}
+	components := 0
+	for size in sizes {
+		if size > 0 {
+			components += 1
+		}
+	}
+	r.genus_hint = components - r.euler_chi / 2
+	r.valid = r.loop_broken == 0 && r.euler_chi % 2 == 0 && r.genus_hint >= 0
+	return r
+}

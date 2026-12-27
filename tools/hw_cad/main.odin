@@ -39,6 +39,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad thread <major_d_mm> <pitch_mm> <length_mm> <out.stl> [--segs N]")
 	fmt.println("  hw_cad voxelize <in.stl|in.obj> [--pitch MM] [--max-dim N] [--supports] [--out out.stl]")
 	fmt.println("  hw_cad simplify <in.stl|in.obj|in.3mf> <out.stl> [--target N] [--cell MM]")
+	fmt.println("  hw_cad print-est <in.stl|in.obj|in.3mf> [--layer-height MM] [--infill R] [--perimeters N] [--gcode out.gcode]")
 	fmt.println("  hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>")
 	fmt.println("  hw_cad repair <in.stl|in.obj> [out.stl]")
 	fmt.println("  hw_cad mass <in.stl|in.obj> [--material pla|petg|abs|pa12|al6061|steel|brass|ti]")
@@ -878,6 +879,49 @@ cmd_simplify :: proc(args: []string) -> int {
 	return 0
 }
 
+cmd_print_est :: proc(args: []string) -> int {
+	if len(args) < 1 { fmt.eprintln("usage: hw_cad print-est <in.stl|in.obj|in.3mf> [--layer-height MM] [--infill R] [--perimeters N] [--gcode out.gcode]"); return 2 }
+	cfg := brep.DEFAULT_TOOLPATH_CONFIG
+	gcode_out := ""
+	for i := 1; i + 1 < len(args); i += 1 {
+		switch args[i] {
+		case "--layer-height": v, _ := strconv.parse_f64(args[i + 1]); cfg.layer_height_mm = v; i += 1
+		case "--infill":       v, _ := strconv.parse_f64(args[i + 1]); cfg.infill_ratio = v; i += 1
+		case "--perimeters":   v, _ := strconv.parse_int(args[i + 1]); cfg.perimeters = v; i += 1
+		case "--gcode":        gcode_out = args[i + 1]; i += 1
+		}
+	}
+	lower := strings.to_lower(args[0], context.temp_allocator)
+	m: mesh.Tri_Mesh
+	msg: string
+	ok: bool
+	switch {
+	case strings.has_suffix(lower, ".obj"): m, msg, ok = mesh.obj_load_file(args[0], context.allocator, false)
+	case strings.has_suffix(lower, ".3mf"): m, msg, ok = mesh.threemf_load_file(args[0], context.allocator, false)
+	case:                                   m, msg, ok = mesh.stl_load_file(args[0], context.allocator, false)
+	}
+	if !ok { fmt.eprintln("error:", msg); return 1 }
+	defer mesh.mesh_destroy(&m)
+
+	if len(gcode_out) > 0 {
+		gcode, st, gok := brep.toolpath_emit_gcode(&m, cfg)
+		if !gok { fmt.eprintln("error: toolpath generation failed"); return 1 }
+		defer delete(gcode)
+		if werr := os.write_entire_file_from_string(gcode_out, gcode); werr != nil { fmt.eprintln("error:", werr); return 1 }
+		fmt.printf("print-est: %s | layers=%d perim=%.1f mm infill=%.1f mm travel=%.1f mm | fil=%.1f mm (%.2f g) | time=%.1f s (%.1f min)\n",
+			args[0], st.layer_count, st.perimeter_len_mm, st.infill_len_mm, st.travel_len_mm,
+			st.filament_len_mm, st.filament_mass_g, st.estimated_time_s, st.estimated_time_s / 60.0)
+		fmt.printf("  wrote G-code: %s (%d bytes)\n", gcode_out, len(gcode))
+	} else {
+		st, gok := brep.toolpath_estimate(&m, cfg)
+		if !gok { fmt.eprintln("error: toolpath estimate failed"); return 1 }
+		fmt.printf("print-est: %s | layers=%d perim=%.1f mm infill=%.1f mm travel=%.1f mm | fil=%.1f mm (%.2f g) | time=%.1f s (%.1f min)\n",
+			args[0], st.layer_count, st.perimeter_len_mm, st.infill_len_mm, st.travel_len_mm,
+			st.filament_len_mm, st.filament_mass_g, st.estimated_time_s, st.estimated_time_s / 60.0)
+	}
+	return 0
+}
+
 cmd_export_3mf :: proc(args: []string) -> int {
 	if len(args) < 2 { fmt.eprintln("usage: hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]"); return 2 }
 	part_name := "hw_cad_part"
@@ -1050,6 +1094,8 @@ main :: proc() {
 		code = cmd_voxelize(os.args[2:])
 	case "simplify":
 		code = cmd_simplify(os.args[2:])
+	case "print-est":
+		code = cmd_print_est(os.args[2:])
 	case "csg":
 		code = cmd_csg(os.args[2:])
 	case "repair":

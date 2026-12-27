@@ -1,0 +1,441 @@
+package brep
+
+import "core:fmt"
+import "core:math"
+import "core:mem"
+import "core:strings"
+
+import "hwcad:mesh"
+
+// Role: Pure-Odin FDM layer toolpath length, filament/time estimator, and minimal RepRap-flavoured
+//       ASCII G-code emitter driven entirely by the existing polygon slicer.
+// Wiring: mesh.Tri_Mesh -> slice_stack_z (src/brep/slice.odin) -> closed Slice_Result loops ->
+//         perimeter lengths + rectilinear scanline infill -> Toolpath_Stats / gcode string.
+// Note:   Every transient buffer is owned by the caller-supplied allocator and freed before return,
+//         so a tracking allocator sees zero leaks. Config values are validated (never patched
+//         silently) and only then normalized (infill clamped, perimeters >= 1).
+
+// Conservative inner-wall factor: inner perimeters are modelled at exactly the outer loop length
+// (factor 1.0) so the estimate can only over-report material, never go negative or optimistic.
+TOOLPATH_INNER_PERIMETER_SCALE :: f64(1.0)
+
+// Lower bound for the infill spacing divisor; also keeps `nozzle_d / ratio` finite at ratio == 0.
+TOOLPATH_MIN_INFILL_RATIO :: f64(0.01)
+
+// Per-layer scanline cap. A pathological ratio/geometry pair widens the spacing instead of
+// allocating millions of segments, so runtime stays bounded and deterministic.
+TOOLPATH_MAX_SCANLINES_PER_LAYER :: 8192
+
+// G-code feed rates are millimetres per minute.
+TOOLPATH_SECONDS_PER_MINUTE :: f64(60.0)
+
+Toolpath_Config :: struct {
+	layer_height_mm:        f64, // Slicing plane spacing (mm).
+	nozzle_d_mm:            f64, // Extrusion width and nozzle diameter (mm).
+	filament_d_mm:          f64, // Feedstock filament diameter (mm).
+	material_density_g_cm3: f64, // Bulk density of the extruded plastic (g/cm3).
+	infill_ratio:           f64, // 0 .. 1, clamped. 0 disables infill entirely.
+	perimeters:             int, // Closed wall passes per layer, >= 1.
+	print_speed_mm_s:       f64, // Extrusion feed rate (mm/s).
+	travel_speed_mm_s:      f64, // Non-extruding feed rate (mm/s).
+	bed_temp_c:             int, // Heated bed setpoint (C).
+	nozzle_temp_c:          int, // Hotend setpoint (C).
+}
+
+DEFAULT_TOOLPATH_CONFIG :: Toolpath_Config{
+	layer_height_mm        = 0.2,
+	nozzle_d_mm            = 0.4,
+	filament_d_mm          = 1.75,
+	material_density_g_cm3 = 1.24, // PLA
+	infill_ratio           = 0.20,
+	perimeters             = 2,
+	print_speed_mm_s       = 60.0,
+	travel_speed_mm_s      = 150.0,
+	bed_temp_c             = 60,
+	nozzle_temp_c          = 210,
+}
+
+Toolpath_Stats :: struct {
+	layer_count:      int, // Sliced layers, including layers that produced no contours.
+	perimeter_len_mm: f64, // Sum of closed wall loops x perimeters.
+	infill_len_mm:    f64, // Rectilinear scanline length inside the walls and outside the holes.
+	travel_len_mm:    f64, // Inter-loop, inter-pass, and layer-to-layer (Z included) travel.
+	extruded_vol_mm3: f64, // (perimeter + infill) * nozzle_d * layer_height.
+	filament_len_mm:  f64, // extruded_vol / filament cross-section.
+	filament_mass_g:  f64, // extruded_vol in cm3 * material density.
+	estimated_time_s: f64, // extrusion / print speed + travel / travel speed.
+}
+
+// One rectilinear infill stroke in layer XY millimetres.
+Toolpath_Segment :: struct {
+	a: [2]f64,
+	b: [2]f64,
+}
+
+toolpath_finite :: proc(x: f64) -> bool {
+	return !(math.is_nan(x) || math.is_inf(x, 0))
+}
+
+toolpath_distance3 :: proc(a, b: [3]f64) -> f64 {
+	dx := b[0] - a[0]
+	dy := b[1] - a[1]
+	dz := b[2] - a[2]
+	return math.sqrt(dx*dx + dy*dy + dz*dz)
+}
+
+// Reject caller input before any slicing so a zero feed rate can never divide into the estimate.
+toolpath_config_sane :: proc(cfg: Toolpath_Config) -> bool {
+	positive := [5]f64{
+		cfg.layer_height_mm,
+		cfg.nozzle_d_mm,
+		cfg.filament_d_mm,
+		cfg.print_speed_mm_s,
+		cfg.travel_speed_mm_s,
+	}
+	for v in positive {
+		if !toolpath_finite(v) || !(v > 0) {
+			return false
+		}
+	}
+	return toolpath_finite(cfg.infill_ratio) && toolpath_finite(cfg.material_density_g_cm3)
+}
+
+// Clamp the ranges that stay meaningful instead of failing: 0..1 infill, >= 1 perimeters, and a
+// non-negative density (a negative density would otherwise produce negative filament mass).
+toolpath_config_normalize :: proc(cfg: Toolpath_Config) -> Toolpath_Config {
+	c := cfg
+	c.infill_ratio = clamp(c.infill_ratio, 0.0, 1.0)
+	if c.perimeters < 1 {
+		c.perimeters = 1
+	}
+	if c.material_density_g_cm3 < 0 {
+		c.material_density_g_cm3 = 0
+	}
+	return c
+}
+
+// Slice results own their contour memory: release each layer with the same allocator, then the stack.
+toolpath_layer_stack_destroy :: proc(stack: []Slice_Result, allocator: mem.Allocator) {
+	for &layer in stack {
+		slice_result_destroy(&layer)
+	}
+	delete(stack, allocator)
+}
+
+// Slice loops repeat their first point; close defensively so a caller-shaped loop still measures.
+toolpath_loop_length_mm :: proc(loop: [][2]f64) -> f64 {
+	n := len(loop)
+	if n < 2 {
+		return 0
+	}
+	total: f64
+	for i in 1 ..< n {
+		a, b := loop[i - 1], loop[i]
+		total += math.hypot(b[0] - a[0], b[1] - a[1])
+	}
+	first, last := loop[0], loop[n - 1]
+	if first != last {
+		total += math.hypot(first[0] - last[0], first[1] - last[1])
+	}
+	return total
+}
+
+toolpath_loops_bounds :: proc(loops: [][][2]f64) -> (lo: [2]f64, hi: [2]f64, ok: bool) {
+	first := true
+	for loop in loops {
+		for p in loop {
+			if !toolpath_finite(p[0]) || !toolpath_finite(p[1]) {
+				return {}, {}, false
+			}
+			if first {
+				lo, hi = p, p
+				first = false
+				continue
+			}
+			lo[0] = min(lo[0], p[0])
+			lo[1] = min(lo[1], p[1])
+			hi[0] = max(hi[0], p[0])
+			hi[1] = max(hi[1], p[1])
+		}
+	}
+	return lo, hi, !first
+}
+
+toolpath_sort_f64 :: proc(values: []f64) {
+	// Insertion sort: a handful of crossings per scanline, and it keeps the pass allocation-free.
+	for i in 1 ..< len(values) {
+		v := values[i]
+		j := i - 1
+		for j >= 0 && values[j] > v {
+			values[j + 1] = values[j]
+			j -= 1
+		}
+		values[j + 1] = v
+	}
+}
+
+// Even-odd scanline fill: intersect the sweep line with every loop edge, sort the crossings, and
+// pair them (0-1, 2-3, ...). Parity already excludes holes, so the strokes stay inside the walls and
+// out of every bore. Even layers sweep along X, odd layers along Y.
+toolpath_layer_infill :: proc(
+	loops: [][][2]f64,
+	layer_index: int,
+	spacing_mm: f64,
+	segments: ^[dynamic]Toolpath_Segment,
+	crossings: ^[dynamic]f64,
+) -> (total_mm: f64, ok: bool) {
+	if !(spacing_mm > 0) || !toolpath_finite(spacing_mm) {
+		return 0, false
+	}
+	lo, hi, bounded := toolpath_loops_bounds(loops)
+	if !bounded {
+		return 0, false
+	}
+	along_x := layer_index % 2 == 0
+	axis := along_x ? 1 : 0 // Constant coordinate of each scanline.
+	span := hi[axis] - lo[axis]
+	if !(span > 0) {
+		return 0, true // Degenerate (zero-thickness) layer: no infill to place.
+	}
+	step := spacing_mm
+	count := int(math.floor(span / step)) + 1
+	if count < 1 {
+		count = 1
+	}
+	if count > TOOLPATH_MAX_SCANLINES_PER_LAYER {
+		count = TOOLPATH_MAX_SCANLINES_PER_LAYER
+		step = span / f64(count)
+	}
+	for k in 0 ..< count {
+		c := lo[axis] + (f64(k) + 0.5) * step
+		clear(crossings)
+		for loop in loops {
+			n := len(loop)
+			if n < 2 {
+				continue
+			}
+			for i in 0 ..< n {
+				a := loop[i]
+				b := loop[(i + 1) % n]
+				// Half-open test: a vertex lying exactly on the scanline is counted once.
+				if (a[axis] > c) == (b[axis] > c) {
+					continue
+				}
+				t := (c - a[axis]) / (b[axis] - a[axis])
+				append(crossings, a[1 - axis] + t * (b[1 - axis] - a[1 - axis]))
+			}
+		}
+		xs := crossings^
+		crossing_count := len(xs)
+		if crossing_count < 2 {
+			continue
+		}
+		toolpath_sort_f64(xs[:])
+		for i := 0; i + 1 < crossing_count; i += 2 {
+			s0, s1 := xs[i], xs[i + 1]
+			run := s1 - s0
+			if !(run > 0) {
+				continue
+			}
+			total_mm += run
+			if segments != nil {
+				if along_x {
+					append(segments, Toolpath_Segment{a = {s0, c}, b = {s1, c}})
+				} else {
+					append(segments, Toolpath_Segment{a = {c, s0}, b = {c, s1}})
+				}
+			}
+		}
+	}
+	return total_mm, true
+}
+
+toolpath_gcode_extrude :: proc(
+	sb: ^strings.Builder,
+	from: [2]f64,
+	to: [2]f64,
+	e_per_mm: f64,
+	feed_mm_min: f64,
+	e_total: ^f64,
+) {
+	run := math.hypot(to[0] - from[0], to[1] - from[1])
+	if !(run > 0) || !toolpath_finite(run) {
+		return // Zero-length moves would repeat E and break monotonic absolute extrusion.
+	}
+	e_total^ += run * e_per_mm
+	fmt.sbprintf(sb, "G1 X%.3f Y%.3f E%.5f F%.1f\n", to[0], to[1], e_total^, feed_mm_min)
+}
+
+// Shared engine: one slicing pass that either just measures (`sb == nil`) or also writes G-code.
+toolpath_run :: proc(
+	m: ^mesh.Tri_Mesh,
+	c: Toolpath_Config,
+	allocator: mem.Allocator,
+	sb: ^strings.Builder,
+) -> (stats: Toolpath_Stats, ok: bool) {
+	stack := slice_stack_z(m, c.layer_height_mm, allocator)
+	if stack == nil {
+		return {}, false
+	}
+	defer toolpath_layer_stack_destroy(stack, allocator)
+	stats.layer_count = len(stack)
+
+	spacing: f64
+	if c.infill_ratio > 0 {
+		spacing = c.nozzle_d_mm / max(c.infill_ratio, TOOLPATH_MIN_INFILL_RATIO)
+	}
+	filament_area := math.PI * (c.filament_d_mm * 0.5) * (c.filament_d_mm * 0.5)
+	e_per_mm: f64
+	if filament_area > 0 {
+		e_per_mm = c.nozzle_d_mm * c.layer_height_mm / filament_area
+	}
+	print_feed := c.print_speed_mm_s * TOOLPATH_SECONDS_PER_MINUTE
+	travel_feed := c.travel_speed_mm_s * TOOLPATH_SECONDS_PER_MINUTE
+
+	crossings := make([dynamic]f64, 0, 64, allocator)
+	defer delete(crossings)
+	segments := make([dynamic]Toolpath_Segment, 0, 256, allocator)
+	defer delete(segments)
+
+	e_total: f64
+	last: [3]f64
+	have_last: bool
+	for layer_index in 0 ..< len(stack) {
+		layer := &stack[layer_index]
+		if len(layer.loops) == 0 {
+			continue
+		}
+		if sb != nil {
+			fmt.sbprintf(sb, ";LAYER_CHANGE\n;Z:%.3f\nG0 Z%.3f F%.1f\n", layer.z_mm, layer.z_mm, travel_feed)
+		}
+		for loop in layer.loops {
+			loop_len := toolpath_loop_length_mm(loop) * TOOLPATH_INNER_PERIMETER_SCALE
+			stats.perimeter_len_mm += loop_len * f64(c.perimeters)
+			// Repeated wall passes restart at the loop seam; the head is already there, so the
+			// extra travel is exactly zero and no inflated distance is added.
+			for pass := 0; pass < c.perimeters; pass += 1 {
+				start := loop[0]
+				seam := [3]f64{start[0], start[1], layer.z_mm}
+				if have_last {
+					stats.travel_len_mm += toolpath_distance3(last, seam)
+				}
+				have_last = true
+				if sb == nil {
+					last = seam
+					continue
+				}
+				fmt.sbprintf(sb, "G0 X%.3f Y%.3f F%.1f\n", start[0], start[1], travel_feed)
+				at := start
+				for i in 1 ..< len(loop) {
+					to := loop[i]
+					toolpath_gcode_extrude(sb, at, to, e_per_mm, print_feed, &e_total)
+					at = to
+				}
+				last = {at[0], at[1], layer.z_mm}
+			}
+		}
+		if c.infill_ratio > 0 {
+			clear(&segments)
+			infill, infill_ok := toolpath_layer_infill(layer.loops, layer_index, spacing, &segments, &crossings)
+			if !infill_ok {
+				return {}, false
+			}
+			stats.infill_len_mm += infill
+			if sb != nil {
+				for seg in segments {
+					fmt.sbprintf(sb, "G0 X%.3f Y%.3f F%.1f\n", seg.a[0], seg.a[1], travel_feed)
+					toolpath_gcode_extrude(sb, seg.a, seg.b, e_per_mm, print_feed, &e_total)
+					last = {seg.b[0], seg.b[1], layer.z_mm}
+				}
+			}
+		}
+	}
+
+	extrude_len := stats.perimeter_len_mm + stats.infill_len_mm
+	stats.extruded_vol_mm3 = extrude_len * c.nozzle_d_mm * c.layer_height_mm
+	if filament_area > 0 {
+		stats.filament_len_mm = stats.extruded_vol_mm3 / filament_area
+	}
+	stats.filament_mass_g = stats.extruded_vol_mm3 * 1e-3 * c.material_density_g_cm3
+	stats.estimated_time_s = extrude_len / c.print_speed_mm_s + stats.travel_len_mm / c.travel_speed_mm_s
+	if !toolpath_stats_finite(stats) {
+		return {}, false
+	}
+	return stats, true
+}
+
+toolpath_stats_finite :: proc(stats: Toolpath_Stats) -> bool {
+	values := [7]f64{
+		stats.perimeter_len_mm,
+		stats.infill_len_mm,
+		stats.travel_len_mm,
+		stats.extruded_vol_mm3,
+		stats.filament_len_mm,
+		stats.filament_mass_g,
+		stats.estimated_time_s,
+	}
+	for v in values {
+		if !toolpath_finite(v) || v < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// Measure only: one slicing pass, no string building.
+toolpath_estimate :: proc(
+	m: ^mesh.Tri_Mesh,
+	cfg := DEFAULT_TOOLPATH_CONFIG,
+	allocator := context.allocator,
+) -> (stats: Toolpath_Stats, ok: bool) {
+	if m == nil || m.tri_count == 0 || !toolpath_config_sane(cfg) {
+		return {}, false
+	}
+	c := toolpath_config_normalize(cfg)
+	return toolpath_run(m, c, allocator, nil)
+}
+
+// Emit a minimal but valid Marlin/Bambu-readable program plus the same statistics.
+toolpath_emit_gcode :: proc(
+	m: ^mesh.Tri_Mesh,
+	cfg := DEFAULT_TOOLPATH_CONFIG,
+	allocator := context.allocator,
+) -> (gcode: string, stats: Toolpath_Stats, ok: bool) {
+	if m == nil || m.tri_count == 0 || !toolpath_config_sane(cfg) {
+		return "", {}, false
+	}
+	c := toolpath_config_normalize(cfg)
+	sb := strings.builder_make(allocator)
+	// The builder's buffer carries spare capacity, so the returned program is cloned to exact size:
+	// the caller can then `delete(gcode, allocator)` without a size-mismatched free.
+	defer strings.builder_destroy(&sb)
+
+	strings.write_string(&sb, "; hw_cad FDM toolpath\n")
+	fmt.sbprintf(&sb, "; layer_height=%.4f nozzle_d=%.3f filament_d=%.3f\n", c.layer_height_mm, c.nozzle_d_mm, c.filament_d_mm)
+	fmt.sbprintf(&sb, "; infill=%.3f perimeters=%d density=%.3f g_cm3\n", c.infill_ratio, c.perimeters, c.material_density_g_cm3)
+	fmt.sbprintf(&sb, "; print=%.1f mm_s travel=%.1f mm_s\n", c.print_speed_mm_s, c.travel_speed_mm_s)
+	strings.write_string(&sb, "G21\nG90\nM82\n")
+	fmt.sbprintf(&sb, "M140 S%d\nM104 S%d\n", c.bed_temp_c, c.nozzle_temp_c)
+	strings.write_string(&sb, "G28 X Y Z\n")
+	fmt.sbprintf(&sb, "M190 S%d\nM109 S%d\n", c.bed_temp_c, c.nozzle_temp_c)
+
+	run_stats, run_ok := toolpath_run(m, c, allocator, &sb)
+	if !run_ok {
+		return "", {}, false
+	}
+	stats = run_stats
+
+	lift := f64(m.bounds_max[2]) + 2.0
+	if !toolpath_finite(lift) {
+		lift = f64(stats.layer_count) * c.layer_height_mm + 2.0
+	}
+	fmt.sbprintf(&sb, "G0 Z%.3f F%.1f\n", lift, c.travel_speed_mm_s * TOOLPATH_SECONDS_PER_MINUTE)
+	strings.write_string(&sb, "M104 S0\nM140 S0\nM84\n")
+	program := strings.clone(strings.to_string(sb), allocator)
+	if program == "" {
+		return "", {}, false
+	}
+	gcode = program
+	ok = true
+	return
+}
