@@ -1,6 +1,7 @@
 package brep
 
 import "core:math"
+import "core:slice"
 
 // Role:   Exact, zero-allocation analytic mirror reflection on TBRep_Solid across an
 //         arbitrary plane (origin, normal), plus axis-aligned convenience wrappers.
@@ -9,8 +10,10 @@ import "core:math"
 // Notes:  The whole solid is validated before any face is touched (nil solid, empty
 //         face list, non-finite plane data, zero normal, or any .NURBS face =>
 //         `false` with no mutation). Frame axes are reflected but y_dir is negated
-//         to keep the frame right-handed; planar V coordinates and bounds are negated
-//         to preserve the reflected 3D points, and same_sense is flipped.
+//         to keep the frame right-handed; planar V coordinates and rotational U
+//         coordinates/bounds are negated (with loop order reversed to preserve
+//         UV winding). `same_sense` is left unchanged because reflecting `z_dir`
+//         already reflects the outward normal.
 
 @(private = "file")
 tbm_finite :: proc(x: f64) -> bool {
@@ -65,6 +68,11 @@ tbrep_mirror_plane :: proc(s: ^TBRep_Solid, origin: [3]f64, normal: [3]f64) -> b
 		if f.surf_kind != .Analytic {
 			return false
 		}
+		switch f.analytic.kind {
+		case .Plane, .Cylinder, .Cone, .Sphere, .Torus:
+		case:
+			return false
+		}
 	}
 
 	n := [3]f64{normal[0] / n_len, normal[1] / n_len, normal[2] / n_len}
@@ -75,16 +83,31 @@ tbrep_mirror_plane :: proc(s: ^TBRep_Solid, origin: [3]f64, normal: [3]f64) -> b
 		fr.y_dir = tbm_neg3(tbm_reflect_dir(fr.y_dir, n))
 		fr.z_dir = tbm_reflect_dir(fr.z_dir, n)
 
-		if f.analytic.kind == .Plane {
+		switch f.analytic.kind {
+		case .Plane:
 			for &lp in f.loops {
 				for &uv in lp.uv_pts {
 					uv[1] = -uv[1]
 				}
+				slice.reverse(lp.uv_pts)
 			}
 			old_v_min := f.v_min
 			old_v_max := f.v_max
 			f.v_min = -old_v_max
 			f.v_max = -old_v_min
+		case .Cylinder, .Cone, .Sphere, .Torus:
+			// U is the angle about z_dir; the reflected right-handed frame (R x, -R y)
+			// runs U backwards, so negate U and swap bounds to reflect partial arcs properly.
+			for &lp in f.loops {
+				for &uv in lp.uv_pts {
+					uv[0] = -uv[0]
+				}
+				slice.reverse(lp.uv_pts)
+			}
+			old_u_min := f.u_min
+			old_u_max := f.u_max
+			f.u_min = -old_u_max
+			f.u_max = -old_u_min
 		}
 		// Do not flip same_sense: reflecting z_dir already reflects the outward normal,
 		// and negating y_dir restored right-handedness (cross(x', -y') == z').

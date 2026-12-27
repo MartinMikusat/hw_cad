@@ -503,7 +503,7 @@ tbrep_tessellate :: proc(
 					tbrep_orient_append(&out_tris, p00, p11, p01, tn)
 				}
 			}
-		case .Sphere:
+		case .Sphere, .Torus:
 			nu := res
 			nv := max(8, res / 2)
 			for iv in 0 ..< nv {

@@ -22,10 +22,10 @@ tbx_finite3 :: proc(p: [3]f64) -> bool {
 	return tbx_finite(p[0]) && tbx_finite(p[1]) && tbx_finite(p[2])
 }
 
-// Validation pass: true only when the solid exists and every face is analytic.
+// Validation pass: true only when the solid exists, is non-empty, and every face is analytic.
 @(private = "file")
 tbx_all_analytic :: proc(s: ^TBRep_Solid) -> bool {
-	if s == nil {
+	if s == nil || len(s.faces) == 0 {
 		return false
 	}
 	for &f in s.faces {
@@ -52,8 +52,8 @@ tbx_scale_point :: #force_inline proc(p: [3]f64, factor: f64) -> [3]f64 {
 tbx_scale_uv_both :: proc(f: ^TBRep_Face, factor: f64) {
 	for &loop in f.loops {
 		for pi in 0 ..< len(loop.uv_pts) {
-			p := loop.uv_pts[pi]
-			loop.uv_pts[pi] = [2]f64{p[0] * factor, p[1] * factor}
+			loop.uv_pts[pi][0] *= factor
+			loop.uv_pts[pi][1] *= factor
 		}
 	}
 }
@@ -63,23 +63,22 @@ tbx_scale_uv_both :: proc(f: ^TBRep_Face, factor: f64) {
 tbx_scale_uv_v_only :: proc(f: ^TBRep_Face, factor: f64) {
 	for &loop in f.loops {
 		for pi in 0 ..< len(loop.uv_pts) {
-			p := loop.uv_pts[pi]
-			loop.uv_pts[pi] = [2]f64{p[0], p[1] * factor}
+			loop.uv_pts[pi][1] *= factor
 		}
 	}
 }
 
 // Translate every analytic face frame origin by `delta` (world units).
-// Returns false for a nil solid, a non-finite delta, or any .NURBS face.
+// Returns false for a nil solid, an empty solid, a non-finite delta, overflow, or any .NURBS face.
 tbrep_translate :: proc(s: ^TBRep_Solid, delta: [3]f64) -> bool {
-	if s == nil {
+	if s == nil || !tbx_finite3(delta) || !tbx_all_analytic(s) {
 		return false
 	}
-	if !tbx_finite3(delta) {
-		return false
-	}
-	if !tbx_all_analytic(s) {
-		return false
+	for &f in s.faces {
+		o := f.analytic.frame.origin
+		if !tbx_finite3([3]f64{o[0] + delta[0], o[1] + delta[1], o[2] + delta[2]}) {
+			return false
+		}
 	}
 	for &f in s.faces {
 		o := f.analytic.frame.origin
@@ -122,14 +121,37 @@ tbrep_rotate_z :: proc(s: ^TBRep_Solid, angle_rad: f64) -> bool {
 // toruses keep their UV angles untouched).
 // Returns false for a nil solid, a non-finite / non-positive factor, or any .NURBS face.
 tbrep_scale_uniform :: proc(s: ^TBRep_Solid, factor: f64) -> bool {
-	if s == nil {
+	if s == nil || !tbx_finite(factor) || !(factor > 0.0) || !tbx_all_analytic(s) {
 		return false
 	}
-	if !tbx_finite(factor) || !(factor > 0.0) {
-		return false
-	}
-	if !tbx_all_analytic(s) {
-		return false
+	// Pre-check that scaling cannot overflow origins/bounds/radii or underflow positive radii to 0.
+	for &f in s.faces {
+		a := &f.analytic
+		if !tbx_finite3(tbx_scale_point(a.frame.origin, factor)) {
+			return false
+		}
+		switch a.kind {
+		case .Plane:
+			if !tbx_finite(f.u_min*factor) || !tbx_finite(f.u_max*factor) || !tbx_finite(f.v_min*factor) || !tbx_finite(f.v_max*factor) {
+				return false
+			}
+		case .Cylinder, .Cone:
+			rs := a.radius * factor
+			if !tbx_finite(rs) || (a.radius > 0 && !(rs > 0)) || !tbx_finite(f.v_min*factor) || !tbx_finite(f.v_max*factor) {
+				return false
+			}
+		case .Sphere:
+			rs := a.radius * factor
+			if !tbx_finite(rs) || (a.radius > 0 && !(rs > 0)) {
+				return false
+			}
+		case .Torus:
+			rs := a.radius * factor
+			rms := a.radius_minor * factor
+			if !tbx_finite(rs) || !tbx_finite(rms) || (a.radius > 0 && !(rs > 0)) || (a.radius_minor > 0 && !(rms > 0)) {
+				return false
+			}
+		}
 	}
 	for &f in s.faces {
 		a := &f.analytic

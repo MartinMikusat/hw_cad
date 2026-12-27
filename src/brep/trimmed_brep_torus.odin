@@ -54,7 +54,7 @@ tbt_torus_radii_ok :: #force_inline proc(major_r, minor_r: f64) -> bool {
 	if !tbt_finite(major_r) || !tbt_finite(minor_r) {
 		return false
 	}
-	return major_r > 0 && minor_r > 0 && minor_r < major_r
+	return major_r > 0 && minor_r > TBT_STEP_EPS * max(1.0, major_r) && minor_r < major_r
 }
 
 @(private = "file")
@@ -133,6 +133,9 @@ tbrep_add_torus_face :: proc(
 		return false
 	}
 	alloc := s.allocator
+	if alloc.procedure == nil {
+		alloc = context.allocator
+	}
 	u_span := 2.0 * math.PI
 	v_span := 2.0 * math.PI
 	rect := make([][2]f64, 4, alloc)
@@ -185,13 +188,19 @@ tbrep_make_torus :: proc(
 	return s, true
 }
 
-// Classic torus volume, 2 * pi^2 * R * r^2.
+// Classic torus volume, 2 * pi^2 * R * r^2 (0 for invalid/spindle radii).
 tbrep_torus_volume :: proc(major_r, minor_r: f64) -> f64 {
+	if !tbt_torus_radii_ok(major_r, minor_r) {
+		return 0
+	}
 	return 2.0 * math.PI * math.PI * major_r * minor_r * minor_r
 }
 
-// Classic torus surface area, 4 * pi^2 * R * r.
+// Classic torus surface area, 4 * pi^2 * R * r (0 for invalid/spindle radii).
 tbrep_torus_area :: proc(major_r, minor_r: f64) -> f64 {
+	if !tbt_torus_radii_ok(major_r, minor_r) {
+		return 0
+	}
 	return 4.0 * math.PI * math.PI * major_r * minor_r
 }
 
@@ -245,10 +254,13 @@ export_analytic_torus_step :: proc(
 	circle := tbt_step_circle_curve(&sb, &next_id, ring_center, TBT_STEP_MINOR_NORMAL, TBT_STEP_REF, minor_r)
 	edge := tbt_step_edge_curve(&sb, &next_id, vertex, vertex, circle, true)
 
-	// The single boundary is the vertex-closed minor circle at constant u = 0.
-	oriented := tbt_step_oriented_edge(&sb, &next_id, edge, true)
-	one_edge := [1]u32{oriented}
-	face_loop := tbt_step_edge_loop(&sb, &next_id, one_edge[:])
+	// Manifold seam-slit loop: traverse the minor circle forward and back so the
+	// CLOSED_SHELL edge has multiplicity 2 (matching export_analytic_sphere_step).
+	seam_edges := [2]u32{
+		tbt_step_oriented_edge(&sb, &next_id, edge, true),
+		tbt_step_oriented_edge(&sb, &next_id, edge, false),
+	}
+	face_loop := tbt_step_edge_loop(&sb, &next_id, seam_edges[:])
 	bounds := [1]u32{tbt_step_face_bound(&sb, &next_id, face_loop, true, true)}
 	face := tbt_step_advanced_face(&sb, &next_id, torus, bounds[:], true)
 

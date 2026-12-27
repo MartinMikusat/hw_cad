@@ -1,6 +1,5 @@
 package brep
 
-import "core:fmt"
 import "core:math"
 import "core:strings"
 import "hwcad:nurbs"
@@ -21,10 +20,12 @@ tbnx_compress_knots :: proc(knots: []f64, mults: ^[dynamic]int, uniq: ^[dynamic]
 	if len(knots) == 0 {
 		return
 	}
+	span := math.abs(knots[len(knots) - 1] - knots[0])
+	tol := max(1e-12, span * 1e-12)
 	cur := knots[0]
 	count := 1
 	for i := 1; i < len(knots); i += 1 {
-		if math.abs(knots[i] - cur) <= 1e-12 {
+		if math.abs(knots[i] - knots[i - 1]) <= tol {
 			count += 1
 		} else {
 			append(uniq, cur)
@@ -44,7 +45,7 @@ tbnx_write_int_list :: proc(sb: ^strings.Builder, vals: []int) {
 		if i > 0 {
 			strings.write_byte(sb, ',')
 		}
-		fmt.sbprintf(sb, "%d", v)
+		step_ap242_write_u32(sb, u32(v))
 	}
 	strings.write_byte(sb, ')')
 }
@@ -121,7 +122,8 @@ export_nurbs_patch_step :: proc(
 	if surf == nil {
 		return "", false
 	}
-	if surf.deg_u < 1 || surf.deg_v < 1 || surf.nu <= surf.deg_u || surf.nv <= surf.deg_v {
+	if surf.deg_u < 1 || surf.deg_v < 1 || surf.deg_u > nurbs.MAX_DEGREE || surf.deg_v > nurbs.MAX_DEGREE ||
+	   surf.nu <= surf.deg_u || surf.nv <= surf.deg_v {
 		return "", false
 	}
 	total_ctrl := surf.nu * surf.nv
@@ -161,22 +163,54 @@ export_nurbs_patch_step :: proc(
 		}
 	}
 
-	u_mults := make([dynamic]int, 0, len(surf.knots_u), context.temp_allocator)
-	u_uniq := make([dynamic]f64, 0, len(surf.knots_u), context.temp_allocator)
-	v_mults := make([dynamic]int, 0, len(surf.knots_v), context.temp_allocator)
-	v_uniq := make([dynamic]f64, 0, len(surf.knots_v), context.temp_allocator)
+	u_mults := make([dynamic]int, 0, min(len(surf.knots_u), 16), context.temp_allocator)
+	u_uniq := make([dynamic]f64, 0, min(len(surf.knots_u), 16), context.temp_allocator)
+	v_mults := make([dynamic]int, 0, min(len(surf.knots_v), 16), context.temp_allocator)
+	v_uniq := make([dynamic]f64, 0, min(len(surf.knots_v), 16), context.temp_allocator)
 	tbnx_compress_knots(surf.knots_u, &u_mults, &u_uniq)
 	tbnx_compress_knots(surf.knots_v, &v_mults, &v_uniq)
 
+	// Evaluate and validate the four patch corners before allocating the output builder.
+	u0 := surf.knots_u[surf.deg_u]
+	u1 := surf.knots_u[surf.nu]
+	v0 := surf.knots_v[surf.deg_v]
+	v1 := surf.knots_v[surf.nv]
+	s00, e00 := nurbs.surface_eval_sample(surf, u0, v0)
+	s10, e10 := nurbs.surface_eval_sample(surf, u1, v0)
+	s11, e11 := nurbs.surface_eval_sample(surf, u1, v1)
+	s01, e01 := nurbs.surface_eval_sample(surf, u0, v1)
+	if e00 != .None || e10 != .None || e11 != .None || e01 != .None {
+		return "", false
+	}
+	corners := [4][3]f64{s00.pos, s10.pos, s11.pos, s01.pos}
+	for c in corners {
+		if !tbnx_finite(c[0]) || !tbnx_finite(c[1]) || !tbnx_finite(c[2]) {
+			return "", false
+		}
+	}
+	for i in 0 ..< 4 {
+		j := (i + 1) % 4
+		dx := corners[j][0] - corners[i][0]
+		dy := corners[j][1] - corners[i][1]
+		dz := corners[j][2] - corners[i][2]
+		if dx*dx + dy*dy + dz*dz <= 1e-24 {
+			return "", false // Reject closed/singular patches with collapsed corner edges.
+		}
+	}
+
 	part := name if len(name) > 0 else "hw_cad_nurbs"
-	sb := strings.builder_make(allocator)
+	init_cap := max(2048, 1024 + total_ctrl * 96)
+	sb := strings.builder_make_len_cap(0, init_cap, allocator)
 	next_id := u32(0)
 	strings.write_string(&sb, "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('hw_cad AP242 NURBS patch'),'2;1');\n")
 	strings.write_string(&sb, "FILE_NAME('")
-	step_ap242_write_escaped(&sb, part)
-	strings.write_string(&sb, ".step','2026-01-01T00:00:00',(''),(''),'hw_cad','hw_cad_nurbs_export','');\n")
-	strings.write_string(&sb, "FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }'));\nENDSEC;\nDATA;\n")
-	next_id = 1
+	step_ap242_write_escaped_body(&sb, part)
+	strings.write_string(&sb, ".step',")
+	step_ap242_write_escaped(&sb, STEP_AP242_TIMESTAMP)
+	strings.write_string(&sb, ",(''),(''),'hw_cad','hw_cad_nurbs_export','');\n")
+	strings.write_string(&sb, "FILE_SCHEMA(('")
+	strings.write_string(&sb, STEP_AP242_SCHEMA)
+	strings.write_string(&sb, "'));\nENDSEC;\nDATA;\n")
 	if !step_ap242_write_preamble(&sb, part, &next_id) {
 		strings.builder_destroy(&sb)
 		return "", false
@@ -195,9 +229,16 @@ export_nurbs_patch_step :: proc(
 	step_ap242_entity_begin(&sb, &next_id)
 	if rational {
 		strings.write_string(&sb, "( BOUNDED_SURFACE() B_SPLINE_SURFACE(")
-		fmt.sbprintf(&sb, "%d,%d,(", surf.deg_u, surf.deg_v)
+		step_ap242_write_u32(&sb, u32(surf.deg_u))
+		strings.write_byte(&sb, ',')
+		step_ap242_write_u32(&sb, u32(surf.deg_v))
+		strings.write_string(&sb, ",(")
 	} else {
-		fmt.sbprintf(&sb, "B_SPLINE_SURFACE_WITH_KNOTS('',%d,%d,(", surf.deg_u, surf.deg_v)
+		strings.write_string(&sb, "B_SPLINE_SURFACE_WITH_KNOTS('',")
+		step_ap242_write_u32(&sb, u32(surf.deg_u))
+		strings.write_byte(&sb, ',')
+		step_ap242_write_u32(&sb, u32(surf.deg_v))
+		strings.write_string(&sb, ",(")
 	}
 	for iu in 0 ..< surf.nu {
 		if iu > 0 {
@@ -248,16 +289,7 @@ export_nurbs_patch_step :: proc(
 		strings.write_string(&sb, ",.UNSPECIFIED.);\n")
 	}
 
-	// Emit outer boundary loop from the four corner surface evaluations.
-	u0 := surf.knots_u[surf.deg_u]
-	u1 := surf.knots_u[surf.nu]
-	v0 := surf.knots_v[surf.deg_v]
-	v1 := surf.knots_v[surf.nv]
-	s00, _ := nurbs.surface_eval_sample(surf, u0, v0)
-	s10, _ := nurbs.surface_eval_sample(surf, u1, v0)
-	s11, _ := nurbs.surface_eval_sample(surf, u1, v1)
-	s01, _ := nurbs.surface_eval_sample(surf, u0, v1)
-	corners := [4][3]f64{s00.pos, s10.pos, s11.pos, s01.pos}
+	// Emit outer boundary loop from the pre-validated four corner surface evaluations.
 	vids: [4]u32
 	for i in 0 ..< 4 {
 		cp := tbnx_cartesian(&sb, &next_id, corners[i])
@@ -307,16 +339,16 @@ export_nurbs_patch_step :: proc(
 	strings.write_string(&sb, "));\n")
 	sbsm_id := next_id
 	step_ap242_entity_begin(&sb, &next_id)
-	strings.write_string(&sb, "SHELL_BASED_SURFACE_MODEL('")
+	strings.write_string(&sb, "SHELL_BASED_SURFACE_MODEL(")
 	step_ap242_write_escaped(&sb, part)
-	strings.write_string(&sb, "',(")
+	strings.write_string(&sb, ",(")
 	step_ap242_write_ref(&sb, shell_id)
 	strings.write_string(&sb, "));\n")
 	sr_id := next_id
 	step_ap242_entity_begin(&sb, &next_id)
-	strings.write_string(&sb, "SHAPE_REPRESENTATION('")
+	strings.write_string(&sb, "SHAPE_REPRESENTATION(")
 	step_ap242_write_escaped(&sb, part)
-	strings.write_string(&sb, "',(")
+	strings.write_string(&sb, ",(")
 	step_ap242_write_ref(&sb, sbsm_id)
 	strings.write_string(&sb, "),")
 	step_ap242_write_ref(&sb, ctx_id)
