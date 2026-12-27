@@ -841,6 +841,39 @@ split_mesh_by_plane :: proc(
 		}
 		if dmin >= -tol {
 			append(&pos_tris, p)
+			// If exactly one edge lies on the cut plane (two vertices within tol, third strictly
+			// positive), emit that edge once from the pos side so diagonal splits passing right
+			// through mesh edges still close their cap loop cleanly.
+			on0 := math.abs(d[0]) <= tol
+			on1 := math.abs(d[1]) <= tol
+			on2 := math.abs(d[2]) <= tol
+			on_n := int(on0) + int(on1) + int(on2)
+			if on_n == 2 {
+				c0, c1: [3]f64
+				if on0 && on1 {
+					c0, c1 = p[0], p[1]
+				} else if on1 && on2 {
+					c0, c1 = p[1], p[2]
+				} else {
+					c0, c1 = p[2], p[0]
+				}
+				if bps_dist2(c0, c1) > BPS_AREA_TOL * BPS_AREA_TOL {
+					nt := bps_cross(bps_sub(p[1], p[0]), bps_sub(p[2], p[0]))
+					if bps_len(nt) > 0 {
+						e := bps_sub(c1, c0)
+						start, end := c0, c1
+						if bps_dot(bps_cross(n, e), nt) > 0 {
+							start, end = c1, c0
+						}
+						append(&segs, BPS_Seg{
+							a = start,
+							b = end,
+							qa = bps_qpt(start, frame, BPS_QUANT_SCALE),
+							qb = bps_qpt(end, frame, BPS_QUANT_SCALE),
+						})
+					}
+				}
+			}
 			continue
 		}
 		if dmax <= tol {
