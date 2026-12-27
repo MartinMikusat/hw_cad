@@ -20,8 +20,9 @@ Tri_Segment_Hit :: struct {
 	p1:    [3]f64,
 }
 
-// Ray-parity is bounded so a numerically degenerate ray can never spin forever; a watertight
-// mesh crossed by a straight line can only report one hit per surface sheet.
+// Ray-parity is bounded so a numerically degenerate ray can never spin forever. Reaching the cap
+// means the vote is TRUNCATED, not "outside": bvb_ray_parity then reports complete=false and
+// point_in_mesh_bvh refuses to count an incomplete ray as a confident verdict in either direction.
 BVB_MAX_CROSSINGS :: 256
 // Node-pair stack: the dual traversal descends at most BVH_MAX_DEPTH (64) levels per tree, so a
 // few hundred slots suffice. The cap is generous and overflow is checked, never assumed.
@@ -66,42 +67,51 @@ bvb_to_f32 :: #force_inline proc(v: [3]f64) -> [3]f32 {
 	return [3]f32{f32(v[0]), f32(v[1]), f32(v[2])}
 }
 
-// Gathers one triangle of the SoA mesh as f64 vertices. Indices are clamped to the vertex range so
-// a partially repaired mesh degrades into a degenerate (never a crashing) triangle.
+// Gathers one triangle of the SoA mesh as f64 vertices. Returns ok=false so callers can skip the
+// triangle when the index buffer is short or any index falls outside the vertex range, instead of
+// silently clamping to vertex 0 and fabricating geometry from a corrupt mesh.
 @(private = "file")
-bvb_tri_verts :: proc(m: ^mesh.Tri_Mesh, tri: int) -> [3][3]f64 {
+bvb_tri_verts :: proc(m: ^mesh.Tri_Mesh, tri: int) -> ([3][3]f64, bool) {
 	vcount := min(len(m.vx), min(len(m.vy), len(m.vz)))
+	if vcount == 0 || tri < 0 || tri * 3 + 2 >= len(m.idx) {
+		return [3][3]f64{}, false
+	}
 	out: [3][3]f64
 	for k in 0 ..< 3 {
 		vi := int(m.idx[tri * 3 + k])
 		if vi >= vcount {
-			vi = 0
-		}
-		if vcount == 0 {
-			continue
+			return [3][3]f64{}, false
 		}
 		out[k] = [3]f64{f64(m.vx[vi]), f64(m.vy[vi]), f64(m.vz[vi])}
 	}
-	return out
+	return out, true
 }
 
 // Arithmetic centroid of one triangle (identical to the mean of the three corners, computed from the
-// index buffer so it stays valid when the cached cx/cy/cz arrays are absent).
+// index buffer so it stays valid when the cached cx/cy/cz arrays are absent). ok=false when the
+// triangle's indices are invalid (see bvb_tri_verts).
 @(private = "file")
-bvb_tri_centroid :: proc(m: ^mesh.Tri_Mesh, tri: int) -> [3]f64 {
-	v := bvb_tri_verts(m, tri)
+bvb_tri_centroid :: proc(m: ^mesh.Tri_Mesh, tri: int) -> ([3]f64, bool) {
+	v, ok := bvb_tri_verts(m, tri)
+	if !ok {
+		return [3]f64{}, false
+	}
 	return [3]f64{
 		(v[0][0] + v[1][0] + v[2][0]) / 3.0,
 		(v[0][1] + v[1][1] + v[2][1]) / 3.0,
 		(v[0][2] + v[1][2] + v[2][2]) / 3.0,
-	}
+	}, true
 }
 
 // One parity vote: an odd number of crossings along `dir` means `pt` is inside a closed mesh.
 // The ray is advanced past each hit (plus a `skip_tri` guard) so coplanar or grazing facets cannot
-// re-report the same triangle and flip the parity.
+// re-report the same triangle and flip the parity. The advance step is scaled by the origin's
+// coordinate magnitude: at mm-scale coordinates an eps-sized nudge would be rounded away by the
+// f32 narrowing of the next ray origin, re-hitting the same triangle until the cap. `complete` is
+// false when the crossing cap was hit, in which case the count is truncated and must not be
+// trusted as an inside/outside verdict.
 @(private = "file")
-bvb_ray_parity :: proc(b: ^mesh.BVH, m: ^mesh.Tri_Mesh, pt, dir: [3]f64, eps: f64) -> bool {
+bvb_ray_parity :: proc(b: ^mesh.BVH, m: ^mesh.Tri_Mesh, pt, dir: [3]f64, eps: f64) -> (bool, bool) {
 	orig := pt
 	last_tri := max(u32)
 	count := 0
@@ -119,19 +129,30 @@ bvb_ray_parity :: proc(b: ^mesh.BVH, m: ^mesh.Tri_Mesh, pt, dir: [3]f64, eps: f6
 		}
 		count += 1
 		last_tri = hit.tri
-		orig = bvb_add(orig, bvb_scale(dir, f64(hit.t) + eps))
+		mag := max(math.abs(orig[0]), max(math.abs(orig[1]), math.abs(orig[2])))
+		step := max(eps, mag * 1e-5)
+		orig = bvb_add(orig, bvb_scale(dir, f64(hit.t) + step))
 	}
-	return count % 2 == 1
+	// Reaching the cap means the final iteration still found a hit, so further crossings may
+	// exist: the parity count is truncated and the vote is incomplete.
+	return count % 2 == 1, count < BVB_MAX_CROSSINGS
 }
 
 // Exact f64 ray-parity point-in-mesh classifier using 3 skewed ray directions
 // with majority vote (robust against coplanar/grazing rays and silhouette edges).
+// Rays that hit the crossing cap (incomplete vote) are skipped rather than counted as a
+// confident outside, so a numerically degenerate ray cannot silently flip the result.
 point_in_mesh_bvh :: proc(
 	b: ^mesh.BVH,
 	m: ^mesh.Tri_Mesh,
 	pt: [3]f64,
 ) -> bool {
 	if b == nil || m == nil || m.tri_count <= 0 || b.nodes_used == 0 {
+		return false
+	}
+	// Reject truncated or inconsistent meshes up front: traversal must never index past the end
+	// of the index buffer or read mismatched vertex streams.
+	if len(m.idx) < m.tri_count * 3 || len(m.vx) != len(m.vy) || len(m.vy) != len(m.vz) {
 		return false
 	}
 	// Irrational-slope directions: no shared axis, no rational-ratio pairs, so the three rays cannot
@@ -142,12 +163,20 @@ point_in_mesh_bvh :: proc(
 		{0.1841, -0.4021, 0.8969},
 	}
 	votes := 0
+	decided := 0
 	for dir in dirs {
-		if bvb_ray_parity(b, m, pt, dir, 1e-9) {
+		inside, complete := bvb_ray_parity(b, m, pt, dir, 1e-9)
+		if !complete {
+			continue
+		}
+		decided += 1
+		if inside {
 			votes += 1
 		}
 	}
-	return votes >= 2
+	// Majority of the rays that produced a complete vote (with all 3 complete this is the
+	// original votes >= 2 rule).
+	return votes * 2 > decided
 }
 
 // True when all three vertices sit strictly on one side of the plane (n, p) by more than `eps`.
@@ -231,11 +260,20 @@ tri_tri_intersection_segment :: proc(
 	va := [3][3]f64{a0, a1, a2}
 	vb := [3][3]f64{b0, b1, b2}
 
+	// Dimensionless floor for sin^2 of the angle between two unit normals
+	// (det = 1 - (ua.ub)^2 = |ua x ub|^2). Explicit and dimensionless: comparing it against a
+	// length-typed eps would be dimensionally incoherent.
+	SIN_MIN_SQ :: 1e-18
+
 	na := bvb_cross(bvb_sub(a1, a0), bvb_sub(a2, a0))
 	nb := bvb_cross(bvb_sub(b1, b0), bvb_sub(b2, b0))
 	la := bvb_len(na)
 	lb := bvb_len(nb)
-	if la <= eps || lb <= eps { // degenerate (zero-area) input triangle
+	// |n| = |e1| * |e2| * sin(theta) carries units of length^2, so the degeneracy floor must be
+	// eps (a length) times the triangle's own edge scale to stay dimensionally coherent.
+	ea := max(bvb_len(bvb_sub(a1, a0)), max(bvb_len(bvb_sub(a2, a1)), bvb_len(bvb_sub(a0, a2))))
+	eb := max(bvb_len(bvb_sub(b1, b0)), max(bvb_len(bvb_sub(b2, b1)), bvb_len(bvb_sub(b0, b2))))
+	if la <= eps * ea || lb <= eps * eb { // degenerate (zero-area) input triangle
 		return
 	}
 	ua := bvb_scale(na, 1.0 / la)
@@ -250,19 +288,18 @@ tri_tri_intersection_segment :: proc(
 	}
 
 	lraw := bvb_cross(ua, ub)
-	ll := bvb_len(lraw)
-	if ll <= eps { // parallel planes: coplanar overlap or no contact, never a clean segment
+	k := bvb_dot(ua, ub)
+	// det = |ua x ub|^2 for unit normals: the dimensionless sin^2 of the inter-plane angle.
+	det := 1.0 - k * k
+	if det <= SIN_MIN_SQ {
+		// Parallel planes: coplanar overlap or no contact, never a clean segment.
 		return
 	}
+	ll := bvb_len(lraw)
 	l := bvb_scale(lraw, 1.0 / ll)
 
 	// Point on both planes, minimal norm: x = alpha * ua + beta * ub (the line direction is
 	// orthogonal to both unit normals, so {ua, ub, l} is an orthogonal basis).
-	k := bvb_dot(ua, ub)
-	det := 1.0 - k * k
-	if math.abs(det) <= eps * eps {
-		return
-	}
 	c1 := bvb_dot(ua, a0)
 	c2 := bvb_dot(ub, b0)
 	q := bvb_add(
@@ -311,7 +348,17 @@ extract_boolean_intersection_segments :: proc(
 	}
 
 	hits := make([dynamic]Tri_Segment_Hit, 0, 64, allocator)
-	pad := f32(eps)
+
+	// f32(eps) rounds away to nothing once node coordinates reach ~1e7 * eps (f32 carries only
+	// ~7 decimal digits), silently disabling the broad-phase tolerance at mm scale. Scale the pad
+	// with the larger of the two root extents so it survives f32 narrowing.
+	ra := bvh_a.nodes[0]
+	rb := bvh_b.nodes[0]
+	max_extent := max(
+		max(ra.bmax[0] - ra.bmin[0], max(ra.bmax[1] - ra.bmin[1], ra.bmax[2] - ra.bmin[2])),
+		max(rb.bmax[0] - rb.bmin[0], max(rb.bmax[1] - rb.bmin[1], rb.bmax[2] - rb.bmin[2])),
+	)
+	pad := f32(max(eps, 1e-6 * f64(max_extent)))
 
 	// Explicit node-pair stack (no recursion): each entry is (node in A, node in B).
 	stack: [BVB_PAIR_STACK][2]u32
@@ -335,13 +382,19 @@ extract_boolean_intersection_segments :: proc(
 				if tri_a >= ta {
 					continue
 				}
-				va := bvb_tri_verts(a, tri_a)
+				va, ok_va := bvb_tri_verts(a, tri_a)
+				if !ok_va {
+					continue
+				}
 				for j in 0 ..< int(nb.tri_count) {
 					tri_b := int(bvh_b.tri_indices[int(nb.left_first) + j])
 					if tri_b >= tb {
 						continue
 					}
-					vb := bvb_tri_verts(b, tri_b)
+					vb, ok_vb := bvb_tri_verts(b, tri_b)
+					if !ok_vb {
+						continue
+					}
 					p0, p1, ok := tri_tri_intersection_segment(
 						va[0], va[1], va[2],
 						vb[0], vb[1], vb[2],
@@ -394,6 +447,13 @@ extract_boolean_intersection_segments :: proc(
 // `inside` / `outside` by testing its centroid with point_in_mesh_bvh(bvh_b, b, c).
 // Together with `extract_boolean_intersection_segments`, provides the full
 // scalable dual-mesh boolean split-and-classify pipeline.
+//
+// C1 (coplanar overlap) is deliberately NOT marked as crossing here: coplanar pairs are excluded
+// from segment extraction (tri_tri_intersection_segment returns ok=false when on_plane == 3) and
+// are resolved downstream by the dedicated 2-probe coplanar classification in bvh_bool_split.odin.
+// Marking them here would double-handle those pairs and change the inside/outside/crossing
+// partition that the chained-coplanar-boxes parity tests depend on. Deferred until a dedicated
+// coplanar overlap predicate (e.g. tri_tri_overlaps_coplanar) lands with its own tests.
 classify_non_crossing_tris :: proc(
 	a: ^mesh.Tri_Mesh,
 	b: ^mesh.Tri_Mesh,
@@ -422,16 +482,25 @@ classify_non_crossing_tris :: proc(
 		}
 	}
 
-	inside := make([dynamic]int, 0, tc, allocator)
-	outside := make([dynamic]int, 0, tc, allocator)
-	crossing := make([dynamic]int, 0, tc, allocator)
+	// Small initial caps: sizing all three lists at tc upfront costs 3*tc*size_of(int) bytes even
+	// when the classification is heavily skewed (typically almost everything lands in one list).
+	init_cap := min(tc, 64)
+	inside := make([dynamic]int, 0, init_cap, allocator)
+	outside := make([dynamic]int, 0, init_cap, allocator)
+	crossing := make([dynamic]int, 0, init_cap, allocator)
 
 	for t in 0 ..< tc {
 		if mask[t] {
 			append(&crossing, t)
 			continue
 		}
-		c := bvb_tri_centroid(a, t)
+		c, ok := bvb_tri_centroid(a, t)
+		if !ok {
+			// Corrupt index entry: keep the partition total (every triangle lands in exactly one
+			// list) by taking the conservative outside branch.
+			append(&outside, t)
+			continue
+		}
 		if point_in_mesh_bvh(bvh_b, b, c) {
 			append(&inside, t)
 		} else {

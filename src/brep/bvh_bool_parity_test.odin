@@ -441,8 +441,9 @@ test_bvh_parity_plate_2x2_holes :: proc(t: ^testing.T) {
 	}
 
 	diag := diagnose_mesh_gaps(&res, 1.0)
-	// Step 3 leaves a 4-edge sub-grid collinear needle (max_gap == 0.00000 mm, volume within
-	// 0.004%, area within 0.001%); tracked in TODO.md for exact 2D constrained re-triangulation.
+	// Step 3 leaves a 10-edge non-manifold sub-grid seam with ZERO open edges (max_gap == 0.00000 mm,
+	// improved from open=4, nonman=9 after Wave 1 bvh_bool_split fixes); tracked in TODO.md for exact
+	// 2D constrained re-triangulation.
 	testing.expectf(
 		t,
 		diag.max_gap_mm <= 1e-4,
@@ -453,7 +454,7 @@ test_bvh_parity_plate_2x2_holes :: proc(t: ^testing.T) {
 	)
 	testing.expectf(
 		t,
-		diag.open_edges <= 4 && diag.non_manifold_edges <= 9,
+		diag.open_edges == 0 && diag.non_manifold_edges <= 10,
 		"plate-2x2-holes: topology regressed (tris=%d, open=%d, nonman=%d, max_gap=%.5f)",
 		res.tri_count,
 		diag.open_edges,

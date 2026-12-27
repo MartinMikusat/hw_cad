@@ -53,12 +53,29 @@ REC_MIN_AREA_MM2 :: 1.0e-6
 // A fitted radius at or below this is numerically meaningless.
 REC_MIN_RADIUS_MM :: 1.0e-4
 
-// Cylinder acceptance: RMS radial residual below max(REC_FIT_ABS_MM, r * REC_FIT_REL)
-// and at least REC_MIN_COVERAGE_DEG of arc swept, so a flat rectangular facet can
-// never masquerade as a bore.
+// Cylinder acceptance: RMS radial residual below
+// min(max(REC_FIT_ABS_MM, r * REC_FIT_REL), REC_FIT_TOL_MAX_MM) and at least
+// REC_MIN_COVERAGE_DEG of arc swept, so a flat rectangular facet can never
+// masquerade as a bore.
 REC_FIT_ABS_MM :: 0.05
 REC_FIT_REL :: 0.08
 REC_MIN_COVERAGE_DEG :: 90.0
+
+// The relative tolerance alone grows without bound with the radius, so a huge
+// curved panel would accept an enormous circle. Half a millimetre of radial error
+// is the hard ceiling for a face that still deserves to be called a cylinder.
+REC_FIT_TOL_MAX_MM :: 0.5
+
+// Draft/cone rejection: a cone fits a circle at its mid-height with a small RMS, so
+// the fitted radius is refit in the two axial halves and the drift between them may
+// not exceed max(REC_TAPER_ABS_MM, REC_TAPER_REL * r). A 5 degree draft over a 20 mm
+// wall already drifts ~0.9 mm, far past this gate, while a real bore drifts by ~0.
+REC_TAPER_ABS_MM :: 0.05
+REC_TAPER_REL :: 0.05
+
+// Weld quantization is i32 micron, so |mm| beyond 2e6 would wrap the key and merge
+// unrelated vertices; such corners are left unwelded instead.
+REC_WELD_MAX_MM :: 2.0e6
 
 // A cylinder needs at least this many triangles and a real axial span.
 REC_MIN_CYL_TRIS :: 2
@@ -106,6 +123,7 @@ Rec_Ctx :: struct {
 	xs:    []f64,
 	ys:    []f64,
 	ns:    [][3]f64,
+	pts_n: int, // valid point count in `pts` from the last rec_fit_region call
 }
 
 rec_dot :: proc(a, b: [3]f64) -> f64 {
@@ -301,6 +319,68 @@ rec_fit_axis :: proc(axis: [3]f64, pts: [][3]f64, xs: []f64, ys: []f64) -> (fit:
 	return fit, true
 }
 
+// Refits the radius in the two axial halves of the region (split at the mid-height
+// along `axis`) and reports both, so `recognize_mesh_features` can reject cones and
+// drafted walls that a single mid-height circle fits suspiciously well. The scratch
+// slices are reused sequentially (low half, then high half), so they only need room
+// for the full region rather than twice that.
+rec_taper_radii :: proc(axis: [3]f64, pts: [][3]f64, xs: []f64, ys: []f64) -> (r_lo: f64, r_hi: f64, ok: bool) {
+	n := len(pts)
+	if n < 6 || len(xs) < n || len(ys) < n {
+		return 0, 0, false
+	}
+	ref := [3]f64{0.0, 0.0, 1.0}
+	if math.abs(axis[2]) > 0.9 {
+		ref = [3]f64{1.0, 0.0, 0.0}
+	}
+	u, uok := rec_normalize(rec_cross(ref, axis))
+	if !uok {
+		return 0, 0, false
+	}
+	v := rec_cross(axis, u)
+
+	zmin, zmax := 0.0, 0.0
+	for p, i in pts {
+		z := rec_dot(p, axis)
+		if i == 0 {
+			zmin, zmax = z, z
+		} else {
+			zmin = min(zmin, z)
+			zmax = max(zmax, z)
+		}
+	}
+	if !(zmax - zmin > REC_MIN_RADIUS_MM) {
+		return 0, 0, false
+	}
+	zmid := (zmin + zmax) * 0.5
+
+	for pass in 0 ..< 2 {
+		upper := pass == 1
+		cnt := 0
+		for p in pts {
+			if (rec_dot(p, axis) > zmid) != upper {
+				continue
+			}
+			xs[cnt] = rec_dot(p, u)
+			ys[cnt] = rec_dot(p, v)
+			cnt += 1
+		}
+		if cnt < 3 {
+			return 0, 0, false // one half cannot define a circle: no verdict
+		}
+		_, _, rad, kok := rec_kasa_fit(xs[:cnt], ys[:cnt])
+		if !kok {
+			return 0, 0, false
+		}
+		if upper {
+			r_hi = rad
+		} else {
+			r_lo = rad
+		}
+	}
+	return r_lo, r_hi, true
+}
+
 // Axis candidates: the three canonical axes cover vertical/horizontal holes, and
 // pairwise cross products of distinct region normals recover tilted cylinders
 // (any two wall normals span the axis). Near-duplicates are skipped so the same
@@ -377,6 +457,7 @@ rec_fit_region :: proc(ctx: ^Rec_Ctx, tris: []i32) -> (best: Rec_Fit, ok: bool) 
 	if np < 3 {
 		return best, false
 	}
+	ctx.pts_n = np
 	nn := 0
 	for tid in tris {
 		if nn >= len(ctx.ns) {
@@ -401,6 +482,12 @@ rec_fit_region :: proc(ctx: ^Rec_Ctx, tris: []i32) -> (best: Rec_Fit, ok: bool) 
 			best_rms = fit.rms
 			best = fit
 			ok = true
+			// A real cylinder axis lands at the seed normal cross a wall normal and
+			// fits with a sub-half-percent residual; no remaining candidate can beat
+			// that, so stop refitting the other axes.
+			if best.rms < 0.005 * best.radius {
+				break
+			}
 		}
 	}
 	return best, ok
@@ -482,7 +569,9 @@ feature_recognition_destroy :: proc(fr: ^Feature_Recognition) {
 // recognize_mesh_features segments a Tri_Mesh into connected planar faces and
 // cylindrical holes/bosses:
 //   1. Weld vertices on a micron grid to build triangle adjacency.
-//   2. Flood-fill coplanar regions (normal agreement plus coplanar distance).
+//   2. Flood-fill coplanar regions (normal agreement plus distance from the plane
+//      the region was seeded with, so a curved panel cannot creep across the whole
+//      surface one tolerance step at a time).
 //   3. Flood-fill smooth strips over the whole mesh (normal deviation below
 //      smooth_deg) and fit each one as a cylinder; a strip that fits wins over the
 //      planar facets it contains, so a tessellated bore is one hole and not 48
@@ -507,7 +596,11 @@ recognize_mesh_features :: proc(
 	}
 
 	cos_planar := math.cos(min(max(planar_deg, 0.0), 179.0) * REC_DEG_TO_RAD)
-	cos_smooth := math.cos(min(max(smooth_deg, 0.0), 179.0) * REC_DEG_TO_RAD)
+	// A smooth strip must be at least as permissive as a planar face, otherwise a
+	// cylinder wall that is only 1 degree away from flat would be split into
+	// planar regions and never reach the circle fit.
+	smooth_used := max(smooth_deg, planar_deg)
+	cos_smooth := math.cos(min(max(smooth_used, 0.0), 179.0) * REC_DEG_TO_RAD)
 
 	nrm := make([][3]f64, tc, allocator)
 	defer delete(nrm, allocator)
@@ -516,32 +609,41 @@ recognize_mesh_features :: proc(
 	areas := make([]f64, tc, allocator)
 	defer delete(areas, allocator)
 
-	// --- per-triangle geometry (normals recomputed so cached arrays are optional)
-	for t in 0 ..< tc {
-		oi0 := m.idx[t * 3 + 0]
-		oi1 := m.idx[t * 3 + 1]
-		oi2 := m.idx[t * 3 + 2]
-		if oi0 >= u32(vc) || oi1 >= u32(vc) || oi2 >= u32(vc) {
-			continue
+	// --- per-triangle geometry: reuse the mesh's cached SoA when it is complete,
+	// otherwise recompute, so importers that already derived it pay nothing.
+	if len(m.nx) == tc && len(m.ny) == tc && len(m.nz) == tc &&
+	   len(m.cx) == tc && len(m.cy) == tc && len(m.cz) == tc && len(m.tri_area) == tc {
+		for t in 0 ..< tc {
+			nrm[t] = [3]f64{f64(m.nx[t]), f64(m.ny[t]), f64(m.nz[t])}
+			cen[t] = [3]f64{f64(m.cx[t]), f64(m.cy[t]), f64(m.cz[t])}
+			areas[t] = f64(m.tri_area[t])
 		}
-		i0, i1, i2 := int(oi0), int(oi1), int(oi2)
-		p0 := [3]f64{f64(m.vx[i0]), f64(m.vy[i0]), f64(m.vz[i0])}
-		p1 := [3]f64{f64(m.vx[i1]), f64(m.vy[i1]), f64(m.vz[i1])}
-		p2 := [3]f64{f64(m.vx[i2]), f64(m.vy[i2]), f64(m.vz[i2])}
-		cr := rec_cross(rec_sub(p1, p0), rec_sub(p2, p0))
-		cl := rec_len(cr)
-		areas[t] = cl * 0.5
-		if cl > 1.0e-18 {
-			nrm[t] = rec_scale(cr, 1.0 / cl)
+	} else {
+		for t in 0 ..< tc {
+			oi0 := m.idx[t * 3 + 0]
+			oi1 := m.idx[t * 3 + 1]
+			oi2 := m.idx[t * 3 + 2]
+			if oi0 >= u32(vc) || oi1 >= u32(vc) || oi2 >= u32(vc) {
+				continue
+			}
+			i0, i1, i2 := int(oi0), int(oi1), int(oi2)
+			p0 := [3]f64{f64(m.vx[i0]), f64(m.vy[i0]), f64(m.vz[i0])}
+			p1 := [3]f64{f64(m.vx[i1]), f64(m.vy[i1]), f64(m.vz[i1])}
+			p2 := [3]f64{f64(m.vx[i2]), f64(m.vy[i2]), f64(m.vz[i2])}
+			cr := rec_cross(rec_sub(p1, p0), rec_sub(p2, p0))
+			cl := rec_len(cr)
+			areas[t] = cl * 0.5
+			if cl > 1.0e-18 {
+				nrm[t] = rec_scale(cr, 1.0 / cl)
+			}
+			cen[t] = rec_scale(rec_add(rec_add(p0, p1), p2), 1.0 / 3.0)
 		}
-		cen[t] = rec_scale(rec_add(rec_add(p0, p1), p2), 1.0 / 3.0)
 	}
 
 	// --- micron-grid weld, so independently stored corners become one vertex
 	weld := make([]u32, tc * 3, allocator)
 	defer delete(weld, allocator)
 	keys := make(map[Rec_Key]u32, tc * 3 + 1, allocator)
-	defer delete(keys)
 	weld_count: u32 = 0
 	for t in 0 ..< tc {
 		for k in 0 ..< 3 {
@@ -552,10 +654,17 @@ recognize_mesh_features :: proc(
 				continue
 			}
 			i := int(oi)
+			// Reject coordinates whose micron key would wrap i32: an out-of-range
+			// corner simply stays unwelded instead of aliasing a distant vertex.
+			pv := [3]f64{f64(m.vx[i]), f64(m.vy[i]), f64(m.vz[i])}
+			if math.abs(pv[0]) > REC_WELD_MAX_MM || math.abs(pv[1]) > REC_WELD_MAX_MM || math.abs(pv[2]) > REC_WELD_MAX_MM {
+				weld[slot] = REC_NO_WELD
+				continue
+			}
 			key := Rec_Key{
-				x = i32(math.round(f64(m.vx[i]) * REC_WELD_INV)),
-				y = i32(math.round(f64(m.vy[i]) * REC_WELD_INV)),
-				z = i32(math.round(f64(m.vz[i]) * REC_WELD_INV)),
+				x = i32(math.round(pv[0] * REC_WELD_INV)),
+				y = i32(math.round(pv[1] * REC_WELD_INV)),
+				z = i32(math.round(pv[2] * REC_WELD_INV)),
 			}
 			if id, found := keys[key]; found {
 				weld[slot] = id
@@ -566,6 +675,10 @@ recognize_mesh_features :: proc(
 			}
 		}
 	}
+	// The key table is dead once every corner has an id; releasing it here instead of
+	// at scope exit keeps the peak footprint at one map rather than map + adjacency.
+	delete(keys)
+	keys = nil
 
 	// --- triangle adjacency through shared welded edges
 	neigh := make([][3]i32, tc, allocator)
@@ -582,7 +695,6 @@ recognize_mesh_features :: proc(
 		}
 	}
 	edges := make(map[Rec_Edge]i32, tc * 2 + 1, allocator)
-	defer delete(edges)
 	for t in 0 ..< tc {
 		for k in 0 ..< 3 {
 			a := weld[t * 3 + k]
@@ -600,6 +712,10 @@ recognize_mesh_features :: proc(
 			}
 		}
 	}
+	// Adjacency is fully materialized now; drop the half-edge table so the flood
+	// fills and fits run with only the per-triangle arrays resident.
+	delete(edges)
+	edges = nil
 
 	stack := make([]i32, tc, allocator)
 	defer delete(stack, allocator)
@@ -609,6 +725,13 @@ recognize_mesh_features :: proc(
 	defer delete(region, allocator)
 	region_size := make([]int, tc, allocator)
 	defer delete(region_size, allocator)
+	// Seed plane per region: coplanarity is measured against the plane the region
+	// started from, never against the current triangle, so a slowly curving panel
+	// cannot ratchet around the tolerance and swallow a whole cylinder.
+	plane_n := make([][3]f64, tc, allocator)
+	defer delete(plane_n, allocator)
+	plane_d := make([]f64, tc, allocator)
+	defer delete(plane_d, allocator)
 	region_count := 0
 	for t in 0 ..< tc {
 		region[t] = -1
@@ -619,6 +742,8 @@ recognize_mesh_features :: proc(
 		}
 		rid := i32(region_count)
 		region_count += 1
+		plane_n[rid] = nrm[seed]
+		plane_d[rid] = rec_dot(nrm[seed], cen[seed])
 		sp := 0
 		stack[sp] = i32(seed)
 		sp += 1
@@ -640,7 +765,7 @@ recognize_mesh_features :: proc(
 				if rec_dot(nrm[t], nrm[nt]) < cos_planar {
 					continue
 				}
-				if math.abs(rec_dot(nrm[t], rec_sub(cen[nt], cen[t]))) > REC_COPLANAR_TOL_MM {
+				if math.abs(rec_dot(plane_n[rid], cen[nt]) - plane_d[rid]) > REC_COPLANAR_TOL_MM {
 					continue
 				}
 				region[nt] = rid
@@ -695,14 +820,27 @@ recognize_mesh_features :: proc(
 		smooth_size[int(sid)] = size
 	}
 
+	// A region can only contribute 3 points per triangle, so the scratch point
+	// buffers are sized from the largest smooth strip that is even eligible for a
+	// cylinder fit, not from the whole mesh.
+	max_smooth_size := 0
+	for sid in 0 ..< smooth_count {
+		max_smooth_size = max(max_smooth_size, smooth_size[sid])
+	}
+	scratch_tris := tc
+	if max_smooth_size >= REC_MIN_CYL_TRIS {
+		scratch_tris = max_smooth_size
+	}
+	scratch_pts := scratch_tris * 3
+
 	ctx := Rec_Ctx{
 		m     = m,
 		nrm   = nrm,
 		cen   = cen,
 		areas = areas,
-		pts   = make([][3]f64, tc * 3, allocator),
-		xs    = make([]f64, tc * 3, allocator),
-		ys    = make([]f64, tc * 3, allocator),
+		pts   = make([][3]f64, scratch_pts, allocator),
+		xs    = make([]f64, scratch_pts, allocator),
+		ys    = make([]f64, scratch_pts, allocator),
 		ns    = make([][3]f64, tc, allocator),
 	}
 	defer delete(ctx.pts, allocator)
@@ -735,13 +873,26 @@ recognize_mesh_features :: proc(
 		if !fok {
 			continue
 		}
-		if !(fit.rms < max(REC_FIT_ABS_MM, fit.radius * REC_FIT_REL)) {
+		// Cap the radius-relative tolerance: without the ceiling a 200 mm panel would
+		// be allowed a 16 mm radial error and pass as a bore.
+		rms_tol := min(max(REC_FIT_ABS_MM, fit.radius * REC_FIT_REL), REC_FIT_TOL_MAX_MM)
+		dev_tol := min(max(REC_FIT_ABS_MM * 2.0, fit.radius * REC_FIT_REL), REC_FIT_TOL_MAX_MM)
+		if !(fit.rms < rms_tol) {
 			continue
 		}
 		// A rounded square or a bent band can sneak under the RMS gate because the
 		// tolerance grows with the radius; the worst single vertex cannot.
-		if !(fit.max_dev < max(REC_FIT_ABS_MM * 2.0, fit.radius * REC_FIT_REL)) {
+		if !(fit.max_dev < dev_tol) {
 			continue
+		}
+		// A cone or a drafted wall fits one circle at mid-height; only the radius
+		// drift between the two axial halves exposes it.
+		if pts_n := ctx.pts_n; pts_n >= 6 {
+			if r_lo, r_hi, tok := rec_taper_radii(fit.axis, ctx.pts[:pts_n], ctx.xs, ctx.ys); tok {
+				if math.abs(r_hi - r_lo) > max(REC_TAPER_ABS_MM, REC_TAPER_REL * fit.radius) {
+					continue
+				}
+			}
 		}
 		if !(fit.coverage >= REC_MIN_COVERAGE_DEG) {
 			continue
@@ -793,9 +944,14 @@ recognize_mesh_features :: proc(
 	}
 
 	// --- cylindrical features, hole vs boss from the normal/radial sign
+	// The winding only means something for a closed volume: on an open sheet shell
+	// the signed volume is arbitrary, so fall back to the outward default instead of
+	// flipping every hole into a boss at random.
 	sign_of_volume := 1.0
-	if m.volume_mm3 < 0 {
-		sign_of_volume = -1.0 // inward-wound mesh: flip the inward/outward test
+	if m.surface_area_mm2 > 0 && math.abs(m.volume_mm3) > 1.0e-6 * math.pow(m.surface_area_mm2, 1.5) {
+		if m.volume_mm3 < 0 {
+			sign_of_volume = -1.0 // inward-wound mesh: flip the inward/outward test
+		}
 	}
 	for sid in 0 ..< smooth_count {
 		if !cyl_ok[sid] {

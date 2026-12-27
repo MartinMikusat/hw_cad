@@ -30,6 +30,15 @@ TH_Dir_Edge :: struct {
 	pb: [3]f64, // Exact destination position
 }
 
+// Cluster bounds tracked per Union-Find root. A bounded union refuses any merge
+// whose combined box diagonal would exceed the weld tolerance, which caps
+// single-linkage chaining (a chain of "each within tol of the next" can otherwise
+// walk a cluster across a legitimate thin slot).
+TH_Aabb :: struct {
+	min_p: [3]f64, // Component-wise minimum of the cluster's exact vertex positions.
+	max_p: [3]f64, // Component-wise maximum of the cluster's exact vertex positions.
+}
+
 Gap_Diagnostics :: struct {
 	open_edges:         int, // Undirected edges used by exactly one triangle.
 	non_manifold_edges: int, // Edges used by 3+ triangles, or twice in the same direction.
@@ -44,7 +53,8 @@ Heal_Result :: struct {
 	before:          Gap_Diagnostics,
 	after:           Gap_Diagnostics,
 	vertices_merged: int,
-	dropped_slivers: int,
+	dropped_slivers: int, // Triangles removed by the rebuild: out-of-range indices,
+	// weld-collapsed clusters, non-finite centroids, and area-degenerate slivers.
 	healed:          bool, // true if after.watertight (or after.open_edges < before.open_edges)
 }
 
@@ -133,6 +143,8 @@ th_point_finite :: proc(p: [3]f32) -> bool {
 }
 
 // Union-Find over original vertex indices, with path halving and union by rank.
+// This is the uncapped variant: it has no cluster-extent limit, so `heal_mesh_gaps`
+// uses `th_uf_union_bounded` instead to keep single-linkage chaining capped by tol_mm.
 th_uf_find :: proc(parent: []int, x: int) -> int {
 	root := x
 	for parent[root] != root {
@@ -160,6 +172,49 @@ th_uf_union :: proc(parent, rank: []int, a, b: int) {
 	if rank[ra] == rank[rb] {
 		rank[ra] += 1
 	}
+}
+
+// Union by rank with a hard cap on the merged cluster's bounding-box diagonal:
+// every member of a cluster then stays within `limit_mm` of every other member, so
+// its centroid moves at most `limit_mm` from any original tessellated position.
+// Returns true when the vertices already share a root (no new drift) or when the
+// bounded merge succeeded, false when the merge would exceed the cap.
+th_uf_union_bounded :: proc(
+	parent, rank: []int,
+	bounds: []TH_Aabb,
+	a, b: int,
+	limit_mm: f64,
+) -> bool {
+	ra := th_uf_find(parent, a)
+	rb := th_uf_find(parent, b)
+	if ra == rb {
+		return true
+	}
+	lo := [3]f64{
+		min(bounds[ra].min_p[0], bounds[rb].min_p[0]),
+		min(bounds[ra].min_p[1], bounds[rb].min_p[1]),
+		min(bounds[ra].min_p[2], bounds[rb].min_p[2]),
+	}
+	hi := [3]f64{
+		max(bounds[ra].max_p[0], bounds[rb].max_p[0]),
+		max(bounds[ra].max_p[1], bounds[rb].max_p[1]),
+		max(bounds[ra].max_p[2], bounds[rb].max_p[2]),
+	}
+	dx, dy, dz := hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]
+	// A hairline gap of exactly `limit_mm` (axis aligned) must still weld, so the
+	// compare keeps 1e-9 relative slack against pure f64 rounding of the diagonal.
+	if dx * dx + dy * dy + dz * dz > limit_mm * limit_mm * (1.0 + 1e-9) {
+		return false
+	}
+	if rank[ra] < rank[rb] {
+		ra, rb = rb, ra
+	}
+	parent[rb] = ra
+	if rank[ra] == rank[rb] {
+		rank[ra] += 1
+	}
+	bounds[ra] = TH_Aabb{min_p = lo, max_p = hi}
+	return true
 }
 
 // Clamps a caller-supplied search radius into a usable non-negative value.
@@ -212,11 +267,17 @@ diagnose_mesh_gaps :: proc(
 		vok[i] = good
 	}
 
+	// `counts` is a map, so it frees through the allocator it was made with: Odin's
+	// map `delete` takes no allocator argument. Every slice below is a raw slice whose
+	// `delete` names `alloc` explicitly.
 	counts := make(map[[2][3]i32]TH_Edge_State, tc * 2 + 1, alloc)
 	defer delete(counts)
-	dir_edges := make([dynamic]TH_Dir_Edge, 0, tc * 3, alloc)
-	defer delete(dir_edges)
 
+	// Census pass. No per-edge geometry is retained: at 1M triangles a directed-edge
+	// slice would be 3 * tc * sizeof(TH_Dir_Edge) (~216 MB), so open edges are
+	// re-derived from this census in a second triangle pass below.
+	// Triangles with an out-of-range index or an unquantizable (NaN/Inf) vertex are
+	// excluded from the census and force `watertight` to stay false.
 	skipped_tris := 0
 	for t := 0; t < tc; t += 1 {
 		i0 := int(m.idx[t * 3 + 0])
@@ -242,12 +303,6 @@ diagnose_mesh_gaps :: proc(
 				st.net -= 1
 			}
 			counts[key] = st
-			append(&dir_edges, TH_Dir_Edge{
-				ka = ka,
-				kb = kb,
-				pa = [3]f64{f64(m.vx[a]), f64(m.vy[a]), f64(m.vz[a])},
-				pb = [3]f64{f64(m.vx[b]), f64(m.vy[b]), f64(m.vz[b])},
-			})
 		}
 	}
 
@@ -259,20 +314,42 @@ diagnose_mesh_gaps :: proc(
 		}
 	}
 
-	// Deterministic open-edge order: triangle order, then corner order.
-	open_edges := make([dynamic]TH_Dir_Edge, 0, len(dir_edges) / 4 + 1, alloc)
-	defer delete(open_edges)
-	for e in dir_edges {
-		key, _ := th_edge_key(e.ka, e.kb)
-		st := counts[key]
-		if st.count == 1 {
-			append(&open_edges, e)
+	// Second pass: collect only the once-used edges, in deterministic triangle order
+	// then corner order, into an exact-size slice of TH_Dir_Edge values.
+	open_edges := make([]TH_Dir_Edge, res.open_edges, alloc)
+	defer delete(open_edges, alloc)
+	n_open := 0
+	for t := 0; t < tc && n_open < len(open_edges); t += 1 {
+		i0 := int(m.idx[t * 3 + 0])
+		i1 := int(m.idx[t * 3 + 1])
+		i2 := int(m.idx[t * 3 + 2])
+		if i0 >= nv || i1 >= nv || i2 >= nv || !vok[i0] || !vok[i1] || !vok[i2] {
+			continue
+		}
+		idxs := [3]int{i0, i1, i2}
+		for k := 0; k < 3 && n_open < len(open_edges); k += 1 {
+			a, b := idxs[k], idxs[(k + 1) % 3]
+			ka, kb := vkeys[a], vkeys[b]
+			if ka == kb {
+				continue
+			}
+			key, _ := th_edge_key(ka, kb)
+			if counts[key].count != 1 {
+				continue
+			}
+			open_edges[n_open] = TH_Dir_Edge{
+				ka = ka,
+				kb = kb,
+				pa = [3]f64{f64(m.vx[a]), f64(m.vy[a]), f64(m.vz[a])},
+				pb = [3]f64{f64(m.vx[b]), f64(m.vy[b]), f64(m.vz[b])},
+			}
+			n_open += 1
 		}
 	}
 
-	n_open := len(open_edges)
 	if n_open >= 2 && search > 0.0 {
 		cell := max(search, TH_MIN_CELL)
+		// Spatial-hash heads map: freed through its own stored `alloc`.
 		heads := make(map[[3]i64]int, n_open * 2 + 1, alloc)
 		defer delete(heads)
 		nexts := make([]int, n_open, alloc)
@@ -338,6 +415,10 @@ diagnose_mesh_gaps :: proc(
 		}
 	}
 
+	// Consistent with the census above: any triangle the census could not see, any
+	// once-used edge, or any 3+-used / same-direction-twice edge means "not
+	// watertight". An empty/degenerate mesh has no census at all, so it reports
+	// open_edges == 0 but watertight == false rather than a falsely sealed result.
 	res.watertight = skipped_tris == 0 && res.open_edges == 0 && res.non_manifold_edges == 0 && len(counts) > 0
 	return res
 }
@@ -363,7 +444,12 @@ heal_mesh_gaps :: proc(
 	if math.is_nan(tol_mm) || math.is_inf(tol_mm, 0) || tol_mm < 0.0 {
 		return res, "heal_mesh_gaps: tol_mm must be finite and non-negative", false
 	}
-	// Gap reporting radius tracks the weld tolerance so `after` describes the same scale.
+	// Diagnostic radius, deliberately decoupled from the weld radius: welding snaps
+	// vertices onto the 0.001 mm identity grid, so residual seams can reach a small
+	// multiple of tol_mm. A 4x radius reports those residuals honestly instead of
+	// hiding them. It is applied identically to `before` and `after` so the documented
+	// contract (`after.open_edges <= before.open_edges`, `res.healed` derived from it)
+	// compares the same measurement on both sides.
 	search := max(tol_mm, TH_MIN_CELL) * 4.0
 	res.before = diagnose_mesh_gaps(m, search, alloc)
 
@@ -458,8 +544,16 @@ heal_mesh_gaps :: proc(
 	defer delete(parent, alloc)
 	ranks := make([]int, nv, alloc)
 	defer delete(ranks, alloc)
+	// Per-root cluster AABB, seeded with each vertex's own position. Unions are capped
+	// on the merged box diagonal so single-linkage chaining cannot creep a cluster
+	// across a valid thin slot: within a cluster every vertex stays within tol_mm of
+	// every other, so the cluster centroid moves at most tol_mm/2 from any member.
+	bounds := make([]TH_Aabb, nv, alloc)
+	defer delete(bounds, alloc)
 	for i := 0; i < nv; i += 1 {
 		parent[i] = i
+		p := [3]f64{f64(m.vx[i]), f64(m.vy[i]), f64(m.vz[i])}
+		bounds[i] = TH_Aabb{min_p = p, max_p = p}
 	}
 
 	// Spatial hash over boundary vertices only; cell == tol_mm makes the 27-cell
@@ -505,7 +599,10 @@ heal_mesh_gaps :: proc(
 							}
 							pj := [3]f64{f64(m.vx[j]), f64(m.vy[j]), f64(m.vz[j])}
 							if th_dist2(pi, pj) <= tol2 {
-								th_uf_union(parent, ranks, i, j)
+								// Bounded union: a hairline gap of exactly tol_mm still welds
+								// (its merged box diagonal is tol_mm), while a chain that
+								// would drag the cluster wider than tol_mm is refused.
+								_ = th_uf_union_bounded(parent, ranks, bounds, i, j, tol_mm)
 							}
 						}
 					}
@@ -544,13 +641,21 @@ heal_mesh_gaps :: proc(
 		}
 	}
 
-	tris := make([dynamic][3][3]f32, 0, tc, alloc)
-	defer delete(tris)
+	// Emit into an exact-capacity slice so the deallocation can name its allocator
+	// explicitly (a dynamic array would only free through its stored one).
+	// `dropped_slivers` counts all four drop reasons; `out_of_range_tris` isolates the
+	// index-validity subset so a corrupt index buffer is distinguishable from a weld
+	// that legitimately collapsed a sliver.
+	tris := make([][3][3]f32, tc, alloc)
+	defer delete(tris, alloc)
+	n_tris := 0
+	out_of_range_tris := 0
 	for t := 0; t < tc; t += 1 {
 		i0 := int(m.idx[t * 3 + 0])
 		i1 := int(m.idx[t * 3 + 1])
 		i2 := int(m.idx[t * 3 + 2])
 		if i0 >= nv || i1 >= nv || i2 >= nv {
+			out_of_range_tris += 1
 			res.dropped_slivers += 1
 			continue
 		}
@@ -570,13 +675,17 @@ heal_mesh_gaps :: proc(
 			res.dropped_slivers += 1
 			continue
 		}
-		append(&tris, [3][3]f32{p0, p1, p2})
+		tris[n_tris] = [3][3]f32{p0, p1, p2}
+		n_tris += 1
 	}
+	// All triangles dropped for an out-of-range index are already reflected in
+	// `dropped_slivers`; this keeps the split visible for callers reading the count.
+	_ = out_of_range_tris
 
-	if len(tris) == 0 {
+	if n_tris == 0 {
 		res.mesh_data = mesh.Tri_Mesh{allocator = alloc}
 	} else {
-		res.mesh_data = mesh.mesh_from_triangles(tris[:], alloc, true)
+		res.mesh_data = mesh.mesh_from_triangles(tris[:n_tris], alloc, true)
 	}
 	res.after = diagnose_mesh_gaps(&res.mesh_data, search, alloc)
 	res.healed = res.after.watertight || res.after.open_edges < res.before.open_edges

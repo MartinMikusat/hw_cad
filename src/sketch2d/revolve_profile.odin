@@ -83,15 +83,19 @@ prepare_revolve_profile :: proc(
 			axis_tol, allocator = allocator), false
 	}
 
-	dir_len := math.sqrt(axis_dir[0] * axis_dir[0] + axis_dir[1] * axis_dir[1])
-	if dir_len <= 0 {
+	dir_scale := max(math.abs(axis_dir[0]), math.abs(axis_dir[1]))
+	if dir_scale <= 0 {
 		return {}, fmt.aprintf(
 			"prepare_revolve_profile: axis_dir is a zero-length vector; pass a direction such as {0, 1}",
 			allocator = allocator), false
 	}
+	// Scale before squaring so large finite direction vectors (e.g. {1e200, 0}) never overflow to Inf/NaN.
+	sx := axis_dir[0] / dir_scale
+	sy := axis_dir[1] / dir_scale
+	dir_len := math.sqrt(sx * sx + sy * sy)
 	// Unit axis `a` and its in-plane perpendicular `nrm`, so `r = dot(p - origin, nrm)` is the
 	// signed radial distance and `z = dot(p - origin, a)` the axial coordinate.
-	a := [2]f64{axis_dir[0] / dir_len, axis_dir[1] / dir_len}
+	a := [2]f64{sx / dir_len, sy / dir_len}
 	nrm := [2]f64{a[1], -a[0]}
 
 	// A contour may repeat its first vertex at the end; drop that trailing duplicate so the
@@ -180,12 +184,14 @@ prepare_revolve_profile :: proc(
 	}
 
 	// Winding: the (r, z) shoelace area must be positive (CCW) for downstream revolve/CSG code.
+	// Shift z by z0 (shift-invariant for both area and Pappus volume) to prevent cancellation at large z.
+	z0 := pts[0][1]
 	area2 := 0.0
 	nn := len(pts)
 	for i in 0 ..< nn {
 		pa := pts[i]
 		pb := pts[(i + 1) % nn]
-		area2 += pa[0] * pb[1] - pb[0] * pa[1]
+		area2 += pa[0] * (pb[1] - z0) - pb[0] * (pa[1] - z0)
 	}
 	if !revolve_finite_f64(area2) {
 		return {}, fmt.aprintf(
@@ -216,18 +222,19 @@ prepare_revolve_profile :: proc(
 	}
 
 	// Exact Pappus-Guldinus: V = 2*pi*A*r_centroid = (pi/3) * sum((r_i + r_j) * cross_ij).
+	z0 = pts[0][1]
 	rw_sum := 0.0
 	for i in 0 ..< nn {
 		pa := pts[i]
 		pb := pts[(i + 1) % nn]
-		cross := pa[0] * pb[1] - pb[0] * pa[1]
+		cross := pa[0] * (pb[1] - z0) - pb[0] * (pa[1] - z0)
 		rw_sum += (pa[0] + pb[0]) * cross
 	}
 	volume := (math.PI / 3.0) * rw_sum
-	if !revolve_finite_f64(volume) {
+	if !revolve_finite_f64(volume) || volume <= 0 {
 		return {}, fmt.aprintf(
-			"prepare_revolve_profile: Pappus volume overflowed to a non-finite value; check the sketch coordinates and the axis",
-			allocator = allocator), false
+			"prepare_revolve_profile: Pappus volume (%v) is non-finite or non-positive; check for self-intersecting profile loops",
+			volume, allocator = allocator), false
 	}
 
 	keep_pts = true

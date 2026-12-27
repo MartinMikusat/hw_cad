@@ -36,9 +36,10 @@ loop_finite_pt :: proc(p: [2]f64) -> bool {
 // list is a fixed pair and `deg` keeps counting past 2 to report branching errors precisely.
 @(private = "file")
 Loop_Weld_Vertex :: struct {
-	pos: [2]f64,
-	deg: int,
-	nbr: [2]int,
+	pos:      [2]f64,
+	deg:      int,
+	nbr:      [2]int,
+	edge_idx: [2]int,
 }
 
 @(private = "file")
@@ -68,9 +69,10 @@ loop_weld_vertex :: proc(verts: ^[dynamic]Loop_Weld_Vertex, p: [2]f64, tol: f64)
 }
 
 @(private = "file")
-loop_weld_add_edge :: proc(v: ^Loop_Weld_Vertex, other: int) {
+loop_weld_add_edge :: proc(v: ^Loop_Weld_Vertex, other: int, li: int) {
 	if v.deg < 2 {
 		v.nbr[v.deg] = other
+		v.edge_idx[v.deg] = li
 	}
 	v.deg += 1
 }
@@ -147,8 +149,8 @@ extract_closed_loop :: proc(
 				allocator = allocator), false
 		}
 		edge_v[li] = {v0, v1}
-		loop_weld_add_edge(&verts[v0], v1)
-		loop_weld_add_edge(&verts[v1], v0)
+		loop_weld_add_edge(&verts[v0], v1, li)
+		loop_weld_add_edge(&verts[v1], v0, li)
 	}
 
 	// A single closed ring means every vertex joins exactly two lines: degree 1 is an open sketch,
@@ -170,26 +172,29 @@ extract_closed_loop :: proc(
 	vert_count := len(verts)
 	order := make([dynamic]int, 0, vert_count, allocator)
 	defer delete(order)
-	visited := make([]bool, vert_count, allocator)
-	defer delete(visited, allocator)
-
 	// Walk the ring: from each vertex follow the neighbour that is not the one we came from. On a
 	// degree-2 graph this is deterministic and terminates when the walk returns to the start vertex.
+	seen := make([]bool, edge_count, allocator)
+	defer delete(seen, allocator)
 	cur := 0
 	prev := -1
 	for {
 		append(&order, cur)
-		visited[cur] = true
 		next := -1
+		edge_li := -1
 		for k in 0 ..< 2 {
 			cand := verts[cur].nbr[k]
 			if cand != prev {
 				next = cand
+				edge_li = verts[cur].edge_idx[k]
 				break
 			}
 		}
 		if next < 0 {
 			break
+		}
+		if edge_li >= 0 {
+			seen[edge_li] = true
 		}
 		prev = cur
 		cur = next
@@ -207,30 +212,6 @@ extract_closed_loop :: proc(
 
 	// Every line must be consumed by the ring: an unvisited line is a detached profile (or a
 	// duplicate edge) that would silently vanish from the extruded solid.
-	seen := make([]bool, edge_count, allocator)
-	defer delete(seen, allocator)
-	for i in 0 ..< len(order) {
-		va := order[i]
-		vb := order[(i + 1) % len(order)]
-		matched := false
-		for li in 0 ..< edge_count {
-			if seen[li] {
-				continue
-			}
-			if (edge_v[li][0] == va && edge_v[li][1] == vb) ||
-			   (edge_v[li][0] == vb && edge_v[li][1] == va) {
-				seen[li] = true
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return {}, fmt.aprintf(
-				"extract_closed_loop: internal loop-walk mismatch between (%v, %v) and (%v, %v); the sketch topology is not a single closed ring",
-				verts[va].pos[0], verts[va].pos[1], verts[vb].pos[0], verts[vb].pos[1],
-				allocator = allocator), false
-		}
-	}
 	for li in 0 ..< edge_count {
 		if seen[li] {
 			continue
@@ -255,12 +236,18 @@ extract_closed_loop :: proc(
 	}
 
 	n := len(pts)
+	origin := pts[0]
 	area2 := 0.0
 	perimeter := 0.0
 	for i in 0 ..< n {
 		pa := pts[i]
 		pb := pts[(i + 1) % n]
-		area2 += pa[0] * pb[1] - pb[0] * pa[1]
+		// Shift by origin before cross product to avoid catastrophic cancellation far from (0, 0).
+		ax := pa[0] - origin[0]
+		ay := pa[1] - origin[1]
+		bx := pb[0] - origin[0]
+		by := pb[1] - origin[1]
+		area2 += ax * by - bx * ay
 		dx := pb[0] - pa[0]
 		dy := pb[1] - pa[1]
 		perimeter += math.sqrt(dx * dx + dy * dy)

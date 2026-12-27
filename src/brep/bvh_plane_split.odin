@@ -17,8 +17,9 @@ BPS_AREA_TOL :: 1e-12
 // Endpoint-matching grid used to chain cut segments (1e-4 mm).
 BPS_QUANT_SCALE :: 1e4
 // Greedy fallback radius when two adjacent halves round a shared crossing point into the same
-// cell under a different rounding path.
-BPS_SNAP_TOL :: 1e-2
+// cell under a different rounding path. Four quantization cells wide: any point that really is the
+// same crossing lands well inside this, and anything farther is a genuinely different vertex.
+BPS_SNAP_TOL :: 4.0 / BPS_QUANT_SCALE
 // Loop-closure radius in mm. Tight on purpose: a watertight mesh closes a contour exactly, so a
 // loose radius would only risk stopping a contour at a nearby but distinct vertex.
 BPS_CLOSE_TOL :: 1e-6
@@ -125,6 +126,11 @@ bps_sub2 :: #force_inline proc(a, b: [2]f64) -> [2]f64 {
 }
 
 @(private = "file")
+bps_dot2 :: #force_inline proc(a, b: [2]f64) -> f64 {
+	return a[0] * b[0] + a[1] * b[1]
+}
+
+@(private = "file")
 bps_same_point :: #force_inline proc(a, b: [3]f64) -> bool {
 	return bps_dist2(a, b) <= BPS_SAME_EPS * BPS_SAME_EPS
 }
@@ -215,9 +221,23 @@ bps_mkpt :: #force_inline proc(f: BPS_Frame, p: [3]f64) -> BPS_Pt {
 @(private = "file")
 bps_qpt :: #force_inline proc(p: [3]f64, frame: BPS_Frame, scale: f64) -> BPS_QP {
 	d := bps_sub(p, frame.o)
+	x := bps_dot(d, frame.u) * scale
+	y := bps_dot(d, frame.v) * scale
+	// Clamp before the i64 cast: a non-finite or huge coordinate would make i64(math.round(...))
+	// undefined (trap or wrap), and a wrapped key silently welds two distant points together.
+	if !bps_finite(x) {
+		x = 0
+	} else if math.abs(x) > 1e14 {
+		x = 1e14 if x > 0 else -1e14
+	}
+	if !bps_finite(y) {
+		y = 0
+	} else if math.abs(y) > 1e14 {
+		y = 1e14 if y > 0 else -1e14
+	}
 	return BPS_QP{
-		x = i64(math.round(bps_dot(d, frame.u) * scale)),
-		y = i64(math.round(bps_dot(d, frame.v) * scale)),
+		x = i64(math.round(x)),
+		y = i64(math.round(y)),
 	}
 }
 
@@ -294,10 +314,26 @@ bps_cell_less :: proc(a, b: BPS_Cell) -> bool {
 	return a.si < b.si
 }
 
-// First unused segment whose quantized start key equals `key`, via binary search on the sorted
-// cell index.
+// Direction of one cut segment in the (u, v) frame.
 @(private = "file")
-bps_find_start :: proc(cells: []BPS_Cell, key: BPS_QP, used: []bool) -> int {
+bps_seg_dir2 :: #force_inline proc(frame: BPS_Frame, s: BPS_Seg) -> [2]f64 {
+	d := bps_sub(s.b, s.a)
+	return [2]f64{bps_dot(d, frame.u), bps_dot(d, frame.v)}
+}
+
+// Continuation search from one chain endpoint. Among the unused segments starting in `key` this
+// picks the smallest left turn relative to `prev_dir` (turn angles map to [0, 2pi), so a straight
+// continuation beats any reversal), instead of taking whichever index the cell sort happens to
+// list first. That matters at a vertex where more than two segments share a quantized cell.
+@(private = "file")
+bps_find_start :: proc(
+	cells: []BPS_Cell,
+	segs: []BPS_Seg,
+	key: BPS_QP,
+	used: []bool,
+	frame: BPS_Frame,
+	prev_dir: [2]f64,
+) -> int {
 	lo := 0
 	hi := len(cells)
 	for lo < hi {
@@ -308,15 +344,31 @@ bps_find_start :: proc(cells: []BPS_Cell, key: BPS_QP, used: []bool) -> int {
 			hi = mid
 		}
 	}
+	best := -1
+	best_turn := math.INF_F64
 	for i := lo; i < len(cells); i += 1 {
 		if cells[i].q != key {
 			break
 		}
-		if !used[cells[i].si] {
-			return cells[i].si
+		si := cells[i].si
+		if used[si] {
+			continue
+		}
+		dir := bps_seg_dir2(frame, segs[si])
+		turn := math.PI
+		if dir[0] != 0 || dir[1] != 0 {
+			turn = math.atan2(bps_cross2(prev_dir, dir), bps_dot2(prev_dir, dir))
+			if turn < 0 {
+				turn += 2 * math.PI
+			}
+		}
+		// Ties keep the first candidate in sorted cell order, so the result stays deterministic.
+		if turn < best_turn {
+			best_turn = turn
+			best = si
 		}
 	}
-	return -1
+	return best
 }
 
 // Greedy nearest-start fallback for the (rare) case where the two halves of a shared crossing
@@ -378,6 +430,65 @@ bps_point_in_poly :: proc(p: [2]f64, poly: []BPS_Pt) -> bool {
 		j = i
 	}
 	return inside
+}
+
+// A probe point strictly inside a hole ring (hole winding is CW: area < 0). A short inward step
+// from a convex corner along the interior bisector, validated by a containment test against the
+// ring itself. `pts[0]` sits exactly on the boundary, where containment against a candidate outer
+// loop is ambiguous, so the probe must never be a boundary vertex.
+@(private = "file")
+bps_hole_probe :: proc(pts: []BPS_Pt) -> (probe: [2]f64, ok: bool) {
+	n := len(pts)
+	if n < 3 {
+		return {0, 0}, false
+	}
+	cx, cy := 0.0, 0.0
+	for k in 0 ..< n {
+		cx += pts[k].x
+		cy += pts[k].y
+	}
+	cx /= f64(n)
+	cy /= f64(n)
+	for k in 0 ..< n {
+		a := pts[(k + n - 1) % n]
+		b := pts[k]
+		c := pts[(k + 1) % n]
+		cr := (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+		// CW ring: only a negative turn is a convex corner.
+		if cr >= -BPS_AREA_TOL {
+			continue
+		}
+		e0x := a.x - b.x
+		e0y := a.y - b.y
+		e1x := c.x - b.x
+		e1y := c.y - b.y
+		l0 := math.sqrt(e0x * e0x + e0y * e0y)
+		l1 := math.sqrt(e1x * e1x + e1y * e1y)
+		if l0 <= 0 || l1 <= 0 {
+			continue
+		}
+		bx := e0x / l0 + e1x / l1
+		by := e0y / l0 + e1y / l1
+		bl := math.sqrt(bx * bx + by * by)
+		if bl <= 0 {
+			continue
+		}
+		step := 0.05 * min(l0, l1)
+		p := [2]f64{b.x + bx / bl * step, b.y + by / bl * step}
+		if !bps_finite(p[0]) || !bps_finite(p[1]) {
+			continue
+		}
+		if bps_point_in_poly(p, pts) {
+			return p, true
+		}
+	}
+	// No usable convex corner (degenerate collar): the centroid is the next best strict-inside
+	// candidate, still validated against the ring.
+	cp := [2]f64{cx, cy}
+	if bps_finite(cp[0]) && bps_finite(cp[1]) && bps_point_in_poly(cp, pts) {
+		return cp, true
+	}
+	return {0, 0}, false
 }
 
 // Strictly inside (boundary contact does not count), so duplicated bridge vertices never block an
@@ -491,11 +602,14 @@ bps_try_convex_fan :: proc(poly: []BPS_Pt, idx: []int, out_tris: ^[dynamic][3][3
 
 // Ear clipping for a general (convex or concave) simple CCW polygon. Convex rings (or convex
 // remainders) finish through a centroid fan so collinear midpoints never punch T-junctions.
+// Returns false when the polygon defeats the clipper (guard exhausted, or no ear and no collinear
+// corner to drop): the caller must then treat the cap as missing instead of trusting a fan over an
+// unverified remainder, which would emit overlapping cap triangles.
 @(private = "file")
-bps_ear_clip :: proc(poly: []BPS_Pt, out_tris: ^[dynamic][3][3]f64, alloc: type_of(context.allocator)) {
+bps_ear_clip :: proc(poly: []BPS_Pt, out_tris: ^[dynamic][3][3]f64, alloc: type_of(context.allocator)) -> bool {
 	n := len(poly)
 	if n < 3 {
-		return
+		return true
 	}
 	idx := make([]int, n, alloc)
 	defer delete(idx, alloc)
@@ -506,11 +620,11 @@ bps_ear_clip :: proc(poly: []BPS_Pt, out_tris: ^[dynamic][3][3]f64, alloc: type_
 	guard := 0
 	for rem > 3 {
 		if bps_try_convex_fan(poly, idx[:rem], out_tris) {
-			return
+			return true
 		}
 		guard += 1
 		if guard > n * 3 + 16 {
-			break
+			return false
 		}
 		clipped := false
 		for k in 0 ..< rem {
@@ -577,7 +691,7 @@ bps_ear_clip :: proc(poly: []BPS_Pt, out_tris: ^[dynamic][3][3]f64, alloc: type_
 			break
 		}
 		if !dropped {
-			break
+			return false
 		}
 	}
 	if rem >= 3 {
@@ -585,6 +699,7 @@ bps_ear_clip :: proc(poly: []BPS_Pt, out_tris: ^[dynamic][3][3]f64, alloc: type_
 			bps_emit_cap(poly, idx[0], idx[k], idx[k + 1], out_tris)
 		}
 	}
+	return true
 }
 
 // Splices one CW hole into a CCW polygon through the shortest bridge whose endpoints can see each
@@ -706,9 +821,21 @@ split_mesh_by_plane :: proc(
 		d[0] = bps_dot(bps_sub(p[0], origin), n)
 		d[1] = bps_dot(bps_sub(p[1], origin), n)
 		d[2] = bps_dot(bps_sub(p[2], origin), n)
+		// A non-finite sample (NaN vertex, overflowed plane distance) has no side: route it
+		// nowhere rather than letting the comparisons below drop it into neg_tris.
+		if !bps_finite(d[0]) || !bps_finite(d[1]) || !bps_finite(d[2]) {
+			continue
+		}
 		dmin := min(d[0], min(d[1], d[2]))
 		dmax := max(d[0], max(d[1], d[2]))
 
+		if dmin >= -tol && dmax <= tol {
+			// Fully coplanar: the triangle is a sliver of both surfaces, so each half needs its
+			// own copy (opposite winding for neg) or both halves stay open along the plane.
+			append(&pos_tris, p)
+			append(&neg_tris, [3][3]f64{p[2], p[1], p[0]})
+			continue
+		}
 		if dmin >= -tol {
 			append(&pos_tris, p)
 			continue
@@ -821,18 +948,19 @@ split_mesh_by_plane :: proc(
 			cur := segs[s].b
 			cur_q := segs[s].qb
 			head := segs[s].a
-			head_q := segs[s].qa
+			prev_dir := bps_seg_dir2(frame, segs[s])
 			closed := false
 			for guard := 0; guard < nseg + 1; guard += 1 {
 				// Closing test is geometric and tight: on a watertight mesh the last segment
-				// ends exactly on the first one, so a loose test could stop a loop early.
+				// ends exactly on the first one. Matching quantized cells alone must not close a
+				// loop, or a contour can stop at a distinct vertex that shares one cell.
 				if len(lp.pts) >= 3 {
-					if cur_q == head_q || bps_dist2(cur, head) <= BPS_CLOSE_TOL * BPS_CLOSE_TOL {
+					if bps_dist2(cur, head) <= BPS_CLOSE_TOL * BPS_CLOSE_TOL {
 						closed = true
 						break
 					}
 				}
-				next := bps_find_start(cells, cur_q, used)
+				next := bps_find_start(cells, segs[:], cur_q, used, frame, prev_dir)
 				if next < 0 {
 					next = bps_find_nearest(segs[:], used, cur, BPS_SNAP_TOL)
 				}
@@ -841,6 +969,7 @@ split_mesh_by_plane :: proc(
 				}
 				used[next] = true
 				append(&lp.pts, bps_mkpt(frame, segs[next].a))
+				prev_dir = bps_seg_dir2(frame, segs[next])
 				cur = segs[next].b
 				cur_q = segs[next].qb
 			}
@@ -869,9 +998,11 @@ split_mesh_by_plane :: proc(
 		}
 		best := -1
 		best_area := math.INF_F64
-		probe := [2]f64{0, 0}
-		if len(loops[li].pts) > 0 {
-			probe = [2]f64{loops[li].pts[0].x, loops[li].pts[0].y}
+		// Probe strictly inside the hole: a boundary vertex (pts[0]) is ambiguous under the
+		// containment test and can pick the wrong parent when loops touch.
+		probe, have_probe := bps_hole_probe(loops[li].pts[:])
+		if !have_probe {
+			continue
 		}
 		for lj in 0 ..< n_loops {
 			if loops[lj].area <= BPS_AREA_TOL {
@@ -890,6 +1021,7 @@ split_mesh_by_plane :: proc(
 	res.cap_loops = n_loops
 
 	cap_tris := make([dynamic][3][3]f64, 0, 32, allocator)
+	cap_ok := true
 	for oi in 0 ..< n_loops {
 		if loops[oi].area <= BPS_AREA_TOL {
 			continue
@@ -910,11 +1042,18 @@ split_mesh_by_plane :: proc(
 				peers[k] = loops[mine[k]].pts[:]
 			}
 			for k in 0 ..< len(mine) {
-				_ = bps_merge_hole(&merged, loops[mine[k]].pts[:], peers, allocator)
+				// A hole that cannot be bridged leaves this cap incomplete: report it instead of
+				// emitting a silently unperforated outer face.
+				if !bps_merge_hole(&merged, loops[mine[k]].pts[:], peers, allocator) {
+					cap_ok = false
+					break
+				}
 			}
 			delete(peers, allocator)
 		}
-		bps_ear_clip(merged[:], &cap_tris, allocator)
+		if !bps_ear_clip(merged[:], &cap_tris, allocator) {
+			cap_ok = false
+		}
 		delete(merged)
 		delete(mine)
 	}
@@ -953,7 +1092,9 @@ split_mesh_by_plane :: proc(
 	}
 	delete(loops)
 
-	return res, true
+	// Both halves were still built (the geometry is usable and the caller frees it), but an
+	// incomplete cap or a bailed triangulation is never reported as success.
+	return res, cap_ok
 }
 
 // Releases both halves of a split result and zeroes the record.
