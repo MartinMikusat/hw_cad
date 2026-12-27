@@ -47,6 +47,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad spring <mean_r> <wire_r> <pitch> <turns> <out.stl> [--segs N] [--wire-segs N]")
 	fmt.println("  hw_cad orient <in.stl|in.obj|in.3mf> [--overhang-deg DEG]")
 	fmt.println("  hw_cad fastener <M3|M4|M5|M6|M8|M10|M12|M16> <nut|washer|head> <out.stl>")
+	fmt.println("  hw_cad sheet-bracket <width> <leg_a> <leg_b> <t> <R_in> <out.stl> [--k K] [--dxf flat.dxf]")
 	fmt.println("  hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>")
 	fmt.println("  hw_cad repair <in.stl|in.obj> [out.stl]")
 	fmt.println("  hw_cad mass <in.stl|in.obj> [--material pla|petg|abs|pa12|al6061|steel|brass|ti]")
@@ -1137,6 +1138,47 @@ cmd_fastener :: proc(args: []string) -> int {
 	return 0
 }
 
+cmd_sheet_bracket :: proc(args: []string) -> int {
+	if len(args) < 6 { fmt.eprintln("usage: hw_cad sheet-bracket <width> <leg_a> <leg_b> <t> <R_in> <out.stl> [--k K] [--dxf flat.dxf]"); return 2 }
+	w_mm, _ := strconv.parse_f64(args[0])
+	leg_a, _ := strconv.parse_f64(args[1])
+	leg_b, _ := strconv.parse_f64(args[2])
+	t_mm, _ := strconv.parse_f64(args[3])
+	r_in, _ := strconv.parse_f64(args[4])
+	k_fac := 0.40
+	dxf_out := ""
+	for i := 6; i + 1 < len(args); i += 1 {
+		switch args[i] {
+		case "--k":   v, _ := strconv.parse_f64(args[i + 1]); k_fac = v; i += 1
+		case "--dxf": dxf_out = args[i + 1]; i += 1
+		}
+	}
+	doc: ir.Document
+	ir.document_init(&doc, "sheet_bracket")
+	defer ir.document_destroy(&doc)
+	m, flat_len, flat_w, _, err := brep.make_sheet_l_bracket_mesh(&doc, "l_bracket", w_mm, leg_a, leg_b, t_mm, r_in, k_fac)
+	if err.kind != .None { fmt.eprintln("error:", err.message); return 1 }
+	defer mesh.mesh_destroy(&m)
+	bin := mesh.stl_encode_binary(&m)
+	defer delete(bin)
+	if werr := os.write_entire_file_from_bytes(args[5], bin); werr != nil { fmt.eprintln("error:", werr); return 1 }
+	fmt.printf("sheet-bracket: %s | %.1fx%.1fx%.1f t=%.2f R=%.2f K=%.2f -> flat=%.2fx%.2f mm tris=%d wt=%v vol=%.1f mm^3\n",
+		args[5], w_mm, leg_a, leg_b, t_mm, r_in, k_fac, flat_len, flat_w, m.tri_count, m.watertight, m.volume_mm3)
+	if len(dxf_out) > 0 {
+		bend_res, bok := brep.sheet_bend_calc({thickness_mm = t_mm, inner_radius_mm = r_in, k_factor = k_fac, bend_angle_deg = 90.0})
+		if bok {
+			bend_x := [1]f64{leg_a - bend_res.outside_setback_mm + bend_res.bend_allowance_mm * 0.5}
+			if dxf, dok := brep.export_sheet_flat_dxf(flat_len, flat_w, bend_x[:]); dok {
+				defer delete(dxf)
+				if derr := os.write_entire_file_from_string(dxf_out, dxf); derr == nil {
+					fmt.printf("  wrote flat DXF: %s (%d bytes)\n", dxf_out, len(dxf))
+				}
+			}
+		}
+	}
+	return 0
+}
+
 cmd_export_3mf :: proc(args: []string) -> int {
 	if len(args) < 2 { fmt.eprintln("usage: hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]"); return 2 }
 	part_name := "hw_cad_part"
@@ -1325,6 +1367,8 @@ main :: proc() {
 		code = cmd_orient(os.args[2:])
 	case "fastener":
 		code = cmd_fastener(os.args[2:])
+	case "sheet-bracket":
+		code = cmd_sheet_bracket(os.args[2:])
 	case "csg":
 		code = cmd_csg(os.args[2:])
 	case "repair":
