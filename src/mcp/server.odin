@@ -392,7 +392,10 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 	`{"name":"cad_eval","description":"Parse inline .hwcad text or a .hwcad file, evaluate the parametric document, merge the live bodies, and optionally export the merged mesh as STL, GLB, or 3MF.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .hwcad document text"},"path":{"type":"string","description":"Path to a .hwcad file"},"out_stl":{"type":"string","description":"Optional output STL path"},"out_glb":{"type":"string","description":"Optional output GLB path"},"out_3mf":{"type":"string","description":"Optional output 3MF path"}},"required":[]}},` +
 		`{"name":"cad_simplify","description":"Deterministic LOD simplification of an STL, OBJ, or 3MF mesh by spatial vertex clustering, either to a target triangle count or a fixed cluster cell size, with optional STL export.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL, OBJ, or 3MF path"},"target_tris":{"type":"integer","description":"Target triangle count (> 0; default is a quarter of the source count, at least 100)"},"cell_mm":{"type":"number","description":"Cluster cell size in mm (> 0); when given it overrides target_tris"},"out_path":{"type":"string","description":"Optional output STL path"}},"required":["path"]}},` +
 		`{"name":"cad_print_est","description":"Slice a mesh and report FDM material and time estimates: layer count, perimeter and infill length, travel, extruded volume, filament length and mass, and print time, plus an optional RepRap-flavoured G-code program.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL, OBJ, or 3MF path"},"layer_height_mm":{"type":"number","description":"Layer height in mm (default 0.2)"},"infill_ratio":{"type":"number","description":"Infill ratio 0..1 (default 0.2)"},"perimeters":{"type":"integer","description":"Wall perimeters per layer (default 2)"},"out_gcode":{"type":"string","description":"Optional output .gcode path"}},"required":["path"]}},` +
-		`{"name":"cad_he_validate","description":"Import a mesh into the half-edge B-rep topology kernel and validate it: vertex, edge, face, and half-edge counts, Euler characteristic, genus hint, boundary and non-manifold edges, twin mismatches, and broken loops.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL, OBJ, or 3MF path"}},"required":["path"]}}` +
+		`{"name":"cad_he_validate","description":"Import a mesh into the half-edge B-rep topology kernel and validate it: vertex, edge, face, and half-edge counts, Euler characteristic, genus hint, boundary and non-manifold edges, twin mismatches, and broken loops.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL, OBJ, or 3MF path"}},"required":["path"]}},` +
+		`{"name":"cad_dxf_extrude","description":"Load closed 2D loops from an AutoCAD ASCII DXF file, extrude them into one watertight solid through hw_polygon booleans, and write the result as binary STL.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input DXF (.dxf) path"},"height_mm":{"type":"number","description":"Extrusion height in mm (> 0)"},"out_path":{"type":"string","description":"Output binary STL path"}},"required":["path","height_mm","out_path"]}},` +
+		`{"name":"cad_fillet_boss","description":"Generate a watertight revolved boss whose base carries a concave cylinder-plane fillet rail as binary STL, reporting the mesh and the exact analytic fillet volume.","inputSchema":{"type":"object","properties":{"r_cyl":{"type":"number","description":"Cylinder radius in mm (> 0)"},"h_cyl":{"type":"number","description":"Boss height in mm (> 0 and greater than r_blend)"},"r_blend":{"type":"number","description":"Base fillet radius in mm (> 0 and < h_cyl)"},"out_path":{"type":"string","description":"Output binary STL path"}},"required":["r_cyl","h_cyl","r_blend","out_path"]}},` +
+		`{"name":"cad_convert_mesh","description":"Load a mesh from STL, OBJ, or 3MF and re-export it as STL, OBJ, GLB, 3MF, or ISO 10303-21 STEP AP242 faceted B-rep.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},"out_path":{"type":"string","description":"Output .stl, .obj, .glb, .3mf, .step, or .stp path"},"name":{"type":"string","description":"Optional part name for formats that carry one (default hw_cad_part)"}},"required":["path","out_path"]}}` +
 	`]}`
 }
 
@@ -1246,6 +1249,170 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			report.euler_chi, report.genus_hint, report.boundary_halfedges,
 			report.non_manifold_edges, report.twin_mismatch, report.loop_broken, report.valid)
 		strings.write_string(&sb, "}")
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_dxf_extrude":
+		path := get_str_arg(args, "path")
+		out_p := get_str_arg(args, "out_path")
+		if len(path) == 0 || len(out_p) == 0 {
+			return wrap("missing required parameter (path, out_path)", true, allocator)
+		}
+		lower := strings.to_lower(path, context.temp_allocator)
+		if !strings.has_suffix(lower, ".dxf") {
+			return wrap(fmt.tprintf("cad_dxf_extrude expects a .dxf file, got '%s'", path), true, allocator)
+		}
+		if guard := tool_file_check(path); len(guard) > 0 { return wrap(guard, true, allocator) }
+		// The height is validated in f64 space, then clamped so tessellation stays bounded.
+		h_req := get_f64_arg(args, "height_mm", 0.0)
+		if !f64_is_finite(h_req) || !(h_req > 0) {
+			return wrap(fmt.tprintf("invalid height_mm %g (must be finite and > 0 mm)", h_req), true, allocator)
+		}
+		height_mm := clamp(h_req, f64(PRIMITIVE_MIN_MM), f64(PRIMITIVE_MAX_MM))
+		res, dxf_msg, dxf_ok := sketch2d.dxf_load_file(path, 32, context.temp_allocator)
+		if !dxf_ok { return wrap(dxf_msg, true, allocator) }
+		defer sketch2d.dxf_import_destroy(&res)
+		closed := make([dynamic][][2]f64, context.temp_allocator)
+		for loop, i in res.loops {
+			if res.is_closed[i] && len(loop) >= 3 {
+				append(&closed, loop)
+			}
+		}
+		if len(closed) == 0 {
+			return wrap(fmt.tprintf("DXF '%s' contains no closed 2D loops to extrude", path), true, allocator)
+		}
+		doc: ir.Document
+		ir.document_init(&doc, "mcp_dxf_extrude", ir.DEFAULT_TOLERANCE, context.temp_allocator)
+		defer ir.document_destroy(&doc)
+		m, _, eerr := brep.extrude_profile_mesh(&doc, "dxf_part", closed[:], height_mm, 0.0, ir.DEFAULT_TOLERANCE, context.temp_allocator)
+		if eerr.kind != .None { return wrap(eerr.message, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		bin := mesh.stl_encode_binary(&m, "hw_cad dxf extrude", context.temp_allocator)
+		if werr := os.write_entire_file_from_bytes(out_p, bin); werr != nil {
+			return wrap(fmt.tprintf("write failed for '%s': %v", out_p, werr), true, allocator)
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"loops":`)
+		fmt.sbprintf(&sb, `%d,"tris":%d,"watertight":%v,"volume_mm3":%s,"scale_to_mm":%s,"out_path":`,
+			len(closed), m.tri_count, m.watertight,
+			json_f64_3(f64(m.volume_mm3), allocator), json_f64_3(res.stats.scale_to_mm, allocator))
+		strings.write_string(&sb, json_quote(out_p, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_fillet_boss":
+		out_p := get_str_arg(args, "out_path")
+		if len(out_p) == 0 { return wrap("missing required parameter 'out_path'", true, allocator) }
+		r_cyl := get_f64_arg(args, "r_cyl", 0.0)
+		h_cyl := get_f64_arg(args, "h_cyl", 0.0)
+		r_blend := get_f64_arg(args, "r_blend", 0.0)
+		// Every dimension is checked for finiteness and sign before it can reach the revolve kernel.
+		if !f64_is_finite(r_cyl) || !(r_cyl > 0) {
+			return wrap(fmt.tprintf("invalid r_cyl %g (must be finite and > 0 mm)", r_cyl), true, allocator)
+		}
+		if !f64_is_finite(h_cyl) || !(h_cyl > 0) {
+			return wrap(fmt.tprintf("invalid h_cyl %g (must be finite and > 0 mm)", h_cyl), true, allocator)
+		}
+		if !f64_is_finite(r_blend) || !(r_blend > 0) || !(r_blend < h_cyl) {
+			return wrap(fmt.tprintf("invalid r_blend %g (must be finite, > 0 mm, and < h_cyl %g mm)", r_blend, h_cyl), true, allocator)
+		}
+		r_cyl_mm := clamp(r_cyl, f64(PRIMITIVE_MIN_MM), f64(PRIMITIVE_MAX_MM))
+		h_cyl_mm := clamp(h_cyl, f64(PRIMITIVE_MIN_MM), f64(PRIMITIVE_MAX_MM))
+		r_blend_mm := clamp(r_blend, f64(PRIMITIVE_MIN_MM), f64(PRIMITIVE_MAX_MM))
+		if !(r_blend_mm < h_cyl_mm) {
+			return wrap(fmt.tprintf(
+				"r_blend %g mm is not below h_cyl %g mm once clamped to [%g, %g] mm",
+				r_blend, h_cyl, f64(PRIMITIVE_MIN_MM), f64(PRIMITIVE_MAX_MM)), true, allocator)
+		}
+		props, props_ok := brep.cyl_plane_fillet_analytic_props(r_cyl_mm, r_blend_mm, .Fillet_Concave)
+		if !props_ok {
+			return wrap(fmt.tprintf("analytic fillet properties unavailable for r_cyl=%g mm r_blend=%g mm", r_cyl_mm, r_blend_mm), true, allocator)
+		}
+		doc: ir.Document
+		ir.document_init(&doc, "mcp_fillet_boss", ir.DEFAULT_TOLERANCE, context.temp_allocator)
+		defer ir.document_destroy(&doc)
+		m, _, berr := brep.make_filleted_boss_mesh(&doc, "fillet_boss", r_cyl_mm, h_cyl_mm, r_blend_mm, allocator = context.temp_allocator)
+		if berr.kind != .None { return wrap(berr.message, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		bin := mesh.stl_encode_binary(&m, "hw_cad fillet boss", context.temp_allocator)
+		if werr := os.write_entire_file_from_bytes(out_p, bin); werr != nil {
+			return wrap(fmt.tprintf("write failed for '%s': %v", out_p, werr), true, allocator)
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"tris":`)
+		fmt.sbprintf(&sb, `%d,"watertight":%v,"volume_mm3":%s,"fillet_vol_mm3":%s,"out_path":`,
+			m.tri_count, m.watertight,
+			json_f64_3(f64(m.volume_mm3), allocator), json_f64_3(props.volume_mm3, allocator))
+		strings.write_string(&sb, json_quote(out_p, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_convert_mesh":
+		path := get_str_arg(args, "path")
+		out_p := get_str_arg(args, "out_path")
+		if len(path) == 0 || len(out_p) == 0 {
+			return wrap("missing required parameter (path, out_path)", true, allocator)
+		}
+		name_p := get_str_arg(args, "name", "hw_cad_part")
+		if guard := tool_file_check(path); len(guard) > 0 { return wrap(guard, true, allocator) }
+		lower := strings.to_lower(out_p, context.temp_allocator)
+		format := ""
+		if strings.has_suffix(lower, ".stl") {
+			format = "stl"
+		} else if strings.has_suffix(lower, ".obj") {
+			format = "obj"
+		} else if strings.has_suffix(lower, ".glb") {
+			format = "glb"
+		} else if strings.has_suffix(lower, ".3mf") {
+			format = "3mf"
+		} else if strings.has_suffix(lower, ".step") || strings.has_suffix(lower, ".stp") {
+			format = "step"
+		} else {
+			return wrap(fmt.tprintf("unsupported output extension for '%s' (expected .stl, .obj, .glb, .3mf, .step, or .stp)", out_p), true, allocator)
+		}
+		m, load_msg, ok := load_mesh_any(path, context.temp_allocator, true)
+		if !ok { return wrap(load_msg, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		wrote := true
+		wrote_err := ""
+		switch format {
+		case "stl":
+			bin := mesh.stl_encode_binary(&m, name_p, context.temp_allocator)
+			if werr := os.write_entire_file_from_bytes(out_p, bin); werr != nil {
+				wrote = false
+				wrote_err = fmt.tprintf("%v", werr)
+			}
+		case "obj":
+			if !mesh.obj_write_file(out_p, &m, true, 45.0) {
+				wrote = false
+				wrote_err = "OBJ export returned false"
+			}
+		case "glb":
+			if !mesh.glb_write_file(out_p, &m, name_p, {0.72, 0.71, 0.68, 1.0}, true, 45.0) {
+				wrote = false
+				wrote_err = "GLB export returned false"
+			}
+		case "3mf":
+			if !mesh.threemf_write_file(out_p, &m, name_p) {
+				wrote = false
+				wrote_err = "3MF export returned false"
+			}
+		case "step":
+			if !brep.write_step_ap242_file(out_p, &m, name_p) {
+				wrote = false
+				wrote_err = "STEP AP242 export returned false"
+			}
+		}
+		if !wrote {
+			return wrap(fmt.tprintf("%s export failed for '%s' -> '%s': %s", format, path, out_p, wrote_err), true, allocator)
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"in_path":`)
+		strings.write_string(&sb, json_quote(path, allocator))
+		strings.write_string(&sb, `,"out_path":`)
+		strings.write_string(&sb, json_quote(out_p, allocator))
+		strings.write_string(&sb, `,"format":`)
+		strings.write_string(&sb, json_quote(format, allocator))
+		fmt.sbprintf(&sb, `,"tris":%d,"watertight":%v}`, m.tri_count, m.watertight)
 		return wrap(strings.to_string(sb), false, allocator)
 	}
 

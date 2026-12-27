@@ -1,6 +1,7 @@
 package mcp
 
 import "core:encoding/json"
+import "core:math"
 import "core:os"
 import "core:strings"
 import "core:testing"
@@ -12,6 +13,87 @@ STEP_FIXTURE :: "references/corpus/arris/tests/fixtures/blend/bicubic-top-box-ed
 MISSING_STL  :: "references/corpus/mcp-does-not-exist.stl"
 MISSING_STEP :: "references/corpus/mcp-does-not-exist.step"
 PMI_FIXTURE  :: "references/corpus/nist-pmi/NIST-PMI-STEP-Files/nist_ctc_05_asme1_ap242-e1.stp"
+
+// Re-parses the JSON payload a tools/call reply carries in content[0].text, so a test can assert
+// on real field values instead of substring matches.
+tool_text_json :: proc(t: ^testing.T, reply: string) -> json.Object {
+	root, rerr := json.parse_string(reply, .JSON, true, context.temp_allocator)
+	if rerr != .None {
+		testing.expectf(t, false, "tool reply must be valid JSON (err=%v): %s", rerr, reply)
+		return {}
+	}
+	root_obj, root_ok := root.(json.Object)
+	if !root_ok {
+		testing.expect(t, false, "tool reply must be a JSON object")
+		return {}
+	}
+	res_obj, res_ok := root_obj["result"].(json.Object)
+	if !res_ok {
+		testing.expect(t, false, "tool reply must carry a result object")
+		return {}
+	}
+	content, content_ok := res_obj["content"].(json.Array)
+	if !content_ok || len(content) == 0 {
+		testing.expect(t, false, "tool result must carry a non-empty content array")
+		return {}
+	}
+	first, first_ok := content[0].(json.Object)
+	if !first_ok {
+		testing.expect(t, false, "tool content entries must be objects")
+		return {}
+	}
+	text, text_ok := first["text"].(json.String)
+	if !text_ok {
+		testing.expect(t, false, "tool content must carry a text field")
+		return {}
+	}
+	payload, perr := json.parse_string(string(text), .JSON, true, context.temp_allocator)
+	if perr != .None {
+		testing.expectf(t, false, "tool text must be valid JSON (err=%v): %s", perr, string(text))
+		return {}
+	}
+	payload_obj, payload_ok := payload.(json.Object)
+	if !payload_ok {
+		testing.expect(t, false, "tool text must be a JSON object")
+		return {}
+	}
+	return payload_obj
+}
+
+// Numeric payload field as f64 (0 when absent or not a number).
+tool_num :: proc(obj: json.Object, key: string) -> f64 {
+	v, has := obj[key]
+	if !has { return 0 }
+	#partial switch x in v {
+	case json.Float:
+		return x
+	case json.Integer:
+		return f64(x)
+	}
+	return 0
+}
+
+// Boolean payload field (false when absent or not a JSON boolean).
+tool_bool :: proc(obj: json.Object, key: string) -> bool {
+	v, has := obj[key]
+	if !has { return false }
+	#partial switch x in v {
+	case json.Boolean:
+		return x
+	}
+	return false
+}
+
+// String payload field ("" when absent or not a JSON string).
+tool_str :: proc(obj: json.Object, key: string) -> string {
+	v, has := obj[key]
+	if !has { return "" }
+	#partial switch x in v {
+	case json.String:
+		return x
+	}
+	return ""
+}
 
 @(test)
 test_mcp_initialize_list_and_call :: proc(t: ^testing.T) {
@@ -40,7 +122,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [24]string{
+	names := [27]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -65,6 +147,9 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_simplify",
 		"cad_print_est",
 		"cad_he_validate",
+		"cad_dxf_extrude",
+		"cad_fillet_boss",
+		"cad_convert_mesh",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -427,4 +512,205 @@ test_mcp_simplify_print_he_tools :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.contains(validated, key), "cad_he_validate must report %s", key)
 	}
 	testing.expect(t, strings.contains(validated, `euler_chi`), "cad_he_validate must report the Euler characteristic")
+}
+
+// cad_fillet_boss must revolve a watertight boss whose filleted base carries more material than
+// the bare cylinder, and must reject a blend radius that reaches the boss height.
+@(test)
+test_mcp_fillet_boss_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	boss_stl := "mcp_fillet_boss_tmp.stl"
+	defer os.remove(boss_stl)
+
+	reply := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"cad_fillet_boss","arguments":{"r_cyl":8,"h_cyl":10,"r_blend":2,"out_path":"`,
+		boss_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(reply, `"id":101`), "cad_fillet_boss must preserve the id")
+	testing.expect(t, strings.contains(reply, `"isError":false`), reply)
+
+	payload := tool_text_json(t, reply)
+	testing.expect(t, tool_bool(payload, "watertight"), "the filleted boss must be watertight")
+	testing.expect(t, tool_num(payload, "tris") > 0, "cad_fillet_boss must report a triangle count")
+	fillet_vol := tool_num(payload, "fillet_vol_mm3")
+	testing.expectf(t, fillet_vol > 0, "the analytic fillet volume must be positive (got %g)", fillet_vol)
+	cyl_vol := math.PI * 8.0 * 8.0 * 10.0
+	boss_vol := tool_num(payload, "volume_mm3")
+	testing.expectf(t, boss_vol > cyl_vol, "boss volume %.3f mm^3 must exceed the bare cylinder %.3f mm^3", boss_vol, cyl_vol)
+	testing.expectf(t, math.abs(boss_vol - (cyl_vol + fillet_vol)) < 0.02 * cyl_vol,
+		"boss volume %.3f mm^3 must match cylinder + fillet %.3f mm^3", boss_vol, cyl_vol + fillet_vol)
+	testing.expect(t, tool_str(payload, "out_path") == boss_stl, "cad_fillet_boss must echo out_path")
+	testing.expect(t, os.exists(boss_stl), "cad_fillet_boss must write out_path")
+
+	bad := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"cad_fillet_boss","arguments":{"r_cyl":8,"h_cyl":4,"r_blend":5,"out_path":"`,
+		boss_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(bad, `"id":102`), "an invalid boss must preserve the id")
+	testing.expect(t, strings.contains(bad, `"isError":true`), "r_blend must be smaller than h_cyl")
+}
+
+// cad_convert_mesh must re-export one generated STL as 3MF and GLB, and reject unknown formats.
+@(test)
+test_mcp_convert_mesh_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	box_stl := "mcp_convert_tmp_box.stl"
+	tmf_path := "mcp_convert_tmp_box.3mf"
+	glb_path := "mcp_convert_tmp_box.glb"
+	defer os.remove(box_stl)
+	defer os.remove(tmf_path)
+	defer os.remove(glb_path)
+
+	// The source mesh is generated by cad_primitive so the test needs no binary fixture checked in.
+	prim := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":111,"method":"tools/call","params":{"name":"cad_primitive","arguments":{"kind":"box","out":"`,
+		box_stl,
+		`","a":12,"b":9,"c":7}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(prim, `"isError":false`), prim)
+	if !os.exists(box_stl) {
+		testing.expect(t, false, "cad_primitive must write the conversion test STL")
+		return
+	}
+
+	to_3mf := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":112,"method":"tools/call","params":{"name":"cad_convert_mesh","arguments":{"path":"`,
+		box_stl,
+		`","out_path":"`,
+		tmf_path,
+		`","name":"convert_box"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(to_3mf, `"id":112`), "cad_convert_mesh must preserve the id")
+	testing.expect(t, strings.contains(to_3mf, `"isError":false`), to_3mf)
+	to_3mf_payload := tool_text_json(t, to_3mf)
+	testing.expect_value(t, tool_str(to_3mf_payload, "format"), "3mf")
+	testing.expect_value(t, tool_str(to_3mf_payload, "in_path"), box_stl)
+	testing.expect_value(t, tool_str(to_3mf_payload, "out_path"), tmf_path)
+	testing.expect(t, tool_num(to_3mf_payload, "tris") > 0, "cad_convert_mesh must report a triangle count")
+	testing.expect(t, tool_bool(to_3mf_payload, "watertight"), "the exported box must stay watertight")
+	testing.expect(t, os.exists(tmf_path), "cad_convert_mesh must write the 3MF")
+
+	to_glb := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":113,"method":"tools/call","params":{"name":"cad_convert_mesh","arguments":{"path":"`,
+		box_stl,
+		`","out_path":"`,
+		glb_path,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(to_glb, `"id":113`), "cad_convert_mesh must preserve the id")
+	testing.expect(t, strings.contains(to_glb, `"isError":false`), to_glb)
+	to_glb_payload := tool_text_json(t, to_glb)
+	testing.expect_value(t, tool_str(to_glb_payload, "format"), "glb")
+	testing.expect(t, tool_num(to_glb_payload, "tris") > 0, "the GLB export must report a triangle count")
+	testing.expect(t, os.exists(glb_path), "cad_convert_mesh must write the GLB")
+
+	bad_out := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":114,"method":"tools/call","params":{"name":"cad_convert_mesh","arguments":{"path":"`,
+		box_stl,
+		`","out_path":"mcp_convert_tmp_box.xyz"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(bad_out, `"id":114`), "a bad extension must preserve the id")
+	testing.expect(t, strings.contains(bad_out, `"isError":true`), "an unsupported output extension must be rejected")
+
+	miss_in := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":115,"method":"tools/call","params":{"name":"cad_convert_mesh","arguments":{"path":"`,
+		MISSING_STL,
+		`","out_path":"`,
+		glb_path,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(miss_in, `"id":115`), "a missing input must preserve the id")
+	testing.expect(t, strings.contains(miss_in, `"isError":true`), "a missing input mesh must produce a tool error")
+}
+
+// cad_dxf_extrude must turn a closed DXF square into a watertight solid of the exact volume.
+@(test)
+test_mcp_dxf_extrude_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	dxf_path := "mcp_dxf_tmp_square.dxf"
+	stl_path := "mcp_dxf_tmp_square.stl"
+	defer os.remove(dxf_path)
+	defer os.remove(stl_path)
+
+	// Unitless ($INSUNITS absent) 10 x 10 mm closed LWPOLYLINE square.
+	dxf := `0
+SECTION
+2
+ENTITIES
+0
+LWPOLYLINE
+8
+0
+90
+4
+70
+1
+10
+0
+20
+0
+10
+10
+20
+0
+10
+10
+20
+10
+10
+0
+20
+10
+0
+ENDSEC
+0
+EOF
+`
+	if werr := os.write_entire_file_from_string(dxf_path, dxf); werr != nil {
+		testing.expectf(t, false, "writing the DXF fixture failed: %v", werr)
+		return
+	}
+
+	reply := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":121,"method":"tools/call","params":{"name":"cad_dxf_extrude","arguments":{"path":"`,
+		dxf_path,
+		`","height_mm":5,"out_path":"`,
+		stl_path,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(reply, `"id":121`), "cad_dxf_extrude must preserve the id")
+	testing.expect(t, strings.contains(reply, `"isError":false`), reply)
+
+	payload := tool_text_json(t, reply)
+	testing.expect_value(t, tool_num(payload, "loops"), 1.0)
+	testing.expect(t, tool_num(payload, "tris") > 0, "cad_dxf_extrude must report a triangle count")
+	testing.expect(t, tool_bool(payload, "watertight"), "the extruded square must be watertight")
+	testing.expect_value(t, tool_num(payload, "scale_to_mm"), 1.0)
+	vol := tool_num(payload, "volume_mm3")
+	testing.expectf(t, math.abs(vol - 500.0) < 0.01, "10 x 10 x 5 square must be 500 mm^3 (got %.4f)", vol)
+	testing.expect(t, tool_str(payload, "out_path") == stl_path, "cad_dxf_extrude must echo out_path")
+	testing.expect(t, os.exists(stl_path), "cad_dxf_extrude must write the STL")
+
+	bad_h := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":122,"method":"tools/call","params":{"name":"cad_dxf_extrude","arguments":{"path":"`,
+		dxf_path,
+		`","height_mm":0,"out_path":"`,
+		stl_path,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(bad_h, `"id":122`), "a bad height must preserve the id")
+	testing.expect(t, strings.contains(bad_h, `"isError":true`), "a non-positive height must be rejected")
+
+	miss := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"cad_dxf_extrude","arguments":{"path":"references/corpus/mcp-does-not-exist.dxf","height_mm":5,"out_path":"`,
+		stl_path,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(miss, `"id":123`), "a missing DXF must preserve the id")
+	testing.expect(t, strings.contains(miss, `"isError":true`), "a missing DXF must produce a tool error")
 }

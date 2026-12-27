@@ -91,5 +91,9 @@
 - [x] Wire `sweep ref="gear"` and `sweep ref="thread"` into `src/brep/eval_doc.odin` (verified end-to-end with derived `$param` arithmetic `.hwcad` assembly rendered in brass on Metal).
 - [x] Add analytic cylinder-plane fillet/chamfer collar & seamless filleted boss solid builders (`src/brep/fillet_rail.odin`, exact Pappus volume parity `R³(5/6−π/4)`).
 - [x] Add pure-Odin AutoCAD ASCII DXF 2D importer (`src/sketch2d/dxf_import.odin` — `LINE` chaining, `CIRCLE`, `ARC`, `LWPOLYLINE` bulges, `$INSUNITS`) + `hw_cad dxf-extrude` CLI.
+- [x] Add conformal UV-polygon trimmed curved-face tessellator (`src/brep/curve_trim.odin` — `hw_polygon` exact CDT clipping of boundary-crossing UV cells, exact `< 1e-6` saddle area & `< 1%` circular-hole area parity).
+- [x] Expand stdio MCP server (`src/mcp/`) to 27 JSON-validated native tools (added `cad_dxf_extrude`, `cad_fillet_boss`, `cad_convert_mesh`).
+- [x] Re-swept 609 real STEP files after Wave 9 Newton endpoints fix: **606/609 OK (0 err)**, **261,693/261,838 faces (99.94%, 145 skipped — down from 295!)**, **15.70M tris** (worst file down to 14 skips in `EC_FPC_PCB.step`).
+- [x] Re-ran 203-STL `dfm_bench` after Wave 9 shared undercut pass: **`all-1T` median 33.93 ms** (down from 44.2 ms, **-23%**), `cnc` 7.11 ms, `molding` 7.44 ms, `sheet` 0.00 ms, `printing` 0.03 ms.
 - [ ] Continue `references/usd-brep` port: general trimmed NURBS surface-surface intersection & B-rep boolean parity against `acid-1` to `acid-10` / `arris` blend operand pairs.
 - [ ] Close remaining 244/261,838 (0.09%) STEP tessellation skips (starting with `hd17-output-preloader.step` 30 cylinder faces) and add true curved-face boundary loop clipping for zero-gap rendering.
