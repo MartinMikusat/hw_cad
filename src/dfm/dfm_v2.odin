@@ -261,31 +261,9 @@ dfm_optimal_pull_axis :: proc(m: ^mesh.Tri_Mesh, b: ^mesh.BVH, max_rays := 512) 
 				continue
 			}
 			dir := [3]f32{f32(d[0]), f32(d[1]), f32(d[2])}
-			hits := 0
-			if mesh.bvh_ray_occluded(b, m, orig, dir, max_dist, u32(t)) {
-				hits += 1
-			}
-			if tri_n <= 512 && 3 * t + 2 < len(m.idx) {
-				// On coarse CAD meshes (e.g. T-slot/dovetail floors), a single centroid ray can
-				// slip out the narrow opening while the corners stay shadowed under the lips.
-				for k in 0 ..< 3 {
-					vi := int(m.idx[3 * t + k])
-					if vi < 0 || vi >= len(m.vx) || vi >= len(m.vy) || vi >= len(m.vz) {
-						continue
-					}
-					px := 0.75 * f64(m.vx[vi]) + 0.25 * cx + f64(eps) * n[0]
-					py := 0.75 * f64(m.vy[vi]) + 0.25 * cy + f64(eps) * n[1]
-					pz := 0.75 * f64(m.vz[vi]) + 0.25 * cz + f64(eps) * n[2]
-					po := [3]f32{f32(px), f32(py), f32(pz)}
-					if dfm_vec3_finite(po) && mesh.bvh_ray_occluded(b, m, po, dir, max_dist, u32(t)) {
-						hits += 1
-					}
-				}
-				if hits > 0 {
-					res.undercut_area_mm2[a] += area * (f64(hits) / 4.0)
-				}
-			} else if hits > 0 {
-				res.undercut_area_mm2[a] += area
+			frac, _ := v2_tri_occluded_frac(m, b, t, tri_n, orig, cx, cy, cz, n, eps, dir, max_dist)
+			if frac > 0 {
+				res.undercut_area_mm2[a] += area * frac
 			}
 		}
 	}
@@ -336,6 +314,47 @@ dfm_optimal_pull_axis :: proc(m: ^mesh.Tri_Mesh, b: ^mesh.BVH, max_rays := 512) 
 }
 
 // Combined 6-axis ray scan: returns both Pull_Axis_Result and CNC access metrics in one pass.
+@(private = "file")
+v2_tri_occluded_frac :: proc(
+	m: ^mesh.Tri_Mesh,
+	b: ^mesh.BVH,
+	t: int,
+	tri_n: int,
+	orig: [3]f32,
+	cx, cy, cz: f64,
+	n: [3]f64,
+	eps: f32,
+	dir: [3]f32,
+	max_dist: f32,
+) -> (frac: f64, any_open: bool) {
+	hits := 0
+	probes := 1
+	if mesh.bvh_ray_occluded(b, m, orig, dir, max_dist, u32(t)) {
+		hits += 1
+	}
+	if tri_n <= 512 && 3 * t + 2 < len(m.idx) {
+		// On coarse CAD meshes (e.g. T-slot/dovetail floors), a single centroid ray can
+		// slip out the narrow opening while the corners stay shadowed under the lips.
+		for k in 0 ..< 3 {
+			vi := int(m.idx[3 * t + k])
+			if vi < 0 || vi >= len(m.vx) || vi >= len(m.vy) || vi >= len(m.vz) {
+				continue
+			}
+			px := 0.75 * f64(m.vx[vi]) + 0.25 * cx + f64(eps) * n[0]
+			py := 0.75 * f64(m.vy[vi]) + 0.25 * cy + f64(eps) * n[1]
+			pz := 0.75 * f64(m.vz[vi]) + 0.25 * cz + f64(eps) * n[2]
+			po := [3]f32{f32(px), f32(py), f32(pz)}
+			if dfm_vec3_finite(po) {
+				probes += 1
+				if mesh.bvh_ray_occluded(b, m, po, dir, max_dist, u32(t)) {
+					hits += 1
+				}
+			}
+		}
+	}
+	return f64(hits) / f64(probes), hits < probes
+}
+
 @(private = "file")
 v2_pull_and_access :: proc(
 	m: ^mesh.Tri_Mesh,
@@ -400,9 +419,11 @@ v2_pull_and_access :: proc(
 				continue
 			}
 			dir := [3]f32{f32(d[0]), f32(d[1]), f32(d[2])}
-			if mesh.bvh_ray_occluded(b, m, orig, dir, max_dist, u32(t)) {
-				pull.undercut_area_mm2[a] += area
-			} else {
+			frac, any_open := v2_tri_occluded_frac(m, b, t, tri_n, orig, cx, cy, cz, n, eps, dir, max_dist)
+			if frac > 0 {
+				pull.undercut_area_mm2[a] += area * frac
+			}
+			if any_open {
 				reachable = true
 				visible[a] = true
 			}
