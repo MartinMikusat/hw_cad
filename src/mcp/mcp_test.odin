@@ -2704,3 +2704,48 @@ test_mcp_bolted_flange_hub_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, int(tool_num(euler_payload, "genus")), 5)
 }
 
+// Wave 51: the bearing-housing and flange-spool spindle primitives must reach MCP end to end. The
+// bearing housing exports as a 6-face AP242 shell (outer wall, top annulus, bearing seat, shoulder,
+// web annulus, through-bore) and round-trips through cad_brep_dfm as two exact bores; the flange
+// spool must bridge to a genus-1 closed half-edge mesh (Euler characteristic 0).
+@(test)
+test_mcp_bearing_housing_and_spool_roundtrip :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	housing_step := fmt.tprintf("/tmp/hwcad_mcp_bearing_housing_%d.step", os.get_pid())
+	defer os.remove(housing_step)
+
+	housing_req := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":451,"method":"tools/call","params":{{"name":"cad_export_mech_step","arguments":{{"shape":"bearing-housing","outer_r":30,"seat_r":22,"bore_r":12,"seat_depth":14,"web_h":10,"out_step":"%s"}}}}}}`,
+		housing_step,
+	)
+	housing_reply := handle_request(housing_req)
+	testing.expect(t, strings.contains(housing_reply, `"id":451`), "bearing-housing export must preserve the id")
+	testing.expect(t, strings.contains(housing_reply, `"isError":false`), housing_reply)
+	housing_payload := tool_text_json(t, housing_reply)
+	testing.expect_value(t, int(tool_num(housing_payload, "advanced_face_count")), 6)
+	testing.expect(t, os.exists(housing_step), "bearing-housing STEP must be written")
+
+	dfm_req := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":452,"method":"tools/call","params":{{"name":"cad_brep_dfm","arguments":{{"path":"%s"}}}}}}`,
+		housing_step,
+	)
+	dfm_reply := handle_request(dfm_req)
+	testing.expect(t, strings.contains(dfm_reply, `"isError":false`), dfm_reply)
+	dfm_payload := tool_text_json(t, dfm_reply)
+	testing.expect(t, tool_bool(dfm_payload, "ok"), "the bearing-housing brep DFM report must be ok")
+	testing.expect_value(t, int(tool_num(dfm_payload, "hole_count")), 2)
+	testing.expect(t, math.abs(tool_num(dfm_payload, "min_hole_diam_mm") - 24.0) <= 1e-3,
+		"the bearing-housing smallest hole must be the 24 mm through-bore")
+	testing.expect(t, math.abs(tool_num(dfm_payload, "max_hole_diam_mm") - 44.0) <= 1e-3,
+		"the bearing-housing largest hole must be the 44 mm bearing seat")
+
+	spool_reply := handle_request(`{"jsonrpc":"2.0","id":453,"method":"tools/call","params":{"name":"cad_tbrep_euler_check","arguments":{"shape":"flange-spool","flange_r":32,"barrel_r":18,"bore_r":10,"flange_h":8,"barrel_h":24}}}`)
+	testing.expect(t, strings.contains(spool_reply, `"id":453`), "flange-spool check must preserve the id")
+	testing.expect(t, strings.contains(spool_reply, `"isError":false`), spool_reply)
+	spool_payload := tool_text_json(t, spool_reply)
+	testing.expect(t, tool_bool(spool_payload, "valid"), "the flange-spool half-edge mesh must be valid")
+	testing.expect_value(t, int(tool_num(spool_payload, "euler_chi")), 0)
+	testing.expect_value(t, int(tool_num(spool_payload, "genus")), 1)
+}
+
