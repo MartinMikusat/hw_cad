@@ -1275,7 +1275,7 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"required":["shape"]}}`,
 		`,`,
 		`{"name":"cad_reverse_brep_step",`,
-		`"description":"Reverse-engineer a prismatic mesh (.stl, .obj, or .3mf) directly into a lossless ISO 10303-21 AP242 ADVANCED_FACE STEP solid, recovering vertical corner fillets and +Z cylindrical holes.",`,
+		`"description":"Reverse-engineer a prismatic mesh (.stl, .obj, or .3mf) directly into a lossless ISO 10303-21 AP242 ADVANCED_FACE STEP solid, recovering vertical corner fillets, 45-degree corner chamfers, and +Z cylindrical holes.",`,
 		`"inputSchema":{"type":"object","properties":{`,
 		`"path":{"type":"string","description":"Input .stl, .obj, or .3mf mesh path"},`,
 		`"out_step":{"type":"string","description":"Output .step file path"},`,
@@ -5393,6 +5393,10 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		d := f64(m.bounds_max[1] - m.bounds_min[1])
 		h := f64(m.bounds_max[2] - m.bounds_min[2])
 		corner := brep.detect_vertical_corner_radius(&m)
+		chamfer := brep.Corner_Chamfer_Result{}
+		if !corner.detected {
+			chamfer = brep.detect_vertical_corner_chamfer(&m)
+		}
 		fr := brep.recognize_mesh_features(&m)
 		defer brep.feature_recognition_destroy(&fr)
 		holes := make([dynamic]brep.TBRep_Hole, 0, 8, context.temp_allocator)
@@ -5406,6 +5410,8 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		bok := false
 		if corner.detected {
 			solid, berr, bok = brep.tbrep_make_rounded_plate_with_holes(part_name, lo, w, d, h, corner.radius_mm, holes[:], 12, 32, allocator)
+		} else if chamfer.detected {
+			solid, berr, bok = brep.tbrep_make_chamfered_plate_with_holes(part_name, lo, w, d, h, chamfer.chamfer_mm, holes[:], 32, allocator)
 		} else {
 			solid, berr, bok = brep.tbrep_make_plate_with_holes(part_name, lo, {w, d, h}, holes[:], 32, allocator)
 		}
@@ -5422,8 +5428,8 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if !wok { return wrap(werr, true, allocator) }
 		sb := strings.builder_make(allocator)
 		strings.write_byte(&sb, '{')
-		fmt.sbprintf(&sb, `"faces":%d,"holes":%d,"corner_r_mm":%.4f,"bytes":%d,"out_step":`,
-			len(solid.faces), len(holes), corner.radius_mm if corner.detected else 0.0, len(step_txt))
+		fmt.sbprintf(&sb, `"faces":%d,"holes":%d,"corner_r_mm":%.4f,"chamfer_mm":%.4f,"bytes":%d,"out_step":`,
+			len(solid.faces), len(holes), corner.radius_mm if corner.detected else 0.0, chamfer.chamfer_mm if chamfer.detected else 0.0, len(step_txt))
 		strings.write_string(&sb, json_quote(out_step, allocator))
 		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)

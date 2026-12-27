@@ -2787,6 +2787,10 @@ cmd_reverse_brep :: proc(args: []string) -> int {
 	d := f64(m.bounds_max[1] - m.bounds_min[1])
 	h := f64(m.bounds_max[2] - m.bounds_min[2])
 	corner := brep.detect_vertical_corner_radius(&m)
+	chamfer := brep.Corner_Chamfer_Result{}
+	if !corner.detected {
+		chamfer = brep.detect_vertical_corner_chamfer(&m)
+	}
 	fr := brep.recognize_mesh_features(&m)
 	defer brep.feature_recognition_destroy(&fr)
 	holes := make([dynamic]brep.TBRep_Hole, 0, 8, context.temp_allocator)
@@ -2800,6 +2804,8 @@ cmd_reverse_brep :: proc(args: []string) -> int {
 	bok := false
 	if corner.detected {
 		solid, berr, bok = brep.tbrep_make_rounded_plate_with_holes(part_name, lo, w, d, h, corner.radius_mm, holes[:], 12, 32)
+	} else if chamfer.detected {
+		solid, berr, bok = brep.tbrep_make_chamfered_plate_with_holes(part_name, lo, w, d, h, chamfer.chamfer_mm, holes[:], 32)
 	} else {
 		solid, berr, bok = brep.tbrep_make_plate_with_holes(part_name, lo, {w, d, h}, holes[:], 32)
 	}
@@ -2819,8 +2825,8 @@ cmd_reverse_brep :: proc(args: []string) -> int {
 		fmt.eprintln("error:", werr)
 		return 1
 	}
-	fmt.printf("Wrote reversed AP242 B-rep: %s (%d faces, corner_r=%.2f mm, holes=%d, %d bytes)\n",
-		out_path, len(solid.faces), corner.radius_mm if corner.detected else 0.0, len(holes), len(step_txt))
+	fmt.printf("Wrote reversed AP242 B-rep: %s (%d faces, corner_r=%.2f mm, chamfer=%.2f mm, holes=%d, %d bytes)\n",
+		out_path, len(solid.faces), corner.radius_mm if corner.detected else 0.0, chamfer.chamfer_mm if chamfer.detected else 0.0, len(holes), len(step_txt))
 	return 0
 }
 
