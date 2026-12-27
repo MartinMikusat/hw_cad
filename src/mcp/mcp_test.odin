@@ -137,7 +137,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [58]string{
+	names := [59]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -196,6 +196,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_reverse_hwcad",
 		"cad_extrude_sketch",
 		"cad_revolve_sketch",
+		"cad_mesh_diff",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -2296,5 +2297,50 @@ test_mcp_revolve_sketch_tool :: proc(t: ^testing.T) {
 	vol := math.abs(tool_num(obj, "volume_mm3"))
 	testing.expectf(t, math.abs(vol/want - 1.0) < 0.02, "expected mesh vol ~%g, got %g", want, vol)
 	testing.expect(t, os.exists(out_stl), "out_stl must exist")
+}
+
+@(test)
+test_mcp_mesh_diff_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	dir := fmt.tprintf("/tmp/hwcad_mcp_diff_%d", os.get_pid())
+	_ = os.make_directory(dir)
+	defer _ = os.remove_all(dir)
+	pa := fmt.tprintf("%s/a.stl", dir)
+	pb := fmt.tprintf("%s/b.stl", dir)
+
+	doc: ir.Document
+	ir.document_init(&doc, "mcp_diff_test")
+	defer ir.document_destroy(&doc)
+	sa, erra := brep.make_box(&doc, "a", 10, 10, 10, {0, 0, 0})
+	testing.expectf(t, erra.kind == .None, "box a failed: %s", erra.message)
+	defer brep.solid_destroy(&sa)
+	sb, errb := brep.make_box(&doc, "b", 10, 10, 12, {0, 0, 0})
+	testing.expectf(t, errb.kind == .None, "box b failed: %s", errb.message)
+	defer brep.solid_destroy(&sb)
+	ma := brep.solid_tessellate(&sa, 0.1)
+	defer mesh.mesh_destroy(&ma)
+	mb := brep.solid_tessellate(&sb, 0.1)
+	defer mesh.mesh_destroy(&mb)
+	testing.expect(t, os.write_entire_file_from_bytes(pa, mesh.stl_encode_binary(&ma, "a", context.temp_allocator)) == nil, "write a")
+	testing.expect(t, os.write_entire_file_from_bytes(pb, mesh.stl_encode_binary(&mb, "b", context.temp_allocator)) == nil, "write b")
+
+	same := handle_request(fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":276,"method":"tools/call","params":{{"name":"cad_mesh_diff","arguments":{{"path_a":"%s","path_b":"%s","tol_mm":0.05}}}}}}`,
+		pa, pa,
+	))
+	testing.expect(t, strings.contains(same, `"id":276`), "cad_mesh_diff same id")
+	testing.expect(t, strings.contains(same, `"isError":false`), same)
+	sobj := tool_text_json(t, same)
+	testing.expect(t, tool_num(sobj, "hausdorff_mm") <= 1e-4, "identical boxes must have ~0 Hausdorff")
+
+	diff := handle_request(fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":277,"method":"tools/call","params":{{"name":"cad_mesh_diff","arguments":{{"path_a":"%s","path_b":"%s","tol_mm":0.05}}}}}}`,
+		pa, pb,
+	))
+	testing.expect(t, strings.contains(diff, `"id":277`), "cad_mesh_diff diff id")
+	testing.expect(t, strings.contains(diff, `"isError":false`), diff)
+	dobj := tool_text_json(t, diff)
+	testing.expectf(t, math.abs(tool_num(dobj, "vol_delta_pct") - 20.0) < 0.5, "expected +20%% vol delta, got %g", tool_num(dobj, "vol_delta_pct"))
 }
 

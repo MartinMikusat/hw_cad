@@ -20,7 +20,7 @@ import "hwcad:step_brep"
 import p21 "hwcad:step_p21"
 
 // Role: Unified native hw_cad CLI (zero Python).
-// Wiring: Dispatches info, dfm, batch-dfm, step-to-stl, nurbs-info, asm-tree, eval, interference, snapshot, convert, primitive, bolt-plate, grid-plate, heal, split, reverse, solve-sketch, extrude-sketch, revolve-sketch, and mcp.
+// Wiring: Dispatches info, dfm, batch-dfm, step-to-stl, nurbs-info, asm-tree, eval, interference, snapshot, convert, primitive, bolt-plate, grid-plate, heal, split, reverse, solve-sketch, extrude-sketch, revolve-sketch, diff, and mcp.
 
 print_usage :: proc() {
 	fmt.println("hw_cad — Apple Silicon-native CAD CLI (Odin)")
@@ -46,6 +46,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad revolve-sketch <spec.txt> <out.stl|out.obj|out.step> [--angle DEG] [--segs N] [--tol E]")
 	fmt.println("  hw_cad bom <file.step> [--csv | --md]")
 	fmt.println("  hw_cad deviation <a.stl|obj|3mf> <b.stl|obj|3mf> [--samples N]")
+	fmt.println("  hw_cad diff <a.stl|obj|3mf> <b.stl|obj|3mf> [--samples N] [--tol MM] [--json]")
 	fmt.println("  hw_cad gyroid <size_mm> <cell_mm> <wall_mm> <out.stl> [--res N]")
 	fmt.println("  hw_cad spring <mean_r> <wire_r> <pitch> <turns> <out.stl> [--segs N] [--wire-segs N]")
 	fmt.println("  hw_cad orient <in.stl|in.obj|in.3mf> [--overhang-deg DEG]")
@@ -1953,6 +1954,66 @@ cmd_deviation :: proc(args: []string) -> int {
 	return 0
 }
 
+// cmd_diff reports the full candidate-vs-reference geometry diff (census, volume/area deltas,
+// sampled symmetric deviation) and doubles as a gate: the exit code is 0 only when the sampled
+// Hausdorff distance is within --tol, so a differential-test loop can test the status directly.
+cmd_diff :: proc(args: []string) -> int {
+	if len(args) < 2 {
+		fmt.eprintln("usage: hw_cad diff <a.stl|obj|3mf> <b.stl|obj|3mf> [--samples N] [--tol MM] [--json]")
+		return 2
+	}
+	a_path := args[0]
+	b_path := args[1]
+	samples := 1024
+	tol_mm := 0.1
+	as_json := false
+	for i := 2; i < len(args); i += 1 {
+		switch args[i] {
+		case "--samples":
+			if i + 1 >= len(args) { fmt.eprintln("error: --samples requires a count"); return 2 }
+			v, vok := strconv.parse_int(args[i + 1])
+			if !vok || v < 1 { fmt.eprintln("error: --samples must be a positive integer, got", args[i + 1]); return 2 }
+			samples = v
+			i += 1
+		case "--tol":
+			if i + 1 >= len(args) { fmt.eprintln("error: --tol requires a number"); return 2 }
+			if !plate_set_f64(args[i + 1], "--tol", &tol_mm) { return 2 }
+			i += 1
+		case "--json":
+			as_json = true
+		case:
+			fmt.eprintln("error: unknown option:", args[i])
+			return 2
+		}
+	}
+
+	// Both meshes stay alive for the whole diff: the BVHs built inside compute_mesh_diff
+	// borrow their positions, so nothing may be destroyed early.
+	ma, msga, oka := cli_load_mesh_any(a_path)
+	if !oka { fmt.eprintln("error:", msga); return 1 }
+	defer mesh.mesh_destroy(&ma)
+	mb, msgb, okb := cli_load_mesh_any(b_path)
+	if !okb { fmt.eprintln("error:", msgb); return 1 }
+	defer mesh.mesh_destroy(&mb)
+
+	diff, dok := brep.compute_mesh_diff(&ma, &mb, samples, tol_mm)
+	if !dok {
+		fmt.eprintln("error: diff failed: empty or malformed mesh, non-positive --tol, or BVH build failure")
+		return 1
+	}
+
+	if as_json {
+		js := brep.format_mesh_diff_json(&diff, context.allocator)
+		defer delete(js)
+		fmt.println(js)
+	} else {
+		fmt.printf("diff: tris=%d->%d wt=%v->%v vol_delta=%+.3f%% area_delta=%+.3f%% hausdorff=%.4f mm rms=%.4f mm (tol=%.4f mm, pass=%v)\n",
+			diff.tri_a, diff.tri_b, diff.wt_a, diff.wt_b, diff.vol_delta_pct, diff.area_delta_pct,
+			diff.hausdorff_mm, diff.rms_mm, tol_mm, diff.pass_tol)
+	}
+	return diff.pass_tol ? 0 : 1
+}
+
 cmd_gyroid :: proc(args: []string) -> int {
 	if len(args) < 4 { fmt.eprintln("usage: hw_cad gyroid <size_mm> <cell_mm> <wall_mm> <out.stl> [--res N]"); return 2 }
 	size_mm, _ := strconv.parse_f64(args[0])
@@ -2396,6 +2457,8 @@ main :: proc() {
 		code = cmd_bom(os.args[2:])
 	case "deviation":
 		code = cmd_deviation(os.args[2:])
+	case "diff":
+		code = cmd_diff(os.args[2:])
 	case "gyroid":
 		code = cmd_gyroid(os.args[2:])
 	case "spring":

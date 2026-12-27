@@ -1085,6 +1085,15 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"tol":{"type":"number","description":"Residual-norm convergence tolerance (default 1e-8, must be finite and > 0)"}},`,
 		`"anyOf":[{"required":["spec"]},{"required":["path"]}]}}`,
 		`,`,
+		`{"name":"cad_mesh_diff",`,
+		`"description":"Accept or reject a candidate STL, OBJ, or 3MF mesh against a reference mesh: reports the triangle/watertight census, signed volume and surface-area deltas, per-axis bbox growth, and the sampled symmetric surface deviation (Hausdorff, RMS, mean, worst A->B and B->A) with a tolerance verdict, all in one JSON object.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"path_a":{"type":"string","description":"Candidate .stl, .obj, or .3mf path"},`,
+		`"path_b":{"type":"string","description":"Reference .stl, .obj, or .3mf path"},`,
+		`"samples":{"type":"integer","description":"Deviation sample budget per direction, clamped to 16..65536 (default 1024)"},`,
+		`"tol_mm":{"type":"number","description":"Hausdorff acceptance tolerance in mm (default 0.1, must be finite and > 0)"}},`,
+		`"required":["path_a","path_b"]}}`,
+		`,`,
 		`{"name":"cad_reverse_hwcad",`,
 		`"description":"Reverse-engineer a raw STL, OBJ, or 3MF mesh into editable parametric .hwcad text using topological plane/cylinder feature recognition (bounding stock box minus recognized cylindrical holes), optionally writing the .hwcad file.",`,
 		`"inputSchema":{"type":"object","properties":{`,
@@ -4562,6 +4571,43 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		strings.write_string(&sb, json_quote(out_stl, allocator))
 		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_mesh_diff":
+		// Quantitative counterpart to `cad_deviation`: the same dual-BVH sampling, but reported as a
+		// review verdict, so a candidate solid can be accepted or rejected against a reference mesh
+		// (native vs OCCT STEP, original vs healed, original vs simplified) in a single call.
+		path_a := get_str_arg(args, "path_a")
+		path_b := get_str_arg(args, "path_b")
+		if len(path_a) == 0 { return wrap("missing required parameter 'path_a'", true, allocator) }
+		if len(path_b) == 0 { return wrap("missing required parameter 'path_b'", true, allocator) }
+		// Clamp in f64 space BEFORE narrowing, so a hostile or NaN sample budget can neither wrap the
+		// int cast nor turn one diff into an unbounded number of BVH traversals.
+		samples_req := get_f64_arg(args, "samples", 1024.0)
+		if !f64_is_finite(samples_req) {
+			return wrap(fmt.tprintf("invalid samples %g (must be finite)", samples_req), true, allocator)
+		}
+		samples := int(clamp(samples_req, 16.0, 65536.0))
+		tol_mm := get_f64_arg(args, "tol_mm", 0.1)
+		if !f64_is_finite(tol_mm) || !(tol_mm > 0) {
+			return wrap(fmt.tprintf("invalid tol_mm %g (must be finite and > 0)", tol_mm), true, allocator)
+		}
+		ma, msga, oka := load_mesh_any(path_a, context.allocator, false)
+		if !oka { return wrap(msga, true, allocator) }
+		defer mesh.mesh_destroy(&ma)
+		mb, msgb, okb := load_mesh_any(path_b, context.allocator, false)
+		if !okb { return wrap(msgb, true, allocator) }
+		defer mesh.mesh_destroy(&mb)
+
+		// `a` is the candidate, `b` the reference; the summary is zeroed on every failure path, so a
+		// false `ok` is reported as a named error instead of a plausible-looking all-zero diff.
+		diff, diff_ok := brep.compute_mesh_diff(&ma, &mb, samples, tol_mm, context.allocator)
+		if !diff_ok {
+			return wrap(fmt.tprintf(
+				"compute_mesh_diff failed for '%s' (%d tris) vs '%s' (%d tris): a mesh is empty or malformed, tol_mm %g is unusable, or the BVH deviation pass failed",
+				path_a, ma.tri_count, path_b, mb.tri_count, tol_mm,
+			), true, allocator)
+		}
+		return wrap(brep.format_mesh_diff_json(&diff, allocator), false, allocator)
 	}
 
 	return wrap(fmt.tprintf("unknown tool '%s'", name), true, allocator)
