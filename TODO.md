@@ -50,5 +50,8 @@
 - [x] Continue `references/usd-brep` port: NURBS differential geometry, composite Gauss-Legendre arc length & inversion, curvature, exact 2nd partial derivatives, fundamental forms (Gaussian/mean/principal), and planar/Weingarten offsets (`src/nurbs/offset.odin`).
 - [x] Add Wavefront ASCII `.obj` importer (`src/mesh/obj_import.odin` — `v`, `v/vt`, `v//vn`, `v/vt/vn`, negative indices, n-gon fan triangulation, round-trip verified) and wire `.obj` into `tools/viewer` and `hw_cad info`.
 - [x] Wire `hw_cad csg` CLI and expand stdio MCP server (`src/mcp/`) to 10 JSON-validated tools (`cad_csg`, `cad_export_step`).
-- [ ] Continue `references/usd-brep` port: general trimmed NURBS surface-surface intersection & B-rep boolean parity against `acid-1` to `acid-10` / `arris` blend operand pairs, plus `extrude`/`revolve`/CSG ops in `evaluate_document`.
+- [x] Add watertight 3D Loft and Rotation-Minimizing-Frame (RMF) Sweep solid builders with closed-path twist correction (`src/brep/sweep_loft.odin` — square-to-circle loft, torus sweep, S-curve sweep verified watertight).
+- [x] Add hollow-shell solid builders (`src/brep/shell.odin` — open-top/closed box shells + `acid-1` half-torus inward shell).
+- [x] Add mesh vertex welding, Union-Find connected components, Euler `V-E+F` topology diagnostics, and outward-winding repair (`src/mesh/repair.odin`) + `hw_cad repair` CLI.
+- [ ] Continue `references/usd-brep` port: general trimmed NURBS surface-surface intersection & B-rep boolean parity against `acid-1` to `acid-10` / `arris` blend operand pairs, plus `extrude`/`revolve`/`loft`/`sweep`/`shell`/CSG ops in `evaluate_document`.
 - [ ] Close remaining 244/261,838 (0.09%) STEP tessellation skips (starting with `hd17-output-preloader.step` 30 cylinder faces) and add true curved-face boundary loop clipping for zero-gap rendering.

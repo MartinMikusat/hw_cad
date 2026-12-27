@@ -32,6 +32,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--hwcb out.hwcb] [--step out.step]")
 	fmt.println("  hw_cad export-step <in.stl> <out.step> [--name PART]")
 	fmt.println("  hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>")
+	fmt.println("  hw_cad repair <in.stl|in.obj> [out.stl]")
 	fmt.println("  hw_cad interference <a.stl> <b.stl> [--dx N] [--dy N] [--dz N]")
 	fmt.println("  hw_cad snapshot <file.stl> <out.png> [--width N] [--height N] [--mode studio|normal|overhang] [--az DEG] [--el DEG]")
 	fmt.println("  hw_cad convert <in.hwcad|in.hwcb> <out.hwcb|out.hwcad>")
@@ -489,6 +490,41 @@ cmd_asm_tree :: proc(args: []string) -> int {
 	return 0
 }
 
+cmd_repair :: proc(args: []string) -> int {
+	if len(args) < 1 { fmt.eprintln("usage: hw_cad repair <in.stl|in.obj> [out.stl]"); return 2 }
+	lower := strings.to_lower(args[0], context.temp_allocator)
+	m: mesh.Tri_Mesh
+	msg: string
+	ok: bool
+	if strings.has_suffix(lower, ".obj") {
+		m, msg, ok = mesh.obj_load_file(args[0], context.allocator, true)
+	} else {
+		m, msg, ok = mesh.stl_load_file(args[0], context.allocator, true)
+	}
+	if !ok { fmt.eprintln("error:", msg); return 1 }
+	defer mesh.mesh_destroy(&m)
+	topo := mesh.mesh_analyze_topology(&m)
+	fmt.printf("topology: %s\n", args[0])
+	fmt.printf("  V=%d E=%d F=%d euler=%d components=%d closed_manifold=%v\n",
+		topo.vertex_count, topo.unique_edge_count, topo.face_count, topo.euler_chi, topo.components, topo.is_closed_manifold)
+	fmt.printf("  boundary_edges=%d non_manifold_edges=%d degenerate_tris=%d vol=%.3f mm^3\n",
+		topo.boundary_edges, topo.non_manifold_edges, topo.degenerate_tris, m.volume_mm3)
+	if len(args) >= 2 {
+		w := mesh.mesh_weld_vertices(&m)
+		defer mesh.mesh_destroy(&w)
+		flipped := mesh.mesh_ensure_outward_winding(&w)
+		bin := mesh.stl_encode_binary(&w)
+		defer delete(bin)
+		if werr := os.write_entire_file_from_bytes(args[1], bin); werr != nil {
+			fmt.eprintln("error: write failed:", werr)
+			return 1
+		}
+		fmt.printf("wrote repaired %s: verts=%d tris=%d wt=%v flipped=%v vol=%.3f mm^3\n",
+			args[1], len(w.vx), w.tri_count, w.watertight, flipped, w.volume_mm3)
+	}
+	return 0
+}
+
 cmd_csg :: proc(args: []string) -> int {
 	if len(args) < 4 { fmt.eprintln("usage: hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>"); return 2 }
 	op: brep.CSG_Op
@@ -612,6 +648,8 @@ main :: proc() {
 		code = cmd_export_step(os.args[2:])
 	case "csg":
 		code = cmd_csg(os.args[2:])
+	case "repair":
+		code = cmd_repair(os.args[2:])
 	case "interference":
 		code = cmd_interference(os.args[2:])
 	case "mcp":
