@@ -189,11 +189,11 @@ drs_write_metric :: proc(sb: ^strings.Builder, value: f64, digits: int) {
 	if v == 0 {
 		v = 0
 	} else if v > -half_ulp && v < half_ulp {
-		fmt.sbprintf(sb, "%g", v)
+		fmt.sbprintf(sb, "%.3g", v)
 		return
 	}
 	if v >= DRS_METRIC_COMPACT_AT || v <= -DRS_METRIC_COMPACT_AT {
-		fmt.sbprintf(sb, "%g", v)
+		fmt.sbprintf(sb, "%.3g", v)
 		return
 	}
 	switch {

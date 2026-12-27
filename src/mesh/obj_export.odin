@@ -228,23 +228,29 @@ compute_vertex_normals :: proc(
 	defer delete(head)
 	next := make([]i32, corners, allocator)
 	defer delete(next, allocator)
-	key_of := make([]QPt, corners, allocator)
-	defer delete(key_of, allocator)
 
-	// Build a per-position linked list of corner indices. Corners of out-of-range triangles are
-	// left out (next[c] = -1) so the walk below can never read a poisoned vertex.
+	// Build a per-position linked list of corner indices. Corners of out-of-range triangles
+	// or non-finite positions are left out (next[c] = -1) so non-finite vertices can never
+	// pile into bucket (0,0,0) and trigger O(corners^2) neighbor walks.
 	for c := 0; c < corners; c += 1 {
 		next[c] = -1
 		if !tri_sane[c / 3] {
 			continue
 		}
 		vi := int(m.idx[c])
-		k := QPt {
-			x = obj_quantize(m.vx[vi], quant_inv),
-			y = obj_quantize(m.vy[vi], quant_inv),
-			z = obj_quantize(m.vz[vi], quant_inv),
+		px := m.vx[vi]
+		py := m.vy[vi]
+		pz := m.vz[vi]
+		if math.is_nan(f64(px)) || math.is_inf(f64(px)) ||
+		   math.is_nan(f64(py)) || math.is_inf(f64(py)) ||
+		   math.is_nan(f64(pz)) || math.is_inf(f64(pz)) {
+			continue
 		}
-		key_of[c] = k
+		k := QPt {
+			x = obj_quantize(px, quant_inv),
+			y = obj_quantize(py, quant_inv),
+			z = obj_quantize(pz, quant_inv),
+		}
 		if h, exists := head[k]; exists {
 			next[c] = h
 		}
@@ -284,20 +290,39 @@ compute_vertex_normals :: proc(
 			sx: f64 = 0
 			sy: f64 = 0
 			sz: f64 = 0
-			for j := head[key_of[c]]; j >= 0; j = next[j] {
-				t2 := int(j) / 3
-				if !tri_usable[t2] {
-					continue
-				}
-				w := f64(m.tri_area[t2])
-				n2x := f64(m.nx[t2])
-				n2y := f64(m.ny[t2])
-				n2z := f64(m.nz[t2])
-				dot := (fnx * n2x + fny * n2y + fnz * n2z) / flen
-				if dot >= cos_crease - 1e-6 {
-					sx += n2x * w
-					sy += n2y * w
-					sz += n2z * w
+			vi := int(m.idx[c])
+			px := m.vx[vi]
+			py := m.vy[vi]
+			pz := m.vz[vi]
+			if math.is_nan(f64(px)) || math.is_inf(f64(px)) ||
+			   math.is_nan(f64(py)) || math.is_inf(f64(py)) ||
+			   math.is_nan(f64(pz)) || math.is_inf(f64(pz)) {
+				vnx[c] = f32(fnx / flen)
+				vny[c] = f32(fny / flen)
+				vnz[c] = f32(fnz / flen)
+				continue
+			}
+			ck := QPt {
+				x = obj_quantize(px, quant_inv),
+				y = obj_quantize(py, quant_inv),
+				z = obj_quantize(pz, quant_inv),
+			}
+			if start, exists := head[ck]; exists {
+				for j := start; j >= 0; j = next[j] {
+					t2 := int(j) / 3
+					if !tri_usable[t2] {
+						continue
+					}
+					w := f64(m.tri_area[t2])
+					n2x := f64(m.nx[t2])
+					n2y := f64(m.ny[t2])
+					n2z := f64(m.nz[t2])
+					dot := (fnx * n2x + fny * n2y + fnz * n2z) / flen
+					if dot >= cos_crease - 1e-6 {
+						sx += n2x * w
+						sy += n2y * w
+						sz += n2z * w
+					}
 				}
 			}
 			slen := math.sqrt(sx * sx + sy * sy + sz * sz)
@@ -473,5 +498,15 @@ obj_write_file :: proc(
 	if len(txt) == 0 {
 		return false
 	}
-	return os.write_entire_file_from_string(path, txt) == nil
+	tmp_path := strings.concatenate({path, ".tmp"}, context.temp_allocator)
+	defer delete(tmp_path, context.temp_allocator)
+	if os.write_entire_file_from_string(tmp_path, txt) != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	if os.rename(tmp_path, path) != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	return true
 }

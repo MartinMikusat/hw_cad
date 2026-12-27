@@ -9,11 +9,21 @@ import "core:strings"
 // Role: Binary and ASCII STL loader/writer targeting Tri_Mesh SoA buffers.
 // Wiring: Auto-detects binary STL via exact byte length before inspecting ASCII "solid" prefix.
 
+stl_is_finite :: #force_inline proc(v: f32) -> bool {
+	return (transmute(u32)v & 0x7F800000) != 0x7F800000
+}
+
 stl_load_bytes :: proc(data: []byte, allocator := context.allocator, check_watertight := true) -> (Tri_Mesh, string, bool) {
+	if i64(len(data)) > STL_MAX_FILE_BYTES {
+		return {}, fmt.tprintf("STL exceeds maximum size (%d bytes > %d bytes)", len(data), STL_MAX_FILE_BYTES), false
+	}
 	if len(data) >= 84 {
 		tri_count, _ := endian.get_u32(data[80:84], .Little)
 		expected := u64(84) + u64(tri_count) * 50
 		if expected == u64(len(data)) {
+			if tri_count == 0 {
+				return {}, "binary STL contains 0 triangles", false
+			}
 			return stl_load_binary(data, int(tri_count), allocator, check_watertight)
 		}
 	}
@@ -50,6 +60,9 @@ read_f32_le :: proc(b: []byte) -> f32 {
 }
 
 stl_load_binary :: proc(data: []byte, tc: int, allocator := context.allocator, check_watertight := true) -> (Tri_Mesh, string, bool) {
+	if tc <= 0 || tc > max(int) / 3 || u64(84) + u64(tc) * 50 > u64(len(data)) {
+		return {}, fmt.tprintf("invalid binary STL triangle count %d for %d-byte buffer", tc, len(data)), false
+	}
 	vc := tc * 3
 	m := Tri_Mesh{
 		vx        = make([]f32, vc, allocator),
@@ -63,18 +76,20 @@ stl_load_binary :: proc(data: []byte, tc: int, allocator := context.allocator, c
 		// Skip stored normal (12 bytes); compute accurate unit normal from vertices.
 		voff := off + 12
 		base := t * 3
-		m.vx[base + 0] = read_f32_le(data[voff + 0:voff + 4])
-		m.vy[base + 0] = read_f32_le(data[voff + 4:voff + 8])
-		m.vz[base + 0] = read_f32_le(data[voff + 8:voff + 12])
-		m.vx[base + 1] = read_f32_le(data[voff + 12:voff + 16])
-		m.vy[base + 1] = read_f32_le(data[voff + 16:voff + 20])
-		m.vz[base + 1] = read_f32_le(data[voff + 20:voff + 24])
-		m.vx[base + 2] = read_f32_le(data[voff + 24:voff + 28])
-		m.vy[base + 2] = read_f32_le(data[voff + 28:voff + 32])
-		m.vz[base + 2] = read_f32_le(data[voff + 32:voff + 36])
-		m.idx[base + 0] = u32(base + 0)
-		m.idx[base + 1] = u32(base + 1)
-		m.idx[base + 2] = u32(base + 2)
+		for k := 0; k < 3; k += 1 {
+			kv := voff + k * 12
+			x := read_f32_le(data[kv + 0:kv + 4])
+			y := read_f32_le(data[kv + 4:kv + 8])
+			z := read_f32_le(data[kv + 8:kv + 12])
+			if !stl_is_finite(x) || !stl_is_finite(y) || !stl_is_finite(z) {
+				mesh_destroy(&m)
+				return {}, fmt.tprintf("non-finite vertex in binary STL triangle %d", t), false
+			}
+			m.vx[base + k] = x
+			m.vy[base + k] = y
+			m.vz[base + k] = z
+			m.idx[base + k] = u32(base + k)
+		}
 		off += 50
 	}
 	mesh_compute_derived(&m)
@@ -111,8 +126,8 @@ stl_load_ascii :: proc(src: string, allocator := context.allocator, check_watert
 		x, okx := strconv.parse_f32(fields[0])
 		y, oky := strconv.parse_f32(fields[1])
 		z, okz := strconv.parse_f32(fields[2])
-		if !(okx && oky && okz) {
-			return {}, "invalid float in ASCII STL vertex line", false
+		if !(okx && oky && okz) || !stl_is_finite(x) || !stl_is_finite(y) || !stl_is_finite(z) {
+			return {}, "invalid or non-finite float in ASCII STL vertex line", false
 		}
 		append(&vx, x)
 		append(&vy, y)
@@ -143,6 +158,15 @@ stl_load_ascii :: proc(src: string, allocator := context.allocator, check_watert
 }
 
 stl_encode_binary :: proc(m: ^Tri_Mesh, header := "hw_cad binary STL", allocator := context.allocator) -> []byte {
+	if m == nil || m.tri_count <= 0 || m.tri_count > max(int) / 50 {
+		return nil
+	}
+	if len(m.nx) < m.tri_count || len(m.ny) < m.tri_count || len(m.nz) < m.tri_count || len(m.idx) < m.tri_count * 3 {
+		return nil
+	}
+	if i64(84) + i64(m.tri_count) * 50 > STL_MAX_FILE_BYTES {
+		return nil
+	}
 	out := make([]byte, 84 + m.tri_count * 50, allocator)
 	hlen := min(len(header), 80)
 	copy(out[:hlen], transmute([]byte)header[:hlen])
