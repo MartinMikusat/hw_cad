@@ -62,6 +62,17 @@ prim_bbox_f32_ok :: proc(bmin, bmax: [3]f64) -> bool {
 	return true
 }
 
+// Largest |coordinate| across a bound pair. Reported as Eval_Error.measured when a primitive is
+// rejected for placement (origin or origin + dim) falling outside PRIMITIVE_MAX_COORD_MM, so the
+// error names the offending magnitude instead of an unrelated dimension.
+prim_bbox_measure :: proc(bmin, bmax: [3]f64) -> f64 {
+	m := f64(0)
+	for i in 0 ..< 3 {
+		m = max(m, max(abs(bmin[i]), abs(bmax[i])))
+	}
+	return m
+}
+
 make_box :: proc(
 	doc: ^ir.Document,
 	label: string,
@@ -69,18 +80,26 @@ make_box :: proc(
 	origin := [3]f64{0, 0, 0},
 	allocator := context.allocator,
 ) -> (s: Solid, err: ir.Eval_Error) {
-	if !prim_dim_ok(sx) || !prim_dim_ok(sy) || !prim_dim_ok(sz) || !prim_origin_ok(origin) {
+	bmin := origin
+	bmax := [3]f64{origin[0] + sx, origin[1] + sy, origin[2] + sz}
+	// The bbox check is the guard that actually matters: origin + dim can leave the f32-safe
+	// envelope even when the origin and every dimension individually pass their own bounds.
+	if !prim_dim_ok(sx) || !prim_dim_ok(sy) || !prim_dim_ok(sz) || !prim_bbox_f32_ok(bmin, bmax) {
+		measured, limit := min(sx, min(sy, sz)), PRIMITIVE_MAX_DIM_MM
+		if !prim_origin_ok(origin) || !prim_bbox_f32_ok(bmin, bmax) {
+			measured, limit = prim_bbox_measure(bmin, bmax), PRIMITIVE_MAX_COORD_MM
+		}
 		return {}, ir.Eval_Error{
 			kind     = .Param_Out_Of_Range,
-			measured = min(sx, min(sy, sz)),
-			limit    = PRIMITIVE_MAX_DIM_MM,
-			message  = "box dimensions (sx, sy, sz) must be finite, > 0 mm and <= 1e6 mm; origin must be finite",
+			measured = measured,
+			limit    = limit,
+			message  = "box dimensions (sx, sy, sz) must be finite, > 0 mm and <= 1e6 mm; origin and origin + dim must stay within +/-4e6 mm",
 		}
 	}
 	fid := ir.document_add_feature(doc, label, .Box, {sx, sy, sz, origin[0], origin[1], origin[2]})
 	solid_init(&s, fid, allocator)
-	s.bmin = origin
-	s.bmax = {origin[0] + sx, origin[1] + sy, origin[2] + sz}
+	s.bmin = bmin
+	s.bmax = bmax
 	ir.document_record_provenance(doc, fid, .Created, .Body, s.body_id, nil, ir.ROLE_BODY)
 
 	// 8 deterministic corner vertices.
@@ -140,18 +159,24 @@ make_cylinder :: proc(
 	origin := [3]f64{0, 0, 0},
 	allocator := context.allocator,
 ) -> (s: Solid, err: ir.Eval_Error) {
-	if !prim_dim_ok(radius) || !prim_dim_ok(height) || !prim_origin_ok(origin) {
+	bmin := [3]f64{origin[0] - radius, origin[1] - radius, origin[2]}
+	bmax := [3]f64{origin[0] + radius, origin[1] + radius, origin[2] + height}
+	if !prim_dim_ok(radius) || !prim_dim_ok(height) || !prim_bbox_f32_ok(bmin, bmax) {
+		measured, limit := min(radius, height), PRIMITIVE_MAX_DIM_MM
+		if !prim_origin_ok(origin) || !prim_bbox_f32_ok(bmin, bmax) {
+			measured, limit = prim_bbox_measure(bmin, bmax), PRIMITIVE_MAX_COORD_MM
+		}
 		return {}, ir.Eval_Error{
 			kind     = .Param_Out_Of_Range,
-			measured = min(radius, height),
-			limit    = PRIMITIVE_MAX_DIM_MM,
-			message  = "cylinder radius and height must be finite, > 0 mm and <= 1e6 mm; origin must be finite",
+			measured = measured,
+			limit    = limit,
+			message  = "cylinder radius and height must be finite, > 0 mm and <= 1e6 mm; origin and origin + dim must stay within +/-4e6 mm",
 		}
 	}
 	fid := ir.document_add_feature(doc, label, .Cylinder, {radius, height, origin[0], origin[1], origin[2], 0})
 	solid_init(&s, fid, allocator)
-	s.bmin = {origin[0] - radius, origin[1] - radius, origin[2]}
-	s.bmax = {origin[0] + radius, origin[1] + radius, origin[2] + height}
+	s.bmin = bmin
+	s.bmax = bmax
 	ir.document_record_provenance(doc, fid, .Created, .Body, s.body_id, nil, ir.ROLE_BODY)
 
 	// 2 seam vertices, 3 edges (bottom circle, top circle, seam line), 3 faces -> V - E + F = 2.
@@ -181,18 +206,24 @@ make_sphere :: proc(
 	origin := [3]f64{0, 0, 0},
 	allocator := context.allocator,
 ) -> (s: Solid, err: ir.Eval_Error) {
-	if !prim_dim_ok(radius) || !prim_origin_ok(origin) {
+	bmin := [3]f64{origin[0] - radius, origin[1] - radius, origin[2] - radius}
+	bmax := [3]f64{origin[0] + radius, origin[1] + radius, origin[2] + radius}
+	if !prim_dim_ok(radius) || !prim_bbox_f32_ok(bmin, bmax) {
+		measured, limit := radius, PRIMITIVE_MAX_DIM_MM
+		if !prim_origin_ok(origin) || !prim_bbox_f32_ok(bmin, bmax) {
+			measured, limit = prim_bbox_measure(bmin, bmax), PRIMITIVE_MAX_COORD_MM
+		}
 		return {}, ir.Eval_Error{
 			kind     = .Param_Out_Of_Range,
-			measured = radius,
-			limit    = PRIMITIVE_MAX_DIM_MM,
-			message  = "sphere radius must be finite, > 0 mm and <= 1e6 mm; origin must be finite",
+			measured = measured,
+			limit    = limit,
+			message  = "sphere radius must be finite, > 0 mm and <= 1e6 mm; origin and origin + dim must stay within +/-4e6 mm",
 		}
 	}
 	fid := ir.document_add_feature(doc, label, .Sphere, {radius, origin[0], origin[1], origin[2], 0, 0})
 	solid_init(&s, fid, allocator)
-	s.bmin = {origin[0] - radius, origin[1] - radius, origin[2] - radius}
-	s.bmax = {origin[0] + radius, origin[1] + radius, origin[2] + radius}
+	s.bmin = bmin
+	s.bmax = bmax
 	ir.document_record_provenance(doc, fid, .Created, .Body, s.body_id, nil, ir.ROLE_BODY)
 
 	// 2 poles, 1 seam meridian, 1 spherical face -> V - E + F = 2.
@@ -213,20 +244,26 @@ make_cone :: proc(
 	origin := [3]f64{0, 0, 0},
 	allocator := context.allocator,
 ) -> (s: Solid, err: ir.Eval_Error) {
+	rmax := max(r_bottom, r_top)
+	bmin := [3]f64{origin[0] - rmax, origin[1] - rmax, origin[2]}
+	bmax := [3]f64{origin[0] + rmax, origin[1] + rmax, origin[2] + height}
 	if !prim_nonneg_dim_ok(r_bottom) || !prim_nonneg_dim_ok(r_top) || !prim_dim_ok(height) ||
-	   (r_bottom == 0 && r_top == 0) || !prim_origin_ok(origin) {
+	   (r_bottom == 0 && r_top == 0) || !prim_bbox_f32_ok(bmin, bmax) {
+		measured, limit := height, PRIMITIVE_MAX_DIM_MM
+		if !prim_origin_ok(origin) || !prim_bbox_f32_ok(bmin, bmax) {
+			measured, limit = prim_bbox_measure(bmin, bmax), PRIMITIVE_MAX_COORD_MM
+		}
 		return {}, ir.Eval_Error{
 			kind     = .Param_Out_Of_Range,
-			measured = height,
-			limit    = PRIMITIVE_MAX_DIM_MM,
-			message  = "cone requires finite 0 <= r_bottom, r_top <= 1e6 mm with at least one > 0, 0 < height <= 1e6 mm, and a finite origin",
+			measured = measured,
+			limit    = limit,
+			message  = "cone requires finite 0 <= r_bottom, r_top <= 1e6 mm with at least one > 0, 0 < height <= 1e6 mm, and origin + dim within +/-4e6 mm",
 		}
 	}
 	fid := ir.document_add_feature(doc, label, .Cone, {r_bottom, r_top, height, origin[0], origin[1], origin[2]})
 	solid_init(&s, fid, allocator)
-	rmax := max(r_bottom, r_top)
-	s.bmin = {origin[0] - rmax, origin[1] - rmax, origin[2]}
-	s.bmax = {origin[0] + rmax, origin[1] + rmax, origin[2] + height}
+	s.bmin = bmin
+	s.bmax = bmax
 	ir.document_record_provenance(doc, fid, .Created, .Body, s.body_id, nil, ir.ROLE_BODY)
 
 	append(&s.surfaces, Surface{kind = .Cone, origin = origin, z_dir = {0, 0, 1}, radius = r_bottom, radius_top = r_top, height = height})
@@ -243,19 +280,25 @@ make_torus :: proc(
 	origin := [3]f64{0, 0, 0},
 	allocator := context.allocator,
 ) -> (s: Solid, err: ir.Eval_Error) {
-	if !prim_dim_ok(r_major) || !prim_dim_ok(r_minor) || !(r_minor < r_major) || !prim_origin_ok(origin) {
+	ro := r_major + r_minor
+	bmin := [3]f64{origin[0] - ro, origin[1] - ro, origin[2] - r_minor}
+	bmax := [3]f64{origin[0] + ro, origin[1] + ro, origin[2] + r_minor}
+	if !prim_dim_ok(r_major) || !prim_dim_ok(r_minor) || !(r_minor < r_major) || !prim_bbox_f32_ok(bmin, bmax) {
+		measured, limit := r_minor, r_major
+		if !prim_origin_ok(origin) || !prim_bbox_f32_ok(bmin, bmax) {
+			measured, limit = prim_bbox_measure(bmin, bmax), PRIMITIVE_MAX_COORD_MM
+		}
 		return {}, ir.Eval_Error{
 			kind     = .Param_Out_Of_Range,
-			measured = r_minor,
-			limit    = r_major,
-			message  = "torus requires finite 0 < r_minor < r_major <= 1e6 mm; origin must be finite",
+			measured = measured,
+			limit    = limit,
+			message  = "torus requires finite 0 < r_minor < r_major <= 1e6 mm; origin and outer radius must stay within +/-4e6 mm",
 		}
 	}
 	fid := ir.document_add_feature(doc, label, .Torus, {r_major, r_minor, origin[0], origin[1], origin[2], 0})
 	solid_init(&s, fid, allocator)
-	ro := r_major + r_minor
-	s.bmin = {origin[0] - ro, origin[1] - ro, origin[2] - r_minor}
-	s.bmax = {origin[0] + ro, origin[1] + ro, origin[2] + r_minor}
+	s.bmin = bmin
+	s.bmax = bmax
 	ir.document_record_provenance(doc, fid, .Created, .Body, s.body_id, nil, ir.ROLE_BODY)
 
 	append(&s.surfaces, Surface{kind = .Torus, origin = origin, z_dir = {0, 0, 1}, radius = r_major, radius_minor = r_minor})
@@ -390,7 +433,9 @@ solid_tessellate :: proc(s: ^Solid, chordal_mm: f64 = 0.05, allocator := context
 			rt := surf.radius if surf.kind == .Cylinder else surf.radius_top
 			h := surf.height
 			o := surf.origin
-			if !prim_finite(rb) || !prim_finite(rt) || !prim_finite(h) || !prim_origin_ok(o) {
+			// A non-positive height would emit degenerate caps/apex fans, and an oversized radius
+			// or origin would lose f32 resolution; reject both instead of appending bad triangles.
+			if !prim_dim_ok(h) || !prim_nonneg_dim_ok(rb) || !prim_nonneg_dim_ok(rt) || !prim_origin_ok(o) {
 				continue
 			}
 			segs := circle_segments_for_chord(max(rb, rt), chord)
@@ -538,16 +583,34 @@ solid_tessellate :: proc(s: ^Solid, chordal_mm: f64 = 0.05, allocator := context
 				zr[k] = r * math.sin(v)
 			}
 
-			for i in 0 ..< major_n {
-				j := (i + 1) % major_n
-				for k in 0 ..< minor_n {
-					l := (k + 1) % minor_n
-					rad_a, rad_l := rr[k], rr[l]
-					z_a, z_l := zr[k], zr[l]
-					a := [3]f32{f32(o[0] + rad_a * cmaj[i]), f32(o[1] + rad_a * smaj[i]), f32(o[2] + z_a)}
-					b := [3]f32{f32(o[0] + rad_a * cmaj[j]), f32(o[1] + rad_a * smaj[j]), f32(o[2] + z_a)}
-					c := [3]f32{f32(o[0] + rad_l * cmaj[j]), f32(o[1] + rad_l * smaj[j]), f32(o[2] + z_l)}
-					d := [3]f32{f32(o[0] + rad_l * cmaj[i]), f32(o[1] + rad_l * smaj[i]), f32(o[2] + z_l)}
+			// k (minor) outer / i (major) inner: the ring radii are invariant across the major
+			// sweep, so the four radial products are computed once per minor ring (4*major_n
+			// multiplies) instead of once per quad corner (8 per quad, i.e. 8*major_n per ring).
+			xa := make([]f64, major_n, context.temp_allocator)
+			ya := make([]f64, major_n, context.temp_allocator)
+			xl := make([]f64, major_n, context.temp_allocator)
+			yl := make([]f64, major_n, context.temp_allocator)
+			defer delete(xa, context.temp_allocator)
+			defer delete(ya, context.temp_allocator)
+			defer delete(xl, context.temp_allocator)
+			defer delete(yl, context.temp_allocator)
+
+			for k in 0 ..< minor_n {
+				l := (k + 1) % minor_n
+				rad_a, rad_l := rr[k], rr[l]
+				z_a, z_l := zr[k], zr[l]
+				for i in 0 ..< major_n {
+					xa[i] = rad_a * cmaj[i]
+					ya[i] = rad_a * smaj[i]
+					xl[i] = rad_l * cmaj[i]
+					yl[i] = rad_l * smaj[i]
+				}
+				for i in 0 ..< major_n {
+					j := (i + 1) % major_n
+					a := [3]f32{f32(o[0] + xa[i]), f32(o[1] + ya[i]), f32(o[2] + z_a)}
+					b := [3]f32{f32(o[0] + xa[j]), f32(o[1] + ya[j]), f32(o[2] + z_a)}
+					c := [3]f32{f32(o[0] + xl[j]), f32(o[1] + yl[j]), f32(o[2] + z_l)}
+					d := [3]f32{f32(o[0] + xl[i]), f32(o[1] + yl[i]), f32(o[2] + z_l)}
 					append(&tris, [3][3]f32{a, b, c})
 					append(&tris, [3][3]f32{a, c, d})
 				}

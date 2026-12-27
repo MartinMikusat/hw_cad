@@ -1,6 +1,5 @@
 package brep
 
-import "core:fmt"
 import "core:mem"
 import "core:slice"
 import "core:strings"
@@ -20,6 +19,13 @@ import p21 "hwcad:step_p21"
 // walk stops multiplying instead of unbounded recursion on a corrupt NAUO graph.
 @(private = "file")
 BOM_MAX_HIERARCHY_DEPTH :: 16
+
+// Ceiling for every quantity the BOM aggregates. A hostile or deeply replicated assembly (thousands
+// of nested NAUO paths, each multiplying the level above) would otherwise wrap `int` to a negative
+// quantity in a release build, where overflow is silent and unchecks: the counts saturate here
+// instead, so a report can never claim a negative or nonsensical instance count.
+@(private = "file")
+BOM_MAX_QTY :: 1_000_000_000
 
 // One aggregated part line. `ref_id` is the lowest related PRODUCT_DEFINITION entity id among the
 // occurrences that introduced the part, so it is a stable, entity-order independent provenance
@@ -113,32 +119,38 @@ build_step_bom :: proc(f: ^p21.File, allocator := context.allocator) -> BOM_Repo
 		// A real exporter writes the instance label into the NAUO name field and the real part name
 		// on the referenced PRODUCT, so resolve the product chain first and only fall back to the
 		// occurrence label (then to a stable synthetic id) when the chain is broken or blank.
-		// Memoized per related PRODUCT_DEFINITION: the chain is parsed once per unique part.
-		name, cached := names[occ.related_pd]
+		// Memoized per related PRODUCT_DEFINITION: the chain is parsed once per unique part. Part-21
+		// string escapes are decoded here, so a self-exported name like `\X2\00D8\X0\''` renders as
+		// `Ø'` instead of raw escape text in every renderer.
+		product_name, cached := names[occ.related_pd]
 		if !cached {
-			name = bom_product_name(f, occ.related_pd, scratch)
-			names[occ.related_pd] = name
+			raw := bom_product_name(f, occ.related_pd, scratch)
+			product_name = strings.trim_space(bom_unescape(raw, scratch))
+			names[occ.related_pd] = product_name
 		}
-		if len(strings.trim_space(name)) == 0 {
-			name = occ.name
-		}
-		name = strings.trim_space(name)
 
-		display := name
+		display := product_name
 		key := ""
-		if len(name) == 0 {
-			synthetic := fmt.tprintf("product_%d", occ.related_pd)
-			display = synthetic
-			key = synthetic
+		if len(product_name) > 0 {
+			key = bom_merge_key(product_name, scratch)
 		} else {
-			key = bom_merge_key(name, scratch)
+			// Broken product chain: the occurrence label is display text only (`Bolt-1`, `Bolt-2`
+			// are per-instance labels), so the merge key stays the stable related
+			// PRODUCT_DEFINITION identity and the instances of one part aggregate into one line.
+			label := strings.trim_space(bom_unescape(occ.name, scratch))
+			if len(label) > 0 {
+				display = label
+			} else {
+				display = bom_synthetic_label(occ.related_pd, scratch)
+			}
+			key = bom_identity_key(occ.related_pd, scratch)
 		}
 
 		// Multi-level assemblies multiply parent quantities down: one bolt under a sub-assembly that
 		// is instanced twice contributes two bolts, not one.
 		qty := bom_multiplicity(&hierarchy, occ.relating_pd, 0)
 		if index, exists := index_of[key]; exists {
-			entries[index].qty += qty
+			entries[index].qty = bom_saturate_add(entries[index].qty, qty)
 			if occ.related_pd < entries[index].ref_id {
 				entries[index].ref_id = occ.related_pd
 			}
@@ -154,9 +166,24 @@ build_step_bom :: proc(f: ^p21.File, allocator := context.allocator) -> BOM_Repo
 	copy(report.entries, entries[:])
 	report.unique_parts = len(report.entries)
 	for entry in report.entries {
-		report.total_instances += entry.qty
+		report.total_instances = bom_saturate_add(report.total_instances, entry.qty)
 	}
 	return report
+}
+
+// Saturating `int` addition for every aggregated quantity: the result never exceeds BOM_MAX_QTY and
+// never wraps negative, so a hostile assembly that replicates one part past `int` range reports the
+// cap instead of a corrupt (and silently negative) count in a release build.
+@(private = "file")
+bom_saturate_add :: proc(a, b: int) -> int {
+	if a >= BOM_MAX_QTY || b >= BOM_MAX_QTY {
+		return BOM_MAX_QTY
+	}
+	sum := a + b
+	if sum < a || sum > BOM_MAX_QTY {
+		return BOM_MAX_QTY
+	}
+	return sum
 }
 
 // Instance multiplicity of `pd` inside the assembly: the number of NAUO paths that reach it, i.e.
@@ -178,7 +205,9 @@ bom_multiplicity :: proc(h: ^BOM_Hierarchy, pd: u32, depth: int) -> int {
 	total := 0
 	if direct, has := h.parents[pd]; has {
 		for parent in direct {
-			total += bom_multiplicity(h, parent, depth + 1)
+			// Saturating: a fan-in of thousands of replicated parents must pin at the cap instead of
+			// wrapping the instance count negative.
+			total = bom_saturate_add(total, bom_multiplicity(h, parent, depth + 1))
 		}
 	}
 	if total <= 0 {
@@ -188,13 +217,18 @@ bom_multiplicity :: proc(h: ^BOM_Hierarchy, pd: u32, depth: int) -> int {
 	return total
 }
 
-// RFC-4180 CSV: header row, then `part_name,qty,ref_id`. The field writer is pre-sized so a large
-// assembly renders in one pass without builder regrowth.
+// RFC-4180 CSV: header row, then `part_name,qty,ref_id`. The field writer is pre-sized from the
+// actual name lengths (+8 for the separators, quantity and reference) so a large assembly renders in
+// one pass without builder regrowth.
 bom_format_csv :: proc(r: ^BOM_Report, allocator := context.allocator) -> string {
 	if r == nil {
 		return ""
 	}
-	sb := strings.builder_make_len_cap(0, 64 + 40 * len(r.entries), allocator)
+	capacity := 64
+	for entry in r.entries {
+		capacity += len(entry.part_name) + 8
+	}
+	sb := strings.builder_make_len_cap(0, capacity, allocator)
 	strings.write_string(&sb, "part_name,qty,ref_id\n")
 	for entry in r.entries {
 		bom_csv_field(&sb, entry.part_name)
@@ -213,7 +247,11 @@ bom_format_markdown :: proc(r: ^BOM_Report, allocator := context.allocator) -> s
 	if r == nil {
 		return ""
 	}
-	sb := strings.builder_make_len_cap(0, 64 + 40 * len(r.entries), allocator)
+	capacity := 96
+	for entry in r.entries {
+		capacity += len(entry.part_name) + 8
+	}
+	sb := strings.builder_make_len_cap(0, capacity, allocator)
 	strings.write_string(&sb, "| Part | Qty | Ref |\n")
 	strings.write_string(&sb, "| --- | ---: | ---: |\n")
 	for entry in r.entries {
@@ -333,11 +371,13 @@ bom_type_args :: proc(f: ^p21.File, ent: ^p21.Entity, wanted: []string) -> (stri
 		return "", false
 	}
 	for i := 0; i < int(ent.parts.count); i += 1 {
-		offset := ent.parts.offset + u32(i)
-		if offset >= u32(len(f.complex_parts)) {
+		// `parts.offset + u32(i)` would wrap for a crafted span near the u32 ceiling and silently
+		// index an unrelated complex part, so the sum is widened to u64 before the bounds test.
+		offset := u64(ent.parts.offset) + u64(i)
+		if offset >= u64(len(f.complex_parts)) {
 			break
 		}
-		part := f.complex_parts[offset]
+		part := f.complex_parts[int(offset)]
 		for name in wanted {
 			if part.type_name == name {
 				return part.args_raw, true
@@ -363,6 +403,30 @@ bom_entity_ref_at :: proc(args_raw: string, index: int, allocator: mem.Allocator
 	return args[index].ref_id, true
 }
 
+// Display name for a part whose PRODUCT chain is broken and whose NAUO label is blank. Built on the
+// caller's arena (`scratch`), not the temp allocator, so no map key can outlive its storage.
+@(private = "file")
+bom_synthetic_label :: proc(pd: u32, allocator: mem.Allocator) -> string {
+	sb := strings.builder_make(16, allocator)
+	strings.write_string(&sb, "product_")
+	strings.write_uint(&sb, uint(pd))
+	return strings.to_string(sb)
+}
+
+// Merge key for a part identified only by its related PRODUCT_DEFINITION, used when the PRODUCT chain
+// yields no name: per-instance NAUO labels (`Bolt-1`, `Bolt-2`) must not split one part into several
+// BOM lines. The leading 0x01 byte can never survive bom_merge_key (which drops every byte <= ' '),
+// so this key cannot collide with a real normalized part name. Arena-allocated for the same reason
+// as bom_synthetic_label.
+@(private = "file")
+bom_identity_key :: proc(pd: u32, allocator: mem.Allocator) -> string {
+	sb := strings.builder_make(16, allocator)
+	strings.write_byte(&sb, 0x01)
+	strings.write_string(&sb, "product_def_")
+	strings.write_uint(&sb, uint(pd))
+	return strings.to_string(sb)
+}
+
 // Normalized duplicate-merge key: ASCII-lowercased with every whitespace run collapsed to a single
 // space. " Hex  Bolt " and "hex bolt" therefore aggregate into one line while the first spelling is
 // kept as the display name.
@@ -386,6 +450,190 @@ bom_merge_key :: proc(s: string, allocator: mem.Allocator) -> string {
 			c += 'a' - 'A'
 		}
 		strings.write_byte(&sb, c)
+	}
+	return strings.to_string(sb)
+}
+
+// ISO 10303-21 escape delimiters. Raw-string literals keep the backslashes verbatim.
+@(private = "file")
+BOM_P21_X2_OPEN :: `\X2\`
+@(private = "file")
+BOM_P21_X0_CLOSE :: `\X0\`
+
+// Writes one code point as UTF-8 without trusting `utf8.encode_rune` for surrogate inputs.
+@(private = "file")
+bom_write_rune_utf8 :: proc(sb: ^strings.Builder, r: rune) {
+	v := u32(r)
+	encoded: [4]byte
+	n := 0
+	switch {
+	case v < 0x80:
+		encoded[0] = byte(v)
+		n = 1
+	case v < 0x800:
+		encoded[0] = 0xC0 | byte(v >> 6)
+		encoded[1] = 0x80 | byte(v & 0x3F)
+		n = 2
+	case v < 0x10000:
+		encoded[0] = 0xE0 | byte(v >> 12)
+		encoded[1] = 0x80 | byte((v >> 6) & 0x3F)
+		encoded[2] = 0x80 | byte(v & 0x3F)
+		n = 3
+	case:
+		encoded[0] = 0xF0 | byte(v >> 18)
+		encoded[1] = 0x80 | byte((v >> 12) & 0x3F)
+		encoded[2] = 0x80 | byte((v >> 6) & 0x3F)
+		encoded[3] = 0x80 | byte(v & 0x3F)
+		n = 4
+	}
+	for i := 0; i < n; i += 1 {
+		strings.write_byte(sb, encoded[i])
+	}
+}
+
+// Parses four hex digits of one UTF-16 code unit at `pos` (either case, as the standard allows).
+@(private = "file")
+bom_x2_hex4 :: proc(s: string, pos: int) -> (u16, bool) {
+	if pos < 0 || pos + 4 > len(s) {
+		return 0, false
+	}
+	value: u16 = 0
+	for i := 0; i < 4; i += 1 {
+		c := s[pos + i]
+		digit: u16
+		switch {
+		case c >= '0' && c <= '9':
+			digit = u16(c - '0')
+		case c >= 'A' && c <= 'F':
+			digit = u16(c - 'A') + 10
+		case c >= 'a' && c <= 'f':
+			digit = u16(c - 'a') + 10
+		case:
+			return 0, false
+		}
+		value = (value << 4) | digit
+	}
+	return value, true
+}
+
+// Decodes exactly one `\X2\<hex>\X0\` group at the head of `s` (one code unit, a high/low surrogate
+// pair written as two adjacent units, or a run of units) and appends the UTF-8 text to `sb`. Returns
+// the bytes consumed, or 0 when this is not a well-formed group — in which case nothing has been
+// written, so the caller can copy the backslash verbatim. Lone surrogates and malformed pairs decode
+// to U+FFFD instead of producing invalid UTF-8.
+@(private = "file")
+bom_unescape_x2 :: proc(sb: ^strings.Builder, s: string) -> int {
+	if !strings.has_prefix(s, BOM_P21_X2_OPEN) {
+		return 0
+	}
+	runes: [64]rune
+	count := 0
+	high := -1 // pending high surrogate code unit, or -1
+	pos := len(BOM_P21_X2_OPEN)
+	for {
+		if pos > len(s) {
+			return 0
+		}
+		if strings.has_prefix(s[pos:], BOM_P21_X0_CLOSE) {
+			pos += len(BOM_P21_X0_CLOSE)
+			break
+		}
+		unit, ok := bom_x2_hex4(s, pos)
+		if !ok || count >= len(runes) {
+			return 0
+		}
+		pos += 4
+		if unit >= 0xD800 && unit <= 0xDBFF {
+			if high >= 0 {
+				// Two high surrogates in a row: the pending one is unpaired.
+				runes[count] = utf8.RUNE_ERROR
+				count += 1
+			}
+			high = int(unit)
+			continue
+		}
+		if unit >= 0xDC00 && unit <= 0xDFFF {
+			if high >= 0 {
+				combined := 0x10000 + ((high - 0xD800) << 10) + (int(unit) - 0xDC00)
+				runes[count] = rune(combined)
+				high = -1
+			} else {
+				runes[count] = utf8.RUNE_ERROR // unpaired low surrogate
+			}
+			count += 1
+			continue
+		}
+		if high >= 0 {
+			runes[count] = utf8.RUNE_ERROR
+			count += 1
+			high = -1
+		}
+		runes[count] = rune(unit)
+		count += 1
+	}
+	if high >= 0 {
+		runes[count] = utf8.RUNE_ERROR
+		count += 1
+	}
+	if count == 0 {
+		// `\X2\\X0\`: an empty group carries no text, so it is left verbatim rather than erased.
+		return 0
+	}
+	for i := 0; i < count; i += 1 {
+		bom_write_rune_utf8(sb, runes[i])
+	}
+	return pos
+}
+
+// Decodes the Part-21 string escapes of raw argument text: `''` -> `'`, `\\` -> `\`, and every
+// well-formed `\X2\...\X0\` group -> UTF-8 (surrogate pairs combined). Every other directive
+// (`\S\`, `\X4\`, `\P?\`...) and every malformed group is copied verbatim, so a hostile name can
+// neither be truncated nor turned into bytes the caller did not ask for. Input without an apostrophe
+// or backslash is returned as the same borrowed slice; otherwise the result lives in `allocator`.
+@(private = "file")
+bom_unescape :: proc(s: string, allocator: mem.Allocator) -> string {
+	needs_decoding := false
+	for i := 0; i < len(s); i += 1 {
+		if s[i] == '\'' || s[i] == '\\' {
+			needs_decoding = true
+			break
+		}
+	}
+	if !needs_decoding {
+		return s
+	}
+	sb := strings.builder_make(len(s), allocator)
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		switch {
+		case c == '\'':
+			// `''` is the only legal apostrophe production inside a literal; a lone one cannot come
+			// out of the parser, and is copied verbatim when it does.
+			if i + 1 < len(s) && s[i + 1] == '\'' {
+				strings.write_byte(&sb, '\'')
+				i += 2
+			} else {
+				strings.write_byte(&sb, '\'')
+				i += 1
+			}
+		case c == '\\':
+			if consumed := bom_unescape_x2(&sb, s[i:]); consumed > 0 {
+				i += consumed
+				continue
+			}
+			if i + 1 < len(s) && s[i + 1] == '\\' {
+				strings.write_byte(&sb, '\\')
+				i += 2
+				continue
+			}
+			// Unsupported directive: keep the backslash so the text stays readable and lossless.
+			strings.write_byte(&sb, '\\')
+			i += 1
+		case:
+			strings.write_byte(&sb, c)
+			i += 1
+		}
 	}
 	return strings.to_string(sb)
 }
@@ -429,7 +677,9 @@ bom_csv_formula_prefix :: proc(c: byte) -> bool {
 
 // RFC-4180 field writer hardened against spreadsheet formula injection: a field whose first byte can
 // start a formula is always quoted and prefixed with a single quote, inner quotes are doubled, and
-// control bytes other than tab collapse to spaces so a record never gains a stray line break.
+// control bytes other than tab collapse to spaces so a record never gains a stray line break. A
+// field that already starts with a single quote is left alone, so re-rendering a report never grows
+// another prefix on each pass.
 @(private = "file")
 bom_csv_field :: proc(sb: ^strings.Builder, s: string) {
 	if !bom_csv_needs_quotes(s) {
@@ -437,7 +687,7 @@ bom_csv_field :: proc(sb: ^strings.Builder, s: string) {
 		return
 	}
 	strings.write_byte(sb, '"')
-	if len(s) > 0 && bom_csv_formula_prefix(s[0]) {
+	if len(s) > 0 && s[0] != '\'' && bom_csv_formula_prefix(s[0]) {
 		strings.write_byte(sb, '\'')
 	}
 	for i := 0; i < len(s); i += 1 {

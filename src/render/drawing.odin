@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:math"
 import "core:os"
 import "core:strings"
+import "core:unicode/utf8"
 import "hwcad:mesh"
 
 // Role: Third-angle orthographic SVG sheets with multi-sample hidden-line removal.
@@ -47,6 +48,11 @@ Drawing_Segment :: struct {
 	hidden: bool,
 }
 
+// Historical weld grid in cells per millimetre (1 µm). Kept for mm-scale parts
+// so their vertex welding stays bit-identical to earlier sheets; only parts
+// smaller than one millimetre get a proportionally finer grid.
+DRAWING_WELD_INV_MM :: 1000.0
+
 // Keep the first occurrence of each welded endpoint and traverse edges in input
 // order so the safety limit selects the same features on every render.
 drawing_edges :: proc(m: ^mesh.Tri_Mesh, span: f64) -> [dynamic]Drawing_Edge {
@@ -56,12 +62,23 @@ drawing_edges :: proc(m: ^mesh.Tri_Mesh, span: f64) -> [dynamic]Drawing_Edge {
 	lookup := make(map[[2]u32]int, 2 * m.tri_count, temp)
 	defer delete(lookup)
 	edges := make([dynamic]Drawing_Edge, 0, 2 * m.tri_count, temp)
-	// Use a micron grid as in mesh_check_watertight. Rebase large coordinates
-	// and widen the grid when necessary to stay within the signed key range.
-	// A zero span (micro part) must not divide by zero, and a non-finite span
-	// must not poison the grid, so it falls back to the widest legal cell.
+	// The weld cell tracks the span (1e-6 of it) so sub-micron parts keep their
+	// vertices distinct; a fixed micron grid would weld every vertex of such a
+	// part onto one key and leave an empty sheet. The 2e9 signed-key budget caps
+	// the grid from above, and mm-scale parts keep the historical 1 µm grid so
+	// their welding (and therefore their edge list) is unchanged.
+	// A zero span (degenerate part) must not divide by zero, and a non-finite
+	// span must not poison the grid, so both fall back to that micron grid.
 	extent := span if !math.is_nan(span) && !math.is_inf(span, 0) else 0.0
-	inv := min(1000.0, 2.0e9 / max(math.abs(extent), 1e-9))
+	extent = math.abs(extent)
+	inv := DRAWING_WELD_INV_MM
+	if extent > 0 {
+		cell := max(extent * 1e-6, 1e-12)
+		inv = min(1.0 / cell, 2.0e9 / max(extent, 1e-12))
+		if extent >= 1.0 {
+			inv = min(inv, DRAWING_WELD_INV_MM)
+		}
+	}
 	base := [3]f64{f64(m.bounds_min[0]), f64(m.bounds_min[1]), f64(m.bounds_min[2])}
 	// Quantize each vertex exactly once; the triangle loop only reuses the keys.
 	qkey := make([][3]i32, len(m.vx), temp)
@@ -103,8 +120,14 @@ drawing_edges :: proc(m: ^mesh.Tri_Mesh, span: f64) -> [dynamic]Drawing_Edge {
 			i, j := ids[k], ids[(k + 1) % 3]
 			pair := [2]u32{min(i, j), max(i, j)}
 			if index, found := lookup[pair]; found {
-				edges[index].n1 = n
-				edges[index].faces += 1
+				edge := &edges[index]
+				// Keep the most divergent face pair around n0: a 3+ face
+				// (non-manifold) edge is then tested as a crease against its
+				// worst pair instead of blindly counting as a hard outline.
+				if edge.faces < 2 || v3_dot(edge.n0, n) < v3_dot(edge.n0, edge.n1) {
+					edge.n1 = n
+				}
+				edge.faces += 1
 				continue
 			}
 			lookup[pair] = len(edges)
@@ -149,6 +172,22 @@ drawing_project :: proc(p: [3]f64, right, up: [3]f32) -> [2]f64 {
 	}
 }
 
+// The oblique view fits its own projected extents into its cell (see
+// `drawing_view`). The title block needs the same number to stamp one sheet
+// scale, so the fit is factored out here instead of being duplicated as a
+// guess.
+drawing_iso_fit :: proc(size: [3]f64, w, h: f64) -> f64 {
+	_, right, up, _ := drawing_axes(.Iso)
+	width, height := f64(0), f64(0)
+	for k in 0..<3 {
+		width += size[k] * math.abs(f64(right[k]))
+		height += size[k] * math.abs(f64(up[k]))
+	}
+	// Same zero-extent floor and cap as the per-view fit.
+	fit := min((w - 20) / max(width, 1e-9), (h - 22) / max(height, 1e-9))
+	return clamp(fit, 0.0, DRAWING_MAX_SCALE)
+}
+
 // Draw along local X. The height call rotates this same dimension up the page.
 drawing_dimension :: proc(sb: ^strings.Builder, x, y, length, mm: f64, angle: int) {
 	// A non-finite placement or extent would emit "NaN" coordinates and destroy
@@ -172,6 +211,12 @@ DRAWING_MAX_SCALE :: 1.0e6
 
 // Free-form text budget: a runaway title must not grow the sheet without bound.
 DRAWING_TEXT_MAX_RUNES :: 256
+
+// Title-block cells are narrow fixed boxes. These caps keep a long title or part
+// number from overrunning the cell into the scale/triangle columns; the value is
+// truncated with a trailing "..." instead.
+DRAWING_TITLE_MAX_RUNES :: 38
+DRAWING_PART_NO_MAX_RUNES :: 24
 
 drawing_finite1 :: proc(v: f64) -> bool {
 	return !(math.is_nan(v) || math.is_inf(v, 0))
@@ -213,10 +258,11 @@ drawing_extent :: proc(value, fallback: f64) -> f64 {
 }
 
 // The top view looks along exactly +Z, so the axis-aligned fast path applies;
-// every other view keeps the generic ray test (same default max_t).
+// every other view keeps the generic ray test (same default max_t). The depth
+// bound follows the view's own eye direction instead of a hard-coded 1.0.
 drawing_occluded :: proc(b: ^mesh.BVH, m: ^mesh.Tri_Mesh, view: Drawing_View, p, eye: [3]f32) -> bool {
 	if view == .Top {
-		return mesh.bvh_ray_occluded_z(b, m, p, 1.0)
+		return mesh.bvh_ray_occluded_z(b, m, p, eye[2])
 	}
 	return mesh.bvh_ray_occluded(b, m, p, eye)
 }
@@ -272,7 +318,11 @@ drawing_view :: proc(
 		if len(segments^) >= max_edges {
 			break
 		}
-		if edge.faces == 2 {
+		// Boundary edges (one face) are always drawn. Every manifold or
+		// non-manifold edge (2+ faces) is drawn only when the retained face pair
+		// is a crease or straddles the eye plane; that keeps a 3-face edge from
+		// turning into a hard outline on every sheet.
+		if edge.faces >= 2 {
 			sharp := f64(v3_dot(edge.n0, edge.n1)) < crease_cos
 			// Edge-on silhouette: the two faces fall on opposite sides of the eye plane.
 			silhouette := v3_dot(edge.n0, eye) * v3_dot(edge.n1, eye) <= 0.0
@@ -293,6 +343,11 @@ drawing_view :: proc(
 		// Sample the edge in k intervals (denser on longer edges) and merge runs
 		// of equal visibility, so a partially hidden edge emits one <line> per
 		// contiguous visible/hidden stretch instead of a single midpoint verdict.
+		// Sampling stays exact: no endpoint short-circuit, because a coarser run
+		// would merge a visible stretch into its hidden neighbour. The cost is
+		// bounded instead of reduced — k is clamped to 2..8 and the edge loop
+		// stops at `max_edges`, so a view performs at most 8 ray casts per
+		// emitted edge (the edges_tested cap).
 		k := clamp(int(proj_len / 2.0), 2, 8)
 		dir3 := edge.b - edge.a
 		run_start := f64(0)
@@ -366,11 +421,20 @@ drawing_xml_rune_ok :: proc(ch: rune) -> bool {
 	return true
 }
 
-drawing_text :: proc(sb: ^strings.Builder, value: string) {
+drawing_text_limited :: proc(sb: ^strings.Builder, value: string, limit: int, ellipsis: bool) {
+	// The cell cap never lifts the global free-form budget.
+	text_cap := min(limit, DRAWING_TEXT_MAX_RUNES)
+	if text_cap <= 0 {
+		return
+	}
+	// Count first: a truncated value spends three runes of its budget on the
+	// trailing ellipsis, so the escaped text never exceeds the cell's cap.
+	truncated := ellipsis && text_cap >= 4 && utf8.rune_count(value) > text_cap
+	budget := (text_cap - 3) if truncated else text_cap
 	written := 0
 	for ch in value {
-		if written >= DRAWING_TEXT_MAX_RUNES {
-			return
+		if written >= budget {
+			break
 		}
 		switch ch {
 		case '&':
@@ -386,6 +450,9 @@ drawing_text :: proc(sb: ^strings.Builder, value: string) {
 			strings.write_rune(sb, ch)
 		}
 		written += 1
+	}
+	if truncated {
+		strings.write_string(sb, "...")
 	}
 }
 
@@ -409,11 +476,14 @@ drawing_title_block :: proc(
 	fmt.sbprintf(sb, `<g transform="translate(6 %.3f)">`, y)
 	fmt.sbprintf(sb, `<path stroke="#111827" stroke-width="0.25" fill="none" d="M0 0H%.3f M%.3f 0v26 M%.3f 0v26 M%.3f 0v26 M%.3f 13H%.3f"/>`, w, w * 0.35, w * 0.52, w * 0.73, w * 0.35, w)
 	strings.write_string(sb, `<text x="5" y="11" font-size="5.5" font-weight="700">`)
-	drawing_text(sb, opts.title)
+	drawing_text_limited(sb, opts.title, DRAWING_TITLE_MAX_RUNES, true)
 	strings.write_string(sb, `</text><text x="5" y="20" font-size="3.6" letter-spacing="0.4">`)
-	drawing_text(sb, opts.part_number)
+	drawing_text_limited(sb, opts.part_number, DRAWING_PART_NO_MAX_RUNES, true)
 	strings.write_string(sb, "</text>")
 	x := w * 0.35 + 4
+	// `ortho_scale` is the printed paper ratio (view units multiplied by the
+	// sheet unit), so the stamp stays honest on sheets smaller than A4 and
+	// matches the fitted views rather than the larger internal scale.
 	// A microscopic or enormous fit collapses to "0.00x" / a 20-digit integer
 	// with fixed two decimals; switch to the drafting ratio form instead so the
 	// sheet always states a usable scale.
@@ -467,14 +537,16 @@ render_engineering_drawing_svg :: proc(
 	crease_deg := opts.crease_deg if drawing_finite1(opts.crease_deg) else DEFAULT_DRAWING_OPTIONS.crease_deg
 	crease_cos := math.cos(clamp(crease_deg, 0.0, 180.0) * math.PI / 180.0)
 	// Scale the offset from the thinnest positive extent so thin walls are not
-	// punched through by the ray start point. The clamp keeps the f32 cast of a
-	// huge part finite and non-zero.
+	// punched through by the ray start point. The floor keeps the f32 cast of a
+	// huge part non-zero, and the ceiling (a thousandth of the span) keeps a
+	// small part from sampling past the geometry it is testing.
 	min_pos := max(min(size[0], min(size[1], size[2])), 0.0)
 	thinnest := span
 	if min_pos > 0 {
 		thinnest = min_pos
 	}
-	eps := f32(clamp(thinnest * 1e-4, 1e-6, 1.0e30))
+	eps_floor :: 1e-5
+	eps := f32(clamp(thinnest * 1e-4, eps_floor, max(span * 1e-3, eps_floor)))
 	// A non-finite bounding box cannot be projected or quantized; emit an empty
 	// but structurally valid sheet instead of corrupt geometry.
 	bounds_ok := drawing_bounds_finite(m)
@@ -495,7 +567,12 @@ render_engineering_drawing_svg :: proc(
 			x, y := 6 + f64(i % 2) * cw, 6 + f64(i / 2) * ch
 			drawing_view(&sb, m, b, edges[:], &segments, opts, view, x, y, cw, ch, size, center, scale, crease_cos, eps)
 		}
-		drawing_title_block(&sb, m, opts, h - 32, w - 12, scale, size)
+		// One honest sheet scale: the smallest fit actually used by the views,
+		// converted to the printed paper ratio by the sheet unit. Stamping the
+		// orthographic fit alone overstated the scale by 1/unit on sub-A4 sheets
+		// and ignored the oblique view's own fit.
+		sheet_scale := min(scale, drawing_iso_fit(size, cw, ch))
+		drawing_title_block(&sb, m, opts, h - 32, w - 12, sheet_scale * unit, size)
 	} else {
 		fmt.sbprintf(&sb, `<text x="%.3f" y="%.3f" fill="#b91c1c">INVALID GEOMETRY: mesh bounds are not finite</text>`, 10.0, h * 0.5)
 	}
@@ -509,6 +586,12 @@ render_engineering_drawing_svg :: proc(
 	return strings.to_string(sb)
 }
 
+// XML prolog for the standalone file. The string returned by
+// `render_engineering_drawing_svg` deliberately stays prolog-free so callers can
+// embed or inline the sheet; a written .svg gets the declaration that strict
+// XML parsers and CAM importers expect.
+DRAWING_XML_PROLOG :: "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+
 write_engineering_drawing_svg :: proc(
 	path: string,
 	m: ^mesh.Tri_Mesh,
@@ -517,5 +600,6 @@ write_engineering_drawing_svg :: proc(
 ) -> bool {
 	svg := render_engineering_drawing_svg(m, b, opts)
 	defer delete(svg)
-	return os.write_entire_file_from_string(path, svg) == nil
+	file := strings.concatenate({DRAWING_XML_PROLOG, svg}, context.temp_allocator)
+	return os.write_entire_file_from_string(path, file) == nil
 }

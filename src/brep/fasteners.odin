@@ -125,8 +125,10 @@ ISO_METRIC_FASTENERS := [8]ISO_Hex_Spec{
 FASTENER_MIN_BORE_SEGS :: 12
 FASTENER_MIN_WASHER_SEGS :: 16
 // Hard tessellation cap: a chamfer/hole circle is never worth more than this many
-// chords, and the cap bounds the temp-arena footprint of one fastener (H1).
-FASTENER_MAX_SEGS :: 4096
+// chords, and the cap bounds the temp-arena footprint of one fastener (H1). Kept
+// below FEATURES_MAX_LOOP_VERTS so the fastener's own actionable error fires
+// before extrude_profile_mesh's generic loop-vertex limit.
+FASTENER_MAX_SEGS :: FEATURES_MAX_LOOP_VERTS - 8
 // Origins beyond this magnitude (mm) cannot survive the f64 -> f32 mesh pipeline
 // or the i64 nanometre snap grid, so they are rejected up front (H2).
 FASTENER_MAX_ORIGIN_MM :: 1.0e6
@@ -178,6 +180,37 @@ fastener_origin_check :: proc(origin: [3]f64, tol := ir.DEFAULT_TOLERANCE) -> ir
 				measured = axis,
 				limit = linear,
 				message = fmt.tprintf("fastener origin axis %d = %.9f mm loses more than the %.6g mm linear tolerance when snapped to the f32/i64 grid, round the origin to a coarser mm position", i, axis, linear),
+			}
+		}
+	}
+	return {}
+}
+
+// fastener_origin_extent_check extends the f32 round-trip guard to the solid's
+// extremes: the top cap at origin[2] + height and the side extents at
+// origin[0..1] +/- radius. Tall or wide fasteners anchored at large coordinates
+// can lose precision even when the origin itself round-trips cleanly (H2).
+fastener_origin_extent_check :: proc(origin: [3]f64, height_mm, radius_mm: f64, tol := ir.DEFAULT_TOLERANCE) -> ir.Eval_Error {
+	linear := max(tol.linear_mm, 1e-9)
+	top := origin[2] + height_mm
+	if math.abs(f64(f32(top)) - top) > linear {
+		return ir.Eval_Error {
+			kind = .Param_Out_Of_Range,
+			measured = top,
+			limit = linear,
+			message = fmt.tprintf("fastener top cap at z = %.9f mm loses more than the %.6g mm linear tolerance when snapped to the f32/i64 grid, move origin[2] or the part to a coarser mm position", top, linear),
+		}
+	}
+	for i in 0 ..< 2 {
+		edges := [2]f64{origin[i] - radius_mm, origin[i] + radius_mm}
+		for edge in edges {
+			if math.abs(f64(f32(edge)) - edge) > linear {
+				return ir.Eval_Error {
+					kind = .Param_Out_Of_Range,
+					measured = edge,
+					limit = linear,
+					message = fmt.tprintf("fastener side extent on axis %d = %.9f mm loses more than the %.6g mm linear tolerance when snapped to the f32/i64 grid, move the fastener nearer the origin or round the origin to a coarser mm position", i, edge, linear),
+				}
 			}
 		}
 	}
@@ -289,7 +322,7 @@ fastener_name_equal :: proc(a, b: string) -> bool {
 
 // find_iso_fastener looks a size up case-insensitively ("M8" / "m8").
 find_iso_fastener :: proc(name: string) -> (spec: ISO_Hex_Spec, ok: bool) {
-	for candidate in ISO_METRIC_FASTENERS {
+	for &candidate in ISO_METRIC_FASTENERS {
 		if fastener_name_equal(candidate.name, name) {
 			return candidate, true
 		}
@@ -338,22 +371,6 @@ make_hex_nut_mesh :: proc(
 			message = "hex nut pitch must stay below the major diameter, or the tap bore collapses",
 		}
 	}
-	if bore_segs < FASTENER_MIN_BORE_SEGS {
-		return {}, 0, ir.Eval_Error {
-			kind = .Param_Out_Of_Range,
-			measured = f64(bore_segs),
-			limit = f64(FASTENER_MIN_BORE_SEGS),
-			message = "hex nut bore needs at least 12 segments per circle to keep a round tap hole",
-		}
-	}
-	if bore_segs > FASTENER_MAX_SEGS {
-		return {}, 0, ir.Eval_Error {
-			kind = .Param_Out_Of_Range,
-			measured = f64(bore_segs),
-			limit = f64(FASTENER_MAX_SEGS),
-			message = fmt.tprintf("hex nut bore_segs %d exceeds the %d segment cap, lower bore_segs", bore_segs, FASTENER_MAX_SEGS),
-		}
-	}
 	bore_radius := fastener_nut_bore_radius(spec)
 	if !(bore_radius > 0) {
 		return {}, 0, ir.Eval_Error {
@@ -363,24 +380,54 @@ make_hex_nut_mesh :: proc(
 			message = "hex nut tap bore collapsed to <= 0 mm, choose a finer ISO 261 pitch for this diameter",
 		}
 	}
+	bore_segs_eff := bore_segs
+	if bore_segs_eff <= 0 {
+		// Derive from the chordal tolerance; clamp so the round bore stays inside
+		// the fastener's segment floor/cap. Explicit positive overrides stay exact.
+		bore_segs_eff = clamp(circle_segments_for_chord(bore_radius, doc.tolerance.chordal_mm), FASTENER_MIN_BORE_SEGS, FASTENER_MAX_SEGS)
+	} else if bore_segs_eff < FASTENER_MIN_BORE_SEGS {
+		return {}, 0, ir.Eval_Error {
+			kind = .Param_Out_Of_Range,
+			measured = f64(bore_segs_eff),
+			limit = f64(FASTENER_MIN_BORE_SEGS),
+			message = "hex nut bore needs at least 12 segments per circle to keep a round tap hole",
+		}
+	} else if bore_segs_eff > FASTENER_MAX_SEGS {
+		return {}, 0, ir.Eval_Error {
+			kind = .Param_Out_Of_Range,
+			measured = f64(bore_segs_eff),
+			limit = f64(FASTENER_MAX_SEGS),
+			message = fmt.tprintf("hex nut bore_segs %d exceeds the %d segment cap, lower bore_segs", bore_segs_eff, FASTENER_MAX_SEGS),
+		}
+	}
 	// The apothem is half the across-flats distance, so this is the thinnest hex
 	// wall behind the tap bore: below the snap grid it would vanish (M5).
 	hex_wall := spec.across_flats_mm * 0.5 - bore_radius
 	min_wall := fastener_min_wall_mm(doc.tolerance)
 	if !(hex_wall >= min_wall) {
+		bore_clamped := bore_radius >= spec.across_flats_mm * FASTENER_BORE_CLAMP_FRACTION
+		message: string
+		if bore_clamped {
+			message = fmt.tprintf("hex nut leaves only %.6f mm of hex wall behind the clamped tap bore (need >= %.6f mm), the across-flats %.6f mm itself is below the snap grid, enlarge across_flats_mm", hex_wall, min_wall, spec.across_flats_mm)
+		} else {
+			message = fmt.tprintf("hex nut leaves only %.6f mm of hex wall behind the tap bore (need >= %.6f mm), pick a finer ISO 261 pitch or a larger across-flats size", hex_wall, min_wall)
+		}
 		return {}, 0, ir.Eval_Error {
 			kind = .Param_Out_Of_Range,
 			measured = hex_wall,
 			limit = min_wall,
-			message = fmt.tprintf("hex nut leaves only %.6f mm of hex wall behind the tap bore (need >= %.6f mm), pick a finer ISO 261 pitch or a larger across-flats size", hex_wall, min_wall),
+			message = message,
 		}
+	}
+	if extent_err := fastener_origin_extent_check(origin, spec.nut_h_mm, fastener_hex_circumradius(spec.across_flats_mm), doc.tolerance); extent_err.kind != .None {
+		return {}, 0, extent_err
 	}
 
 	center := [2]f64{origin[0], origin[1]}
 	hex_loop := fastener_hex_loop(center, spec.across_flats_mm)
 	loops := [2][][2]f64 {
 		hex_loop[:],
-		fastener_circle_loop(center, bore_radius, bore_segs, true, context.temp_allocator),
+		fastener_circle_loop(center, bore_radius, bore_segs_eff, true, context.temp_allocator),
 	}
 	m, fid, err = extrude_profile_mesh(doc, label, loops[:], spec.nut_h_mm, origin[2], doc.tolerance, allocator)
 	if err.kind != .None {
@@ -431,20 +478,24 @@ make_washer_mesh :: proc(
 			message = "washer outer diameter must exceed the inner diameter, or no annulus is left",
 		}
 	}
-	if segs < FASTENER_MIN_WASHER_SEGS {
+	segs_eff := segs
+	if segs_eff <= 0 {
+		// Derive from the outer circle's chordal tolerance; clamp so both loops stay
+		// inside the washer's segment floor/cap. Explicit positive overrides stay exact.
+		segs_eff = clamp(circle_segments_for_chord(spec.washer_od_mm * 0.5, doc.tolerance.chordal_mm), FASTENER_MIN_WASHER_SEGS, FASTENER_MAX_SEGS)
+	} else if segs_eff < FASTENER_MIN_WASHER_SEGS {
 		return {}, 0, ir.Eval_Error {
 			kind = .Param_Out_Of_Range,
-			measured = f64(segs),
+			measured = f64(segs_eff),
 			limit = f64(FASTENER_MIN_WASHER_SEGS),
 			message = "washer needs at least 16 segments per circle to stay round",
 		}
-	}
-	if segs > FASTENER_MAX_SEGS {
+	} else if segs_eff > FASTENER_MAX_SEGS {
 		return {}, 0, ir.Eval_Error {
 			kind = .Param_Out_Of_Range,
-			measured = f64(segs),
+			measured = f64(segs_eff),
 			limit = f64(FASTENER_MAX_SEGS),
-			message = fmt.tprintf("washer segs %d exceeds the %d segment cap, lower segs", segs, FASTENER_MAX_SEGS),
+			message = fmt.tprintf("washer segs %d exceeds the %d segment cap, lower segs", segs_eff, FASTENER_MAX_SEGS),
 		}
 	}
 	// The annular wall must stay wider than the snap grid, otherwise the inner
@@ -459,11 +510,14 @@ make_washer_mesh :: proc(
 			message = fmt.tprintf("washer annulus is only %.6f mm wide (need >= %.6f mm), widen washer_od_mm or shrink washer_id_mm", annulus_wall, min_wall),
 		}
 	}
+	if extent_err := fastener_origin_extent_check(origin, spec.washer_t_mm, spec.washer_od_mm * 0.5, doc.tolerance); extent_err.kind != .None {
+		return {}, 0, extent_err
+	}
 
 	center := [2]f64{origin[0], origin[1]}
 	loops := [2][][2]f64 {
-		fastener_circle_loop(center, spec.washer_od_mm * 0.5, segs, false, context.temp_allocator),
-		fastener_circle_loop(center, spec.washer_id_mm * 0.5, segs, true, context.temp_allocator),
+		fastener_circle_loop(center, spec.washer_od_mm * 0.5, segs_eff, false, context.temp_allocator),
+		fastener_circle_loop(center, spec.washer_id_mm * 0.5, segs_eff, true, context.temp_allocator),
 	}
 	m, fid, err = extrude_profile_mesh(doc, label, loops[:], spec.washer_t_mm, origin[2], doc.tolerance, allocator)
 	if err.kind != .None {
@@ -499,6 +553,9 @@ make_hex_head_prism_mesh :: proc(
 	}
 	if dim_err := fastener_dim_check(height_mm, "hex head height must be a finite positive mm value, pick an ISO 4017 size"); dim_err.kind != .None {
 		return {}, 0, dim_err
+	}
+	if extent_err := fastener_origin_extent_check(origin, height_mm, fastener_hex_circumradius(across_flats_mm), doc.tolerance); extent_err.kind != .None {
+		return {}, 0, extent_err
 	}
 
 	center := [2]f64{origin[0], origin[1]}

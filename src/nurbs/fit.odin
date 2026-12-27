@@ -4,23 +4,38 @@
 package nurbs
 
 import "core:math"
+import "core:mem"
 
 // Role: Polynomial B-spline interpolation and endpoint-constrained fitting.
 // Wiring: basis_eval supplies the local basis. Callers own the returned Curve or Surface.
 
-// A9.1/A9.4 build a dense n*n system and solve it in O(n^3), so a hard bound
-// keeps the index arithmetic far from overflow and the allocation request far
-// from multi-gigabyte territory.
+// A9.1/A9.4 build a dense n*n system (8 bytes per entry) and solve it in O(n^3),
+// so a hard bound caps the allocation at 2048^2 * 8 = 32 MB. The previous
+// 1 << 16 bound asked for a single 34 GB request, which aborted the process.
 @(private = "file")
-FIT_MAX_INTERP_POINTS :: 1 << 16
+FIT_MAX_INTERP_POINTS :: 1 << 11
 
-// One control net larger than this cannot be held in a single arena.
+// Mirror of `MAX_SURFACE_CTRL` in surfaces.odin (file-private there, hence the
+// local copy): a fit must never emit a control net larger than that invariant.
 @(private = "file")
-FIT_MAX_GRID_CELLS :: 1 << 26
+FIT_MAX_GRID_CELLS :: 1 << 20
 
 @(private = "file")
 fit_system_fits :: proc(n: int) -> bool {
 	return n >= 1 && n <= FIT_MAX_INTERP_POINTS
+}
+
+// Same acceptance rule as `surface_net_size` in surfaces.odin: positive sizes,
+// no single dimension over the cap, and a product that stays under it.
+@(private = "file")
+fit_surface_net_fits :: proc(nu, nv: int) -> bool {
+	if nu <= 0 || nv <= 0 {
+		return false
+	}
+	if nu > FIT_MAX_GRID_CELLS || nv > FIT_MAX_GRID_CELLS {
+		return false
+	}
+	return nu * nv <= FIT_MAX_GRID_CELLS
 }
 
 // NaN and +-Inf coordinates poison every chord length and basis product, so they
@@ -76,8 +91,10 @@ fit_parameters :: proc(
 		if !fit_is_finite(dist[last]) {
 			return .Invalid_Knots
 		}
+		// One reciprocal per line instead of a division per sample.
+		inv := 1.0 / dist[last]
 		for i in 1 ..< last {
-			params[i] += dist[i] / dist[last]
+			params[i] += dist[i] * inv
 		}
 		count += 1
 	}
@@ -100,24 +117,19 @@ fit_parameters :: proc(
 
 // Eliminate all 3D right-hand sides together. Strides allow either grid
 // direction to use the same in-place solve without transposing the net.
+// `max_abs` is the largest magnitude of the assembled matrix: the callers fold
+// that scan into their own assembly pass, so no O(n^2) sweep happens here.
 @(private = "file")
 fit_solve :: proc(
 	a: []f64,
 	n: int,
 	rhs: [][3]f64,
 	step, line_step, lines: int,
+	max_abs: f64,
 ) -> Basis_Error {
 	// Scale the pivot threshold to the matrix magnitude: a fixed absolute
 	// epsilon rejects legitimate tiny-scale systems and accepts huge ones.
-	max_abs := 0.0
-	for i in 0 ..< n*n {
-		v := math.abs(a[i])
-		if !fit_is_finite(v) {
-			return .Degenerate_Span
-		}
-		max_abs = max(max_abs, v)
-	}
-	if !(max_abs > 0) {
+	if !fit_is_finite(max_abs) || !(max_abs > 0) {
 		return .Degenerate_Span
 	}
 	pivot_tol := max_abs * 1e-14
@@ -232,12 +244,21 @@ fit_interpolate_lines :: proc(
 			return .Degenerate_Span
 		}
 	}
-	tmp := context.temp_allocator
-	a := make([]f64, n*n, tmp)
-	defer delete(a, tmp)
-	values: [MAX_DEGREE + 1]f64
+	// The dense n*n system dies with this procedure, so it lives in a private
+	// arena: one O(1) release on return instead of leaving temp-allocator
+	// high-water marks behind for every repeated fit.
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch)
+	defer mem.dynamic_arena_destroy(&scratch)
+	a := make([]f64, n*n, mem.dynamic_arena_allocator(&scratch))
+	// The knot vector was validated above (finite, non-decreasing, strictly
+	// increasing across the interior spans), so the collocation rows can use the
+	// unchecked kernel and skip the repeated whole-vector `knots_sane` sweep.
+	// Only the order-0 row (the p+1 active basis values) is needed.
+	ders: [MAX_DERIV + 1][MAX_DEGREE + 1]f64 = ---
+	max_abs := 0.0
 	for u, i in params {
-		span, basis_err := basis_eval(knots, p, u, values[:])
+		span, basis_err := basis_derivs_unchecked(knots, p, u, 0, &ders)
 		if basis_err != .None {
 			return basis_err
 		}
@@ -246,9 +267,17 @@ fit_interpolate_lines :: proc(
 		if span < p || span >= n {
 			return .Invalid_Knots
 		}
-		copy(a[i*n + span - p:][:p + 1], values[:p + 1])
+		row := a[i*n + span - p:][:p + 1]
+		for k in 0 ..= p {
+			v := ders[0][k]
+			if !fit_is_finite(v) {
+				return .Degenerate_Span
+			}
+			row[k] = v
+			max_abs = max(max_abs, math.abs(v))
+		}
 	}
-	return fit_solve(a, n, ctrl, step, line_step, lines)
+	return fit_solve(a, n, ctrl, step, line_step, lines, max_abs)
 }
 
 curve_interpolate_global :: proc(
@@ -364,12 +393,18 @@ curve_fit_least_squares :: proc(
 		curve_destroy(&c)
 		return {}, .Invalid_Knots
 	}
-	a := make([]f64, n*n, tmp)
-	defer delete(a, tmp)
-	values: [MAX_DEGREE + 1]f64
+	// Private arena for the dense normal equations: released in one call on
+	// return instead of accumulating in the monotonic temp allocator.
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch)
+	defer mem.dynamic_arena_destroy(&scratch)
+	a := make([]f64, n*n, mem.dynamic_arena_allocator(&scratch))
+	// The knots were validated above, so the kernel can skip `knots_sane`; only
+	// the order-0 row of the derivative table is used.
+	ders: [MAX_DERIV + 1][MAX_DEGREE + 1]f64 = ---
 	for k in 1 ..< m {
 		span: int
-		span, err = basis_eval(c.knots, p, params[k], values[:])
+		span, err = basis_derivs_unchecked(c.knots, p, params[k], 0, &ders)
 		if err != .None {
 			curve_destroy(&c)
 			return {}, err
@@ -381,22 +416,44 @@ curve_fit_least_squares :: proc(
 		first := span - p
 		r := pts[k]
 		if first == 0 {
-			r -= pts[0] * values[0]
+			r -= pts[0] * ders[0][0]
 		}
 		if span == h {
-			r -= pts[m] * values[p]
+			r -= pts[m] * ders[0][p]
 		}
 		lo := max(1, first)
 		hi := min(h - 1, span)
 		for i in lo ..= hi {
-			w := values[i - first]
+			w := ders[0][i - first]
 			c.ctrl[i] += r * w
-			for j in lo ..= hi {
-				a[(i - 1)*n + j - 1] += w * values[j - first]
+			// Normal equations are symmetric: accumulate the lower triangle only
+			// and mirror it once below, halving the (p+1)^2 inner work.
+			for j in lo ..= i {
+				a[(i - 1)*n + j - 1] += w * ders[0][j - first]
 			}
 		}
 	}
-	err = fit_solve(a, n, c.ctrl[1:h], 1, 0, 1)
+	// Mirror the lower triangle into the upper half and fold the pivot-scale
+	// magnitude scan into the same pass: every entry is visited exactly once.
+	max_abs := 0.0
+	for i in 0 ..< n {
+		diag := a[i*n + i]
+		if !fit_is_finite(diag) {
+			curve_destroy(&c)
+			return {}, .Degenerate_Span
+		}
+		max_abs = max(max_abs, math.abs(diag))
+		for j in 0 ..< i {
+			v := a[i*n + j]
+			if !fit_is_finite(v) {
+				curve_destroy(&c)
+				return {}, .Degenerate_Span
+			}
+			max_abs = max(max_abs, math.abs(v))
+			a[j*n + i] = v
+		}
+	}
+	err = fit_solve(a, n, c.ctrl[1:h], 1, 0, 1, max_abs)
 	if err != .None {
 		curve_destroy(&c)
 	}
@@ -415,7 +472,7 @@ surface_interpolate_grid :: proc(
 		return {}, .Invalid_Knots
 	}
 	nv := len(grid[0])
-	if !fit_system_fits(nu) || !fit_system_fits(nv) || nu > FIT_MAX_GRID_CELLS / nv {
+	if !fit_system_fits(nu) || !fit_system_fits(nv) || !fit_surface_net_fits(nu, nv) {
 		return {}, .Invalid_Knots
 	}
 	for row in grid {

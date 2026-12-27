@@ -96,13 +96,25 @@ plate_thick_bounded :: proc(v: f64) -> bool {
 	return plate_dim_bounded(v) && v >= PLATE_MIN_THICK_MM
 }
 
+// plate_ring_verts is the union input-vertex estimate for `ring_count` rings:
+// the rounded outer boundary is four quarter arcs of `arc_segs` samples plus
+// their tangency endpoints, so it holds 4 * (arc_segs + 1) points instead of a
+// plain `segs`-gon. arc_segs is clamped to at most max(segs, 4) (see
+// plate_corner_arc_segs), so its worst case is charged here.
+plate_ring_verts :: proc(ring_count, segs: int) -> int {
+	boundary_verts := 4 * (max(segs, 4) + 1)
+	return boundary_verts + (ring_count - 1) * segs
+}
+
 // plate_vertex_budget_ok pre-flights the ring count so a plate can never trip
 // hw_polygon's 65536 input-vertex limit with an opaque failure.
 plate_vertex_budget_ok :: proc(ring_count, segs: int) -> bool {
 	if !(ring_count > 0) || !(segs > 0) {
 		return false
 	}
-	return ring_count * segs <= PLATE_MAX_VERTS
+	// Charge the real boundary ring, not a `segs`-gon: otherwise a heavily
+	// filleted plate could slip past the budget and fail deep inside the union.
+	return plate_ring_verts(ring_count, segs) <= PLATE_MAX_VERTS
 }
 
 // plate_corner_radius clamps a requested fillet below half the short side.
@@ -179,6 +191,32 @@ plate_rect_loop :: proc(hw, hh: f64, allocator := context.temp_allocator) -> [][
 	return loop
 }
 
+// plate_corner_arc_segs picks the quarter-arc subdivision for a fillet of
+// `corner` mm at the document's chordal deflection. A 90-degree arc sampled `n`
+// times steps by step = pi/(2n) and sags corner * (1 - cos(step / 2)), so
+// inverting that sagitta keeps a large fillet from turning into a faceted corner.
+// The floor of four segments keeps even a tiny fillet visibly round, and the
+// ceiling of max(segs, 4) keeps a caller's segment hint authoritative.
+plate_corner_arc_segs :: proc(corner: f64, segs: int) -> int {
+	max_segs := max(segs, 4)
+	chord := ir.DEFAULT_TOLERANCE.chordal_mm
+	if !(corner > 0) || !(chord > 0) || !plate_finite(chord) {
+		return max(segs / 4, 4)
+	}
+	step := 2.0 * math.acos(clamp(1.0 - chord / corner, -1.0, 1.0))
+	// A chord far below the corner radius can round `1 - chord/corner` onto
+	// exactly 1, making the step zero; then no finite count is implied, so hand
+	// the caller's hint back instead of converting an infinity to int.
+	if !(step > 0) {
+		return max_segs
+	}
+	n := (math.PI / 2.0) / step
+	if !plate_finite(n) {
+		return max_segs
+	}
+	return clamp(int(math.ceil(n)), 4, max_segs)
+}
+
 // plate_round_rect_loop walks the four corner arcs counter-clockwise from the
 // +X end of the south-east corner. Each corner contributes its whole arc,
 // including the tangency endpoint, so consecutive corners are joined by straight
@@ -189,7 +227,7 @@ plate_round_rect_loop :: proc(
 	segs: int,
 	allocator := context.temp_allocator,
 ) -> [][2]f64 {
-	arc_segs := max(2, segs / 4)
+	arc_segs := plate_corner_arc_segs(corner, segs)
 	loop := make([][2]f64, 4 * (arc_segs + 1), allocator)
 	centers := [4][2]f64{
 		{hw - corner, -(hh - corner)},
@@ -218,9 +256,15 @@ plate_point_distance :: proc(a, b: [2]f64) -> f64 {
 
 // plate_hole_inside proves a circular hole stays strictly inside the rounded
 // rectangle: some material must remain on all four sides, and a hole sitting
-// in a corner quadrant must clear the corner arc itself.
+// in a corner quadrant must clear the corner arc itself. The residual wall must
+// also survive the integer snap, so a near-tangent hole is rejected here — where
+// the message can still name the offending field — instead of silently
+// collapsing into the boundary and failing with a generic union error.
 plate_hole_inside :: proc(center: [2]f64, radius, hw, hh, corner: f64) -> bool {
-	if !(hw - math.abs(center[0]) - radius > 0) || !(hh - math.abs(center[1]) - radius > 0) {
+	// Four grid cells of wall is the thinnest sliver that still spans distinct
+	// columns on both sides of the hole after rounding.
+	min_wall := 4.0 / f64(max(ir.DEFAULT_TOLERANCE.polygon_scale_inv, 1))
+	if !(hw - math.abs(center[0]) - radius >= min_wall) || !(hh - math.abs(center[1]) - radius >= min_wall) {
 		return false
 	}
 	if !(corner > 0) {
@@ -235,12 +279,29 @@ plate_hole_inside :: proc(center: [2]f64, radius, hw, hh, corner: f64) -> bool {
 			}
 			dx := center[0] - cx
 			dy := center[1] - cy
-			if !(math.sqrt(dx * dx + dy * dy) > corner + radius) {
+			if !(math.sqrt(dx * dx + dy * dy) - corner - radius >= min_wall) {
 				return false
 			}
 		}
 	}
 	return true
+}
+
+// plate_path_area64 is the exact doubled signed area of one integer ring. A zero
+// result means the ring snapped onto a line or onto repeated points, so it can
+// no longer bound any material.
+plate_path_area64 :: proc(path: poly.Path64) -> i128 {
+	n := len(path)
+	if n < 3 {
+		return 0
+	}
+	accum: i128 = 0
+	j := n - 1
+	for i in 0 ..< n {
+		accum += i128(path[j].x) * i128(path[i].y) - i128(path[i].x) * i128(path[j].y)
+		j = i
+	}
+	return accum
 }
 
 plate_vertex :: proc(p: poly.Point64, scale: i64, z: f64) -> [3]f32 {
@@ -267,7 +328,29 @@ plate_mesh_from_loops :: proc(
 		if len(loop) < 3 {
 			return {}, "plate profile loops need three or more points, raise segs", false
 		}
-		scaled[i] = sketch2d.loop_to_path64(loop, scale, temp)
+		path := sketch2d.loop_to_path64(loop, scale, temp)
+		// The snap rounds every point onto the integer grid, so a hole or bore
+		// smaller than a few grid cells can arrive with fewer than three distinct
+		// vertices, or with all of them on one line. Such a ring bounds no
+		// material and the even-odd union would simply drop it, so report the
+		// failing ring up front instead of returning a plate that quietly lost a
+		// hole.
+		if len(path) < 3 {
+			return {}, fmt.tprintf(
+				"plate profile ring %d collapses to %d grid points at %d cells per mm, enlarge hole_r_mm or center_bore_r_mm, or lower ir.DEFAULT_TOLERANCE.polygon_scale_inv",
+				i,
+				len(path),
+				scale,
+			), false
+		}
+		if plate_path_area64(path) == 0 {
+			return {}, fmt.tprintf(
+				"plate profile ring %d encloses no grid area at %d cells per mm, enlarge hole_r_mm or center_bore_r_mm, or lower ir.DEFAULT_TOLERANCE.polygon_scale_inv",
+				i,
+				scale,
+			), false
+		}
+		scaled[i] = path
 	}
 	// preserve_collinear = false keeps the union's vertex set identical to the one
 	// poly.triangulate produces (it drops collinear ring points too), so no wall
@@ -393,11 +476,17 @@ make_bolt_circle_plate_mesh :: proc(
 		return {}, "bolt-circle plate center_bore_r_mm must be finite and >= 0, use 0 to omit the center bore", false
 	}
 	if spec.hole_count > 0 {
-		if !plate_dim_ok(spec.hole_r_mm) {
-			return {}, "bolt-circle plate hole_r_mm must be a finite positive radius, use 1.65 mm for an M3 clearance hole", false
+		if !plate_dim_bounded(spec.hole_r_mm) {
+			return {}, fmt.tprintf(
+				"bolt-circle plate hole_r_mm must be a finite positive radius <= %g mm, use 1.65 mm for an M3 clearance hole",
+				PLATE_MAX_DIM_MM,
+			), false
 		}
-		if !plate_dim_ok(spec.bolt_circle_r_mm) {
-			return {}, "bolt-circle plate bolt_circle_r_mm must be a finite positive radius, e.g. 15.5 * sqrt(2) mm for a NEMA 17 square pattern", false
+		if !plate_dim_bounded(spec.bolt_circle_r_mm) {
+			return {}, fmt.tprintf(
+				"bolt-circle plate bolt_circle_r_mm must be a finite positive radius <= %g mm, e.g. 15.5 * sqrt(2) mm for a NEMA 17 square pattern",
+				PLATE_MAX_DIM_MM,
+			), false
 		}
 	}
 
@@ -413,10 +502,10 @@ make_bolt_circle_plate_mesh :: proc(
 	ring_count := spec.hole_count + 1 + (1 if bore_r > 0 else 0)
 	if !plate_vertex_budget_ok(ring_count, segs) {
 		return {}, fmt.tprintf(
-			"bolt-circle plate needs %d rings x %d segs = %d vertices, above the %d vertex budget, lower segs or hole_count",
+			"bolt-circle plate needs %d vertices (%d rings plus a %d-vertex rounded boundary), above the %d vertex budget, lower segs or hole_count",
+			plate_ring_verts(ring_count, segs),
 			ring_count,
-			segs,
-			ring_count * segs,
+			4 * (max(segs, 4) + 1),
 			PLATE_MAX_VERTS,
 		), false
 	}
@@ -507,11 +596,17 @@ make_grid_plate_mesh :: proc(
 	if !plate_finite(spec.corner_r_mm) || spec.corner_r_mm < 0 {
 		return {}, "grid plate corner_r_mm must be finite and >= 0, use 0 for sharp corners", false
 	}
-	if !plate_dim_ok(spec.pitch_x_mm) || !plate_dim_ok(spec.pitch_y_mm) {
-		return {}, "grid plate pitch_x_mm and pitch_y_mm must be finite positive spacings, lower pitch or hole_r_mm", false
+	if !plate_dim_bounded(spec.pitch_x_mm) || !plate_dim_bounded(spec.pitch_y_mm) {
+		return {}, fmt.tprintf(
+			"grid plate pitch_x_mm and pitch_y_mm must be finite positive spacings <= %g mm, lower pitch or hole_r_mm",
+			PLATE_MAX_DIM_MM,
+		), false
 	}
-	if !plate_dim_ok(spec.hole_r_mm) {
-		return {}, "grid plate hole_r_mm must be a finite positive radius, lower hole_r_mm", false
+	if !plate_dim_bounded(spec.hole_r_mm) {
+		return {}, fmt.tprintf(
+			"grid plate hole_r_mm must be a finite positive radius <= %g mm, lower hole_r_mm",
+			PLATE_MAX_DIM_MM,
+		), false
 	}
 	// Neighbouring holes are the closest pair in an axis-aligned grid, so the
 	// pitch checks below prove the whole pattern is overlap-free.
@@ -533,10 +628,10 @@ make_grid_plate_mesh :: proc(
 	ring_count := spec.cols * spec.rows + 1
 	if !plate_vertex_budget_ok(ring_count, segs) {
 		return {}, fmt.tprintf(
-			"grid plate needs %d rings x %d segs = %d vertices, above the %d vertex budget, lower segs, cols or rows",
+			"grid plate needs %d vertices (%d rings plus a %d-vertex rounded boundary), above the %d vertex budget, lower segs, cols or rows",
+			plate_ring_verts(ring_count, segs),
 			ring_count,
-			segs,
-			ring_count * segs,
+			4 * (max(segs, 4) + 1),
 			PLATE_MAX_VERTS,
 		), false
 	}
