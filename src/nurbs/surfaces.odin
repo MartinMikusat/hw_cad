@@ -119,6 +119,9 @@ curve_reverse_in_place :: proc(c: ^Curve) {
 	if len(c.ctrl) == 0 {
 		return
 	}
+	if len(c.weights) > 0 && len(c.weights) != len(c.ctrl) {
+		return
+	}
 	m := len(c.ctrl) - 1
 	for i in 0 ..< len(c.ctrl) / 2 {
 		c.ctrl[i], c.ctrl[m - i] = c.ctrl[m - i], c.ctrl[i]
@@ -363,6 +366,9 @@ surface_revolve :: proc(
 ) -> (s: Surface, err: Basis_Error) {
 	validate_curve_data(profile) or_return
 	validate_curve_geometry(profile) or_return
+	if profile.degree < 1 {
+		return {}, .Invalid_Degree
+	}
 	axis := surface_direction(axis_dir) or_return
 	angle := abs(sweep_rad)
 	if !(angle > 0 && angle <= 2 * math.PI) {
@@ -481,8 +487,13 @@ coons_axis :: proc(
 		// Greville abscissae reproduce the identity function exactly.
 		axis.degree = a.degree
 		axis.knots = make([]f64, len(a.knots), allocator)
-		copy(axis.knots, a.knots)
 		axis.ctrl = make([]Coons_Control, len(a.ctrl), allocator)
+		if axis.knots == nil || axis.ctrl == nil {
+			delete(axis.knots, allocator)
+			delete(axis.ctrl, allocator)
+			return {}, .Degenerate_Span
+		}
+		copy(axis.knots, a.knots)
 		for pt, i in a.ctrl {
 			sum := 0.0
 			for k in 1 ..= a.degree {
@@ -671,6 +682,25 @@ surface_coons_bilinear :: proc(
 		knots_u = u.knots, knots_v = v.knots,
 		ctrl = make([][3]f64, count, allocator),
 		allocator = allocator,
+	}
+	// coons_axis emits rational weights whenever it refines differing knots or degrees,
+	// even if all four boundary curves were polynomial; keep those weights so eval does
+	// not treat normalized control points as a polynomial net.
+	if !rational {
+		for a in u.ctrl {
+			if a.w != 1 {
+				rational = true
+				break
+			}
+		}
+	}
+	if !rational {
+		for b in v.ctrl {
+			if b.w != 1 {
+				rational = true
+				break
+			}
+		}
 	}
 	if rational {
 		s.weights = make([]f64, count, allocator)

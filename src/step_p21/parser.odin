@@ -675,7 +675,8 @@ parse :: proc(src: []byte, out: ^File, allocator := context.allocator, build_id_
 	// linear fill. Ids that are too sparse (or too large to materialize) keep the hash fallback.
 	if build_id_map && len(f.entities) > 0 {
 		dense_limit := max(u64(len(f.entities)) * 4, u64(1024))
-		if u64(f.max_id) + 1 <= min(dense_limit, u64(1) << 26) {
+		// Cap dense index table at 16M entries (64 MB) so sparse adversarial ids fall back to the map.
+		if u64(f.max_id) + 1 <= min(dense_limit, u64(1) << 24) {
 			f.dense_index = make([]u32, int(f.max_id) + 1, allocator)
 			// DENSE_ABSENT is all-ones u32 (pinned by the #assert above), so one bytewise fill
 			// replaces the per-element sentinel loop.

@@ -205,7 +205,7 @@ plane_ref_finite :: proc(p: ir.Plane_Ref) -> bool {
 
 // Reads a length-prefixed string as a *view into the payload* (no allocation). The view is valid only
 // while `r.data` lives, so callers that need ownership must clone it exactly once. Returns false on
-// truncation *or* invalid text (non-UTF-8 / embedded NUL / CR / LF).
+// truncation *or* invalid text (non-UTF-8 / embedded NUL / CR; LF is preserved).
 read_string_view :: proc(r: ^Reader) -> (string, bool) {
 	n, ok := read_u32(r)
 	if !ok || u64(r.pos) + u64(n) > u64(len(r.data)) { return "", false }
@@ -399,6 +399,9 @@ encode :: proc(doc: ^ir.Document, allocator := context.allocator) -> []byte {
 // document over it and never destroys prior contents. The checksum only detects corruption; a
 // matching checksum is not proof of trustworthy or authenticated content.
 decode :: proc(bytes: []byte, out: ^ir.Document, allocator := context.allocator) -> ir.Eval_Error {
+	if out == nil {
+		return ir.Eval_Error{kind = .Parse_Failed, message = "hwcb decode requires a non-nil output document"}
+	}
 	// M8: reject oversized inputs before touching the header or allocating.
 	if len(bytes) > MAX_HWCB_BYTES {
 		return ir.Eval_Error{

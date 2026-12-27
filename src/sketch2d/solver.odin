@@ -483,12 +483,27 @@ eval_system :: proc(e: ^Eval_Ctx, cons: []Solver_Constraint) -> int {
 			ax := e.xs[l.p1] - e.xs[l.p0]
 			ay := e.ys[l.p1] - e.ys[l.p0]
 			ll := math.sqrt(ax * ax + ay * ay)
-			if ll <= DIR_EPS { ll = DIR_EPS }
-			inv := 1.0 / ll
 			cx := e.xs[circ.center]
 			cy := e.ys[circ.center]
 			nx := cx - e.xs[l.p0]
 			ny := cy - e.ys[l.p0]
+			if ll <= DIR_EPS {
+				// Degenerate line: fall back to distance from p0 to center so 1/ll never blows up JtJ.
+				dl := math.sqrt(nx * nx + ny * ny)
+				e.res[row] = dl - e.rs[c.circle0]
+				if dl > DIR_EPS {
+					ux, uy := nx / dl, ny / dl
+					add_pt(e, row, circ.center, ux, uy)
+					add_pt(e, row, l.p0, -ux, -uy)
+				} else {
+					add_pt(e, row, circ.center, 1, 0)
+					add_pt(e, row, l.p0, -1, 0)
+				}
+				j_add(e, row, e.cvar[c.circle0], -1)
+				row += 1
+				continue
+			}
+			inv := 1.0 / ll
 			num := ax * ny - ay * nx
 			sgn := num * inv // signed distance, positive on the initial side
 			e.res[row] = math.abs(sgn) - e.rs[c.circle0]
@@ -573,6 +588,13 @@ residual_norm :: proc(res: []f64) -> f64 {
 @(private = "file")
 gauss_solve :: proc(a: []f64, b: []f64, n: int) -> bool {
 	if n <= 0 || len(a) < n * n || len(b) < n { return false }
+	max_diag := 0.0
+	for i := 0; i < n; i += 1 {
+		d := math.abs(a[i * n + i])
+		if !mm_finite(d) { return false }
+		if d > max_diag { max_diag = d }
+	}
+	piv_floor := max_diag * 1e-15
 	for k := 0; k < n; k += 1 {
 		piv := k
 		best := math.abs(a[k * n + k])
@@ -583,7 +605,7 @@ gauss_solve :: proc(a: []f64, b: []f64, n: int) -> bool {
 				piv = i
 			}
 		}
-		if !(best > 0) || !mm_finite(best) { return false }
+		if !(best > piv_floor) || !mm_finite(best) { return false }
 		if piv != k {
 			for j := k; j < n; j += 1 {
 				tmp := a[k * n + j]
@@ -903,16 +925,18 @@ solver_solve :: proc(
 		return res
 	}
 
-	if norm_r > max(tol * 100.0, 1e-4) {
+	if !mm_finite(norm_r) || norm_r > max(tol * 100.0, 1e-4) {
 		res.status = .Inconsistent
 		res.err_msg = "solver: constraints conflict; a group is unreachable at the requested values"
 		return res
 	}
-	// Stalled just above tolerance: still a usable configuration, report solvability only.
+	// Stalled just above tolerance: still a usable configuration, report solvability and stall reason.
 	if res.dof > 0 {
 		res.status = .Underconstrained
+		res.err_msg = "solver: underconstrained system stalled above tolerance"
 	} else if res.dof < 0 {
 		res.status = .Overconstrained
+		res.err_msg = "solver: overconstrained system stalled above tolerance"
 	} else {
 		// A well-constrained system (dof == 0) that fails to reach tolerance is conflicting,
 		// not overconstrained; labeling it Overconstrained would misreport a solvable DOF count.
