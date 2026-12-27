@@ -336,6 +336,11 @@ analyze_step_brep_dfm :: proc(
 			"%d exact planar wall face(s) have low draft (0.05..2.0 deg) along pull axis (%.2f, %.2f, %.2f)",
 			rep.low_draft_planes, pull[0], pull[1], pull[2])
 	}
+	if have_cone && rep.min_cone_draft_deg < 2.0 {
+		bdfm_push(&findings, alloc, false, "molding.cone_draft_low", rep.min_cone_draft_deg, 2.0,
+			"minimum exact conical wall draft %.2f deg is below 2.0 deg molding recommendation",
+			rep.min_cone_draft_deg)
+	}
 
 	for fn in findings {
 		if fn.is_error {

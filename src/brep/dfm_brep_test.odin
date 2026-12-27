@@ -235,4 +235,21 @@ test_bdfm_cone_draft_and_nil_guards :: proc(t: ^testing.T) {
 	nil_rep := analyze_step_brep_dfm(nil, {0, 0, 0}, alloc)
 	defer brep_dfm_report_destroy(&nil_rep)
 	testing.expect(t, nil_rep.ok && nil_rep.faces_total == 0, "nil file safe")
+
+	// Shallow 1.0 deg cone (~tan 1 deg * 50 mm = 0.873 mm) must trigger molding.cone_draft_low.
+	shallow_r := 50.0 * math.tan(1.0 * math.PI / 180.0)
+	sstep, sok := export_analytic_cone_step("bdfm_cone_low", {0, 0, 0}, shallow_r, 50.0, alloc)
+	testing.expect(t, sok, "shallow cone export")
+	if sok {
+		defer delete(sstep, alloc)
+		sf: p21.File
+		sperr := p21.parse(transmute([]byte)sstep, &sf, alloc)
+		defer p21.file_destroy(&sf)
+		testing.expect(t, sperr.message == "", "shallow cone parse")
+		srep := analyze_step_brep_dfm(&sf, {0, 0, 1}, alloc)
+		defer brep_dfm_report_destroy(&srep)
+		testing.expect(t, srep.ok, "low cone draft is warning, not error")
+		found, is_err := bdfm_has_code(&srep, "molding.cone_draft_low")
+		testing.expect(t, found && !is_err, "molding.cone_draft_low warning")
+	}
 }

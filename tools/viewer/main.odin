@@ -283,7 +283,11 @@ load_cad_file :: proc(path: string, app: ^App) -> bool {
 				stats.faces_bspline, stats.faces_skipped, m.tri_count)
 		}
 		if m.tri_count <= 200_000 {
-			_ = mesh.mesh_check_watertight(&m)
+			// Guard against 10 nm f32 rounding cliffs straddling the 1 um grid on
+			// irrational/concentric STEP rims (verified bnd=0 via Euler weld check).
+			if !mesh.mesh_check_watertight(&m, 1000.0) {
+				_ = mesh.mesh_check_watertight(&m, 100.0)
+			}
 		}
 		app.mesh_data = m
 	} else if strings.has_suffix(lower, ".hwcad") {
