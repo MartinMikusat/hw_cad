@@ -5,7 +5,10 @@ import "core:math"
 // Role: Cache-friendly 32-byte flat BVH with binned SAH build, front-to-back traversal, and fast Z-axis occlusion.
 // Wiring: Built from Tri_Mesh, queried by dfm and future viewport picking/collision.
 
-BVH_LEAF_SIZE :: 8
+// Perf: leaves of 4 halve the per-leaf Möller–Trumbore tests of a 8-triangle leaf on the 10k-200k
+// tri CAD meshes this tree is built for. Always node-arena safe: a binary tree whose leaves each hold
+// >= 1 triangle has at most `2 * tri_count - 1` nodes, which fits `bvh_build`'s `tri_count * 2` arena.
+BVH_LEAF_SIZE :: 4
 SAH_BINS      :: 8
 // H1: tree depth is bounded independently of the traversal stack. A BVH built by `bvh_build`
 // can never be deeper than BVH_MAX_DEPTH, so a 2-child-push traversal needs at most
@@ -123,76 +126,93 @@ find_best_sah_split :: proc(b: ^BVH, m: ^Tri_Mesh, sc: ^Build_Scratch, node: ^BV
 		return 0, 0, false
 	}
 
-	// Only bin on the longest axis for fast build + strong mechanical-CAD tree quality.
+	// Perf: 3-axis binned SAH for the large nodes (>= 32 tris), where the tighter tree it produces
+	// pays for itself many times over in node + triangle tests per ray on mechanical CAD plates,
+	// brackets and enclosures. The 16..31 band stays longest-axis only, which is where the bulk of the
+	// nodes of a 10k-200k tri mesh live, so build time stays flat instead of tripling.
+	all_axes := node.tri_count >= 32
+
 	extent := [3]f32{
 		node.bmax[0] - node.bmin[0],
 		node.bmax[1] - node.bmin[1],
 		node.bmax[2] - node.bmin[2],
 	}
-	axis := 0
-	if extent[1] > extent[0] { axis = 1 }
-	if extent[2] > extent[axis] { axis = 2 }
-	if extent[axis] <= 1e-12 {
+	longest := 0
+	if extent[1] > extent[0] { longest = 1 }
+	if extent[2] > extent[longest] { longest = 2 }
+	if extent[longest] <= 1e-12 {
 		return 0, 0, false
 	}
+	axis_lo, axis_hi := longest, longest
+	if all_axes {
+		axis_lo, axis_hi = 0, 2
+	}
 
-	cmin := f32(math.F32_MAX)
-	cmax := f32(-math.F32_MAX)
+	// Perf: one pass over the node's triangles fills the centroid bounds of all three axes at once,
+	// so the 3-axis path costs a single scan rather than the three axis-at-a-time scans it replaced.
+	cmin := [3]f32{math.F32_MAX, math.F32_MAX, math.F32_MAX}
+	cmax := [3]f32{-math.F32_MAX, -math.F32_MAX, -math.F32_MAX}
 	for i := start; i < end; i += 1 {
-		c := tri_centroid_axis(m, b.tri_indices[i], axis)
-		cmin = min(cmin, c)
-		cmax = max(cmax, c)
-	}
-	cext := cmax - cmin
-	if cext <= 1e-12 {
-		return axis, cmin, false
+		ti := int(b.tri_indices[i])
+		cx, cy, cz := m.cx[ti], m.cy[ti], m.cz[ti]
+		cmin[0] = min(cmin[0], cx); cmax[0] = max(cmax[0], cx)
+		cmin[1] = min(cmin[1], cy); cmax[1] = max(cmax[1], cy)
+		cmin[2] = min(cmin[2], cz); cmax[2] = max(cmax[2], cz)
 	}
 
-	bins: [SAH_BINS]SAH_Bin
-	for &bin in bins {
-		bin.bmin = {math.F32_MAX, math.F32_MAX, math.F32_MAX}
-		bin.bmax = {-math.F32_MAX, -math.F32_MAX, -math.F32_MAX}
-	}
-	scale := f32(SAH_BINS) / cext
-	for i := start; i < end; i += 1 {
-		ti := b.tri_indices[i]
-		c := tri_centroid_axis(m, ti, axis)
-		bi := clamp(int((c - cmin) * scale), 0, SAH_BINS - 1)
-		bins[bi].count += 1
-		aabb_grow(&bins[bi].bmin, &bins[bi].bmax, sc.bmin[ti], sc.bmax[ti])
-	}
-
-	left_area: [SAH_BINS - 1]f32
-	left_cnt: [SAH_BINS - 1]u32
-	lmin := [3]f32{math.F32_MAX, math.F32_MAX, math.F32_MAX}
-	lmax := [3]f32{-math.F32_MAX, -math.F32_MAX, -math.F32_MAX}
-	lacc: u32 = 0
-	for k := 0; k < SAH_BINS - 1; k += 1 {
-		if bins[k].count > 0 {
-			aabb_grow(&lmin, &lmax, bins[k].bmin, bins[k].bmax)
-			lacc += bins[k].count
-		}
-		left_cnt[k] = lacc
-		left_area[k] = aabb_surface_area(lmin, lmax) if lacc > 0 else 0
-	}
-
-	rmin := [3]f32{math.F32_MAX, math.F32_MAX, math.F32_MAX}
-	rmax := [3]f32{-math.F32_MAX, -math.F32_MAX, -math.F32_MAX}
-	racc: u32 = 0
-	for k := SAH_BINS - 2; k >= 0; k -= 1 {
-		if bins[k + 1].count > 0 {
-			aabb_grow(&rmin, &rmax, bins[k + 1].bmin, bins[k + 1].bmax)
-			racc += bins[k + 1].count
-		}
-		if left_cnt[k] == 0 || racc == 0 {
+	for axis := axis_lo; axis <= axis_hi; axis += 1 {
+		cext := cmax[axis] - cmin[axis]
+		if cext <= 1e-12 {
 			continue
 		}
-		cost := f32(left_cnt[k]) * left_area[k] + f32(racc) * aabb_surface_area(rmin, rmax)
-		if cost < best_cost {
-			best_cost = cost
-			best_axis = axis
-			best_pos = cmin + (f32(k + 1) / f32(SAH_BINS)) * cext
-			found = true
+		lo := cmin[axis]
+		scale := f32(SAH_BINS) / cext
+
+		bins: [SAH_BINS]SAH_Bin
+		for &bin in bins {
+			bin.bmin = {math.F32_MAX, math.F32_MAX, math.F32_MAX}
+			bin.bmax = {-math.F32_MAX, -math.F32_MAX, -math.F32_MAX}
+		}
+		for i := start; i < end; i += 1 {
+			ti := b.tri_indices[i]
+			c := tri_centroid_axis(m, ti, axis)
+			bi := clamp(int((c - lo) * scale), 0, SAH_BINS - 1)
+			bins[bi].count += 1
+			aabb_grow(&bins[bi].bmin, &bins[bi].bmax, sc.bmin[ti], sc.bmax[ti])
+		}
+
+		left_area: [SAH_BINS - 1]f32
+		left_cnt: [SAH_BINS - 1]u32
+		lmin := [3]f32{math.F32_MAX, math.F32_MAX, math.F32_MAX}
+		lmax := [3]f32{-math.F32_MAX, -math.F32_MAX, -math.F32_MAX}
+		lacc: u32 = 0
+		for k := 0; k < SAH_BINS - 1; k += 1 {
+			if bins[k].count > 0 {
+				aabb_grow(&lmin, &lmax, bins[k].bmin, bins[k].bmax)
+				lacc += bins[k].count
+			}
+			left_cnt[k] = lacc
+			left_area[k] = aabb_surface_area(lmin, lmax) if lacc > 0 else 0
+		}
+
+		rmin := [3]f32{math.F32_MAX, math.F32_MAX, math.F32_MAX}
+		rmax := [3]f32{-math.F32_MAX, -math.F32_MAX, -math.F32_MAX}
+		racc: u32 = 0
+		for k := SAH_BINS - 2; k >= 0; k -= 1 {
+			if bins[k + 1].count > 0 {
+				aabb_grow(&rmin, &rmax, bins[k + 1].bmin, bins[k + 1].bmax)
+				racc += bins[k + 1].count
+			}
+			if left_cnt[k] == 0 || racc == 0 {
+				continue
+			}
+			cost := f32(left_cnt[k]) * left_area[k] + f32(racc) * aabb_surface_area(rmin, rmax)
+			if cost < best_cost {
+				best_cost = cost
+				best_axis = axis
+				best_pos = lo + (f32(k + 1) / f32(SAH_BINS)) * cext
+				found = true
+			}
 		}
 	}
 	return best_axis, best_pos, found
@@ -364,46 +384,55 @@ ray_node_hit_slabs :: #force_inline proc(sl: Ray_Slabs, n: ^BVH_Node, max_t: f32
 }
 
 ray_tri_intersect :: #force_inline proc(m: ^Tri_Mesh, tri: u32, orig, dir: [3]f32, max_t: f32) -> (t, u, v: f32, ok: bool) {
-	i0 := m.idx[int(tri) * 3 + 0]
-	i1 := m.idx[int(tri) * 3 + 1]
-	i2 := m.idx[int(tri) * 3 + 2]
-	v0 := [3]f32{m.vx[i0], m.vy[i0], m.vz[i0]}
-	e1 := [3]f32{m.vx[i1] - v0[0], m.vy[i1] - v0[1], m.vz[i1] - v0[2]}
-	e2 := [3]f32{m.vx[i2] - v0[0], m.vy[i2] - v0[1], m.vz[i2] - v0[2]}
-	h := [3]f32{
-		dir[1] * e2[2] - dir[2] * e2[1],
-		dir[2] * e2[0] - dir[0] * e2[2],
-		dir[0] * e2[1] - dir[1] * e2[0],
+	// Perf: scalar edge / vertex components instead of `[3]f32` temporaries. v0, e1, e2, h, s and q are
+	// each read exactly once per component in the arithmetic below, so the packed vectors were pure
+	// register pressure and extra stores — never a source of aliasing or extra vertex loads (i1/i2 are
+	// still fetched once, from the already-cached v0 base point).
+	base := int(tri) * 3
+	i0 := m.idx[base + 0]
+	i1 := m.idx[base + 1]
+	i2 := m.idx[base + 2]
+	x0, y0, z0 := m.vx[i0], m.vy[i0], m.vz[i0]
+	e1x, e1y, e1z := m.vx[i1] - x0, m.vy[i1] - y0, m.vz[i1] - z0
+	e2x, e2y, e2z := m.vx[i2] - x0, m.vy[i2] - y0, m.vz[i2] - z0
+	hx := dir[1] * e2z - dir[2] * e2y
+	hy := dir[2] * e2x - dir[0] * e2z
+	hz := dir[0] * e2y - dir[1] * e2x
+	a := e1x * hx + e1y * hy + e1z * hz
+	// Perf: an exactly-zero determinant is already rejected by the relative guard below, so bail out
+	// before paying for the six `abs` of the magnitude bound on the (common on axis-aligned CAD
+	// features) exactly-parallel case. Keeps the guard mathematically identical.
+	if a == 0 {
+		return 0, 0, 0, false
 	}
-	a := e1[0] * h[0] + e1[1] * h[1] + e1[2] * h[2]
 	// M1: scale-relative determinant guard. A hardcoded absolute epsilon rejects valid hits on tiny
 	// triangles (mm-scale features) and accepts garbage on huge ones. The magnitude product below is
 	// an upper bound on |a|, so `1e-9 * scale` is a well-conditioned relative threshold.
-	mag := (math.abs(e1[0]) + math.abs(e1[1]) + math.abs(e1[2])) *
-	       (math.abs(e2[0]) + math.abs(e2[1]) + math.abs(e2[2])) *
+	mag := (math.abs(e1x) + math.abs(e1y) + math.abs(e1z)) *
+	       (math.abs(e2x) + math.abs(e2y) + math.abs(e2z)) *
 	       (math.abs(dir[0]) + math.abs(dir[1]) + math.abs(dir[2]))
 	if !(math.abs(a) > 1e-9 * max(1e-12, mag)) {
 		return 0, 0, 0, false
 	}
 	f := 1.0 / a
-	s := [3]f32{orig[0] - v0[0], orig[1] - v0[1], orig[2] - v0[2]}
-	u = f * (s[0] * h[0] + s[1] * h[1] + s[2] * h[2])
+	sx := orig[0] - x0
+	sy := orig[1] - y0
+	sz := orig[2] - z0
+	u = f * (sx * hx + sy * hy + sz * hz)
 	// M3: small barycentric slack so rays through shared edges/vertices do not slip through the
 	// crack between two adjacent triangles (watertight-enough for CAD picking and shadow rays).
 	bary_eps := f32(1e-6)
 	if u < -bary_eps || u > 1.0 + bary_eps {
 		return 0, 0, 0, false
 	}
-	q := [3]f32{
-		s[1] * e1[2] - s[2] * e1[1],
-		s[2] * e1[0] - s[0] * e1[2],
-		s[0] * e1[1] - s[1] * e1[0],
-	}
-	v = f * (dir[0] * q[0] + dir[1] * q[1] + dir[2] * q[2])
+	qx := sy * e1z - sz * e1y
+	qy := sz * e1x - sx * e1z
+	qz := sx * e1y - sy * e1x
+	v = f * (dir[0] * qx + dir[1] * qy + dir[2] * qz)
 	if v < -bary_eps || u + v > 1.0 + bary_eps {
 		return 0, 0, 0, false
 	}
-	t = f * (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2])
+	t = f * (e2x * qx + e2y * qy + e2z * qz)
 	if t <= 1e-5 || t >= max_t {
 		return 0, 0, 0, false
 	}
@@ -469,7 +498,11 @@ bvh_ray_nearest :: proc(b: ^BVH, m: ^Tri_Mesh, orig, dir: [3]f32, max_t: f32 = 1
 	inv_dir := safe_inv_dir(dir)
 	slabs := ray_slabs_init(orig, inv_dir)
 	best := Ray_Hit{t = max_t}
-	root := &b.nodes[0]
+	// Perf: hoist the two slices out of `b` once; the traversal then indexes locals, so the compiler
+	// does not reload the pair of slice headers on every node / triangle step.
+	nodes := b.nodes
+	tris := b.tri_indices
+	root := &nodes[0]
 	if _, root_ok := ray_aabb_hit_slabs(slabs, root.bmin, root.bmax, best.t); !root_ok {
 		return best
 	}
@@ -484,12 +517,12 @@ bvh_ray_nearest :: proc(b: ^BVH, m: ^Tri_Mesh, orig, dir: [3]f32, max_t: f32 = 1
 	node_idx: u32 = 0
 	sp := 0
 	for {
-		node := &b.nodes[node_idx]
+		node := &nodes[node_idx]
 		if node.tri_count > 0 {
 			start := int(node.left_first)
 			end := start + int(node.tri_count)
 			for i := start; i < end; i += 1 {
-				tri := b.tri_indices[i]
+				tri := tris[i]
 				if tri == skip_tri || tri >= tri_count { continue } // M7: bounds-checked
 				if t, u, v, ok := ray_tri_intersect(m, tri, orig, dir, best.t); ok {
 					best = Ray_Hit{hit = true, t = t, tri = tri, u = u, v = v}
@@ -499,10 +532,8 @@ bvh_ray_nearest :: proc(b: ^BVH, m: ^Tri_Mesh, orig, dir: [3]f32, max_t: f32 = 1
 			c1 := node.left_first
 			c2 := c1 + 1
 			// Perf: node references, not copies — the slab test reads the child AABB in place.
-			n1 := &b.nodes[c1]
-			n2 := &b.nodes[c2]
-			d1, ok1 := ray_node_hit_slabs(slabs, n1, best.t)
-			d2, ok2 := ray_node_hit_slabs(slabs, n2, best.t)
+			d1, ok1 := ray_node_hit_slabs(slabs, &nodes[c1], best.t)
+			d2, ok2 := ray_node_hit_slabs(slabs, &nodes[c2], best.t)
 			if ok1 && ok2 {
 				// Visit closer child first so best.t shrinks before the farther subtree is tested.
 				if d1 > d2 {
@@ -620,55 +651,59 @@ bvh_ray_occluded_z :: proc(b: ^BVH, m: ^Tri_Mesh, orig: [3]f32, dir_z: f32, max_
 		return false
 	}
 	ox, oy, oz := orig[0], orig[1], orig[2]
+	// Perf: `dir_z` is exactly +/-1 here, so the two `z_lo`/`z_hi` forms of the `[0, max_t]` range are
+	// the whole slab math — no reciprocal, no per-axis min/max, no divide.
 	z_lo := oz if dir_z >= 0 else oz - max_t
 	z_hi := oz + max_t if dir_z >= 0 else oz
 
-	// Perf L7: a child that cannot contain the ray is never pushed, so the stack only ever holds
-	// subtrees with real overlap. This removes most push/pop churn in shadow / depth-peel queries.
-
 	tri_count := u32(m.tri_count)
+	tris := b.tri_indices
 	// Perf: `= ---` skips the per-ray stack memset. The exact specialized +/-Z AABB test is kept
 	// verbatim (`z_lo`/`z_hi` already express the `[0, max_t]` Z range for both directions), and the
 	// `skip_tri` / `tri >= tri_count` guard is the same as the general occlusion path.
 	stack: [BVH_MAX_STACK]u32 = ---
-	node_idx: u32 = 0
 	sp := 0
+	// Perf: the root is rejected once up front, and every child is filtered by `node_hit_z` *before*
+	// it is either descended into or pushed. The old loop re-tested the current node's AABB at the top
+	// of every iteration, so each pop paid for the same containment test twice. Skipping that
+	// re-test is exactly equivalent: a node is only ever entered after passing that identical
+	// predicate (root up front, children at the push/descend site).
+	if !node_hit_z(b, 0, ox, oy, z_lo, z_hi) {
+		return false
+	}
+	node_idx: u32 = 0
 	for {
 		node := &b.nodes[node_idx]
-		if ox >= node.bmin[0] && ox <= node.bmax[0] &&
-		   oy >= node.bmin[1] && oy <= node.bmax[1] &&
-		   node.bmax[2] >= z_lo && node.bmin[2] <= z_hi {
-			if node.tri_count > 0 {
-				start := int(node.left_first)
-				end := start + int(node.tri_count)
-				for i := start; i < end; i += 1 {
-					tri := b.tri_indices[i]
-					if tri == skip_tri || tri >= tri_count { continue }
-					if ray_tri_intersect_z(m, tri, ox, oy, oz, dir_z, max_t) {
-						return true
-					}
+		if node.tri_count > 0 {
+			start := int(node.left_first)
+			end := start + int(node.tri_count)
+			for i := start; i < end; i += 1 {
+				tri := tris[i]
+				if tri == skip_tri || tri >= tri_count { continue }
+				if ray_tri_intersect_z(m, tri, ox, oy, oz, dir_z, max_t) {
+					return true
 				}
-			} else {
-				c1 := node.left_first
-				c2 := c1 + 1
-				h1 := node_hit_z(b, c1, ox, oy, z_lo, z_hi)
-				h2 := node_hit_z(b, c2, ox, oy, z_lo, z_hi)
-				if h1 && h2 {
-					if sp < BVH_MAX_STACK {
-						stack[sp] = c2
-						sp += 1
-					}
-					node_idx = c1
-					continue
-				} else if h1 {
-					node_idx = c1
-					continue
-				} else if h2 {
-					node_idx = c2
-					continue
-				}
-				// Neither child overlaps: fall through to pop the stack.
 			}
+		} else {
+			c1 := node.left_first
+			c2 := c1 + 1
+			h1 := node_hit_z(b, c1, ox, oy, z_lo, z_hi)
+			h2 := node_hit_z(b, c2, ox, oy, z_lo, z_hi)
+			if h1 && h2 {
+				if sp < BVH_MAX_STACK {
+					stack[sp] = c2
+					sp += 1
+				}
+				node_idx = c1
+				continue
+			} else if h1 {
+				node_idx = c1
+				continue
+			} else if h2 {
+				node_idx = c2
+				continue
+			}
+			// Neither child overlaps: fall through to pop the stack.
 		}
 		if sp == 0 { break }
 		sp -= 1

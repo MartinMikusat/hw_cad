@@ -112,6 +112,40 @@ project_curve_domain :: proc(c: ^Curve) -> (lo, hi: f64, err: Basis_Error) {
 	return project_domain(c.knots, c.degree, len(c.ctrl))
 }
 
+// Validates a whole patch exactly once and reports its parameter domain.
+// Once this returns .None every sample taken by the closest-point solvers may use
+// `surface_eval_sample_unchecked`: the nil/degree/length/`knots_sane` sweep that
+// `surface_eval_sample` repeats on every single call is already paid here, so the
+// seed grid (13x13) and each Newton trial step no longer rescan the knot vectors.
+@(private = "file")
+project_surface_domain :: proc(s: ^Surface) -> (lo, hi: [2]f64, err: Basis_Error) {
+	if s == nil || s.deg_u < 0 || s.deg_u > MAX_DEGREE || s.deg_v < 0 || s.deg_v > MAX_DEGREE {
+		return {}, {}, .Invalid_Degree
+	}
+	// Bound each axis count by the control net before forming `nu * nv`, so the
+	// product can never wrap into a plausible-looking length.
+	if s.nu <= s.deg_u || s.nv <= s.deg_v || s.nu > len(s.ctrl) || s.nv > len(s.ctrl) ||
+	   len(s.ctrl) != s.nu * s.nv ||
+	   (len(s.weights) != 0 && len(s.weights) != len(s.ctrl)) {
+		return {}, {}, .Invalid_Knots
+	}
+	if axis_err := validate_knot_axis(s.knots_u, s.deg_u, s.nu); axis_err != .None {
+		return {}, {}, axis_err
+	}
+	if axis_err := validate_knot_axis(s.knots_v, s.deg_v, s.nv); axis_err != .None {
+		return {}, {}, axis_err
+	}
+	// `validate_knot_axis` already rejects non-finite/descending knots; the explicit
+	// `knots_sane` pass states the exact contract the unchecked kernel relies on.
+	if !knots_sane(s.knots_u) || !knots_sane(s.knots_v) {
+		return {}, {}, .Invalid_Knots
+	}
+	if !project_ctrl_valid(s.ctrl) || !project_weights_valid(s.weights) {
+		return {}, {}, .Invalid_Knots
+	}
+	return {s.knots_u[s.deg_u], s.knots_v[s.deg_v]}, {s.knots_u[s.nu], s.knots_v[s.nv]}, .None
+}
+
 @(private = "file")
 project_grid :: proc(lo, hi: f64, i, count: int) -> f64 {
 	return hi if i == count else lo + (hi - lo) * (f64(i) / f64(count))
@@ -146,6 +180,9 @@ curve_closest_point :: proc(
 		return {}, .Invalid_Knots
 	}
 	best: f64
+	// Seed the scan with squared distances: `sqrt` is only needed for the reported
+	// distance, so the sample loop compares `d2` directly against the best `d2`.
+	tol2 := tol * tol
 	for i in 0..=samples {
 		u := project_grid(lo, hi, i, samples)
 		p, eval_err := curve_eval(c, u)
@@ -174,7 +211,7 @@ curve_closest_point :: proc(
 		if !project_is_finite(g) || !project_is_finite(speed2) {
 			break
 		}
-		if best <= tol * tol || project_active(res.u, lo, hi, g) ||
+		if best <= tol2 || project_active(res.u, lo, hi, g) ||
 		   (speed2 > 0 && math.abs(g) <= tol * math.sqrt(speed2)) {
 			res.converged = true
 			break
@@ -234,7 +271,10 @@ project_positions :: proc(
 	u, v: f64,
 ) -> (p1, p2: [3]f64, err: Basis_Error) {
 	if job.s != nil {
-		sample, sample_err := surface_eval_sample(job.s, u, v)
+		// The surface was validated once at the solver entry point, so the trial
+		// samples of the line search can skip `surface_eval_sample`'s per-call
+		// structural/knot checks.
+		sample, sample_err := surface_eval_sample_unchecked(job.s, u, v)
 		return sample.pos, job.target, sample_err
 	}
 	p1, err = curve_eval(job.c1, u)
@@ -254,6 +294,7 @@ project_refine :: proc(
 ) -> Basis_Error {
 	d := res.p1 - res.p2
 	best := la.dot(d, d)
+	tol2 := tol * tol
 	for iter in 0..=max_iters {
 		u, v := res.u1, res.u2
 		p, q, du, dv, duu, duv, dvv: [3]f64
@@ -283,7 +324,7 @@ project_refine :: proc(
 		}
 		fix_u := project_active(u, job.lo[0], job.hi[0], gu)
 		fix_v := project_active(v, job.lo[1], job.hi[1], gv)
-		if best <= tol * tol ||
+		if best <= tol2 ||
 		   ((fix_u || math.abs(gu) <= tol * math.sqrt(e)) &&
 		    (fix_v || math.abs(gv) <= tol * math.sqrt(g))) {
 			res.converged = true
@@ -321,8 +362,11 @@ project_refine :: proc(
 		}
 		accepted := false
 		for _ in 0..<24 {
-			x := clamp(u + su, job.lo[0], job.hi[0])
-			y := clamp(v + sv, job.lo[1], job.hi[1])
+			// `su`/`sv` are already domain-clamped deltas above, and halving them
+			// only moves back towards the in-domain `u`/`v`, so no re-clamp is
+			// needed here.
+			x := u + su
+			y := v + sv
 			if x == u && y == v {
 				break
 			}
@@ -378,33 +422,23 @@ surface_closest_point_hinted :: proc(
 	max_iters := 24,
 	tol := 1e-8,
 ) -> (res: Surface_Closest, err: Basis_Error) {
-	if s == nil {
-		return {}, .Invalid_Degree
-	}
-	if grid_u < 1 || grid_v < 1 || max_iters < 0 ||
-	   (len(s.weights) != 0 && len(s.weights) != len(s.ctrl)) {
+	if grid_u < 1 || grid_v < 1 || max_iters < 0 {
 		return {}, .Invalid_Knots
 	}
 	if !project_vec_finite(target) || !project_is_finite(tol) || !(tol > 0) ||
 	   !project_is_finite(dist_accept) || !(dist_accept >= 0) {
 		return {}, .Invalid_Knots
 	}
-	if !project_ctrl_valid(s.ctrl) || !project_weights_valid(s.weights) {
-		return {}, .Invalid_Knots
+	// One structural + knot pass for the whole solve; every sample below is unchecked.
+	lo, hi, domain_err := project_surface_domain(s)
+	if domain_err != .None {
+		return {}, domain_err
 	}
-	job := Projection_Problem{s = s, target = target}
-	job.lo[0], job.hi[0], err = project_domain(s.knots_u, s.deg_u, s.nu)
-	if err != .None {
-		return {}, err
-	}
-	job.lo[1], job.hi[1], err = project_domain(s.knots_v, s.deg_v, s.nv)
-	if err != .None {
-		return {}, err
-	}
+	job := Projection_Problem{s = s, target = target, lo = lo, hi = hi}
 	if project_is_finite(u_hint) && project_is_finite(v_hint) {
 		uh := clamp(u_hint, job.lo[0], job.hi[0])
 		vh := clamp(v_hint, job.lo[1], job.hi[1])
-		sample, eval_err := surface_eval_sample(s, uh, vh)
+		sample, eval_err := surface_eval_sample_unchecked(s, uh, vh)
 		if eval_err == .None {
 			best: Curve_Pair_Closest
 			if project_seed(&best, uh, vh, sample.pos, target, true) {
@@ -420,7 +454,7 @@ surface_closest_point_hinted :: proc(
 		u := project_grid(job.lo[0], job.hi[0], i, grid_u)
 		for j in 0..=grid_v {
 			v := project_grid(job.lo[1], job.hi[1], j, grid_v)
-			sample, eval_err := surface_eval_sample(s, u, v)
+			sample, eval_err := surface_eval_sample_unchecked(s, u, v)
 			if eval_err != .None {
 				return {}, eval_err
 			}
@@ -447,11 +481,7 @@ surface_closest_point :: proc(
 	max_iters := 24,
 	tol := 1e-8,
 ) -> (res: Surface_Closest, err: Basis_Error) {
-	if s == nil {
-		return {}, .Invalid_Degree
-	}
-	if grid_u < 1 || grid_v < 1 || max_iters < 0 ||
-	   (len(s.weights) != 0 && len(s.weights) != len(s.ctrl)) {
+	if grid_u < 1 || grid_v < 1 || max_iters < 0 {
 		return {}, .Invalid_Knots
 	}
 	if !project_vec_finite(target) {
@@ -460,25 +490,19 @@ surface_closest_point :: proc(
 	if !project_is_finite(tol) || !(tol > 0) {
 		return {}, .Invalid_Knots
 	}
-	if !project_ctrl_valid(s.ctrl) || !project_weights_valid(s.weights) {
-		return {}, .Invalid_Knots
+	// One structural + knot pass for the whole solve; every sample below is unchecked.
+	lo, hi, domain_err := project_surface_domain(s)
+	if domain_err != .None {
+		return {}, domain_err
 	}
-	job := Projection_Problem{s = s, target = target}
-	job.lo[0], job.hi[0], err = project_domain(s.knots_u, s.deg_u, s.nu)
-	if err != .None {
-		return {}, err
-	}
-	job.lo[1], job.hi[1], err = project_domain(s.knots_v, s.deg_v, s.nv)
-	if err != .None {
-		return {}, err
-	}
+	job := Projection_Problem{s = s, target = target, lo = lo, hi = hi}
 	best: Curve_Pair_Closest
 	seeded := false
 	for i in 0..=grid_u {
 		u := project_grid(job.lo[0], job.hi[0], i, grid_u)
 		for j in 0..=grid_v {
 			v := project_grid(job.lo[1], job.hi[1], j, grid_v)
-			sample, eval_err := surface_eval_sample(s, u, v)
+			sample, eval_err := surface_eval_sample_unchecked(s, u, v)
 			if eval_err != .None {
 				return {}, eval_err
 			}

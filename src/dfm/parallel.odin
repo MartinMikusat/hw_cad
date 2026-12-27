@@ -14,6 +14,8 @@ import "hwcad:mesh"
 
 PARALLEL_MIN_TRIS    :: 2048 // Below this triangle count one direct pass beats thread spawn cost.
 MAX_PROCESS_WORKERS  :: 4    // One dedicated worker per process check; fixed, no fragile OS queries.
+MAX_FUSED_WORKERS    :: 8    // Thickness wave honours up to 8 cores (process checks stay at 4).
+MAX_FUSED_CHUNKS     :: 32   // Small sample slices per fused wave; balances spatially skewed STLs.
 PARALLEL_MIN_SAMPLES :: 256  // Below this ray-sample count a part is too small to pay for chunking.
 
 PROCESS_ORDER := [MAX_PROCESS_WORKERS]Process{.Printing, .Molding, .CNC, .Sheet}
@@ -76,8 +78,10 @@ all_reports_destroy :: proc(ar: ^All_Reports) {
 	ar^ = {}
 }
 
-// Resolves the worker count: tiny meshes stay on the calling thread, 0 auto-selects one worker
-// per process check (the four checks are fully independent, so 4 is the natural saturation point).
+// Resolves the worker count: tiny meshes stay on the calling thread, 0 auto-selects one worker per
+// process check (the four checks are fully independent, so 4 is the natural saturation point).
+// Callers may request more than MAX_PROCESS_WORKERS: the fused thickness/undercut wave scales to
+// MAX_FUSED_WORKERS, while the process-check phase is separately clamped to MAX_PROCESS_WORKERS.
 resolve_workers :: proc(num_threads: int, tri_count: int) -> int {
 	if tri_count < PARALLEL_MIN_TRIS {
 		return 1
@@ -85,7 +89,7 @@ resolve_workers :: proc(num_threads: int, tri_count: int) -> int {
 	if num_threads <= 0 {
 		return MAX_PROCESS_WORKERS
 	}
-	return clamp(num_threads, 1, MAX_PROCESS_WORKERS)
+	return clamp(num_threads, 1, MAX_FUSED_WORKERS)
 }
 
 Worker_Ctx :: struct {
@@ -123,7 +127,7 @@ undercut_worker :: proc(t: ^thread.Thread) {
 	ctx.count = count_z_undercuts(ctx.m, ctx.b, ctx.max_rays, ctx.ext)
 }
 
-// One disjoint slice of the fused wall-thickness + undercut wave. Each worker owns its own output
+// One disjoint slice of the fused wall-thickness + undercut wave. Each slice owns its own output
 // buffer and its own undercut counter, so no state is shared and the concatenation in chunk order
 // is a pure multiset union — sorting it downstream is bit-identical to the serial pass.
 Thickness_Chunk :: struct {
@@ -151,13 +155,29 @@ fused_chunk_run :: proc(c: ^Thickness_Chunk) {
 	c.undercuts = count_z_undercuts_range(c.m, c.b, c.start, c.end, c.step, c.uc_eps, c.uc_max_dist, c.tri_n)
 }
 
-fused_chunk_worker :: proc(t: ^thread.Thread) {
-	fused_chunk_run((^Thickness_Chunk)(t.data))
+// Static interleaved assignment of the small sample slices: worker `first` owns chunks
+// `first, first + stride, first + 2*stride, ...`. Chunk sets stay disjoint and read-only, so no
+// atomics and no shared counter are needed while the load still spreads evenly over the mesh.
+Fused_Worker_Ctx :: struct {
+	chunks: []Thickness_Chunk,
+	first:  int,
+	stride: int,
 }
 
-// Multi-threaded thickness + undercut wave: `workers` contiguous sample-index chunks, main thread
-// runs chunk 0 (saving one spawn), the four process checks then run inline off the shared stats
-// (measured at ~1.2% of total time, so extra threads there were pure overhead).
+fused_worker :: proc(t: ^thread.Thread) {
+	ctx := (^Fused_Worker_Ctx)(t.data)
+	for i := ctx.first; i < len(ctx.chunks); i += ctx.stride {
+		fused_chunk_run(&ctx.chunks[i])
+	}
+}
+
+// Multi-threaded thickness + undercut wave: `workers` threads drain `n_chunks` small contiguous
+// sample-index slices, interleaved statically so a spatially sorted STL (dense thread regions next
+// to flat base regions) no longer leaves one worker running 2x-3x longer than its peers — the old
+// `workers`-sized contiguous split was the source of the 77 ms outlier. Every slice is disjoint, so
+// the chunk-order concatenation is a pure multiset union, bit-identical to the serial pass. Main
+// thread drains worker slot 0 (saving one spawn), the four process checks then run inline off the
+// shared stats (measured at ~1.2% of total time, so extra threads there were pure overhead).
 check_all_fused :: proc(
 	m: ^mesh.Tri_Mesh,
 	b: ^mesh.BVH,
@@ -180,27 +200,32 @@ check_all_fused :: proc(
 		uc_max_dist = ext[2] + 2.0
 	}
 
-	w := clamp(workers, 1, MAX_PROCESS_WORKERS)
-	ctxs: [MAX_PROCESS_WORKERS]Thickness_Chunk
-	chunk_outs: [MAX_PROCESS_WORKERS][dynamic]f32
-	threads: [MAX_PROCESS_WORKERS]^thread.Thread
+	w := clamp(workers, 1, MAX_FUSED_WORKERS)
+	// Many small slices (>= 4 per worker) instead of `w` huge ones: with ~32 chunks a skewed mesh
+	// balances to within a chunk while per-chunk overhead stays negligible for >= 256 samples.
+	n_chunks := min(MAX_FUSED_CHUNKS, max(w * 4, n_samples / 128))
+	n_chunks = clamp(n_chunks, w, n_samples)
+	chunks: [MAX_FUSED_CHUNKS]Thickness_Chunk
+	chunk_outs: [MAX_FUSED_CHUNKS][dynamic]f32
+	ctxs: [MAX_FUSED_WORKERS]Fused_Worker_Ctx
+	threads: [MAX_FUSED_WORKERS]^thread.Thread
 	// Released on every return path, including the nil-thread inline fallbacks below.
 	defer {
-		for i := 0; i < w; i += 1 {
+		for i := 0; i < n_chunks; i += 1 {
 			delete(chunk_outs[i])
 		}
 	}
 
-	base := n_samples / w
-	extra := n_samples % w
+	base := n_samples / n_chunks
+	extra := n_samples % n_chunks
 	start := 0
-	for i := 0; i < w; i += 1 {
+	for i := 0; i < n_chunks; i += 1 {
 		chunk_n := base
 		if i < extra {
 			chunk_n += 1
 		}
 		chunk_outs[i] = make([dynamic]f32, 0, max(chunk_n, 1), allocator)
-		ctxs[i] = Thickness_Chunk{
+		chunks[i] = Thickness_Chunk{
 			m           = m,
 			b           = b,
 			out         = &chunk_outs[i],
@@ -218,10 +243,13 @@ check_all_fused :: proc(
 
 	started := 0
 	for i := 1; i < w; i += 1 {
-		th := thread.create(fused_chunk_worker)
+		ctxs[i] = Fused_Worker_Ctx{chunks = chunks[:n_chunks], first = i, stride = w}
+		th := thread.create(fused_worker)
 		if th == nil {
-			// Nil thread: run this chunk inline instead of losing its samples entirely.
-			fused_chunk_run(&ctxs[i])
+			// Nil thread: run this worker's slices inline instead of losing their samples.
+			for k := i; k < n_chunks; k += w {
+				fused_chunk_run(&chunks[k])
+			}
 			continue
 		}
 		th.data = &ctxs[i]
@@ -229,8 +257,10 @@ check_all_fused :: proc(
 		started += 1
 		thread.start(th)
 	}
-	// Run chunk 0 on the main thread while helpers execute chunks 1..w-1 concurrently.
-	fused_chunk_run(&ctxs[0])
+	// Drain worker slot 0 on the main thread while helpers execute theirs concurrently.
+	for i := 0; i < n_chunks; i += w {
+		fused_chunk_run(&chunks[i])
+	}
 	for i := 0; i < started; i += 1 {
 		thread.join(threads[i])
 		thread.destroy(threads[i])
@@ -238,16 +268,16 @@ check_all_fused :: proc(
 
 	total := 0
 	undercut_count := 0
-	for i := 0; i < w; i += 1 {
+	for i := 0; i < n_chunks; i += 1 {
 		total += len(chunk_outs[i])
-		undercut_count += ctxs[i].undercuts
+		undercut_count += chunks[i].undercuts
 	}
 
 	ts := Thickness_Stats{}
 	if total > 0 {
 		samples := make([]f32, total, allocator)
 		off := 0
-		for i := 0; i < w; i += 1 {
+		for i := 0; i < n_chunks; i += 1 {
 			n := len(chunk_outs[i])
 			if n == 0 {
 				continue
@@ -332,8 +362,11 @@ check_all :: proc(
 
 	ctxs: [MAX_PROCESS_WORKERS]Worker_Ctx
 	threads: [MAX_PROCESS_WORKERS]^thread.Thread
+	// Only four process checks exist, so the phase never needs more than MAX_PROCESS_WORKERS even
+	// when the caller asked for (and the fused ray wave used) up to MAX_FUSED_WORKERS cores.
+	proc_workers := min(workers, MAX_PROCESS_WORKERS)
 	started := 0
-	for i := 0; i < workers; i += 1 {
+	for i := 0; i < proc_workers; i += 1 {
 		ctxs[i] = Worker_Ctx{
 			m              = m,
 			b              = b,
@@ -343,12 +376,12 @@ check_all :: proc(
 			allocator      = allocator,
 			reports        = &ar,
 			first          = i,
-			stride         = workers,
+			stride         = proc_workers,
 		}
 		w := thread.create(process_worker)
 		if w == nil {
 			// Fall back inline for this worker's slice instead of crashing on nil thread.
-			for k := i; k < MAX_PROCESS_WORKERS; k += workers {
+			for k := i; k < MAX_PROCESS_WORKERS; k += proc_workers {
 				r := check_with_thickness(m, b, PROCESS_ORDER[k], ts, cfg, allocator, undercut_count)
 				report_own_messages(&r, allocator)
 				report_slot(&ar, k)^ = r

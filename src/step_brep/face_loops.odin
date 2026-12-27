@@ -79,6 +79,47 @@ resolve_vertex_point :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> ([3]f64, b
 	return pt, true
 }
 
+// Adjacent ORIENTED_EDGEs in a closed loop always share a VERTEX_POINT
+// (`edge[i].v_end == edge[i+1].v_start`, and `edge[last].v_end == edge[0].v_start`), and a
+// face's vertices are touched at least twice by its own edges. Re-resolving a shared
+// vertex costs a `file_find_entity` plus two `parse_args` arena allocations
+// (VERTEX_POINT + CARTESIAN_POINT), so a two-slot id -> point cache removes that duplicate
+// work from every edge in the walk. Vertex ids are global, so the cache stays valid across
+// the loops of one face (and one loop may revisit a vertex).
+Vertex_Pt_Cache :: struct {
+	ids:  [2]u32,
+	pts:  [2][3]f64,
+	have: [2]bool,
+	next: int,
+}
+
+// `resolve_vertex_point` with the loop-local cache in front of it. Cached points
+// already passed `is_finite_pt` inside `resolve_vertex_point`, so a hit is exactly as
+// trustworthy as a fresh resolve.
+resolve_vertex_point_cached :: proc(
+	f: ^p21.File,
+	id: u32,
+	scale_mm: f64,
+	cache: ^Vertex_Pt_Cache,
+) -> ([3]f64, bool) {
+	if cache != nil {
+		for i in 0 ..< 2 {
+			if cache.have[i] && cache.ids[i] == id {
+				return cache.pts[i], true
+			}
+		}
+	}
+	pt, ok := resolve_vertex_point(f, id, scale_mm)
+	if ok && cache != nil {
+		slot := cache.next
+		cache.ids[slot] = id
+		cache.pts[slot] = pt
+		cache.have[slot] = true
+		cache.next = 1 - slot
+	}
+	return pt, ok
+}
+
 dist3_sq :: proc(a, b: [3]f64) -> f64 {
 	dx := a[0] - b[0]
 	dy := a[1] - b[1]
@@ -188,12 +229,21 @@ append_edge_curve_samples :: proc(
 ) {
 	if f == nil || out == nil || !is_finite_scale(scale_mm) { return }
 	if !is_finite_pt(p_start) || !is_finite_pt(p_end) { return }
-	segs := clamp(curve_segs, 4, FACE_LOOP_MAX_SEGS)
 	ent, ok := unwrap_curve_ent(f, curve_id)
 	if !ok {
 		append_loop_point(out, p_start)
 		return
 	}
+	// LINE fast path: a line carries no interior samples, so the B-spline probe and the
+	// `extract_analytic_curve` frame construction (and its `parse_args` arena alloc) are
+	// pure waste. Lines are the large majority of STEP edges, so this is the hottest
+	// early-out in the walk. `extract_analytic_curve` already falls back to exactly this
+	// single point for `.Line`, so the emitted geometry is bit-identical.
+	if !ent.is_complex && ent.type_name == "LINE" {
+		append_loop_point(out, p_start)
+		return
+	}
+	segs := clamp(curve_segs, 4, FACE_LOOP_MAX_SEGS)
 
 	// `unwrap_curve_ent` already peels SURFACE_CURVE/SEAM_CURVE/INTERSECTION_CURVE wrappers and
 	// rejects PCURVE, so every entity sampled below is a 3D basis curve. Keep the pcurve exclusion
@@ -467,6 +517,7 @@ append_oriented_edge :: proc(
 	scale_mm: f64,
 	curve_segs: int,
 	out: ^[dynamic][3]f64,
+	vcache: ^Vertex_Pt_Cache = nil,
 ) -> bool {
 	if f == nil || oe == nil || out == nil {
 		return false
@@ -492,8 +543,8 @@ append_oriented_edge :: proc(
 	same_sense, ok_ss := step_boolean(eargs[4])
 	if !ok_ss { return false }
 
-	v0, ok_v0 := resolve_vertex_point(f, eargs[1].ref_id, scale_mm)
-	v1, ok_v1 := resolve_vertex_point(f, eargs[2].ref_id, scale_mm)
+	v0, ok_v0 := resolve_vertex_point_cached(f, eargs[1].ref_id, scale_mm, vcache)
+	v1, ok_v1 := resolve_vertex_point_cached(f, eargs[2].ref_id, scale_mm, vcache)
 	if !ok_v0 || !ok_v1 { return false }
 	// Degenerate/degenerate-numeric vertices (NaN/Inf from a malformed or zero-scale
 	// CARTESIAN_POINT) would poison every point appended for this edge: skip just the edge.
@@ -516,6 +567,7 @@ fill_edge_loop :: proc(
 	scale_mm: f64,
 	curve_segs: int,
 	out: ^[dynamic][3]f64,
+	vcache: ^Vertex_Pt_Cache = nil,
 ) {
 	if f == nil || loop_ent == nil || out == nil { return }
 	// Hoisted before any parsing: a non-finite/zero scale makes every edge in this loop
@@ -527,13 +579,19 @@ fill_edge_loop :: proc(
 	largs := step_values_bounded(&lpa, lpa.top)
 	if len(largs) < 2 || largs[1].kind != .List { return }
 	edge_refs := step_values_bounded(&lpa, largs[1].list)
+	// Every edge emits at least one sample, so the walk would otherwise regrow (and copy)
+	// the arena-backed point buffer along a log2 chain of doublings. One reservation keeps
+	// the append path allocation-free for the whole loop.
+	if n := len(edge_refs); n > 0 && cap(out) < n {
+		reserve(out, min(n, FACE_LOOP_MAX_POINTS))
+	}
 	n_edges := 0
 	for oeref in edge_refs {
 		if n_edges >= FACE_LOOP_MAX_EDGES { break }
 		if oeref.kind != .Ref { continue }
 		oe, ok_oe := p21.file_find_entity(f, oeref.ref_id)
 		if !ok_oe || oe.type_name != "ORIENTED_EDGE" { continue }
-		if append_oriented_edge(f, oe, scale_mm, curve_segs, out) {
+		if append_oriented_edge(f, oe, scale_mm, curve_segs, out, vcache) {
 			n_edges += 1
 		}
 	}
@@ -570,6 +628,11 @@ extract_face_loops_3d :: proc(
 
 	has_vloop := false
 	vloop_pt := [3]f64{}
+	// One vertex cache per face: a face's edges share vertices between consecutive
+	// ORIENTED_EDGEs of the same loop and often across its other loops too (inner/outer
+	// boundary pairs), so this removes the duplicate `file_find_entity` + two `parse_args`
+	// arena allocations per repeated VERTEX_POINT.
+	vcache: Vertex_Pt_Cache
 	for b in fi.bounds {
 		if len(loops_dyn) >= FACE_LOOP_MAX_BOUNDS { break }
 		loop_ent, ok_l := p21.file_find_entity(f, b.loop_id)
@@ -582,7 +645,7 @@ extract_face_loops_3d :: proc(
 			if has_vloop_ref { vertex_id = largs[1].ref_id }
 			p21.parsed_args_destroy(&lpa)
 			if has_vloop_ref {
-				if vpt, ok_v := resolve_vertex_point(f, vertex_id, scale_mm); ok_v {
+				if vpt, ok_v := resolve_vertex_point_cached(f, vertex_id, scale_mm, &vcache); ok_v {
 					has_vloop = true
 					vloop_pt = vpt
 				}
@@ -595,7 +658,7 @@ extract_face_loops_3d :: proc(
 		// The parsed arg buffer backs the ORIENTED_EDGE ref list, so it must outlive the
 		// whole walk: `fill_edge_loop` owns that scope with a procedure-level `defer`.
 		pts := make([dynamic][3]f64, 0, 32, context.temp_allocator)
-		fill_edge_loop(f, loop_ent, scale_mm, curve_segs, &pts)
+		fill_edge_loop(f, loop_ent, scale_mm, curve_segs, &pts, &vcache)
 		// Every appended sample already passed `is_finite_pt`, so the temp buffer holds
 		// exactly the publishable points; clone it at exact size into the caller's allocator.
 		if len(pts) < 3 {

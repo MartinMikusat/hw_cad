@@ -42,6 +42,12 @@ conformal_trim_loop_bbox :: struct {
 // with zero heap traffic. The linear scan stays cheaper than hashing at this cap.
 CELL_VERT_CACHE_CAP :: 64
 
+// Largest clipped ring that is fan-triangulated without `poly.triangulate`.
+// Clipped NURBS boundary cells are 3- to 8-gons in practice, so this cap keeps
+// the whole convex fan path stack-only (16 * 16 B) and leaves pathological
+// clips to the general ear-clipping/Delaunay fallback.
+CONFORMAL_TRIM_FAN_MAX :: 16
+
 conformal_trim_cached_vert :: struct {
 	pt:       poly.Point64,
 	pos_f32:  [3]f32,
@@ -66,12 +72,21 @@ conformal_trim_cell :: proc(
 	// A loop that lies strictly inside the cell crosses no edge, so the scan
 	// below cannot see it. Treat the cell as a boundary cell instead of silently
 	// dropping a small interior island (or hole and the island it encloses).
-	for bb in bboxes {
-		if bb.lo.x > bb.hi.x || bb.lo.y > bb.hi.y {
-			continue // inverted sentinel of an empty loop
-		}
-		if bb.lo.x > lo.x && bb.hi.x < hi.x && bb.lo.y > lo.y && bb.hi.y < hi.y {
+	// A single-loop region (by far the common case) needs one test, not a loop.
+	if len(region) == 1 && len(bboxes) == 1 {
+		bb := bboxes[0]
+		sane := bb.lo.x <= bb.hi.x && bb.lo.y <= bb.hi.y
+		if sane && bb.lo.x > lo.x && bb.hi.x < hi.x && bb.lo.y > lo.y && bb.hi.y < hi.y {
 			return .On_Boundary
+		}
+	} else {
+		for bb in bboxes {
+			if bb.lo.x > bb.hi.x || bb.lo.y > bb.hi.y {
+				continue // inverted sentinel of an empty loop
+			}
+			if bb.lo.x > lo.x && bb.hi.x < hi.x && bb.lo.y > lo.y && bb.hi.y < hi.y {
+				return .On_Boundary
+			}
 		}
 	}
 	inside := false
@@ -260,6 +275,34 @@ conformal_trim_ring_doubled_area :: proc(ring: poly.Path64) -> (area: i64, ok: b
 	return area, area != 0
 }
 
+// A simple ring is convex exactly when every consecutive cross product keeps
+// one strict sign; a zero product means a collinear (or duplicated) run, which
+// also rules out the fan because the fan triangle would be degenerate there.
+// Strict convexity makes the `(0, i, i + 1)` fan cover exactly the interior, so
+// no ear clipping or CDT is needed on the clipped-cell hot path.
+conformal_trim_ring_strictly_convex :: proc(ring: poly.Path64) -> bool {
+	n := len(ring)
+	if n < 3 || n > CONFORMAL_TRIM_FAN_MAX {
+		return false
+	}
+	pos, neg: bool
+	for i in 0 ..< n {
+		c := poly.cross(ring[i], ring[(i + 1) % n], ring[(i + 2) % n])
+		if c == 0 {
+			return false
+		}
+		if c > 0 {
+			pos = true
+		} else {
+			neg = true
+		}
+		if pos && neg {
+			return false
+		}
+	}
+	return true
+}
+
 // The caller owns the returned slice. The normalized rings and per-cell
 // polygons live only for this call, including when a later cell fails.
 conformal_trim_tessellate_nurbs :: proc(
@@ -442,13 +485,22 @@ conformal_trim_tessellate_nurbs :: proc(
 				// whole region would make every boundary cell scan all loops.
 				near := make(poly.Paths64, len(region), temp)
 				nn := 0
-				for path, pi in region {
-					bb := bboxes[pi]
-					if bb.hi.x < x0 || bb.lo.x > x1 || bb.hi.y < y0 || bb.lo.y > y1 {
-						continue
+				if len(region) == 1 {
+					// Single-loop region: one hoisted bbox test instead of a scan.
+					bb := bboxes[0]
+					if !(bb.hi.x < x0 || bb.lo.x > x1 || bb.hi.y < y0 || bb.lo.y > y1) {
+						near[0] = region[0]
+						nn = 1
 					}
-					near[nn] = path
-					nn += 1
+				} else {
+					for path, pi in region {
+						bb := bboxes[pi]
+						if bb.hi.x < x0 || bb.lo.x > x1 || bb.hi.y < y0 || bb.lo.y > y1 {
+							continue
+						}
+						near[nn] = path
+						nn += 1
+					}
 				}
 				// rect_clip clips individual loops independently (no even-odd hole subtraction),
 				// so use the fast rect_clip path when the face has a single outer loop and fall
@@ -471,6 +523,44 @@ conformal_trim_tessellate_nurbs :: proc(
 					stats.skipped_cells += 1
 					continue
 				}
+				cell_cache: conformal_trim_vert_cache
+				// A clipped cell is nearly always a single small convex ring. Fan
+				// triangulating it inline skips `poly.triangulate` (scratch arena
+				// create/destroy, ear-clipping, active-list memmoves) entirely.
+				if len(cut) == 1 {
+					cring := cut[0]
+					if len(cring) >= 3 && len(cring) <= CONFORMAL_TRIM_FAN_MAX {
+						// Clipping on a cell edge repeats points; a duplicate would
+						// make a degenerate fan triangle and a zero cross product.
+						fan: [CONFORMAL_TRIM_FAN_MAX]poly.Point64
+						fn_n := 0
+						for p in cring {
+							if fn_n > 0 && fan[fn_n - 1] == p {
+								continue
+							}
+							fan[fn_n] = p
+							fn_n += 1
+						}
+						if fn_n > 1 && fan[fn_n - 1] == fan[0] {
+							fn_n -= 1 // closing duplicate
+						}
+						if fn_n >= 3 && conformal_trim_ring_strictly_convex(fan[:fn_n]) {
+							fan_ok := true
+							for k in 1 ..< fn_n - 1 {
+								if !conformal_trim_emit(&grid, {fan[0], fan[k], fan[k + 1]}, &cell_cache) {
+									fan_ok = false
+									break
+								}
+							}
+							poly.destroy_paths(cut, temp)
+							if !fan_ok {
+								return nil, {}, false
+							}
+							stats.clipped_cells += 1
+							continue
+						}
+					}
+				}
 				// Ear clipping is far cheaper than Delaunay on tiny clips.
 				max_len := 0
 				for path in cut {
@@ -485,7 +575,6 @@ conformal_trim_tessellate_nurbs :: proc(
 					return nil, {}, false
 				}
 				emit_ok := true
-				cell_cache: conformal_trim_vert_cache
 				for face in faces {
 					if len(face) != 3 || !conformal_trim_emit(&grid, {face[0], face[1], face[2]}, &cell_cache) {
 						emit_ok = false

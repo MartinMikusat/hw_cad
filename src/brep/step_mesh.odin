@@ -203,6 +203,60 @@ tessellate_planar_face :: proc(
 	out: ^[dynamic][3][3]f32,
 ) -> bool {
 	if len(rf.loops) == 0 { return false }
+	tn := s.frame.z_dir if rf.same_sense else [3]f64{-s.frame.z_dir[0], -s.frame.z_dir[1], -s.frame.z_dir[2]}
+	// P5: direct 3D fast path. A single convex loop needs neither the scaled hw_polygon CDT nor any
+	// analytic surface evaluation: the loop points are already 3D, so fan-triangulate them in place.
+	if len(rf.loops) == 1 {
+		pts := rf.loops[0].pts
+		if len(pts) > 1 && pts[0] == pts[len(pts) - 1] {
+			pts = pts[:len(pts) - 1]
+		}
+		if len(pts) == 3 {
+			before := len(out)
+			append_oriented_tri(out, pts[0], pts[1], pts[2], tn)
+			if len(out) > before {
+				return true
+			}
+		} else if len(pts) >= 4 && len(pts) <= 64 {
+			uv: [64][2]f64 = ---
+			max_e2 := 0.0
+			for p, i in pts {
+				d := p - s.frame.origin
+				uv[i][0] = step_brep.vec3_dot(d, s.frame.x_dir)
+				uv[i][1] = step_brep.vec3_dot(d, s.frame.y_dir)
+				q := pts[(i + 1) % len(pts)]
+				ed := q - p
+				e2 := ed[0] * ed[0] + ed[1] * ed[1] + ed[2] * ed[2]
+				if e2 > max_e2 { max_e2 = e2 }
+			}
+			// Collinear vertices would make the cross product pure rounding noise and flip the
+			// sign test arbitrarily, so only turn-angles above the edge-scale epsilon count.
+			eps := 1e-12 * max_e2
+			sign := 0.0
+			convex := true
+			for i := 0; i < len(pts); i += 1 {
+				prev := uv[(i + len(pts) - 1) % len(pts)]
+				cur := uv[i]
+				next := uv[(i + 1) % len(pts)]
+				c := (cur[0] - prev[0]) * (next[1] - cur[1]) - (cur[1] - prev[1]) * (next[0] - cur[0])
+				if math.abs(c) <= eps { continue }
+				if sign != 0 && c * sign < 0 {
+					convex = false
+					break
+				}
+				sign = c
+			}
+			if convex && sign != 0 {
+				before := len(out)
+				for i := 1; i + 1 < len(pts); i += 1 {
+					append_oriented_tri(out, pts[0], pts[i], pts[i + 1], tn)
+				}
+				if len(out) > before {
+					return true
+				}
+			}
+		}
+	}
 	scale_inv := i64(10_000)
 	paths := make(poly.Paths64, len(rf.loops), context.temp_allocator)
 	for loop, li in rf.loops {
@@ -231,12 +285,19 @@ tessellate_planar_face :: proc(
 	if !ok_t || len(tris) == 0 {
 		return false
 	}
-	tn := s.frame.z_dir if rf.same_sense else [3]f64{-s.frame.z_dir[0], -s.frame.z_dir[1], -s.frame.z_dir[2]}
 	for tri in tris {
 		if len(tri) != 3 { continue }
-		p0, _ := step_brep.analytic_surface_eval(s, sketch2d.grid_to_mm(tri[0].x, scale_inv), sketch2d.grid_to_mm(tri[0].y, scale_inv))
-		p1, _ := step_brep.analytic_surface_eval(s, sketch2d.grid_to_mm(tri[1].x, scale_inv), sketch2d.grid_to_mm(tri[1].y, scale_inv))
-		p2, _ := step_brep.analytic_surface_eval(s, sketch2d.grid_to_mm(tri[2].x, scale_inv), sketch2d.grid_to_mm(tri[2].y, scale_inv))
+		u0 := sketch2d.grid_to_mm(tri[0].x, scale_inv)
+		v0 := sketch2d.grid_to_mm(tri[0].y, scale_inv)
+		u1 := sketch2d.grid_to_mm(tri[1].x, scale_inv)
+		v1 := sketch2d.grid_to_mm(tri[1].y, scale_inv)
+		u2 := sketch2d.grid_to_mm(tri[2].x, scale_inv)
+		v2 := sketch2d.grid_to_mm(tri[2].y, scale_inv)
+		// P5: a planar surface point is exactly frame.origin + u*x_dir + v*y_dir, so inline the
+		// closed form instead of paying three analytic_surface_eval dispatches per triangle.
+		p0 := s.frame.origin + u0 * s.frame.x_dir + v0 * s.frame.y_dir
+		p1 := s.frame.origin + u1 * s.frame.x_dir + v1 * s.frame.y_dir
+		p2 := s.frame.origin + u2 * s.frame.x_dir + v2 * s.frame.y_dir
 		append_oriented_tri(out, p0, p1, p2, tn)
 	}
 	return true
@@ -489,16 +550,30 @@ tessellate_curved_analytic_face :: proc(
 			if s.kind == .Torus && (v_hi - v_lo) > math.PI {
 				v_lo, v_hi = v_hi, v_lo + 2.0 * math.PI
 			}
+			// P6: evaluate the surface once per grid node ((nu+1)*(nv+1) evals) instead of four
+			// times per quad, matching Special case 2b; the grid nodes carry the exact same
+			// parameter values the per-quad calls used, so the emitted triangles are unchanged.
+			stride := nu + 1
+			pos_grid := make([][3]f64, stride * (nv + 1), context.temp_allocator)
+			nrm_grid := make([][3]f64, stride * (nv + 1), context.temp_allocator)
+			for iv := 0; iv <= nv; iv += 1 {
+				vv := v_lo + (v_hi - v_lo) * f64(iv) / f64(nv)
+				row := iv * stride
+				for iu := 0; iu <= nu; iu += 1 {
+					gp, gn := step_brep.analytic_surface_eval(s, 2.0 * math.PI * f64(iu) / f64(nu), vv)
+					pos_grid[row + iu] = gp
+					nrm_grid[row + iu] = gn
+				}
+			}
 			for iv := 0; iv < nv; iv += 1 {
-				va := v_lo + (v_hi - v_lo) * f64(iv) / f64(nv)
-				vb := v_lo + (v_hi - v_lo) * f64(iv + 1) / f64(nv)
+				r0 := iv * stride
+				r1 := r0 + stride
 				for iu := 0; iu < nu; iu += 1 {
-					ua := 2.0 * math.PI * f64(iu) / f64(nu)
-					ub := 2.0 * math.PI * f64(iu + 1) / f64(nu)
-					p00, n00 := step_brep.analytic_surface_eval(s, ua, va)
-					p10, _ := step_brep.analytic_surface_eval(s, ub, va)
-					p11, _ := step_brep.analytic_surface_eval(s, ub, vb)
-					p01, _ := step_brep.analytic_surface_eval(s, ua, vb)
+					p00 := pos_grid[r0 + iu]
+					p10 := pos_grid[r0 + iu + 1]
+					p11 := pos_grid[r1 + iu + 1]
+					p01 := pos_grid[r1 + iu]
+					n00 := nrm_grid[r0 + iu]
 					tn := n00 if rf.same_sense else [3]f64{-n00[0], -n00[1], -n00[2]}
 					append_oriented_tri(out, p00, p10, p11, tn)
 					append_oriented_tri(out, p00, p11, p01, tn)
@@ -1082,15 +1157,29 @@ tessellate_step_file :: proc(
 	tris := make([dynamic][3][3]f32, allocator)
 	defer delete(tris)
 
+	// P7: the per-face temp arena reset used to run once per face (261k free_all calls on a 60k
+	// face file). Batch it every 64 faces, and additionally force a reset after any heavy face
+	// (B-spline surface, many loops, or a large loop-point budget) so huge faces still release
+	// their OS blocks and peak RSS stays flat.
+	face_idx := 0
+	force_reset := false
 	for &ent in f.entities {
 		if ent.type_name != "ADVANCED_FACE" { continue }
-		// Keep per-face temp parsing/triangulation bounded across huge 60k-face STEP files.
-		free_all(context.temp_allocator)
+		if force_reset || (face_idx & 63) == 0 {
+			free_all(context.temp_allocator)
+			force_reset = false
+		}
+		face_idx += 1
 		stats.faces_total += 1
 		rf, ok_rf := step_brep.extract_face_loops_3d(f, &ent, length_scale_mm, max(grid_res, 8), context.temp_allocator)
 		if !ok_rf {
 			stats.faces_skipped += 1
 			continue
+		}
+		loop_pts := 0
+		for lp in rf.loops { loop_pts += len(lp.pts) }
+		if len(rf.loops) > 4 || loop_pts > 256 {
+			force_reset = true
 		}
 		surf_ent, ok_se := p21.file_find_entity(f, rf.surface_id)
 		if !ok_se {
@@ -1126,6 +1215,7 @@ tessellate_step_file :: proc(
 
 		// Try B-spline surface.
 		if bsurf, _, ok_b := step_brep.extract_bspline_surface(f, surf_ent, length_scale_mm, context.temp_allocator); ok_b {
+			force_reset = true
 			if tessellate_bspline_face(&bsurf, &rf, grid_res, &tris) {
 				stats.faces_bspline += 1
 				continue
@@ -1135,6 +1225,7 @@ tessellate_step_file :: proc(
 		// Try OFFSET_SURFACE, SURFACE_OF_LINEAR_EXTRUSION, or SURFACE_OF_REVOLUTION.
 		if is_bspline, kind_hit, drew := tessellate_special_step_surface(f, surf_ent, &rf, length_scale_mm, angle_scale_rad, grid_res, &tris); drew {
 			if is_bspline {
+				force_reset = true
 				stats.faces_bspline += 1
 			} else {
 				switch kind_hit {
