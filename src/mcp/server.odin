@@ -1301,9 +1301,9 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"required":["path"]}}`,
 		`,`,
 		`{"name":"cad_export_mech_step",`,
-		`"description":"Export a lossless ISO 10303-21 AP242 ADVANCED_FACE STEP solid for a mechanical analytic part (tube, flange-bushing, l-bracket, u-channel, pocket-plate, or counterbore-plate), optionally writing it to disk.",`,
+		`"description":"Export a lossless ISO 10303-21 AP242 ADVANCED_FACE STEP solid for a mechanical analytic part (tube, flange-bushing, l-bracket, u-channel, pocket-plate, counterbore-plate, tslot-plate, or stair-block), optionally writing it to disk.",`,
 		`"inputSchema":{"type":"object","properties":{`,
-		`"shape":{"type":"string","enum":["tube","flange-bushing","l-bracket","u-channel","pocket-plate","counterbore-plate"],"description":"Mechanical solid kind"},`,
+		`"shape":{"type":"string","enum":["tube","flange-bushing","l-bracket","u-channel","pocket-plate","counterbore-plate","tslot-plate","stair-block"],"description":"Mechanical solid kind"},`,
 		`"name":{"type":"string","description":"STEP part name (default hw_cad_mech)"},`,
 		`"out_step":{"type":"string","description":"Optional output .step file path"},`,
 		`"outer_r":{"type":"number","description":"Tube outer radius in mm"},`,
@@ -1332,7 +1332,54 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"hole_y":{"type":"number","description":"Counterbore through-hole Y center in mm"},`,
 		`"hole_r":{"type":"number","description":"Counterbore through-hole radius in mm"},`,
 		`"cb_r":{"type":"number","description":"Counterbore upper bore radius in mm"},`,
-		`"cb_depth":{"type":"number","description":"Counterbore upper depth in mm"}},`,
+		`"cb_depth":{"type":"number","description":"Counterbore upper depth in mm"},`,
+		`"mouth_w":{"type":"number","description":"T-slot plate mouth width in mm"},`,
+		`"neck_h":{"type":"number","description":"T-slot plate neck height in mm"},`,
+		`"slot_w":{"type":"number","description":"T-slot plate undercut slot width in mm"},`,
+		`"slot_h":{"type":"number","description":"T-slot plate undercut slot height in mm"},`,
+		`"run_x":{"type":"number","description":"Stair-block tread run in mm"},`,
+		`"rise_z":{"type":"number","description":"Stair-block riser rise in mm"},`,
+		`"steps":{"type":"integer","description":"Stair-block step count (2..8)"}},`,
+		`"required":["shape"]}}`,
+		`,`,
+		`{"name":"cad_tbrep_euler_check",`,
+		`"description":"Bridge a trimmed analytic B-Rep solid to the oriented half-edge mesh and report its Euler characteristic, genus (for closed connected manifolds), vertex/edge/face counts, and validity, returning JSON.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"shape":{"type":"string","enum":["box","cylinder","tube","flange-bushing","l-bracket","u-channel","pocket-plate","chamfered-plate","rounded-plate","tslot-plate","stair-block"],"description":"Solid kind to build and check"},`,
+		`"name":{"type":"string","description":"Solid name (default hw_cad_euler)"},`,
+		`"grid_res":{"type":"integer","description":"Tessellation grid resolution for the half-edge bridge (default 16)"},`,
+		`"sx":{"type":"number","description":"Box or plate X size in mm"},`,
+		`"sy":{"type":"number","description":"Box or plate Y size in mm"},`,
+		`"sz":{"type":"number","description":"Box or plate Z size in mm"},`,
+		`"r":{"type":"number","description":"Cylinder radius in mm"},`,
+		`"h":{"type":"number","description":"Cylinder or tube height in mm"},`,
+		`"outer_r":{"type":"number","description":"Tube outer radius in mm"},`,
+		`"inner_r":{"type":"number","description":"Tube inner radius in mm"},`,
+		`"flange_r":{"type":"number","description":"Flange-bushing flange radius in mm"},`,
+		`"boss_r":{"type":"number","description":"Flange-bushing boss radius in mm"},`,
+		`"bore_r":{"type":"number","description":"Flange-bushing bore radius in mm"},`,
+		`"flange_h":{"type":"number","description":"Flange-bushing flange height in mm"},`,
+		`"boss_h":{"type":"number","description":"Flange-bushing boss height in mm"},`,
+		`"width":{"type":"number","description":"L-bracket, U-channel, T-slot plate, or stair-block width in mm"},`,
+		`"leg_x":{"type":"number","description":"L-bracket horizontal leg length in mm"},`,
+		`"leg_z":{"type":"number","description":"L-bracket vertical leg length in mm"},`,
+		`"t":{"type":"number","description":"Bracket or channel wall thickness in mm"},`,
+		`"length":{"type":"number","description":"U-channel or T-slot plate length in mm"},`,
+		`"height":{"type":"number","description":"U-channel or T-slot plate height in mm"},`,
+		`"px":{"type":"number","description":"Pocket X origin in mm"},`,
+		`"py":{"type":"number","description":"Pocket Y origin in mm"},`,
+		`"pw":{"type":"number","description":"Pocket X size in mm"},`,
+		`"pd":{"type":"number","description":"Pocket Y size in mm"},`,
+		`"pdepth":{"type":"number","description":"Pocket depth in mm"},`,
+		`"corner_r":{"type":"number","description":"Rounded-plate corner radius in mm"},`,
+		`"chamfer":{"type":"number","description":"Chamfered-plate 45-degree corner chamfer size in mm"},`,
+		`"mouth_w":{"type":"number","description":"T-slot plate mouth width in mm"},`,
+		`"neck_h":{"type":"number","description":"T-slot plate neck height in mm"},`,
+		`"slot_w":{"type":"number","description":"T-slot plate undercut slot width in mm"},`,
+		`"slot_h":{"type":"number","description":"T-slot plate undercut slot height in mm"},`,
+		`"run_x":{"type":"number","description":"Stair-block tread run in mm"},`,
+		`"rise_z":{"type":"number","description":"Stair-block riser rise in mm"},`,
+		`"steps":{"type":"integer","description":"Stair-block step count (2..8)"}},`,
 		`"required":["shape"]}}`,
 		`]}`,
 	}
@@ -5679,8 +5726,30 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 				return wrap(fmt.tprintf("%s: %s", shape, make_err), true, allocator)
 			}
 		}
+		case "tslot-plate":
+			solid, ok = brep.tbrep_make_tslot_plate(part_name, {0, 0, 0},
+				get_f64_arg(args, "length", 0),
+				get_f64_arg(args, "width", 0),
+				get_f64_arg(args, "height", 0),
+				get_f64_arg(args, "mouth_w", 0),
+				get_f64_arg(args, "neck_h", 0),
+				get_f64_arg(args, "slot_w", 0),
+				get_f64_arg(args, "slot_h", 0),
+				allocator)
+		case "stair-block": {
+			steps_req := get_f64_arg(args, "steps", 0)
+			if !f64_is_finite(steps_req) || steps_req != math.floor(steps_req) {
+				return wrap(fmt.tprintf("invalid steps %g (must be a finite integer)", steps_req), true, allocator)
+			}
+			solid, ok = brep.tbrep_make_stair_block(part_name, {0, 0, 0},
+				get_f64_arg(args, "width", 0),
+				get_f64_arg(args, "run_x", 0),
+				get_f64_arg(args, "rise_z", 0),
+				int(steps_req),
+				allocator)
+		}
 		case:
-			return wrap(fmt.tprintf("unknown mechanical shape '%s' (expected tube|flange-bushing|l-bracket|u-channel|pocket-plate|counterbore-plate)", shape), true, allocator)
+			return wrap(fmt.tprintf("unknown mechanical shape '%s' (expected tube|flange-bushing|l-bracket|u-channel|pocket-plate|counterbore-plate|tslot-plate|stair-block)", shape), true, allocator)
 		}
 		if !ok {
 			return wrap(fmt.tprintf("invalid geometry parameters for mechanical shape '%s'", shape), true, allocator)
@@ -5702,6 +5771,124 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		fmt.sbprintf(&sb, `,"bytes":%d,"advanced_face_count":%d,"out_step":`,
 			len(step_txt), strings.count(step_txt, "ADVANCED_FACE"))
 		strings.write_string(&sb, json_quote(out_step, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+	}
+
+	case "cad_tbrep_euler_check": {
+		shape := get_str_arg(args, "shape")
+		if len(shape) == 0 { return wrap("missing required parameter 'shape'", true, allocator) }
+		grid_req := get_f64_arg(args, "grid_res", 32.0)
+		if !f64_is_finite(grid_req) || grid_req != math.floor(grid_req) || grid_req < 4 || grid_req > 256 {
+			return wrap(fmt.tprintf("invalid grid_res %g (must be a finite integer in 4..256)", grid_req), true, allocator)
+		}
+		segs := int(grid_req)
+		part_name := get_str_arg(args, "name")
+		if len(part_name) == 0 { part_name = "hw_cad_euler" }
+		solid: brep.TBRep_Solid
+		ok := false
+		make_err := ""
+		switch shape {
+		case "box":
+			solid, ok = brep.tbrep_make_box(part_name, {0, 0, 0},
+				[3]f64{get_f64_arg(args, "sx", 0), get_f64_arg(args, "sy", 0), get_f64_arg(args, "sz", 0)},
+				allocator)
+		case "cylinder":
+			solid, ok = brep.tbrep_make_cylinder(part_name, {0, 0, 0},
+				get_f64_arg(args, "r", 0),
+				get_f64_arg(args, "h", 0),
+				segs, allocator)
+		case "tube":
+			solid, ok = brep.tbrep_make_tube(part_name, {0, 0, 0},
+				get_f64_arg(args, "outer_r", 0),
+				get_f64_arg(args, "inner_r", 0),
+				get_f64_arg(args, "h", 0),
+				segs, allocator)
+		case "flange-bushing":
+			solid, ok = brep.tbrep_make_flange_bushing(part_name, {0, 0, 0},
+				get_f64_arg(args, "flange_r", 0),
+				get_f64_arg(args, "boss_r", 0),
+				get_f64_arg(args, "bore_r", 0),
+				get_f64_arg(args, "flange_h", 0),
+				get_f64_arg(args, "boss_h", 0),
+				segs, allocator)
+		case "l-bracket":
+			solid, ok = brep.tbrep_make_l_bracket(part_name, {0, 0, 0},
+				get_f64_arg(args, "width", 0),
+				get_f64_arg(args, "leg_x", 0),
+				get_f64_arg(args, "leg_z", 0),
+				get_f64_arg(args, "t", 0),
+				allocator)
+		case "u-channel":
+			solid, ok = brep.tbrep_make_u_channel(part_name, {0, 0, 0},
+				get_f64_arg(args, "length", 0),
+				get_f64_arg(args, "width", 0),
+				get_f64_arg(args, "height", 0),
+				get_f64_arg(args, "t", 0),
+				allocator)
+		case "pocket-plate":
+			solid, make_err, ok = brep.tbrep_make_pocket_plate(part_name, {0, 0, 0},
+				{get_f64_arg(args, "sx", 0), get_f64_arg(args, "sy", 0), get_f64_arg(args, "sz", 0)},
+				{get_f64_arg(args, "px", 0), get_f64_arg(args, "py", 0)},
+				{get_f64_arg(args, "pw", 0), get_f64_arg(args, "pd", 0)},
+				get_f64_arg(args, "pdepth", 0),
+				allocator)
+		case "chamfered-plate":
+			solid, ok = brep.tbrep_make_chamfered_plate(part_name, {0, 0, 0},
+				get_f64_arg(args, "sx", 0),
+				get_f64_arg(args, "sy", 0),
+				get_f64_arg(args, "sz", 0),
+				get_f64_arg(args, "chamfer", 0),
+				allocator)
+		case "rounded-plate":
+			solid, ok = brep.tbrep_make_rounded_plate(part_name, {0, 0, 0},
+				get_f64_arg(args, "sx", 0),
+				get_f64_arg(args, "sy", 0),
+				get_f64_arg(args, "sz", 0),
+				get_f64_arg(args, "corner_r", 0),
+				12, allocator)
+		case "tslot-plate":
+			solid, ok = brep.tbrep_make_tslot_plate(part_name, {0, 0, 0},
+				get_f64_arg(args, "length", 0),
+				get_f64_arg(args, "width", 0),
+				get_f64_arg(args, "height", 0),
+				get_f64_arg(args, "mouth_w", 0),
+				get_f64_arg(args, "neck_h", 0),
+				get_f64_arg(args, "slot_w", 0),
+				get_f64_arg(args, "slot_h", 0),
+				allocator)
+		case "stair-block": {
+			steps_req := get_f64_arg(args, "steps", 0)
+			if !f64_is_finite(steps_req) || steps_req != math.floor(steps_req) {
+				return wrap(fmt.tprintf("invalid steps %g (must be a finite integer)", steps_req), true, allocator)
+			}
+			solid, ok = brep.tbrep_make_stair_block(part_name, {0, 0, 0},
+				get_f64_arg(args, "width", 0),
+				get_f64_arg(args, "run_x", 0),
+				get_f64_arg(args, "rise_z", 0),
+				int(steps_req),
+				allocator)
+		}
+		case:
+			return wrap(fmt.tprintf("unknown shape '%s' (expected box|cylinder|tube|flange-bushing|l-bracket|u-channel|pocket-plate|chamfered-plate|rounded-plate|tslot-plate|stair-block)", shape), true, allocator)
+		}
+		if !ok {
+			if len(make_err) > 0 {
+				return wrap(fmt.tprintf("%s: %s", shape, make_err), true, allocator)
+			}
+			return wrap(fmt.tprintf("invalid geometry parameters for shape '%s'", shape), true, allocator)
+		}
+		defer brep.tbrep_destroy(&solid)
+		summary := brep.tbrep_euler_check(&solid, int(grid_req), 1e-4, allocator)
+		sb := strings.builder_make(allocator)
+		strings.write_byte(&sb, '{')
+		strings.write_string(&sb, `"shape":`)
+		strings.write_string(&sb, json_quote(shape, allocator))
+		fmt.sbprintf(&sb, `,"vertices":%d,"edges":%d,"faces":%d,"euler_chi":%d,"genus":%d,"valid":`,
+			summary.vertices, summary.edges, summary.faces, summary.euler_chi, summary.genus)
+		strings.write_string(&sb, "true" if summary.valid else "false")
+		strings.write_string(&sb, `,"message":`)
+		strings.write_string(&sb, json_quote(summary.message, allocator))
 		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
 	}

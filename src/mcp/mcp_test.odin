@@ -137,7 +137,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [68]string{
+	names := [69]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -206,6 +206,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_dfm_v2",
 		"cad_optimal_pull_axis",
 		"cad_export_mech_step",
+		"cad_tbrep_euler_check",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)

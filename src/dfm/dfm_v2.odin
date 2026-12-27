@@ -268,18 +268,20 @@ dfm_optimal_pull_axis :: proc(m: ^mesh.Tri_Mesh, b: ^mesh.BVH, max_rays := 512) 
 	}
 
 	proj_scale := 0.5 if m.watertight else 1.0
-	projected: [6]f64
+	proj_x, proj_y, proj_z: f64
 	for t := 0; t < tri_n; t += 1 {
 		area := f64(m.tri_area[t])
 		if dfm_non_finite(area) || area <= f64(MIN_TRI_AREA_MM2) || !dfm_tri_finite(m, t) {
 			continue
 		}
-		n := [3]f64{f64(m.nx[t]), f64(m.ny[t]), f64(m.nz[t])}
-		for a in 0 ..< 6 {
-			d := V2_CARDINAL_AXES[a]
-			dot := n[0] * d[0] + n[1] * d[1] + n[2] * d[2]
-			projected[a] += proj_scale * area * math.abs(dot)
-		}
+		proj_x += area * math.abs(f64(m.nx[t]))
+		proj_y += area * math.abs(f64(m.ny[t]))
+		proj_z += area * math.abs(f64(m.nz[t]))
+	}
+	projected := [6]f64{
+		proj_scale * proj_x, proj_scale * proj_x,
+		proj_scale * proj_y, proj_scale * proj_y,
+		proj_scale * proj_z, proj_scale * proj_z,
 	}
 
 	for a in 0 ..< 6 {
@@ -388,18 +390,20 @@ v2_pull_and_access :: proc(
 	}
 
 	proj_scale := 0.5 if m.watertight else 1.0
-	projected: [6]f64
+	proj_x, proj_y, proj_z: f64
 	for t := 0; t < tri_n; t += 1 {
 		area := f64(m.tri_area[t])
 		if dfm_non_finite(area) || area <= f64(MIN_TRI_AREA_MM2) || !dfm_tri_finite(m, t) {
 			continue
 		}
-		n := [3]f64{f64(m.nx[t]), f64(m.ny[t]), f64(m.nz[t])}
-		for a in 0 ..< 6 {
-			d := V2_CARDINAL_AXES[a]
-			dot := n[0] * d[0] + n[1] * d[1] + n[2] * d[2]
-			projected[a] += proj_scale * area * math.abs(dot)
-		}
+		proj_x += area * math.abs(f64(m.nx[t]))
+		proj_y += area * math.abs(f64(m.ny[t]))
+		proj_z += area * math.abs(f64(m.nz[t]))
+	}
+	projected := [6]f64{
+		proj_scale * proj_x, proj_scale * proj_x,
+		proj_scale * proj_y, proj_scale * proj_y,
+		proj_scale * proj_z, proj_scale * proj_z,
 	}
 	for a in 0 ..< 6 {
 		if dfm_non_finite(pull.undercut_area_mm2[a]) || pull.undercut_area_mm2[a] < 0 {
