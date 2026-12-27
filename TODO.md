@@ -29,6 +29,10 @@
 - [x] Continue `references/usd-brep` port: Boehm homogeneous knot insertion, `curve_split`, convex-hull bounds (`src/nurbs/knot_ops.odin`), and grid/adaptive tessellation (`src/nurbs/tessellate.odin`).
 - [x] Full-corpus STEP NURBS torture sweep (`tools/nurbs_sweep`, `scripts/nurbs-sweep.sh`): scanned 609 files (113 with B-spline surfaces), **35,224/35,224 surfaces extracted OK (0 fail)**, **317,016/317,016 evaluations OK (0 fail, 0 NaN/Inf)** in **6.67 s**.
 - [x] Add analytic STEP surface/curve extractor (`src/step_brep/analytic.odin`), analytic B-rep solid primitives with watertight tessellation & provenance (`src/brep`), exact dual-BVH SAT interference (`src/mesh/interference.odin`), headless BVH ray-cast PNG snapshot renderer (`src/render`), and unified native CLI (`tools/hw_cad`, `scripts/hw-cad.sh`).
-- [ ] Extend `src/step_brep` to extract `B_SPLINE_CURVE_WITH_KNOTS`, trimmed face loops (`EDGE_CURVE`, `ORIENTED_EDGE`, `FACE_BOUND`), and assembly transforms across all 609 corpus files.
-- [ ] Add `src/mcp/` native Odin stdio MCP server + live Metal/`hw_odin_rune` interactive viewport.
+- [x] Full-corpus STEP analytic sweep (`tools/analytic_sweep`, `scripts/analytic-sweep.sh`): **227,456/227,456 analytic surfaces OK** (plane, cyl, cone, sphere, torus; 0 fail, 0 eval-fail, 0 NaN) and **928,296/928,296 analytic curves OK** (line, circle, ellipse incl. 2D UV pcurves; 0 fail, 0 NaN) in **16.0 s**.
+- [x] Add B-spline curve extractor, `ADVANCED_FACE`/`FACE_BOUND`/`VERTEX_LOOP` topology resolver, `NEXT_ASSEMBLY_USAGE_OCCURRENCE` extractor (`src/step_brep/curves.odin`), smooth crease-aware vertex normals & Wavefront `.obj` export (`src/mesh/obj_export.odin`), and pure-Odin stdio MCP server (`src/mcp/`, integer JSON-RPC IDs verified).
+- [ ] Sweep all 609 corpus files for `B_SPLINE_CURVE_WITH_KNOTS` & `ADVANCED_FACE` topology (`tools/curve_sweep`).
+- [ ] Add `extrude` & `revolve` solid builders (`src/brep/features.odin`) using `hw_polygon` triangulation/profiles.
+- [ ] Add live Apple Silicon Metal + `hw_odin_rune` interactive 3D viewport (`tools/viewer/`).
+- [ ] Add parallel shared-thickness `dfm.check_all` (`src/dfm/parallel.odin`).
 - [ ] Continue `references/usd-brep` port: curve-curve & surface-surface intersection (SSI), trimming, and fillets/chamfers validated against `arris` NX pairs.

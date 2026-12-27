@@ -40,6 +40,7 @@ Analytic_Curve :: struct {
 	frame:  Axis2_Placement_3D, // Line uses origin + z_dir as direction
 	r1:     f64,                // Circle radius / Ellipse semi_axis_1
 	r2:     f64,                // Ellipse semi_axis_2
+	is_2d:  bool,               // True for 2D UV pcurve entities (DEFINITIONAL_REPRESENTATION)
 }
 
 vec3_dot :: proc(a, b: [3]f64) -> f64 {
@@ -62,21 +63,70 @@ vec3_norm :: proc(v: [3]f64) -> ([3]f64, bool) {
 	return {v[0] / l, v[1] / l, v[2] / l}, true
 }
 
-resolve_direction :: proc(f: ^p21.File, id: u32) -> ([3]f64, bool) {
-	ent, ok := p21.file_find_entity(f, id)
-	if !ok || ent.type_name != "DIRECTION" {
-		return {}, false
+resolve_direction_any :: proc(f: ^p21.File, id: u32) -> (dir: [3]f64, is_2d: bool, ok: bool) {
+	ent, found := p21.file_find_entity(f, id)
+	if !found || ent.type_name != "DIRECTION" {
+		return {}, false, false
 	}
 	pa := p21.parse_args(ent.args_raw, context.temp_allocator)
-	if pa.top.count < 2 { return {}, false }
+	if pa.top.count < 2 { return {}, false, false }
 	list := pa.values[pa.top.offset + 1]
-	if list.kind != .List || list.list.count < 3 { return {}, false }
+	if list.kind != .List || list.list.count < 2 { return {}, false, false }
+	is_2d = list.list.count == 2
+	z := pa.values[list.list.offset + 2].real_val if !is_2d else 0.0
 	raw := [3]f64{
 		pa.values[list.list.offset + 0].real_val,
 		pa.values[list.list.offset + 1].real_val,
-		pa.values[list.list.offset + 2].real_val,
+		z,
 	}
-	return vec3_norm(raw)
+	n, ok_n := vec3_norm(raw)
+	return n, is_2d, ok_n
+}
+
+resolve_direction :: proc(f: ^p21.File, id: u32) -> ([3]f64, bool) {
+	d, _, ok := resolve_direction_any(f, id)
+	return d, ok
+}
+
+resolve_cartesian_point_any :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> (pt: [3]f64, is_2d: bool, ok: bool) {
+	ent, found := p21.file_find_entity(f, id)
+	if !found || ent.type_name != "CARTESIAN_POINT" {
+		return {}, false, false
+	}
+	pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+	if pa.top.count < 2 { return {}, false, false }
+	list := pa.values[pa.top.offset + 1]
+	if list.kind != .List || list.list.count < 2 { return {}, false, false }
+	is_2d = list.list.count == 2
+	z := pa.values[list.list.offset + 2].real_val * scale_mm if !is_2d else 0.0
+	return {
+		pa.values[list.list.offset + 0].real_val * scale_mm,
+		pa.values[list.list.offset + 1].real_val * scale_mm,
+		z,
+	}, is_2d, true
+}
+
+resolve_axis2_placement_any :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> (frame: Axis2_Placement_3D, is_2d: bool, ok: bool) {
+	ent, found := p21.file_find_entity(f, id)
+	if !found { return {}, false, false }
+	if ent.type_name == "AXIS2_PLACEMENT_2D" {
+		pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+		if pa.top.count < 2 || pa.values[pa.top.offset + 1].kind != .Ref { return {}, true, false }
+		origin, _, ok_o := resolve_cartesian_point_any(f, pa.values[pa.top.offset + 1].ref_id, 1.0)
+		if !ok_o { return {}, true, false }
+		x := [3]f64{1, 0, 0}
+		if pa.top.count >= 3 && pa.values[pa.top.offset + 2].kind == .Ref {
+			if dx, _, ok_x := resolve_direction_any(f, pa.values[pa.top.offset + 2].ref_id); ok_x {
+				x = dx
+			}
+		}
+		return build_ortho_frame(origin, {0, 0, 1}, x, true), true, true
+	}
+	if ent.type_name != "AXIS2_PLACEMENT_3D" {
+		return {}, false, false
+	}
+	fr, ok_f := resolve_axis2_placement(f, id, scale_mm)
+	return fr, false, ok_f
 }
 
 build_ortho_frame :: proc(origin, z_raw: [3]f64, x_opt: [3]f64, has_x: bool) -> Axis2_Placement_3D {
@@ -182,31 +232,35 @@ extract_analytic_curve :: proc(f: ^p21.File, ent: ^p21.Entity, scale_mm := 1.0) 
 		if pa.top.count < 3 || pa.values[pa.top.offset + 1].kind != .Ref || pa.values[pa.top.offset + 2].kind != .Ref {
 			return {}, false
 		}
-		origin, ok_o := resolve_cartesian_point(f, pa.values[pa.top.offset + 1].ref_id, scale_mm)
+		origin, pt_2d, ok_o := resolve_cartesian_point_any(f, pa.values[pa.top.offset + 1].ref_id, scale_mm)
 		if !ok_o { return {}, false }
 		vec_ent, ok_v := p21.file_find_entity(f, pa.values[pa.top.offset + 2].ref_id)
 		if !ok_v || vec_ent.type_name != "VECTOR" { return {}, false }
 		vpa := p21.parse_args(vec_ent.args_raw, context.temp_allocator)
 		if vpa.top.count < 3 || vpa.values[vpa.top.offset + 1].kind != .Ref { return {}, false }
-		dir, ok_d := resolve_direction(f, vpa.values[vpa.top.offset + 1].ref_id)
+		dir, dir_2d, ok_d := resolve_direction_any(f, vpa.values[vpa.top.offset + 1].ref_id)
 		if !ok_d { return {}, false }
-		mag := vpa.values[vpa.top.offset + 2].real_val * scale_mm
+		is_2d := pt_2d || dir_2d
+		mag := vpa.values[vpa.top.offset + 2].real_val * (1.0 if is_2d else scale_mm)
 		frame := build_ortho_frame(origin, dir, {}, false)
-		return Analytic_Curve{kind = .Line, frame = frame, r1 = mag}, true
+		return Analytic_Curve{kind = .Line, frame = frame, r1 = mag, is_2d = is_2d}, true
 	case "CIRCLE":
 		if pa.top.count < 3 || pa.values[pa.top.offset + 1].kind != .Ref { return {}, false }
-		frame, ok_f := resolve_axis2_placement(f, pa.values[pa.top.offset + 1].ref_id, scale_mm)
+		frame, is_2d, ok_f := resolve_axis2_placement_any(f, pa.values[pa.top.offset + 1].ref_id, scale_mm)
 		if !ok_f { return {}, false }
-		return Analytic_Curve{kind = .Circle, frame = frame, r1 = pa.values[pa.top.offset + 2].real_val * scale_mm}, true
+		s := 1.0 if is_2d else scale_mm
+		return Analytic_Curve{kind = .Circle, frame = frame, r1 = pa.values[pa.top.offset + 2].real_val * s, is_2d = is_2d}, true
 	case "ELLIPSE":
 		if pa.top.count < 4 || pa.values[pa.top.offset + 1].kind != .Ref { return {}, false }
-		frame, ok_f := resolve_axis2_placement(f, pa.values[pa.top.offset + 1].ref_id, scale_mm)
+		frame, is_2d, ok_f := resolve_axis2_placement_any(f, pa.values[pa.top.offset + 1].ref_id, scale_mm)
 		if !ok_f { return {}, false }
+		s := 1.0 if is_2d else scale_mm
 		return Analytic_Curve{
 			kind  = .Ellipse,
 			frame = frame,
-			r1    = pa.values[pa.top.offset + 2].real_val * scale_mm,
-			r2    = pa.values[pa.top.offset + 3].real_val * scale_mm,
+			r1    = pa.values[pa.top.offset + 2].real_val * s,
+			r2    = pa.values[pa.top.offset + 3].real_val * s,
+			is_2d = is_2d,
 		}, true
 	}
 	return {}, false
