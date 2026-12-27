@@ -34,7 +34,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad pmi <file.step>")
 	fmt.println("  hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--glb out.glb] [--3mf out.3mf] [--step out.step] [--svg out.svg] [--hwcb out.hwcb]")
 	fmt.println("  hw_cad export-step <in.stl> <out.step> [--name PART]")
-	fmt.println("  hw_cad export-brep <box|cylinder|sphere|box-hole> <out.step> [params...] [--name PART]")
+	fmt.println("  hw_cad export-brep <box sx sy sz | cylinder r h | sphere r | box-hole sx sy sz hx hy hr> <out.step> [--name PART]")
 	fmt.println("  hw_cad export-glb <in.stl|in.obj> <out.glb> [--flat]")
 	fmt.println("  hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]")
 	fmt.println("  hw_cad gear <teeth> <module_mm> <width_mm> <bore_r_mm> <out.stl>")
@@ -462,16 +462,17 @@ cmd_batch_dfm :: proc(args: []string) -> int {
 			if len(r.findings) == 0 { return "No issues detected" }
 			return r.findings[0].message
 		}
-		ts := dfm.sample_wall_thickness_stats(&m, &b, dfm.DEFAULT_CONFIG.max_thickness_rays, context.temp_allocator)
+		// Reuse wall-thickness stats already computed by dfm.check_all instead of
+		// re-running the full ray-cast sweep.
 		_, base := os.split_path(args[0])
 		sc := render.DFM_Scorecard_Data{
 			part_name        = base,
 			tri_count        = m.tri_count,
 			watertight       = m.watertight,
 			volume_mm3       = m.volume_mm3,
-			thickness_min_mm = f64(ts.min_mm),
-			thickness_med_mm = f64(ts.med_mm),
-			thickness_p95_mm = f64(ts.p95_mm),
+			thickness_min_mm = f64(ar.printing.thickness_min_mm),
+			thickness_med_mm = f64(ar.printing.thickness_med_mm),
+			thickness_p95_mm = f64(ar.printing.thickness_p95_mm),
 			overhang_ratio   = v1.overhang_area_ratio,
 			bed_area_mm2     = v1.bed_contact_area_mm2,
 			processes = {
@@ -1149,10 +1150,20 @@ cmd_slice :: proc(args: []string) -> int {
 	svg_out := ""
 	gcode_out := ""
 	gcode_opts := brep.DEFAULT_GCODE_OPTIONS
-	for i := 1; i + 1 < len(args); i += 1 {
-		switch args[i] {
-		case "--z":            z_mm, _ = strconv.parse_f64(args[i + 1]); has_z = true; i += 1
-		case "--layer-height": layer_h, _ = strconv.parse_f64(args[i + 1]); i += 1
+	for i := 1; i < len(args); i += 1 {
+		flag := args[i]
+		if i + 1 >= len(args) {
+			fmt.eprintln("error: unknown or incomplete slice option:", flag)
+			return 2
+		}
+		switch flag {
+		case "--z":
+			if !plate_set_f64(args[i + 1], "--z", &z_mm) { return 2 }
+			has_z = true
+			i += 1
+		case "--layer-height":
+			if !plate_set_f64(args[i + 1], "--layer-height", &layer_h) { return 2 }
+			i += 1
 		case "--dxf":          dxf_out = args[i + 1]; i += 1
 		case "--svg":          svg_out = args[i + 1]; i += 1
 		case "--gcode":        gcode_out = args[i + 1]; i += 1
@@ -1174,7 +1185,14 @@ cmd_slice :: proc(args: []string) -> int {
 		case "--rpm":
 			if !plate_set_int(args[i + 1], "--rpm", &gcode_opts.spindle_rpm) { return 2 }
 			i += 1
+		case:
+			fmt.eprintln("error: unknown slice option:", flag)
+			return 2
 		}
+	}
+	if layer_h > 0 && (len(dxf_out) > 0 || len(svg_out) > 0 || len(gcode_out) > 0) {
+		fmt.eprintln("error: --layer-height cannot be combined with --dxf/--svg/--gcode (use a single --z plane)")
+		return 2
 	}
 	lower := strings.to_lower(args[0], context.temp_allocator)
 	m: mesh.Tri_Mesh
@@ -1327,6 +1345,10 @@ cmd_repair :: proc(args: []string) -> int {
 		flipped := mesh.mesh_ensure_outward_winding(&w)
 		bin := mesh.stl_encode_binary(&w)
 		defer delete(bin)
+		if strings.has_prefix(args[1], "--") {
+			fmt.eprintln("error: repair does not accept option:", args[1])
+			return 2
+		}
 		if werr := os.write_entire_file_from_bytes(args[1], bin); werr != nil {
 			fmt.eprintln("error: write failed:", werr)
 			return 1
@@ -2551,15 +2573,22 @@ cmd_sheet_bracket :: proc(args: []string) -> int {
 		args[5], w_mm, leg_a, leg_b, t_mm, r_in, k_fac, flat_len, flat_w, m.tri_count, m.watertight, m.volume_mm3)
 	if len(dxf_out) > 0 {
 		bend_res, bok := brep.sheet_bend_calc({thickness_mm = t_mm, inner_radius_mm = r_in, k_factor = k_fac, bend_angle_deg = 90.0})
-		if bok {
-			bend_x := [1]f64{leg_a - bend_res.outside_setback_mm + bend_res.bend_allowance_mm * 0.5}
-			if dxf, dok := brep.export_sheet_flat_dxf(flat_len, flat_w, bend_x[:]); dok {
-				defer delete(dxf)
-				if derr := os.write_entire_file_from_string(dxf_out, dxf); derr == nil {
-					fmt.printf("  wrote flat DXF: %s (%d bytes)\n", dxf_out, len(dxf))
-				}
-			}
+		if !bok {
+			fmt.eprintln("error: flat DXF export failed: sheet_bend_calc rejected parameters")
+			return 1
 		}
+		bend_x := [1]f64{leg_a - bend_res.outside_setback_mm + bend_res.bend_allowance_mm * 0.5}
+		dxf, dok := brep.export_sheet_flat_dxf(flat_len, flat_w, bend_x[:])
+		if !dok {
+			fmt.eprintln("error: flat DXF export failed: export_sheet_flat_dxf rejected geometry")
+			return 1
+		}
+		defer delete(dxf)
+		if derr := os.write_entire_file_from_string(dxf_out, dxf); derr != nil {
+			fmt.eprintln("error: flat DXF write failed:", dxf_out, derr)
+			return 1
+		}
+		fmt.printf("  wrote flat DXF: %s (%d bytes)\n", dxf_out, len(dxf))
 	}
 	return 0
 }
@@ -2568,8 +2597,8 @@ cmd_sheet_bracket :: proc(args: []string) -> int {
 // offending argument so a typo never silently models a 0 mm feature.
 plate_set_f64 :: proc(token, label: string, dst: ^f64) -> bool {
 	v, ok := strconv.parse_f64(token)
-	if !ok {
-		fmt.eprintln("error:", label, "must be a number, got", token)
+	if !ok || math.is_nan(v) || math.is_inf(v, 0) {
+		fmt.eprintln("error:", label, "must be a finite number, got", token)
 		return false
 	}
 	dst^ = v
@@ -2741,7 +2770,11 @@ cmd_export_brep :: proc(args: []string) -> int {
 	part_name := "hw_cad_brep"
 	clean := make([dynamic]string, 0, len(args) - 1, context.temp_allocator)
 	for i := 1; i < len(args); i += 1 {
-		if args[i] == "--name" && i + 1 < len(args) {
+		if args[i] == "--name" {
+			if i + 1 >= len(args) {
+				fmt.eprintln("error: --name needs a value")
+				return 2
+			}
 			part_name = args[i + 1]
 			i += 1
 			continue
@@ -2809,6 +2842,10 @@ cmd_export_brep :: proc(args: []string) -> int {
 		return 1
 	}
 	defer delete(step_txt)
+	if !strings.has_suffix(strings.to_lower(out_path, context.temp_allocator), ".step") {
+		fmt.eprintln("error: export-brep output path must end in .step:", out_path)
+		return 2
+	}
 	werr, wok := brep.write_analytic_step_file(out_path, step_txt)
 	if !wok {
 		fmt.eprintln("error:", werr)
