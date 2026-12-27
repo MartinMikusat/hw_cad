@@ -1,0 +1,31 @@
+# Build outputs & caches
+build/
+.dev-logs/
+tmp/
+*.o
+*.a
+*.dylib
+*.so
+*.metallib
+
+# External references & downloaded vendor/oracle repos
+references/
+
+# Generated CAD artifacts
+STEP/
+STL/
+GLB/
+3MF/
+DXF/
+*.xbf
+*.step
+*.stp
+*.stl
+*.3mf
+*.glb
+
+# OS / editor
+.DS_Store
+*.swp
+.vscode/
+.idea/
