@@ -137,7 +137,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [54]string{
+	names := [56]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -192,6 +192,8 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_ssi_exact",
 		"cad_bvh_csg",
 		"cad_solve_sketch_spec",
+		"cad_split_plane",
+		"cad_reverse_hwcad",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -2194,5 +2196,47 @@ test_mcp_solve_sketch_spec_tool :: proc(t: ^testing.T) {
 
 	missing := handle_request(`{"jsonrpc":"2.0","id":271,"method":"tools/call","params":{"name":"cad_solve_sketch_spec","arguments":{}}}`)
 	testing.expect(t, strings.contains(missing, `"isError":true`), "missing spec/path must fail")
+}
+
+@(test)
+test_mcp_split_plane_and_reverse_tools :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	dir := fmt.tprintf("/tmp/hwcad_mcp_v22_%d", os.get_pid())
+	_ = os.make_directory(dir)
+	defer _ = os.remove_all(dir)
+	plate_stl := fmt.tprintf("%s/plate.stl", dir)
+	pos_stl := fmt.tprintf("%s/pos.stl", dir)
+	neg_stl := fmt.tprintf("%s/neg.stl", dir)
+	out_hw := fmt.tprintf("%s/plate.hwcad", dir)
+
+	spec := brep.pattern_holes_nema17_spec()
+	pm, perr_msg, pok := brep.make_bolt_circle_plate_mesh(spec)
+	testing.expectf(t, pok, "nema17 plate failed: %s", perr_msg)
+	defer mesh.mesh_destroy(&pm)
+	bin := mesh.stl_encode_binary(&pm, "nema17", context.temp_allocator)
+	testing.expect(t, os.write_entire_file_from_bytes(plate_stl, bin) == nil, "write plate.stl")
+
+	sreq := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":272,"method":"tools/call","params":{{"name":"cad_split_plane","arguments":{{"path":"%s","origin":[0,0,%.2f],"normal":[0,0,1],"out_pos_stl":"%s","out_neg_stl":"%s"}}}}}}`,
+		plate_stl, spec.thickness_mm * 0.5, pos_stl, neg_stl,
+	)
+	sresp := handle_request(sreq)
+	testing.expect(t, strings.contains(sresp, `"id":272`), "cad_split_plane id")
+	testing.expect(t, strings.contains(sresp, `"isError":false`), sresp)
+	sobj := tool_text_json(t, sresp)
+	testing.expect(t, tool_num(sobj, "cut_area_mm2") > 100.0, "cut_area must be > 100 mm^2")
+	testing.expect(t, os.exists(pos_stl) && os.exists(neg_stl), "pos & neg STLs must exist")
+
+	rreq := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":273,"method":"tools/call","params":{{"name":"cad_reverse_hwcad","arguments":{{"path":"%s","out_hwcad":"%s"}}}}}}`,
+		plate_stl, out_hw,
+	)
+	rresp := handle_request(rreq)
+	testing.expect(t, strings.contains(rresp, `"id":273`), "cad_reverse_hwcad id")
+	testing.expect(t, strings.contains(rresp, `"isError":false`), rresp)
+	robj := tool_text_json(t, rresp)
+	testing.expect(t, int(tool_num(robj, "holes_emitted")) >= 5, "must emit >= 5 NEMA-17 holes")
+	testing.expect(t, os.exists(out_hw), "out_hwcad must exist")
 }
 

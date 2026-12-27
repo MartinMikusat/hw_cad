@@ -1052,6 +1052,26 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"tol":{"type":"number","description":"Residual-norm convergence tolerance (default 1e-8, must be finite and > 0)"},`,
 		`"max_iters":{"type":"integer","description":"Max Levenberg-Marquardt iterations, clamped to 1..500 (default 100)"}},`,
 		`"anyOf":[{"required":["spec"]},{"required":["path"]}]}}`,
+		`,`,
+		`{"name":"cad_split_plane",`,
+		`"description":"Slice any closed STL, OBJ, or 3MF mesh by an arbitrary plane (origin, normal) in exact f64, capping both halves cleanly with ear-clipped cross-section loops (including holes) and optionally exporting pos and neg halves as binary STL.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},`,
+		`"origin":{"type":"array","description":"Plane origin [x, y, z] in mm"},`,
+		`"normal":{"type":"array","description":"Plane normal [nx, ny, nz] (non-zero)"},`,
+		`"out_pos_stl":{"type":"string","description":"Optional positive-side output STL path (.stl)"},`,
+		`"out_neg_stl":{"type":"string","description":"Optional negative-side output STL path (.stl)"},`,
+		`"eps":{"type":"number","description":"Plane distance tolerance in mm (default 1e-7)"}},`,
+		`"required":["path","origin","normal"]}},`,
+		`{"name":"cad_reverse_hwcad",`,
+		`"description":"Reverse-engineer a raw STL, OBJ, or 3MF mesh into editable parametric .hwcad text using topological plane/cylinder feature recognition (bounding stock box minus recognized cylindrical holes), optionally writing the .hwcad file.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},`,
+		`"out_hwcad":{"type":"string","description":"Optional output .hwcad file path"},`,
+		`"doc_name":{"type":"string","description":"Document name (default reversed_part)"},`,
+		`"stock_pad_mm":{"type":"number","description":"Padding around bounding box in mm (default 0.0)"},`,
+		`"emit_params":{"type":"boolean","description":"Emit top-level param declarations (default true)"}},`,
+		`"required":["path"]}}`,
 		`]}`,
 	}
 	return strings.concatenate(parts[:], allocator)
@@ -4086,6 +4106,116 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		}
 		strings.write_string(&sb, `],"out_svg":`)
 		strings.write_string(&sb, json_quote(out_svg, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_split_plane":
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		origin, normal: [3]f64
+		if msg := mcp_triple_arg(args, "origin", &origin); len(msg) > 0 { return wrap(msg, true, allocator) }
+		if msg := mcp_triple_arg(args, "normal", &normal); len(msg) > 0 { return wrap(msg, true, allocator) }
+		out_pos := get_str_arg(args, "out_pos_stl")
+		out_neg := get_str_arg(args, "out_neg_stl")
+		if len(out_pos) > 0 {
+			if !strings.has_suffix(strings.to_lower(out_pos, context.temp_allocator), ".stl") {
+				return wrap(fmt.tprintf("out_pos_stl must end in .stl, got '%s'", out_pos), true, allocator)
+			}
+			if tool_same_path(path, out_pos) {
+				return wrap(tool_overwrite_msg("path", path, "out_pos_stl", allocator), true, allocator)
+			}
+		}
+		if len(out_neg) > 0 {
+			if !strings.has_suffix(strings.to_lower(out_neg, context.temp_allocator), ".stl") {
+				return wrap(fmt.tprintf("out_neg_stl must end in .stl, got '%s'", out_neg), true, allocator)
+			}
+			if tool_same_path(path, out_neg) {
+				return wrap(tool_overwrite_msg("path", path, "out_neg_stl", allocator), true, allocator)
+			}
+		}
+		eps := get_f64_arg(args, "eps", 1e-7)
+		if !f64_is_finite(eps) || !(eps > 0) {
+			return wrap(fmt.tprintf("invalid eps %g (must be finite and > 0)", eps), true, allocator)
+		}
+		m, lmsg, lok := load_mesh_any(path, context.allocator, false)
+		if !lok { return wrap(lmsg, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		sres, sok := brep.split_mesh_by_plane(&m, origin, normal, eps, context.allocator)
+		defer brep.plane_split_result_destroy(&sres)
+		if !sok {
+			return wrap("split_mesh_by_plane failed (check non-zero normal and non-empty mesh)", true, allocator)
+		}
+		if len(out_pos) > 0 && sres.pos.tri_count > 0 {
+			bin := mesh.stl_encode_binary(&sres.pos, "hw_cad split pos", context.temp_allocator)
+			defer delete(bin, context.temp_allocator)
+			if werr := os.write_entire_file_from_bytes(out_pos, bin); werr != nil {
+				return wrap(fmt.tprintf("write failed for '%s': %v", out_pos, werr), true, allocator)
+			}
+		}
+		if len(out_neg) > 0 && sres.neg.tri_count > 0 {
+			bin := mesh.stl_encode_binary(&sres.neg, "hw_cad split neg", context.temp_allocator)
+			defer delete(bin, context.temp_allocator)
+			if werr := os.write_entire_file_from_bytes(out_neg, bin); werr != nil {
+				return wrap(fmt.tprintf("write failed for '%s': %v", out_neg, werr), true, allocator)
+			}
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_byte(&sb, '{')
+		strings.write_string(&sb, `"cut_area_mm2":`)
+		strings.write_string(&sb, json_f64_6(sres.cut_area, allocator))
+		fmt.sbprintf(&sb, `,"cut_segs":%d,"cap_loops":%d,`, sres.cut_segs, sres.cap_loops)
+		fmt.sbprintf(&sb, `"pos":{{"tri_count":%d,"watertight":%v,"volume_mm3":`, sres.pos.tri_count, sres.pos.watertight)
+		strings.write_string(&sb, json_f64_6(sres.pos.volume_mm3, allocator))
+		fmt.sbprintf(&sb, `}},"neg":{{"tri_count":%d,"watertight":%v,"volume_mm3":`, sres.neg.tri_count, sres.neg.watertight)
+		strings.write_string(&sb, json_f64_6(sres.neg.volume_mm3, allocator))
+		strings.write_string(&sb, `}`)
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_reverse_hwcad":
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		out_hwcad := get_str_arg(args, "out_hwcad")
+		if len(out_hwcad) > 0 && tool_same_path(path, out_hwcad) {
+			return wrap(tool_overwrite_msg("path", path, "out_hwcad", allocator), true, allocator)
+		}
+		doc_name := get_str_arg(args, "doc_name")
+		if len(doc_name) == 0 { doc_name = "reversed_part" }
+		pad_mm := get_f64_arg(args, "stock_pad_mm", 0.0)
+		if !f64_is_finite(pad_mm) || pad_mm < 0 {
+			return wrap(fmt.tprintf("invalid stock_pad_mm %g (must be finite and >= 0)", pad_mm), true, allocator)
+		}
+		emit_params := true
+		if v, has := args["emit_params"]; has {
+			if b, is_b := v.(json.Boolean); is_b { emit_params = bool(b) }
+		}
+		m, lmsg, lok := load_mesh_any(path, context.allocator, false)
+		if !lok { return wrap(lmsg, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		fr := brep.recognize_mesh_features(&m, 2.0, 30.0, context.allocator)
+		defer brep.feature_recognition_destroy(&fr)
+		opts := brep.Reverse_HWCAD_Options{
+			doc_name     = doc_name,
+			stock_pad_mm = pad_mm,
+			emit_params  = emit_params,
+			max_holes    = 64,
+		}
+		txt, holes, rok := brep.reverse_features_to_hwcad(&m, &fr, opts, context.temp_allocator)
+		if !rok {
+			return wrap("reverse_features_to_hwcad failed (empty or degenerate mesh)", true, allocator)
+		}
+		if len(out_hwcad) > 0 {
+			if werr := os.write_entire_file_from_bytes(out_hwcad, transmute([]u8)txt); werr != nil {
+				return wrap(fmt.tprintf("write failed for '%s': %v", out_hwcad, werr), true, allocator)
+			}
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_byte(&sb, '{')
+		fmt.sbprintf(&sb, `"holes_emitted":%d,"features_total":%d,"bytes":%d,"out_hwcad":`,
+			holes, len(fr.features), len(txt))
+		strings.write_string(&sb, json_quote(out_hwcad, allocator))
+		strings.write_string(&sb, `,"hwcad_text":`)
+		strings.write_string(&sb, json_quote(txt, allocator))
 		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
 	}
