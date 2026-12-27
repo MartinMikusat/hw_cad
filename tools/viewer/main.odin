@@ -930,12 +930,13 @@ render_headless_png :: proc(app: ^App, out_path: string, w, h: int) -> bool {
 
 main :: proc() {
 	if len(os.args) < 2 {
-		fmt.eprintln("usage: viewer <file.stl|file.obj|file.3mf|file.hwcad|file.step|file.stp> [--png out.png] [--width W] [--height H] [--mode studio|normal|overhang] [--view iso|front|back|left|right|top|bottom] [--material aluminum|titanium|steel|brass|copper|pla|slate] [--az DEG] [--el DEG] [--clip-z FRAC] [--watch] [--pick U,V]")
+		fmt.eprintln("usage: viewer <file.stl|file.obj|file.3mf|file.hwcad|file.step|file.stp> [--png out.png] [--width W] [--height H] [--mode studio|normal|overhang] [--view iso|front|back|left|right|top|bottom] [--material aluminum|titanium|steel|brass|copper|pla|slate] [--az DEG] [--el DEG] [--clip-z FRAC] [--watch] [--pick U,V] [--caliper U1,V1,U2,V2]")
 		os.exit(2)
 	}
 	in_path := os.args[1]
 	png_path := ""
 	pick_spec := ""
+	caliper_spec := ""
 	width := 960
 	height := 720
 	app := App{
@@ -957,6 +958,7 @@ main :: proc() {
 		case "--color-parts": app.color_parts = true
 		case "--watch":       app.watch = true
 		case "--pick":     if i + 1 < len(os.args) { pick_spec = os.args[i + 1]; i += 1 }
+		case "--caliper":  if i + 1 < len(os.args) { caliper_spec = os.args[i + 1]; i += 1 }
 		case "--clip-z":   if i + 1 < len(os.args) { app.clip_frac, _ = strconv.parse_f32(os.args[i + 1]); i += 1 }
 		case "--png":      if i + 1 < len(os.args) { png_path = os.args[i + 1]; i += 1 }
 		case "--width":    if i + 1 < len(os.args) { width, _ = strconv.parse_int(os.args[i + 1]); i += 1 }
@@ -1016,6 +1018,57 @@ main :: proc() {
 				} else {
 					fmt.printf("pick(%.2f,%.2f): miss\n", pu, pv)
 				}
+			}
+		}
+	}
+
+	// Runs after --pick and before --png so a headless capture also contains the
+	// crisp amber caliper line plus its endpoint cross ticks.
+	if caliper_spec != "" {
+		parts := strings.split(caliper_spec, ",", context.temp_allocator)
+		vals: [4]f32
+		parsed := len(parts) == 4
+		if !parsed {
+			fmt.eprintln("caliper: expected U1,V1,U2,V2 (4 comma-separated UV fields), got %d field(s) in %q", len(parts), caliper_spec)
+		} else {
+			for p, k in parts {
+				v, ok_num := strconv.parse_f32(strings.trim_space(p))
+				if !ok_num {
+					fmt.eprintln("caliper: field %d (%q) is not a float; pass UV pairs normalized to 0..1", k + 1, p)
+					parsed = false
+					break
+				}
+				vals[k] = v
+			}
+		}
+		if parsed {
+			cw := max(width, 64)
+			ch := max(height, 64)
+			_, ca, _, hit_a := pick_at_uv(&app, vals[0], vals[1], cw, ch)
+			_, cb, _, hit_b := pick_at_uv(&app, vals[2], vals[3], cw, ch)
+			switch {
+			case !hit_a:
+				fmt.eprintln("caliper: first endpoint (%.2f,%.2f) missed the model; pick a UV that lands on a visible surface", vals[0], vals[1])
+			case !hit_b:
+				fmt.eprintln("caliper: second endpoint (%.2f,%.2f) missed the model; pick a UV that lands on a visible surface", vals[2], vals[3])
+			case:
+				app.caliper_mode = true
+				app.pick_a = ca
+				app.has_pick_a = true
+				app.pick_b = cb
+				app.has_pick_b = true
+				if pick_spec == "" {
+					// No --pick: highlight neither feature, so only the amber
+					// caliper line and crosses are drawn.
+					app.picked_feat_idx = -1
+				}
+				rebuild_overlay_buffers(&app)
+				dx := cb[0] - ca[0]
+				dy := cb[1] - ca[1]
+				dz := cb[2] - ca[2]
+				dist := math.sqrt(dx * dx + dy * dy + dz * dz)
+				fmt.printf("caliper(%.2f,%.2f -> %.2f,%.2f): dist=%.3f mm (dx=%.3f dy=%.3f dz=%.3f)\n",
+					vals[0], vals[1], vals[2], vals[3], dist, dx, dy, dz)
 			}
 		}
 	}
