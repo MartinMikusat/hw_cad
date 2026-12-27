@@ -139,6 +139,10 @@ BDFM_AXIAL_MAX_BOUNDS :: 16  // FACE_BOUND / FACE_OUTER_BOUND refs honoured per 
 BDFM_AXIAL_MAX_EDGES  :: 128 // ORIENTED_EDGE refs honoured per EDGE_LOOP
 BDFM_HOLE_LD_MAX      :: 4.0 // deep-hole warning threshold (depth / diameter)
 
+// Cosine cut between a semicircular bore arc and an open corner fillet: a >= 170 degree
+// arc keeps `cos_a <= cos(170 deg) = -0.98480775`, while a 90 degree fillet sits at ~0.0.
+BDFM_HALF_TURN_COS_MIN :: -0.9848
+
 // Resolve `VERTEX_POINT('',#point)` to exact millimetre coordinates. A 2D or non-finite
 // point carries no axial position, so it is refused rather than guessed.
 @(private = "file")
@@ -211,13 +215,22 @@ bdfm_oriented_edge :: proc(
 
 // Exact axial extent of one EDGE_LOOP. Every VERTEX_POINT is projected onto the unit `axis`,
 // so the span is analytic and carries zero tessellation error. `closed_circle` is the ISO
-// signature of a full circle (`EDGE_CURVE(start = end)` backed by a CIRCLE), which a drilled
-// hole has and an open quarter-round internal fillet does not.
+// signature of a full-turn hole boundary, which a drilled hole has and an open quarter-round
+// internal fillet does not. Two encodings qualify:
+//  1. the seam-slit full circle (`EDGE_CURVE(start = end)` backed by a CIRCLE), and
+//  2. a *split* half-cylinder bore, which SolidWorks/OCCT export as two 180 degree
+//     semicircular `ADVANCED_FACE`s whose `EDGE_CURVE` keeps `v_start != v_end`.
+// Case 2 is detected purely from geometry: the two endpoint directions, projected
+// perpendicular to the cylinder `cyl_axis` and measured from `cyl_origin`, are nearly
+// antipodal for a >= 170 degree arc (`cos_a <= cos(170 deg) = -0.9848`). A 90 degree
+// internal corner fillet has `cos_a ~ 0.0`, so it stays cleanly excluded.
 @(private = "file")
 bdfm_loop_axial_extent :: proc(
 	f: ^p21.File,
 	loop_ent: ^p21.Entity,
 	axis: [3]f64,
+	cyl_origin: [3]f64,
+	cyl_axis: [3]f64,
 	scale_mm: f64,
 	scratch: mem.Allocator,
 ) -> (min_t: f64, max_t: f64, have_pt: bool, closed_circle: bool, ok: bool) {
@@ -245,6 +258,35 @@ bdfm_loop_axial_extent :: proc(
 		}
 		if v_start == v_end && curve_ent.type_name == "CIRCLE" {
 			closed_circle = true
+		} else if curve_ent.type_name == "CIRCLE" {
+			// Split half-cylinder bore: `v_start != v_end`, so decide from geometry whether
+			// the CIRCLE arc is a semicircle (full bore) or an open corner fillet.
+			p0, p0_ok := bdfm_vertex_coords(f, v_start, scale_mm, scratch)
+			p1, p1_ok := bdfm_vertex_coords(f, v_end, scale_mm, scratch)
+			if p0_ok && p1_ok {
+				d0 := [3]f64{p0[0] - cyl_origin[0], p0[1] - cyl_origin[1], p0[2] - cyl_origin[2]}
+				d1 := [3]f64{p1[0] - cyl_origin[0], p1[1] - cyl_origin[1], p1[2] - cyl_origin[2]}
+				t0 := step_brep.vec3_dot(d0, cyl_axis)
+				t1 := step_brep.vec3_dot(d1, cyl_axis)
+				r0 := [3]f64{
+					d0[0] - t0 * cyl_axis[0],
+					d0[1] - t0 * cyl_axis[1],
+					d0[2] - t0 * cyl_axis[2],
+				}
+				r1 := [3]f64{
+					d1[0] - t1 * cyl_axis[0],
+					d1[1] - t1 * cyl_axis[1],
+					d1[2] - t1 * cyl_axis[2],
+				}
+				l0 := math.sqrt(step_brep.vec3_dot(r0, r0))
+				l1 := math.sqrt(step_brep.vec3_dot(r1, r1))
+				if l0 > 1e-6 && l1 > 1e-6 {
+					cos_a := clamp(step_brep.vec3_dot(r0, r1) / (l0 * l1), -1.0, 1.0)
+					if cos_a <= BDFM_HALF_TURN_COS_MIN {
+						closed_circle = true
+					}
+				}
+			}
 		}
 		vids := [2]u32{v_start, v_end}
 		for vid in vids {
@@ -270,15 +312,19 @@ bdfm_loop_axial_extent :: proc(
 // projected onto the cylinder `axis`, so the depth needs no tessellation at all.
 //
 // `is_full_hole` separates a true full-turn drilled hole from an open quarter-round internal
-// fillet: a full circle is written as the ISO seam-slit `EDGE_CURVE(start = end)` with a
-// CIRCLE geometry, while a fillet arc keeps two distinct vertices. The walk is bounded by
+// fillet. Two hole encodings qualify: the ISO seam-slit full circle
+// (`EDGE_CURVE(start = end)` with a CIRCLE geometry), and the *split* half-cylinder bore that
+// SolidWorks/OCCT export as two 180 degree semicircular faces with `v_start != v_end`
+// (recognised geometrically in `bdfm_loop_axial_extent`). `cyl_origin` is the cylinder frame
+// origin used as the radial centre for that arc-angle test. The walk is bounded by
 // BDFM_AXIAL_MAX_BOUNDS bounds and BDFM_AXIAL_MAX_EDGES edges per loop.
 bdfm_cyl_axial_span :: proc(
 	f: ^p21.File,
 	face_ent: ^p21.Entity,
 	axis: [3]f64,
-	scale_mm: f64,
-	scratch: mem.Allocator,
+	cyl_origin := [3]f64{0, 0, 0},
+	scale_mm := 1.0,
+	scratch := context.temp_allocator,
 ) -> (depth_mm: f64, is_full_hole: bool, ok: bool) {
 	if f == nil || face_ent == nil || face_ent.type_name != "ADVANCED_FACE" {
 		return 0, false, false
@@ -330,7 +376,7 @@ bdfm_cyl_axial_span :: proc(
 		if !loop_found || loop_ent == nil {
 			continue
 		}
-		lmin, lmax, lhave, lclosed, loop_ok := bdfm_loop_axial_extent(f, loop_ent, ax, scale_mm, scratch)
+		lmin, lmax, lhave, lclosed, loop_ok := bdfm_loop_axial_extent(f, loop_ent, ax, cyl_origin, ax, scale_mm, scratch)
 		if !loop_ok {
 			continue
 		}
@@ -491,9 +537,10 @@ analyze_step_brep_dfm :: proc(
 					}
 				}
 				// Exact axial depth of the drilled hole, distinguishing a true full-turn
-				// hole from an open quarter-round internal fillet. Only inward cylinders
-				// (already `!same_sense`) carry a hole, so bosses are never measured.
-				depth_mm, is_full_hole, axial_ok := bdfm_cyl_axial_span(f, &ent, asum.frame.z_dir, length_scale_mm, scratch)
+				// hole (seam-slit or split half-cylinder bore) from an open quarter-round
+				// internal fillet. Only inward cylinders (already `!same_sense`) carry a
+				// hole, so bosses are never measured.
+				depth_mm, is_full_hole, axial_ok := bdfm_cyl_axial_span(f, &ent, asum.frame.z_dir, asum.frame.origin, length_scale_mm, scratch)
 				if axial_ok && is_full_hole && depth_mm > 0 {
 					ld := depth_mm / diam
 					if ld > rep.max_hole_ld_ratio {
@@ -582,7 +629,7 @@ analyze_step_brep_dfm :: proc(
 
 	if rep.deep_hole_count > 0 {
 		bdfm_push(&findings, alloc, false, "cnc.hole_depth_ratio", rep.max_hole_ld_ratio, BDFM_HOLE_LD_MAX,
-			"%d exact full-turn hole(s) exceed 4:1 L/D depth ratio (max %.2f:1)",
+			"%d exact cylindrical hole(s) exceed 4:1 L/D depth ratio (max %.2f:1)",
 			rep.deep_hole_count, rep.max_hole_ld_ratio)
 	}
 
