@@ -36,6 +36,8 @@ print_usage :: proc() {
 	fmt.println("  hw_cad export-glb <in.stl|in.obj> <out.glb> [--flat]")
 	fmt.println("  hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]")
 	fmt.println("  hw_cad gear <teeth> <module_mm> <width_mm> <bore_r_mm> <out.stl>")
+	fmt.println("  hw_cad thread <major_d_mm> <pitch_mm> <length_mm> <out.stl> [--segs N]")
+	fmt.println("  hw_cad voxelize <in.stl|in.obj> [--pitch MM] [--max-dim N] [--supports] [--out out.stl]")
 	fmt.println("  hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>")
 	fmt.println("  hw_cad repair <in.stl|in.obj> [out.stl]")
 	fmt.println("  hw_cad mass <in.stl|in.obj> [--material pla|petg|abs|pa12|al6061|steel|brass|ti]")
@@ -744,6 +746,82 @@ cmd_gear :: proc(args: []string) -> int {
 	return 0
 }
 
+cmd_thread :: proc(args: []string) -> int {
+	if len(args) < 4 { fmt.eprintln("usage: hw_cad thread <major_d_mm> <pitch_mm> <length_mm> <out.stl> [--segs N]"); return 2 }
+	major_d, _ := strconv.parse_f64(args[0])
+	pitch, _ := strconv.parse_f64(args[1])
+	length, _ := strconv.parse_f64(args[2])
+	segs := 32
+	for i := 4; i + 1 < len(args); i += 1 {
+		if args[i] == "--segs" {
+			v, _ := strconv.parse_int(args[i + 1])
+			segs = v
+			i += 1
+		}
+	}
+	doc: ir.Document
+	ir.document_init(&doc, "thread")
+	defer ir.document_destroy(&doc)
+	m, _, err := brep.make_threaded_shaft_mesh(&doc, "threaded_shaft", major_d, pitch, length, segs)
+	if err.kind != .None { fmt.eprintln("error:", err.message); return 1 }
+	defer mesh.mesh_destroy(&m)
+	bin := mesh.stl_encode_binary(&m)
+	defer delete(bin)
+	if werr := os.write_entire_file_from_bytes(args[3], bin); werr != nil { fmt.eprintln("error:", werr); return 1 }
+	fmt.printf("Wrote thread %s: D=%.2f P=%.2f L=%.2f segs=%d tris=%d wt=%v vol=%.2f mm^3\n", args[3], major_d, pitch, length, segs, m.tri_count, m.watertight, m.volume_mm3)
+	return 0
+}
+
+cmd_voxelize :: proc(args: []string) -> int {
+	if len(args) < 1 { fmt.eprintln("usage: hw_cad voxelize <in.stl|in.obj> [--pitch MM] [--max-dim N] [--supports] [--out out.stl]"); return 2 }
+	pitch: f32 = 1.0
+	max_dim := 96
+	include_supports := false
+	out_path := ""
+	for i := 1; i < len(args); i += 1 {
+		switch args[i] {
+		case "--pitch":
+			if i + 1 < len(args) { v, _ := strconv.parse_f32(args[i + 1]); pitch = v; i += 1 }
+		case "--max-dim":
+			if i + 1 < len(args) { v, _ := strconv.parse_int(args[i + 1]); max_dim = v; i += 1 }
+		case "--supports":
+			include_supports = true
+		case "--out":
+			if i + 1 < len(args) { out_path = args[i + 1]; i += 1 }
+		}
+	}
+	lower := strings.to_lower(args[0], context.temp_allocator)
+	m: mesh.Tri_Mesh
+	msg: string
+	ok: bool
+	if strings.has_suffix(lower, ".obj") {
+		m, msg, ok = mesh.obj_load_file(args[0], context.allocator, false)
+	} else {
+		m, msg, ok = mesh.stl_load_file(args[0], context.allocator, false)
+	}
+	if !ok { fmt.eprintln("error:", msg); return 1 }
+	defer mesh.mesh_destroy(&m)
+	b := mesh.bvh_build(&m)
+	defer mesh.bvh_destroy(&b)
+	vg, vok := mesh.voxelize_solid_bvh(&m, &b, pitch, max_dim)
+	if !vok { fmt.eprintln("error: voxelization failed (empty mesh or invalid pitch/max-dim)"); return 1 }
+	defer mesh.voxel_grid_destroy(&vg)
+	sup_vol := mesh.voxel_mark_fdm_supports(&vg)
+	p := f64(vg.pitch_mm)
+	solid_vol := f64(vg.solid_count) * p * p * p
+	fmt.printf("voxelize: %s -> %dx%dx%d grid (pitch=%.3f mm) solid=%d (%.1f mm^3) support=%d (%.1f mm^3)\n",
+		args[0], vg.nx, vg.ny, vg.nz, vg.pitch_mm, vg.solid_count, solid_vol, vg.support_count, sup_vol)
+	if len(out_path) > 0 {
+		vm := mesh.voxel_to_mesh(&vg, include_supports)
+		defer mesh.mesh_destroy(&vm)
+		bin := mesh.stl_encode_binary(&vm)
+		defer delete(bin)
+		if werr := os.write_entire_file_from_bytes(out_path, bin); werr != nil { fmt.eprintln("error:", werr); return 1 }
+		fmt.printf("  wrote STL: %s (%d tris, wt=%v)\n", out_path, vm.tri_count, vm.watertight)
+	}
+	return 0
+}
+
 cmd_export_3mf :: proc(args: []string) -> int {
 	if len(args) < 2 { fmt.eprintln("usage: hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]"); return 2 }
 	part_name := "hw_cad_part"
@@ -910,6 +988,10 @@ main :: proc() {
 		code = cmd_export_3mf(os.args[2:])
 	case "gear":
 		code = cmd_gear(os.args[2:])
+	case "thread":
+		code = cmd_thread(os.args[2:])
+	case "voxelize":
+		code = cmd_voxelize(os.args[2:])
 	case "csg":
 		code = cmd_csg(os.args[2:])
 	case "repair":
