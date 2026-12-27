@@ -85,6 +85,8 @@ mesh_compute_derived :: proc(m: ^Tri_Mesh) {
 	m.bounds_min = bmin
 	m.bounds_max = bmax
 
+	// Shift tetrahedron origin to v0 to avoid catastrophic cancellation far from (0,0,0).
+	ox, oy, oz := f64(m.vx[0]), f64(m.vy[0]), f64(m.vz[0])
 	vol6: f64 = 0
 	area_sum: f64 = 0
 	for t := 0; t < tc; t += 1 {
@@ -116,8 +118,11 @@ mesh_compute_derived :: proc(m: ^Tri_Mesh) {
 		m.cz[t] = f32((az + bz + cz) / 3.0)
 		m.tri_area[t] = f32(area)
 
-		// Signed tetrahedron volume * 6 against origin.
-		vol6 += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)
+		// Signed tetrahedron volume * 6 relative to shifted origin.
+		rax, ray, raz := ax - ox, ay - oy, az - oz
+		rbx, rby, rbz := bx - ox, by - oy, bz - oz
+		rcx, rcy, rcz := cx - ox, cy - oy, cz - oz
+		vol6 += rax * (rby * rcz - rbz * rcy) + ray * (rbz * rcx - rbx * rcz) + raz * (rbx * rcy - rby * rcx)
 	}
 	m.volume_mm3 = vol6 / 6.0
 	m.surface_area_mm2 = area_sum
@@ -146,7 +151,8 @@ mesh_check_watertight :: proc(m: ^Tri_Mesh, quant_inv: f64 = 1000.0) -> bool {
 		return a.z < b.z
 	}
 
-	counts := make(map[Edge]i32, m.tri_count * 2, context.temp_allocator)
+	Edge_State :: struct { count: u16, net: i16 }
+	counts := make(map[Edge]Edge_State, m.tri_count * 2, context.temp_allocator)
 	for t := 0; t < m.tri_count; t += 1 {
 		i0 := m.idx[t * 3 + 0]
 		i1 := m.idx[t * 3 + 1]
@@ -160,16 +166,20 @@ mesh_check_watertight :: proc(m: ^Tri_Mesh, quant_inv: f64 = 1000.0) -> bool {
 		for pair in pairs {
 			u, v := pair[0], pair[1]
 			if u == v { continue }
-			e := Edge{a = u, b = v} if qpt_less(u, v) else Edge{a = v, b = u}
-			counts[e] += 1
+			forward := qpt_less(u, v)
+			e := Edge{a = u, b = v} if forward else Edge{a = v, b = u}
+			st := counts[e]
+			st.count += 1
+			st.net += 1 if forward else -1
+			counts[e] = st
 		}
 	}
 	if len(counts) == 0 {
 		m.watertight = false
 		return false
 	}
-	for _, c in counts {
-		if c != 2 {
+	for _, st in counts {
+		if st.count != 2 || st.net != 0 {
 			m.watertight = false
 			return false
 		}

@@ -6,7 +6,7 @@ import "core:slice"
 import "hwcad:mesh"
 
 // Role: Deterministic geometry-based DFM checks (printing, molding, cnc, sheet) over Tri_Mesh + BVH.
-// Wiring: Consumes mesh.Tri_Mesh + mesh.BVH; emits structured findings and thickness stats with zero hidden heap churn.
+// Wiring: Consumes mesh.Tri_Mesh + mesh.BVH; shares precomputed Thickness_Stats across processes with fast Z-occlusion.
 
 Process :: enum u8 {
 	Printing,
@@ -22,14 +22,14 @@ Severity :: enum u8 {
 }
 
 Config :: struct {
-	build_volume_mm:     [3]f32, // FDM build envelope (default 256 x 256 x 256)
-	overhang_max_deg:    f32,    // Max overhang angle from vertical before warning (default 45 deg)
-	min_wall_mm:         f32,    // Min wall thickness threshold (default 0.8 mm)
-	max_wall_mm:         f32,    // Max thick section threshold for molding (default 6.0 mm)
-	min_draft_deg:       f32,    // Min molding draft angle along pull axis (default 1.0 deg)
-	max_aspect_ratio:    f32,    // Max tall-feature aspect ratio for CNC (default 4.0)
-	sheet_spread_limit:  f32,    // Max IQR/median ratio for sheet uniform-thickness (default 0.20)
-	max_thickness_rays:  int,    // Cap on sampled triangles for inward wall-thickness rays (0 = all)
+	build_volume_mm:    [3]f32, // FDM build envelope (default 256 x 256 x 256)
+	overhang_max_deg:   f32,    // Max overhang angle from vertical before warning (default 45 deg)
+	min_wall_mm:        f32,    // Min wall thickness threshold (default 0.8 mm)
+	max_wall_mm:        f32,    // Max thick section threshold for molding (default 6.0 mm)
+	min_draft_deg:      f32,    // Min molding draft angle along pull axis (default 1.0 deg)
+	max_aspect_ratio:   f32,    // Max tall-feature aspect ratio for CNC (default 4.0)
+	sheet_spread_limit: f32,    // Max IQR/median ratio for sheet uniform-thickness (default 0.20)
+	max_thickness_rays: int,    // Cap on sampled triangles for inward wall-thickness rays (0 = all)
 }
 
 DEFAULT_CONFIG :: Config{
@@ -49,6 +49,16 @@ Finding :: struct {
 	measured: f64,
 	limit:    f64,
 	message:  string,
+}
+
+Thickness_Stats :: struct {
+	min_mm:  f32,
+	p25_mm:  f32,
+	med_mm:  f32,
+	p75_mm:  f32,
+	p95_mm:  f32,
+	max_mm:  f32,
+	samples: []f32,
 }
 
 Report :: struct {
@@ -87,14 +97,20 @@ percentile_sorted :: proc(s: []f32, p: f32) -> f32 {
 	return s[idx]
 }
 
-sample_wall_thickness :: proc(
+part_ray_eps :: #force_inline proc(ext: [3]f32) -> (eps: f32, diag: f32) {
+	diag = math.sqrt(ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2])
+	eps = clamp(diag * f32(1e-5), f32(1e-4), f32(1e-2))
+	return eps, diag
+}
+
+sample_wall_thickness_stats :: proc(
 	m: ^mesh.Tri_Mesh,
 	b: ^mesh.BVH,
 	max_rays: int,
 	allocator := context.temp_allocator,
-) -> (min_mm, med_mm, p95_mm, max_mm: f32, samples: []f32) {
+) -> Thickness_Stats {
 	if m.tri_count == 0 {
-		return 0, 0, 0, 0, nil
+		return {}
 	}
 	step := 1
 	if max_rays > 0 && m.tri_count > max_rays {
@@ -106,8 +122,8 @@ sample_wall_thickness :: proc(
 		m.bounds_max[1] - m.bounds_min[1],
 		m.bounds_max[2] - m.bounds_min[2],
 	}
-	max_dist := math.sqrt(ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]) + 1.0
-	eps := f32(1e-3)
+	eps, diag := part_ray_eps(ext)
+	max_dist := diag + 1.0
 
 	for t := 0; t < m.tri_count; t += step {
 		if m.tri_area[t] < 1e-6 { continue }
@@ -119,18 +135,63 @@ sample_wall_thickness :: proc(
 		}
 		hit := mesh.bvh_ray_nearest(b, m, orig, dir, max_dist, u32(t))
 		if hit.hit {
-			// Only count exit hits on opposing faces so coplanar grazing rays are ignored.
+			// Require hit normal to point back along the inward ray (opposing exit face),
+			// rejecting perpendicular/grazing side-wall hits.
 			dot_n := m.nx[hit.tri] * (-dir[0]) + m.ny[hit.tri] * (-dir[1]) + m.nz[hit.tri] * (-dir[2])
-			if dot_n < 0.05 {
+			if dot_n < -0.1 {
 				append(&out, hit.t + eps)
 			}
 		}
 	}
 	if len(out) == 0 {
-		return 0, 0, 0, 0, nil
+		return {}
 	}
 	slice.sort(out[:])
-	return out[0], percentile_sorted(out[:], 0.5), percentile_sorted(out[:], 0.95), out[len(out) - 1], out[:]
+	s := out[:]
+	return Thickness_Stats{
+		min_mm  = s[0],
+		p25_mm  = percentile_sorted(s, 0.25),
+		med_mm  = percentile_sorted(s, 0.5),
+		p75_mm  = percentile_sorted(s, 0.75),
+		p95_mm  = percentile_sorted(s, 0.95),
+		max_mm  = s[len(s) - 1],
+		samples = s,
+	}
+}
+
+sample_wall_thickness :: proc(
+	m: ^mesh.Tri_Mesh,
+	b: ^mesh.BVH,
+	max_rays: int,
+	allocator := context.temp_allocator,
+) -> (min_mm, med_mm, p95_mm, max_mm: f32, samples: []f32) {
+	ts := sample_wall_thickness_stats(m, b, max_rays, allocator)
+	return ts.min_mm, ts.med_mm, ts.p95_mm, ts.max_mm, ts.samples
+}
+
+count_z_undercuts :: proc(m: ^mesh.Tri_Mesh, b: ^mesh.BVH, max_rays: int, ext: [3]f32) -> int {
+	eps, _ := part_ray_eps(ext)
+	max_dist := ext[2] + 2.0
+	step := 1
+	if max_rays > 0 && m.tri_count > max_rays {
+		step = (m.tri_count + max_rays - 1) / max_rays
+	}
+	undercut := 0
+	for t := 0; t < m.tri_count; t += step {
+		if m.tri_area[t] < 1e-6 { continue }
+		n := [3]f32{m.nx[t], m.ny[t], m.nz[t]}
+		orig := [3]f32{m.cx[t] + n[0] * eps, m.cy[t] + n[1] * eps, m.cz[t] + n[2] * eps}
+		// Short-circuit -Z ray whenever +Z is unoccluded (cuts occlusion ray count nearly in half).
+		occ_pos := n[2] < -0.05 || mesh.bvh_ray_occluded_z(b, m, orig, 1.0, max_dist, u32(t))
+		if !occ_pos {
+			continue
+		}
+		occ_neg := n[2] > 0.05 || mesh.bvh_ray_occluded_z(b, m, orig, -1.0, max_dist, u32(t))
+		if occ_neg {
+			undercut += 1
+		}
+	}
+	return undercut
 }
 
 check :: proc(
@@ -140,12 +201,29 @@ check :: proc(
 	cfg := DEFAULT_CONFIG,
 	allocator := context.allocator,
 ) -> Report {
+	ts := sample_wall_thickness_stats(m, b, cfg.max_thickness_rays, context.temp_allocator)
+	return check_with_thickness(m, b, process, ts, cfg, allocator)
+}
+
+check_with_thickness :: proc(
+	m: ^mesh.Tri_Mesh,
+	b: ^mesh.BVH,
+	process: Process,
+	ts: Thickness_Stats,
+	cfg := DEFAULT_CONFIG,
+	allocator := context.allocator,
+) -> Report {
 	r := Report{
-		process    = process,
-		watertight = m.watertight,
-		tri_count  = m.tri_count,
-		volume_mm3 = m.volume_mm3,
-		allocator  = allocator,
+		process           = process,
+		watertight        = m.watertight,
+		tri_count         = m.tri_count,
+		volume_mm3        = m.volume_mm3,
+		thickness_samples = len(ts.samples),
+		thickness_min_mm  = ts.min_mm,
+		thickness_med_mm  = ts.med_mm,
+		thickness_p95_mm  = ts.p95_mm,
+		thickness_max_mm  = ts.max_mm,
+		allocator         = allocator,
 	}
 	findings := make([dynamic]Finding, allocator)
 
@@ -157,13 +235,7 @@ check :: proc(
 		})
 	}
 
-	tmin, tmed, tp95, tmax, samples := sample_wall_thickness(m, b, cfg.max_thickness_rays, context.temp_allocator)
-	r.thickness_samples = len(samples)
-	r.thickness_min_mm = tmin
-	r.thickness_med_mm = tmed
-	r.thickness_p95_mm = tp95
-	r.thickness_max_mm = tmax
-	for s in samples {
+	for s in ts.samples {
 		if s < cfg.min_wall_mm {
 			r.thin_wall_hits += 1
 		}
@@ -187,8 +259,6 @@ check :: proc(
 					ext[0], ext[1], ext[2], cfg.build_volume_mm[0], cfg.build_volume_mm[1], cfg.build_volume_mm[2]),
 			})
 		}
-		// Downward faces steeper than overhang_max_deg from vertical (nz < -sin(overhang_max_deg))
-		// Excluding flat build-plate bottom faces sitting right at bounds_min.z.
 		thresh := -math.sin(cfg.overhang_max_deg * math.PI / 180.0)
 		z_floor := m.bounds_min[2] + 0.05
 		for t := 0; t < m.tri_count; t += 1 {
@@ -211,21 +281,15 @@ check :: proc(
 			append(&findings, Finding{
 				severity = .Warning,
 				code     = "printing.wall_thickness",
-				measured = f64(tmin),
+				measured = f64(ts.min_mm),
 				limit    = f64(cfg.min_wall_mm),
 				message  = fmt.tprintf("%d/%d wall samples below %.2f mm (min %.2f mm)",
-					r.thin_wall_hits, len(samples), cfg.min_wall_mm, tmin),
+					r.thin_wall_hits, len(ts.samples), cfg.min_wall_mm, ts.min_mm),
 			})
 		}
 
 	case .Molding:
 		sin_draft := math.sin(cfg.min_draft_deg * math.PI / 180.0)
-		eps := f32(1e-3)
-		max_dist := ext[2] + 2.0
-		step := 1
-		if cfg.max_thickness_rays > 0 && m.tri_count > cfg.max_thickness_rays {
-			step = (m.tri_count + cfg.max_thickness_rays - 1) / cfg.max_thickness_rays
-		}
 		for t := 0; t < m.tri_count; t += 1 {
 			abs_nz := math.abs(m.nz[t])
 			if abs_nz < 0.005 {
@@ -234,17 +298,7 @@ check :: proc(
 				r.low_draft_tris += 1
 			}
 		}
-		// Sampled pull-axis (+Z / -Z) visibility check for molding undercuts.
-		for t := 0; t < m.tri_count; t += step {
-			if m.tri_area[t] < 1e-6 { continue }
-			n := [3]f32{m.nx[t], m.ny[t], m.nz[t]}
-			orig := [3]f32{m.cx[t] + n[0] * eps, m.cy[t] + n[1] * eps, m.cz[t] + n[2] * eps}
-			occ_pos := m.nz[t] < -0.05 || mesh.bvh_ray_occluded(b, m, orig, {0, 0, 1}, max_dist, u32(t))
-			occ_neg := m.nz[t] > 0.05 || mesh.bvh_ray_occluded(b, m, orig, {0, 0, -1}, max_dist, u32(t))
-			if occ_pos && occ_neg {
-				r.undercut_tris += 1
-			}
-		}
+		r.undercut_tris = count_z_undercuts(m, b, cfg.max_thickness_rays, ext)
 		if r.zero_draft_tris > 0 || r.low_draft_tris > 0 {
 			append(&findings, Finding{
 				severity = .Warning,
@@ -263,33 +317,18 @@ check :: proc(
 				message  = fmt.tprintf("%d sampled triangles occluded from both +Z and -Z pull directions", r.undercut_tris),
 			})
 		}
-		if tp95 > cfg.max_wall_mm {
+		if ts.p95_mm > cfg.max_wall_mm {
 			append(&findings, Finding{
 				severity = .Warning,
 				code     = "molding.thick_section",
-				measured = f64(tp95),
+				measured = f64(ts.p95_mm),
 				limit    = f64(cfg.max_wall_mm),
-				message  = fmt.tprintf("p95 section thickness %.2f mm exceeds %.2f mm molding limit", tp95, cfg.max_wall_mm),
+				message  = fmt.tprintf("p95 section thickness %.2f mm exceeds %.2f mm molding limit", ts.p95_mm, cfg.max_wall_mm),
 			})
 		}
 
 	case .CNC:
-		eps := f32(1e-3)
-		max_dist := ext[2] + 2.0
-		step := 1
-		if cfg.max_thickness_rays > 0 && m.tri_count > cfg.max_thickness_rays {
-			step = (m.tri_count + cfg.max_thickness_rays - 1) / cfg.max_thickness_rays
-		}
-		for t := 0; t < m.tri_count; t += step {
-			if m.tri_area[t] < 1e-6 { continue }
-			n := [3]f32{m.nx[t], m.ny[t], m.nz[t]}
-			orig := [3]f32{m.cx[t] + n[0] * eps, m.cy[t] + n[1] * eps, m.cz[t] + n[2] * eps}
-			occ_pos := m.nz[t] < -0.05 || mesh.bvh_ray_occluded(b, m, orig, {0, 0, 1}, max_dist, u32(t))
-			occ_neg := m.nz[t] > 0.05 || mesh.bvh_ray_occluded(b, m, orig, {0, 0, -1}, max_dist, u32(t))
-			if occ_pos && occ_neg {
-				r.undercut_tris += 1
-			}
-		}
+		r.undercut_tris = count_z_undercuts(m, b, cfg.max_thickness_rays, ext)
 		if r.undercut_tris > 0 {
 			append(&findings, Finding{
 				severity = .Warning,
@@ -313,17 +352,15 @@ check :: proc(
 			append(&findings, Finding{
 				severity = .Warning,
 				code     = "cnc.wall_thickness",
-				measured = f64(tmin),
+				measured = f64(ts.min_mm),
 				limit    = f64(cfg.min_wall_mm),
-				message  = fmt.tprintf("%d/%d wall samples below %.2f mm", r.thin_wall_hits, len(samples), cfg.min_wall_mm),
+				message  = fmt.tprintf("%d/%d wall samples below %.2f mm", r.thin_wall_hits, len(ts.samples), cfg.min_wall_mm),
 			})
 		}
 
 	case .Sheet:
-		if len(samples) >= 4 && tmed > 1e-4 {
-			p25 := percentile_sorted(samples, 0.25)
-			p75 := percentile_sorted(samples, 0.75)
-			spread := (p75 - p25) / tmed
+		if len(ts.samples) >= 4 && ts.med_mm > 1e-4 {
+			spread := (ts.p75_mm - ts.p25_mm) / ts.med_mm
 			if spread > cfg.sheet_spread_limit {
 				append(&findings, Finding{
 					severity = .Error,
@@ -331,7 +368,7 @@ check :: proc(
 					measured = f64(spread),
 					limit    = f64(cfg.sheet_spread_limit),
 					message  = fmt.tprintf("thickness IQR/median ratio %.2f exceeds %.2f (median %.2f mm)",
-						spread, cfg.sheet_spread_limit, tmed),
+						spread, cfg.sheet_spread_limit, ts.med_mm),
 				})
 			}
 		} else {

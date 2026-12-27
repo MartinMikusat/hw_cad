@@ -76,6 +76,13 @@ document_add_param_float :: proc(
 	max_val := UNSET_F64,
 	unit := "mm",
 ) -> (Param_Id, Eval_Error) {
+	if math.is_nan(val) || math.is_inf(val, 0) {
+		return 0, Eval_Error{
+			kind     = .Param_Out_Of_Range,
+			measured = val,
+			message  = fmt.tprintf("param '%s' value must be finite", key),
+		}
+	}
 	if !math.is_nan(min_val) && val < min_val {
 		return 0, Eval_Error{
 			kind     = .Param_Out_Of_Range,
@@ -144,7 +151,17 @@ document_eval_expr :: proc(doc: ^Document, span: Span_U32) -> (f64, Eval_Error) 
 			if idx < 0 || idx >= len(doc.params) || sp >= len(stack) {
 				return 0, Eval_Error{kind = .Expr_Invalid, message = "expression references invalid param"}
 			}
-			stack[sp] = doc.params[idx].float_val
+			p := &doc.params[idx]
+			#partial switch p.kind {
+			case .Float:
+				stack[sp] = p.float_val
+			case .Int:
+				stack[sp] = f64(p.int_val)
+			case .Bool:
+				stack[sp] = 1.0 if p.bool_val else 0.0
+			case:
+				return 0, Eval_Error{kind = .Expr_Invalid, message = "expression references non-numeric param"}
+			}
 			sp += 1
 		case .Add:
 			if sp < 2 { return 0, Eval_Error{kind = .Expr_Invalid, message = "stack underflow in add"} }
@@ -247,6 +264,46 @@ document_find_feature :: proc(doc: ^Document, id: Feature_Id) -> (int, bool) {
 	return -1, false
 }
 
+document_sketch_hash :: proc(doc: ^Document, sk_id: Sketch_Id) -> u64 {
+	if int(sk_id) >= len(doc.sketches) {
+		return u64(sk_id)
+	}
+	sk := &doc.sketches[int(sk_id)]
+	h := hash64_combine(HASH_TAG_CACHE, u64(sk_id))
+	h = hash64_combine(h, 1 if sk.closed else 0)
+	for v in sk.plane.origin { h = hash64_f64(h, v) }
+	for v in sk.plane.x_dir  { h = hash64_f64(h, v) }
+	for v in sk.plane.y_dir  { h = hash64_f64(h, v) }
+	for v in sk.plane.z_dir  { h = hash64_f64(h, v) }
+	h = hash64_combine(h, u64(sk.plane.anchor))
+	seg_end := min(len(doc.sketch_segs), int(sk.segs.offset) + int(sk.segs.count))
+	for si := int(sk.segs.offset); si < seg_end; si += 1 {
+		seg := &doc.sketch_segs[si]
+		h = hash64_combine(h, u64(seg.local_id))
+		h = hash64_combine(h, u64(seg.kind))
+		for v in seg.params { h = hash64_f64(h, v) }
+		pt_end := min(len(doc.pts_2d), int(seg.pts.offset) + int(seg.pts.count))
+		for pi := int(seg.pts.offset); pi < pt_end; pi += 1 {
+			h = hash64_f64(h, doc.pts_2d[pi][0])
+			h = hash64_f64(h, doc.pts_2d[pi][1])
+		}
+		tan_end := min(len(doc.pts_2d), int(seg.tangents.offset) + int(seg.tangents.count))
+		for ti := int(seg.tangents.offset); ti < tan_end; ti += 1 {
+			h = hash64_f64(h, doc.pts_2d[ti][0])
+			h = hash64_f64(h, doc.pts_2d[ti][1])
+		}
+	}
+	op_end := min(len(doc.sketch_ops), int(sk.ops.offset) + int(sk.ops.count))
+	for oi := int(sk.ops.offset); oi < op_end; oi += 1 {
+		op := &doc.sketch_ops[oi]
+		h = hash64_combine(h, u64(op.kind))
+		h = hash64_combine(h, u64(op.target_id))
+		h = hash64_f64(h, op.amount)
+		h = hash64_combine(h, u64(op.other_index))
+	}
+	return h
+}
+
 document_compute_feature_cache_key :: proc(doc: ^Document, f: Feature) -> u64 {
 	h := hash64_combine(HASH_TAG_CACHE, u64(f.id))
 	h = hash64_combine(h, u64(f.kind))
@@ -255,6 +312,9 @@ document_compute_feature_cache_key :: proc(doc: ^Document, f: Feature) -> u64 {
 		h = hash64_f64(h, v)
 	}
 	h = hash64_combine(h, u64(f.sketch))
+	if f.sketch > 0 || (len(doc.sketches) > 0 && f.kind == .Extrude) {
+		h = hash64_combine(h, document_sketch_hash(doc, f.sketch))
+	}
 	h = hash64_combine(h, hash64_string(f.ref_path))
 	dep_end := int(f.deps.offset) + int(f.deps.count)
 	for i := int(f.deps.offset); i < dep_end && i < len(doc.feature_deps); i += 1 {
@@ -334,8 +394,14 @@ document_resolve_selector :: proc(
 		}
 		append(&out, sel.entity_id)
 	case .By_Provenance:
-		for entry in doc.provenance {
-			if entry.op == .Deleted || entry.out_id == 0 {
+		deleted := make(map[Entity_Id]bool, 0, context.temp_allocator)
+		for &entry in doc.provenance {
+			if entry.op == .Deleted && entry.out_id != 0 {
+				deleted[entry.out_id] = true
+			}
+		}
+		for &entry in doc.provenance {
+			if entry.op == .Deleted || entry.out_id == 0 || deleted[entry.out_id] {
 				continue
 			}
 			if entry.feature_id == sel.feature_id && entry.role_tag == sel.role_tag {
@@ -398,9 +464,9 @@ document_add_node :: proc(
 	return id
 }
 
-// Sanity helper: verify document spans stay strictly within backing array bounds.
+// Sanity helper: verify document spans, uniqueness, and cross-references stay strictly valid.
 document_validate_spans :: proc(doc: ^Document) -> Eval_Error {
-	for sk in doc.sketches {
+	for &sk in doc.sketches {
 		if u64(sk.segs.offset) + u64(sk.segs.count) > u64(len(doc.sketch_segs)) {
 			return Eval_Error{kind = .Topology_Invalid, message = "sketch segs span out of bounds"}
 		}
@@ -408,7 +474,7 @@ document_validate_spans :: proc(doc: ^Document) -> Eval_Error {
 			return Eval_Error{kind = .Topology_Invalid, message = "sketch ops span out of bounds"}
 		}
 	}
-	for seg in doc.sketch_segs {
+	for &seg in doc.sketch_segs {
 		if u64(seg.pts.offset) + u64(seg.pts.count) > u64(len(doc.pts_2d)) {
 			return Eval_Error{kind = .Topology_Invalid, message = "segment pts span out of bounds"}
 		}
@@ -416,14 +482,30 @@ document_validate_spans :: proc(doc: ^Document) -> Eval_Error {
 			return Eval_Error{kind = .Topology_Invalid, message = "segment tangents span out of bounds"}
 		}
 	}
-	for f in doc.features {
+	seen_feats := make(map[Feature_Id]bool, len(doc.features), context.temp_allocator)
+	for &f in doc.features {
 		if u64(f.deps.offset) + u64(f.deps.count) > u64(len(doc.feature_deps)) {
 			return Eval_Error{kind = .Topology_Invalid, message = "feature deps span out of bounds"}
 		}
+		if seen_feats[f.id] {
+			return Eval_Error{kind = .Topology_Invalid, feature_id = f.id, message = "duplicate feature id"}
+		}
+		seen_feats[f.id] = true
+		if f.sketch != 0 && int(f.sketch) >= len(doc.sketches) {
+			return Eval_Error{kind = .Topology_Invalid, feature_id = f.id, message = "feature sketch index out of bounds"}
+		}
 	}
-	for p in doc.provenance {
+	for &p in doc.provenance {
 		if u64(p.in_ids.offset) + u64(p.in_ids.count) > u64(len(doc.prov_in_ids)) {
 			return Eval_Error{kind = .Topology_Invalid, message = "provenance in_ids span out of bounds"}
+		}
+	}
+	for &n in doc.nodes {
+		if n.parent > 0 && int(n.parent) > len(doc.nodes) {
+			return Eval_Error{kind = .Topology_Invalid, message = "assembly node parent index out of bounds"}
+		}
+		if n.material_idx != 0 && int(n.material_idx) >= len(doc.materials) {
+			return Eval_Error{kind = .Topology_Invalid, message = "assembly node material index out of bounds"}
 		}
 	}
 	return {}

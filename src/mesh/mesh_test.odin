@@ -64,4 +64,36 @@ test_bvh_ray_matches_exact_thickness :: proc(t: ^testing.T) {
 	testing.expect(t, math.abs(hit.t - 4.0) < 1e-2, "measured thickness must be ~4.0 mm")
 	testing.expect(t, bvh_ray_occluded(&b, &m, {20, 10, 4.0 - 1e-4}, {0, 0, -1}, 5.0), "occlusion expected within 5 mm")
 	testing.expect(t, !bvh_ray_occluded(&b, &m, {20, 10, 4.0 - 1e-4}, {0, 0, -1}, 3.0), "no occlusion expected within 3 mm")
+	testing.expect(t, bvh_ray_occluded_z(&b, &m, {20, 10, 4.0 - 1e-4}, -1.0, 5.0), "Z-occlusion expected within 5 mm")
+	testing.expect(t, !bvh_ray_occluded_z(&b, &m, {20, 10, 4.0 - 1e-4}, -1.0, 3.0), "no Z-occlusion expected within 3 mm")
+}
+
+@(test)
+test_watertight_rejects_inverted_triangle_and_shifted_volume :: proc(t: ^testing.T) {
+	// Closed box translated far from origin: volume must stay exact (no cancellation).
+	m := make_box_mesh(40, 20, 4)
+	defer mesh_destroy(&m)
+	for i := 0; i < len(m.vx); i += 1 {
+		m.vx[i] += 10000.0
+		m.vy[i] += 10000.0
+		m.vz[i] += 10000.0
+	}
+	// Recompute derived in a fresh mesh so we don't leak old derived slices.
+	tris := make([][3][3]f32, m.tri_count, context.temp_allocator)
+	for ti := 0; ti < m.tri_count; ti += 1 {
+		for k := 0; k < 3; k += 1 {
+			vi := m.idx[ti * 3 + k]
+			tris[ti][k] = {m.vx[vi], m.vy[vi], m.vz[vi]}
+		}
+	}
+	ms := mesh_from_triangles(tris, context.allocator, true)
+	defer mesh_destroy(&ms)
+	testing.expect(t, ms.watertight, "shifted closed box must be watertight")
+	testing.expect(t, math.abs(ms.volume_mm3 - 3200.0) < 1e-1, "shifted box volume must remain ~3200.0")
+
+	// Flip triangle 0 winding: edge counts stay 2, but directed net != 0.
+	tris[0][1], tris[0][2] = tris[0][2], tris[0][1]
+	mf := mesh_from_triangles(tris, context.allocator, true)
+	defer mesh_destroy(&mf)
+	testing.expect(t, !mf.watertight, "mesh with inverted triangle winding must NOT be watertight")
 }

@@ -3,13 +3,22 @@ package dfm_bench
 import "core:fmt"
 import "core:os"
 import "core:slice"
-import "core:strings"
 import "core:time"
 import "hwcad:dfm"
 import "hwcad:mesh"
 
 // Role: Pure-Odin DFM benchmark CLI across real STL fixtures (hw_printer + planetary-nema17).
-// Wiring: Loads STLs into SoA Tri_Mesh, builds flat BVH, times all 4 DFM processes per part.
+// Wiring: Loads STLs into SoA Tri_Mesh, builds flat BVH, shares wall-thickness rays across all 4 DFM processes.
+
+has_stl_ext :: proc(name: string) -> bool {
+	if len(name) < 4 { return false }
+	off := len(name) - 4
+	c0, c1, c2, c3 := name[off], name[off + 1], name[off + 2], name[off + 3]
+	if c1 >= 'A' && c1 <= 'Z' { c1 += 32 }
+	if c2 >= 'A' && c2 <= 'Z' { c2 += 32 }
+	if c3 >= 'A' && c3 <= 'Z' { c3 += 32 }
+	return c0 == '.' && c1 == 's' && c2 == 't' && c3 == 'l'
+}
 
 collect_stls :: proc(roots: []string, allocator := context.allocator) -> []string {
 	files := make([dynamic]string, allocator)
@@ -18,11 +27,10 @@ collect_stls :: proc(roots: []string, allocator := context.allocator) -> []strin
 		w := os.walker_create_path(root)
 		defer os.walker_destroy(&w)
 		for fi in os.walker_walk(&w) {
-			if fi.type == .Regular {
-				lower := strings.to_lower(fi.name, context.temp_allocator)
-				if strings.has_suffix(lower, ".stl") {
-					append(&files, strings.clone(fi.fullpath, allocator))
-				}
+			if fi.type == .Regular && has_stl_ext(fi.name) {
+				buf := make([]byte, len(fi.fullpath), allocator)
+				copy(buf, fi.fullpath)
+				append(&files, string(buf))
 			}
 		}
 	}
@@ -70,10 +78,12 @@ main :: proc() {
 	defer {
 		for &arr in proc_times { delete(arr) }
 	}
+	thick_times := make([dynamic]f64, 0, len(stls))
+	defer delete(thick_times)
 
-	fmt.printf("%-34s %8s %6s %7s %7s %7s %7s %7s %7s\n",
-		"Model", "Tris", "WT", "Loadms", "BVHms", "cnc", "sheet", "molding", "print")
-	fmt.println("----------------------------------------------------------------------------------------------------")
+	fmt.printf("%-34s %8s %6s %7s %7s %7s %7s %7s %7s %7s\n",
+		"Model", "Tris", "WT", "Loadms", "BVHms", "Thkms", "cnc", "sheet", "molding", "print")
+	fmt.println("------------------------------------------------------------------------------------------------------------")
 
 	total_start := time.now()
 	for path in stls {
@@ -92,17 +102,22 @@ main :: proc() {
 		b := mesh.bvh_build(&m, context.allocator)
 		bvh_ms := time.duration_milliseconds(time.since(t1))
 
+		tt := time.now()
+		ts := dfm.sample_wall_thickness_stats(&m, &b, dfm.DEFAULT_CONFIG.max_thickness_rays, context.temp_allocator)
+		thk_ms := time.duration_milliseconds(time.since(tt))
+		append(&thick_times, thk_ms)
+
 		ms: [4]f64
 		for p, pi in procs {
 			tp := time.now()
-			r := dfm.check(&m, &b, p)
+			r := dfm.check_with_thickness(&m, &b, p, ts)
 			ms[pi] = time.duration_milliseconds(time.since(tp))
 			append(&proc_times[pi], ms[pi])
 			dfm.report_destroy(&r)
 		}
 
-		fmt.printf("%-34s %8d %6v %7.2f %7.2f %7.2f %7.2f %7.2f %7.2f\n",
-			base, m.tri_count, m.watertight, load_ms, bvh_ms, ms[0], ms[1], ms[2], ms[3])
+		fmt.printf("%-34s %8d %6v %7.2f %7.2f %7.2f %7.2f %7.2f %7.2f %7.2f\n",
+			base, m.tri_count, m.watertight, load_ms, bvh_ms, thk_ms, ms[0], ms[1], ms[2], ms[3])
 
 		mesh.bvh_destroy(&b)
 		mesh.mesh_destroy(&m)
@@ -110,8 +125,15 @@ main :: proc() {
 	}
 
 	total_ms := time.duration_milliseconds(time.since(total_start))
-	fmt.println("----------------------------------------------------------------------------------------------------")
+	fmt.println("------------------------------------------------------------------------------------------------------------")
 	fmt.printf("Summary (%d STL parts, %.1f ms total):\n", len(stls), total_ms)
+	if len(thick_times) > 0 {
+		slice.sort(thick_times[:])
+		fmt.printf("  %-9s median=%6.2f ms  p95=%6.2f ms  max=%6.2f ms\n",
+			"thickness", thick_times[len(thick_times) / 2],
+			thick_times[min(len(thick_times) - 1, int(f64(len(thick_times) - 1) * 0.95))],
+			thick_times[len(thick_times) - 1])
+	}
 	for p, pi in procs {
 		ts := proc_times[pi][:]
 		slice.sort(ts)

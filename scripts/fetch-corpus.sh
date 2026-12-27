@@ -2,4 +2,16 @@
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
-exec hw-odin run tools/fetch_corpus -o:speed -- "$@"
+BIN="build/release/fetch_corpus"
+NEED_BUILD=0
+[[ ! -x "$BIN" ]] && NEED_BUILD=1
+if [[ "$NEED_BUILD" -eq 0 ]]; then
+  for f in tools/fetch_corpus/*.odin; do
+    if [[ "$f" -nt "$BIN" ]]; then NEED_BUILD=1; break; fi
+  done
+fi
+if [[ "$NEED_BUILD" -eq 1 ]]; then
+  mkdir -p build/release
+  hw-odin build tools/fetch_corpus -o:speed -vet -strict-style -out:"$BIN"
+fi
+exec "$BIN" "$@"

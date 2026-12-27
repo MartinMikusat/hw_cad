@@ -308,7 +308,8 @@ decode :: proc(bytes: []byte, out: ^ir.Document, allocator := context.allocator)
 	n_params, ok_n := read_u32(&r)
 	if !ok_n { return fail(&doc, "truncated params count") }
 	for _ in 0..<n_params {
-		p: ir.Param
+		append(&doc.params, ir.Param{})
+		p := &doc.params[len(doc.params) - 1]
 		p.key, ok = read_string(&r, allocator); if !ok { return fail(&doc, "truncated param key") }
 		kv, okk := read_u8(&r); if !okk || kv > u8(ir.Param_Kind.Color) { return fail(&doc, "invalid param kind") }
 		p.kind = ir.Param_Kind(kv)
@@ -324,7 +325,6 @@ decode :: proc(bytes: []byte, out: ^ir.Document, allocator := context.allocator)
 		p.max_val, ok2 = read_f64(&r)
 		p.unit, ok3 = read_string(&r, allocator)
 		if !(ok1 && ok2 && ok3) { return fail(&doc, "truncated param bounds") }
-		append(&doc.params, p)
 	}
 
 	n_expr, ok_e := read_u32(&r)
@@ -381,7 +381,8 @@ decode :: proc(bytes: []byte, out: ^ir.Document, allocator := context.allocator)
 	n_sk, ok_sk := read_u32(&r)
 	if !ok_sk { return fail(&doc, "truncated sketches count") }
 	for _ in 0..<n_sk {
-		sk: ir.Sketch
+		append(&doc.sketches, ir.Sketch{})
+		sk := &doc.sketches[len(doc.sketches) - 1]
 		sk.name, ok = read_string(&r, allocator); if !ok { return fail(&doc, "truncated sketch name") }
 		for &v in sk.plane.origin { v, ok = read_f64(&r); if !ok { return fail(&doc, "truncated plane origin") } }
 		for &v in sk.plane.x_dir { v, ok = read_f64(&r); if !ok { return fail(&doc, "truncated plane x") } }
@@ -393,7 +394,6 @@ decode :: proc(bytes: []byte, out: ^ir.Document, allocator := context.allocator)
 		sk.segs, ok2 = read_span(&r)
 		sk.ops, ok3 = read_span(&r)
 		if !(ok1 && ok2 && ok3) { return fail(&doc, "truncated sketch spans") }
-		append(&doc.sketches, sk)
 	}
 
 	n_deps, ok_d := read_u32(&r)
@@ -406,7 +406,8 @@ decode :: proc(bytes: []byte, out: ^ir.Document, allocator := context.allocator)
 	n_feat, ok_f := read_u32(&r)
 	if !ok_f { return fail(&doc, "truncated features count") }
 	for _ in 0..<n_feat {
-		f: ir.Feature
+		append(&doc.features, ir.Feature{})
+		f := &doc.features[len(doc.features) - 1]
 		idv, oki := read_u64(&r); if !oki { return fail(&doc, "truncated feature id") }
 		f.id = ir.Feature_Id(idv)
 		f.label, ok1 = read_string(&r, allocator)
@@ -420,7 +421,6 @@ decode :: proc(bytes: []byte, out: ^ir.Document, allocator := context.allocator)
 		f.ref_path, ok3 = read_string(&r, allocator)
 		f.cache_key, ok4 = read_u64(&r)
 		if !(ok3 && ok4) { return fail(&doc, "truncated feature tail") }
-		append(&doc.features, f)
 	}
 
 	n_pin, ok_pi := read_u32(&r)
@@ -455,19 +455,20 @@ decode :: proc(bytes: []byte, out: ^ir.Document, allocator := context.allocator)
 	n_mat, ok_m := read_u32(&r)
 	if !ok_m { return fail(&doc, "truncated materials count") }
 	for _ in 0..<n_mat {
-		m: ir.Material_Spec
+		append(&doc.materials, ir.Material_Spec{})
+		m := &doc.materials[len(doc.materials) - 1]
 		m.key, ok = read_string(&r, allocator); if !ok { return fail(&doc, "truncated material key") }
 		for &c in m.color_rgba { c, ok = read_f32(&r); if !ok { return fail(&doc, "truncated material color") } }
 		m.density_kg_m3, ok1 = read_f64(&r)
 		m.process_hint, ok2 = read_string(&r, allocator)
 		if !(ok1 && ok2) { return fail(&doc, "truncated material tail") }
-		append(&doc.materials, m)
 	}
 
 	n_nodes, ok_nd := read_u32(&r)
 	if !ok_nd { return fail(&doc, "truncated nodes count") }
 	for _ in 0..<n_nodes {
-		n: ir.Assembly_Node
+		append(&doc.nodes, ir.Assembly_Node{})
+		n := &doc.nodes[len(doc.nodes) - 1]
 		idv, oki := read_u64(&r)
 		n.id = ir.Node_Id(idv)
 		n.label, ok1 = read_string(&r, allocator)
@@ -479,7 +480,6 @@ decode :: proc(bytes: []byte, out: ^ir.Document, allocator := context.allocator)
 		n.material_idx, ok3 = read_u32(&r)
 		if !ok3 { return fail(&doc, "truncated node material") }
 		for &v in n.explode_vec { v, ok = read_f64(&r); if !ok { return fail(&doc, "truncated node explode") } }
-		append(&doc.nodes, n)
 	}
 
 	if r.pos != len(payload) {

@@ -85,7 +85,7 @@ stl_load_ascii :: proc(src: string, allocator := context.allocator, check_watert
 			rest = rest[nl + 1:]
 		}
 		trimmed := strings.trim_space(line)
-		if !strings.has_prefix(trimmed, "vertex") {
+		if !strings.has_prefix(trimmed, "vertex") || len(trimmed) <= 6 || (trimmed[6] != ' ' && trimmed[6] != '\t') {
 			continue
 		}
 		fields := strings.fields(trimmed[6:], context.temp_allocator)

@@ -2,4 +2,16 @@
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
-exec hw-odin run tools/p21_sweep -collection:hwcad=src -o:speed -- "$@"
+BIN="build/release/p21_sweep"
+NEED_BUILD=0
+[[ ! -x "$BIN" ]] && NEED_BUILD=1
+if [[ "$NEED_BUILD" -eq 0 ]]; then
+  for f in tools/p21_sweep/*.odin src/step_p21/*.odin; do
+    if [[ "$f" -nt "$BIN" ]]; then NEED_BUILD=1; break; fi
+  done
+fi
+if [[ "$NEED_BUILD" -eq 1 ]]; then
+  mkdir -p build/release
+  hw-odin build tools/p21_sweep -collection:hwcad=src -o:speed -vet -strict-style -out:"$BIN"
+fi
+exec "$BIN" "$@"

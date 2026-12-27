@@ -61,3 +61,23 @@ test_printing_catches_build_volume_overflow :: proc(t: ^testing.T) {
 	defer report_destroy(&rp)
 	testing.expect(t, !rp.ok, "300 mm part must fail 256 mm build volume check")
 }
+
+@(test)
+test_check_with_thickness_matches_check :: proc(t: ^testing.T) {
+	m := make_plate(40, 20, 4)
+	defer mesh.mesh_destroy(&m)
+	b := mesh.bvh_build(&m)
+	defer mesh.bvh_destroy(&b)
+
+	ts := sample_wall_thickness_stats(&m, &b, DEFAULT_CONFIG.max_thickness_rays, context.temp_allocator)
+	for p in ([4]Process{.Printing, .Molding, .CNC, .Sheet}) {
+		a := check(&m, &b, p)
+		defer report_destroy(&a)
+		c := check_with_thickness(&m, &b, p, ts)
+		defer report_destroy(&c)
+		testing.expect_value(t, c.ok, a.ok)
+		testing.expect_value(t, c.thickness_samples, a.thickness_samples)
+		testing.expect_value(t, c.undercut_tris, a.undercut_tris)
+		testing.expect_value(t, c.thin_wall_hits, a.thin_wall_hits)
+	}
+}

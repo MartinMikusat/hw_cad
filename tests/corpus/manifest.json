@@ -37,6 +37,8 @@
       "category": "torture_specs",
       "tier": "oracle_brep",
       "min_step_files": 0,
+      "scan_globs": [".f3d"],
+      "min_files": 11,
       "notes": "11 deliberately brutal CAD torture-test specs + expected volumes/quadrature (seam tolerances, NURBS rounds, thin shells, crossing holes)."
     },
     {
@@ -122,20 +124,24 @@
       "category": "mesh_planetary_gearbox",
       "tier": "mesh_dfm",
       "min_step_files": 0,
+      "scan_globs": [".3mf", ".stl"],
+      "min_files": 5,
       "notes": "4:1 NEMA17 planetary gearbox STL/3MF meshes (sun gear, planet gear, carrier, base, arm)."
     },
     {
       "id": "usd-brep-testfiles",
       "kind": "git",
       "url": "https://github.com/NVIDIA-Omniverse/usd-brep.git",
-      "commit": "f5aa90d",
+      "commit": "f5aa90de99424f9beaec02f78cdcabbada3d2167",
       "dest": "references/usd-brep",
       "scan_subdir": "TestFiles",
       "license": "Apache-2.0",
       "category": "smlib_nurbs_ssi_tests",
       "tier": "oracle_brep",
       "min_step_files": 0,
-      "notes": "530 SMLib NURBS, SSI, CCI, and tessellation reference fixtures (.smb/.smp/.pbp/.smc/.stl)."
+      "scan_globs": [".smb", ".smp", ".pbp", ".smc", ".stl"],
+      "min_files": 274,
+      "notes": "274 SMLib NURBS, SSI, CCI, and tessellation reference fixtures (.smb/.smp/.pbp/.smc/.stl)."
     }
   ],
   "local_sources": [
