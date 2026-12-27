@@ -332,22 +332,42 @@ tbrep_analytic_volume :: proc(s: ^TBRep_Solid) -> (vol: f64, ok: bool) {
 	sum := 0.0
 	net_flux := [3]f64{}
 	flux_mag_sum := 0.0
+	non_closed_count := 0
 	for &f in s.faces {
 		fi, ff, fok := tbsp_face_divergence_integral(&f)
 		if !fok {
 			return 0, false
 		}
 		sum += fi
-		net_flux[0] += ff[0]
-		net_flux[1] += ff[1]
-		net_flux[2] += ff[2]
-		flux_mag_sum += math.sqrt(tbsp_dot3(ff, ff))
+		du := f.u_max - f.u_min
+		dv := f.v_max - f.v_min
+		is_closed_zero_flux := false
+		if f.analytic.kind == .Sphere {
+			is_closed_zero_flux = math.abs(f.analytic.radius) > 0 &&
+				tbsp_span_ok(du, 2.0 * math.PI) && tbsp_span_ok(dv, math.PI)
+		} else if f.analytic.kind == .Torus {
+			major := math.abs(f.analytic.radius)
+			minor := math.abs(f.analytic.radius_minor)
+			is_closed_zero_flux = minor > 0 && minor < major &&
+				tbsp_span_ok(du, 2.0 * math.PI) && tbsp_span_ok(dv, 2.0 * math.PI)
+		}
+		if !is_closed_zero_flux {
+			non_closed_count += 1
+			net_flux[0] += ff[0]
+			net_flux[1] += ff[1]
+			net_flux[2] += ff[2]
+			flux_mag_sum += math.sqrt(tbsp_dot3(ff, ff))
+		}
 	}
 	// Gauss divergence theorem requires a closed shell: reject open sheets or
 	// inconsistent face orientations whose net normal-area flux does not cancel.
-	net_len := math.sqrt(tbsp_dot3(net_flux, net_flux))
-	if !(flux_mag_sum > 0) || net_len > 0.02 * flux_mag_sum {
-		return 0, false
+	// Full closed spheres and tori have identically zero normal flux (only FP noise),
+	// so skip them in the flux ratio check when all faces are closed zero-flux shells.
+	if non_closed_count > 0 {
+		net_len := math.sqrt(tbsp_dot3(net_flux, net_flux))
+		if !(flux_mag_sum > 0) || net_len > 0.02 * flux_mag_sum {
+			return 0, false
+		}
 	}
 	vol = sum / 3.0
 	if !tbsp_finite(vol) {
