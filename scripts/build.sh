@@ -30,6 +30,7 @@ hw-odin check tools/corpus_check -vet -strict-style
 hw-odin check tools/fetch_corpus -vet -strict-style
 hw-odin check tools/dfm_bench -collection:hwcad=src -vet -strict-style
 hw-odin check tools/dfm_bench_v2 -collection:hwcad=src -collection:polygon=../hw_polygon -vet -strict-style
+hw-odin check tools/dfm_brep_bench -collection:hwcad=src -collection:polygon=../hw_polygon -vet -strict-style
 hw-odin check tools/p21_sweep -collection:hwcad=src -vet -strict-style
 hw-odin check tools/nurbs_sweep -collection:hwcad=src -vet -strict-style
 hw-odin check tools/analytic_sweep -collection:hwcad=src -vet -strict-style

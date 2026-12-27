@@ -208,6 +208,46 @@ test_bdfm_best_pull_axis_and_swept_guard :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_bdfm_hole_depth_ld_ratio :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	alloc := mem.tracking_allocator(&track)
+	defer {
+		bdfm_check_leaks(t, &track)
+		mem.tracking_allocator_destroy(&track)
+	}
+
+	// Shallow bushing: bore diameter 10 mm over a 10 mm wall -> exactly 1.0:1 L/D.
+	shallow, sok := tbrep_make_tube("bdfm_tube_shallow", {0, 0, 0}, 10, 5, 10, 32, alloc)
+	testing.expect(t, sok, "shallow tube")
+	if sok {
+		defer tbrep_destroy(&shallow)
+		rep := bdfm_analyze_solid(t, &shallow, {0, 0, 1}, alloc)
+		defer brep_dfm_report_destroy(&rep)
+		testing.expect_value(t, rep.deep_hole_count, 0)
+		testing.expectf(t, math.abs(rep.max_hole_ld_ratio - 1.0) < 1e-4,
+			"shallow tube exact L/D 1.0, got %v", rep.max_hole_ld_ratio)
+		has_ld, _ := bdfm_has_code(&rep, "cnc.hole_depth_ratio")
+		testing.expect(t, !has_ld, "shallow tube must not warn about L/D")
+	}
+
+	// Deep bushing: bore diameter 8 mm over a 48 mm wall -> exactly 6.0:1 L/D.
+	deep, dok := tbrep_make_tube("bdfm_tube_deep", {0, 0, 0}, 10, 4, 48, 32, alloc)
+	testing.expect(t, dok, "deep tube")
+	if dok {
+		defer tbrep_destroy(&deep)
+		rep := bdfm_analyze_solid(t, &deep, {0, 0, 1}, alloc)
+		defer brep_dfm_report_destroy(&rep)
+		testing.expect_value(t, rep.deep_hole_count, 1)
+		testing.expectf(t, math.abs(rep.max_hole_ld_ratio - 6.0) < 1e-4,
+			"deep tube exact L/D 6.0, got %v", rep.max_hole_ld_ratio)
+		testing.expect(t, rep.ok, "deep hole is a warning, not an error")
+		has_ld, is_err := bdfm_has_code(&rep, "cnc.hole_depth_ratio")
+		testing.expect(t, has_ld && !is_err, "cnc.hole_depth_ratio warning")
+	}
+}
+
+@(test)
 test_bdfm_cone_draft_and_nil_guards :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)

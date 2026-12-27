@@ -12,10 +12,12 @@ import p21 "hwcad:step_p21"
 //       Walks ADVANCED_FACE entities directly via step_brep.extract_analytic_surface
 //       (no meshing chord error!), mirroring text-to-cad's exact B-rep checks
 //       (cnc.hole_diameter, cnc.hole_diameter_small, cnc.internal_corner_small,
-//       molding.draft_zero, molding.draft_min, cone semi-angle draft, and NURBS ratio).
+//       cnc.hole_depth_ratio, molding.draft_zero, molding.draft_min, cone semi-angle
+//       draft, and NURBS ratio).
 // Wiring: Reuses step_brep.detect_unit_scales and step_brep.extract_analytic_surface over
 //         hwcad:step_p21. Faces are classified by parsing only the ADVANCED_FACE
-//         surface reference and sense flag (no FACE_BOUND/EDGE_LOOP/EDGE_CURVE walk).
+//         surface reference and sense flag; the only boundary walk is the bounded
+//         axial-hole depth pass (bdfm_cyl_axial_span) on inward cylinders.
 
 BRep_DFM_Finding :: struct {
 	is_error: bool,
@@ -37,6 +39,10 @@ BRep_DFM_Report :: struct {
 	hole_count:         int,
 	min_hole_diam_mm:   f64,
 	max_hole_diam_mm:   f64,
+	// Exact cylindrical hole axial depth (zero tessellation error): the largest L/D
+	// ratio over the true full-turn drilled holes, and how many exceed BDFM_HOLE_LD_MAX.
+	max_hole_ld_ratio:  f64,
+	deep_hole_count:    int,
 	min_fillet_r_mm:    f64,
 	zero_draft_planes:  int,
 	low_draft_planes:   int,
@@ -124,6 +130,225 @@ bdfm_is_swept_ent :: proc(ent: ^p21.Entity) -> bool {
 		}
 	}
 	return false
+}
+
+// Traversal caps for the axial hole walk: a hostile Part 21 file must not turn one
+// cylindrical face into an unbounded FACE_BOUND/EDGE_LOOP/ORIENTED_EDGE/EDGE_CURVE walk,
+// so the whole depth pass stays well under 1 ms per face.
+BDFM_AXIAL_MAX_BOUNDS :: 16  // FACE_BOUND / FACE_OUTER_BOUND refs honoured per ADVANCED_FACE
+BDFM_AXIAL_MAX_EDGES  :: 128 // ORIENTED_EDGE refs honoured per EDGE_LOOP
+BDFM_HOLE_LD_MAX      :: 4.0 // deep-hole warning threshold (depth / diameter)
+
+// Resolve `VERTEX_POINT('',#point)` to exact millimetre coordinates. A 2D or non-finite
+// point carries no axial position, so it is refused rather than guessed.
+@(private = "file")
+bdfm_vertex_coords :: proc(
+	f: ^p21.File,
+	id: u32,
+	scale_mm: f64,
+	scratch: mem.Allocator,
+) -> ([3]f64, bool) {
+	v, found := p21.file_find_entity(f, id)
+	if !found || v == nil || v.type_name != "VERTEX_POINT" {
+		return {}, false
+	}
+	// VERTEX_POINT layout: [0] name, [1] vertex_geometry (CARTESIAN_POINT ref).
+	pa := p21.parse_args(v.args_raw, scratch)
+	defer p21.parsed_args_destroy(&pa)
+	args := step_brep.step_values(&pa, pa.top)
+	if len(args) < 2 || args[1].kind != .Ref {
+		return {}, false
+	}
+	pt, is_2d, ok := step_brep.resolve_cartesian_point_any(f, args[1].ref_id, scale_mm)
+	if !ok || is_2d || !step_brep.is_finite3(pt) {
+		return {}, false
+	}
+	return pt, true
+}
+
+// Resolve `ORIENTED_EDGE('',*,*,#edge_curve,.T.)` to its EDGE_CURVE endpoints and curve.
+@(private = "file")
+bdfm_oriented_edge :: proc(
+	f: ^p21.File,
+	id: u32,
+	scratch: mem.Allocator,
+) -> (
+	curve_ent: ^p21.Entity,
+	v_start: u32,
+	v_end: u32,
+	ok: bool,
+) {
+	oe, found := p21.file_find_entity(f, id)
+	if !found || oe == nil || oe.type_name != "ORIENTED_EDGE" {
+		return nil, 0, 0, false
+	}
+	// ORIENTED_EDGE layout: [0] name, [1] edge_start, [2] edge_end, [3] edge_element,
+	// [4] orientation. Boundary loops carry `*` derived values in both vertex slots.
+	oargs := p21.parse_args(oe.args_raw, scratch)
+	defer p21.parsed_args_destroy(&oargs)
+	ovals := step_brep.step_values(&oargs, oargs.top)
+	if len(ovals) < 4 || ovals[3].kind != .Ref {
+		return nil, 0, 0, false
+	}
+	ec, ec_found := p21.file_find_entity(f, ovals[3].ref_id)
+	if !ec_found || ec == nil || ec.type_name != "EDGE_CURVE" {
+		return nil, 0, 0, false
+	}
+	// EDGE_CURVE layout: [0] name, [1] edge_start (VERTEX_POINT), [2] edge_end
+	// (VERTEX_POINT), [3] edge_geometry (curve), [4] same_sense.
+	eargs := p21.parse_args(ec.args_raw, scratch)
+	defer p21.parsed_args_destroy(&eargs)
+	evals := step_brep.step_values(&eargs, eargs.top)
+	if len(evals) < 4 || evals[1].kind != .Ref || evals[2].kind != .Ref || evals[3].kind != .Ref {
+		return nil, 0, 0, false
+	}
+	crv, crv_found := p21.file_find_entity(f, evals[3].ref_id)
+	if !crv_found || crv == nil {
+		return nil, 0, 0, false
+	}
+	return crv, evals[1].ref_id, evals[2].ref_id, true
+}
+
+// Exact axial extent of one EDGE_LOOP. Every VERTEX_POINT is projected onto the unit `axis`,
+// so the span is analytic and carries zero tessellation error. `closed_circle` is the ISO
+// signature of a full circle (`EDGE_CURVE(start = end)` backed by a CIRCLE), which a drilled
+// hole has and an open quarter-round internal fillet does not.
+@(private = "file")
+bdfm_loop_axial_extent :: proc(
+	f: ^p21.File,
+	loop_ent: ^p21.Entity,
+	axis: [3]f64,
+	scale_mm: f64,
+	scratch: mem.Allocator,
+) -> (min_t: f64, max_t: f64, have_pt: bool, closed_circle: bool, ok: bool) {
+	if f == nil || loop_ent == nil || loop_ent.type_name != "EDGE_LOOP" {
+		return 0, 0, false, false, false
+	}
+	// EDGE_LOOP layout: [0] name, [1] edge_list (ORIENTED_EDGE refs).
+	largs := p21.parse_args(loop_ent.args_raw, scratch)
+	defer p21.parsed_args_destroy(&largs)
+	lvals := step_brep.step_values(&largs, largs.top)
+	if len(lvals) < 2 || lvals[1].kind != .List {
+		return 0, 0, false, false, false
+	}
+	refs := step_brep.step_values(&largs, lvals[1].list)
+	for ref_val, i in refs {
+		if i >= BDFM_AXIAL_MAX_EDGES {
+			break
+		}
+		if ref_val.kind != .Ref {
+			continue
+		}
+		curve_ent, v_start, v_end, edge_ok := bdfm_oriented_edge(f, ref_val.ref_id, scratch)
+		if !edge_ok {
+			continue
+		}
+		if v_start == v_end && curve_ent.type_name == "CIRCLE" {
+			closed_circle = true
+		}
+		vids := [2]u32{v_start, v_end}
+		for vid in vids {
+			pt, pt_ok := bdfm_vertex_coords(f, vid, scale_mm, scratch)
+			if !pt_ok {
+				continue
+			}
+			t := step_brep.vec3_dot(pt, axis)
+			if !have_pt || t < min_t {
+				min_t = t
+			}
+			if !have_pt || t > max_t {
+				max_t = t
+			}
+			have_pt = true
+		}
+	}
+	return min_t, max_t, have_pt, closed_circle, true
+}
+
+// Exact axial depth of a cylindrical hole, walked as ADVANCED_FACE -> FACE_BOUND -> EDGE_LOOP
+// -> ORIENTED_EDGE -> EDGE_CURVE -> VERTEX_POINT. The endpoints of every boundary edge are
+// projected onto the cylinder `axis`, so the depth needs no tessellation at all.
+//
+// `is_full_hole` separates a true full-turn drilled hole from an open quarter-round internal
+// fillet: a full circle is written as the ISO seam-slit `EDGE_CURVE(start = end)` with a
+// CIRCLE geometry, while a fillet arc keeps two distinct vertices. The walk is bounded by
+// BDFM_AXIAL_MAX_BOUNDS bounds and BDFM_AXIAL_MAX_EDGES edges per loop.
+bdfm_cyl_axial_span :: proc(
+	f: ^p21.File,
+	face_ent: ^p21.Entity,
+	axis: [3]f64,
+	scale_mm: f64,
+	scratch: mem.Allocator,
+) -> (depth_mm: f64, is_full_hole: bool, ok: bool) {
+	if f == nil || face_ent == nil || face_ent.type_name != "ADVANCED_FACE" {
+		return 0, false, false
+	}
+	if !step_brep.is_finite3(axis) || !step_brep.is_finite(scale_mm) || !(scale_mm > 0) {
+		return 0, false, false
+	}
+	ax, axis_ok := step_brep.vec3_norm(axis)
+	if !axis_ok {
+		return 0, false, false
+	}
+	// ADVANCED_FACE layout: [0] name, [1] bounds, [2] face_geometry, [3] same_sense.
+	fargs := p21.parse_args(face_ent.args_raw, scratch)
+	defer p21.parsed_args_destroy(&fargs)
+	fvals := step_brep.step_values(&fargs, fargs.top)
+	if len(fvals) < 2 || fvals[1].kind != .List {
+		return 0, false, false
+	}
+	bounds := step_brep.step_values(&fargs, fvals[1].list)
+	min_t := 0.0
+	max_t := 0.0
+	have_pt := false
+	for bound_val, i in bounds {
+		if i >= BDFM_AXIAL_MAX_BOUNDS {
+			break
+		}
+		if bound_val.kind != .Ref {
+			continue
+		}
+		bound_ent, bound_found := p21.file_find_entity(f, bound_val.ref_id)
+		if !bound_found || bound_ent == nil {
+			continue
+		}
+		// FACE_BOUND / FACE_OUTER_BOUND layout: [0] name, [1] bound (EDGE_LOOP),
+		// [2] orientation.
+		bargs := p21.parse_args(bound_ent.args_raw, scratch)
+		bvals := step_brep.step_values(&bargs, bargs.top)
+		loop_id: u32
+		have_loop := false
+		if len(bvals) >= 2 && bvals[1].kind == .Ref {
+			loop_id = bvals[1].ref_id
+			have_loop = true
+		}
+		p21.parsed_args_destroy(&bargs)
+		if !have_loop {
+			continue
+		}
+		loop_ent, loop_found := p21.file_find_entity(f, loop_id)
+		if !loop_found || loop_ent == nil {
+			continue
+		}
+		lmin, lmax, lhave, lclosed, loop_ok := bdfm_loop_axial_extent(f, loop_ent, ax, scale_mm, scratch)
+		if !loop_ok {
+			continue
+		}
+		if lclosed {
+			is_full_hole = true
+		}
+		if !lhave {
+			continue
+		}
+		if !have_pt || lmin < min_t {
+			min_t = lmin
+		}
+		if !have_pt || lmax > max_t {
+			max_t = lmax
+		}
+		have_pt = true
+	}
+	return max_t - min_t, is_full_hole, have_pt && max_t > min_t
 }
 
 // Parse only the ADVANCED_FACE surface reference and sense flag. The full
@@ -265,6 +490,19 @@ analyze_step_brep_dfm :: proc(
 						have_fillet = true
 					}
 				}
+				// Exact axial depth of the drilled hole, distinguishing a true full-turn
+				// hole from an open quarter-round internal fillet. Only inward cylinders
+				// (already `!same_sense`) carry a hole, so bosses are never measured.
+				depth_mm, is_full_hole, axial_ok := bdfm_cyl_axial_span(f, &ent, asum.frame.z_dir, length_scale_mm, scratch)
+				if axial_ok && is_full_hole && depth_mm > 0 {
+					ld := depth_mm / diam
+					if ld > rep.max_hole_ld_ratio {
+						rep.max_hole_ld_ratio = ld
+					}
+					if ld > BDFM_HOLE_LD_MAX {
+						rep.deep_hole_count += 1
+					}
+				}
 			}
 		case .Cone:
 			rep.faces_cone += 1
@@ -340,6 +578,12 @@ analyze_step_brep_dfm :: proc(
 		bdfm_push(&findings, alloc, false, "molding.cone_draft_low", rep.min_cone_draft_deg, 2.0,
 			"minimum exact conical wall draft %.2f deg is below 2.0 deg molding recommendation",
 			rep.min_cone_draft_deg)
+	}
+
+	if rep.deep_hole_count > 0 {
+		bdfm_push(&findings, alloc, false, "cnc.hole_depth_ratio", rep.max_hole_ld_ratio, BDFM_HOLE_LD_MAX,
+			"%d exact full-turn hole(s) exceed 4:1 L/D depth ratio (max %.2f:1)",
+			rep.deep_hole_count, rep.max_hole_ld_ratio)
 	}
 
 	for fn in findings {
