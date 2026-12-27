@@ -31,8 +31,8 @@
 - [x] Add analytic STEP surface/curve extractor (`src/step_brep/analytic.odin`), analytic B-rep solid primitives with watertight tessellation & provenance (`src/brep`), exact dual-BVH SAT interference (`src/mesh/interference.odin`), headless BVH ray-cast PNG snapshot renderer (`src/render`), and unified native CLI (`tools/hw_cad`, `scripts/hw-cad.sh`).
 - [x] Full-corpus STEP analytic sweep (`tools/analytic_sweep`, `scripts/analytic-sweep.sh`): **227,456/227,456 analytic surfaces OK** (plane, cyl, cone, sphere, torus; 0 fail, 0 eval-fail, 0 NaN) and **928,296/928,296 analytic curves OK** (line, circle, ellipse incl. 2D UV pcurves; 0 fail, 0 NaN) in **16.0 s**.
 - [x] Add B-spline curve extractor, `ADVANCED_FACE`/`FACE_BOUND`/`VERTEX_LOOP` topology resolver, `NEXT_ASSEMBLY_USAGE_OCCURRENCE` extractor (`src/step_brep/curves.odin`), smooth crease-aware vertex normals & Wavefront `.obj` export (`src/mesh/obj_export.odin`), and pure-Odin stdio MCP server (`src/mcp/`, integer JSON-RPC IDs verified).
-- [ ] Sweep all 609 corpus files for `B_SPLINE_CURVE_WITH_KNOTS` & `ADVANCED_FACE` topology (`tools/curve_sweep`).
-- [ ] Add `extrude` & `revolve` solid builders (`src/brep/features.odin`) using `hw_polygon` triangulation/profiles.
-- [ ] Add live Apple Silicon Metal + `hw_odin_rune` interactive 3D viewport (`tools/viewer/`).
-- [ ] Add parallel shared-thickness `dfm.check_all` (`src/dfm/parallel.odin`).
+- [x] Sweep all 609 corpus files for `B_SPLINE_CURVE_WITH_KNOTS` & `ADVANCED_FACE` topology (`tools/curve_sweep`, `scripts/curve-sweep.sh`): **180,340/180,340 B-spline curves OK (0 fail, incl. 2D UV pcurves)**, **541,020/541,020 evals OK (0 non-finite)**, **261,838/261,838 faces OK (296,397 bounds, 1,346,971 edges)**, **20,500 assembly occurrences** in **5.96 s**.
+- [x] Add `extrude` & `revolve` solid builders (`src/brep/features.odin`) using `hw_polygon` triangulation/profiles (exact hole extrusion, cone poles, sector caps, provenance).
+- [x] Add live Apple Silicon Metal + `hw_odin_rune` interactive 3D viewport (`tools/viewer/`, `scripts/viewer.sh`) with headless `--png` capture and `.stl`/`.step` loading.
+- [x] Add parallel shared-thickness `dfm.check_all` (`src/dfm/parallel.odin`, 4-thread race-free).
 - [ ] Continue `references/usd-brep` port: curve-curve & surface-surface intersection (SSI), trimming, and fillets/chamfers validated against `arris` NX pairs.

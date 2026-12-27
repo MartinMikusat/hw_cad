@@ -32,6 +32,8 @@ hw-odin check tools/dfm_bench -collection:hwcad=src -vet -strict-style
 hw-odin check tools/p21_sweep -collection:hwcad=src -vet -strict-style
 hw-odin check tools/nurbs_sweep -collection:hwcad=src -vet -strict-style
 hw-odin check tools/analytic_sweep -collection:hwcad=src -vet -strict-style
+hw-odin check tools/curve_sweep -collection:hwcad=src -vet -strict-style
 hw-odin check tools/hw_cad -collection:hwcad=src -collection:polygon=../hw_polygon -vet -strict-style
+hw-odin check tools/viewer -collection:hwcad=src -collection:polygon=../hw_polygon -collection:rune=../hw_odin_rune -vet -strict-style
 
 echo "build check ok ($MODE)"

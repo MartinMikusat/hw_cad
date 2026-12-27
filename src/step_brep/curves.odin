@@ -109,11 +109,12 @@ extract_bspline_curve :: proc(
 		if ref.kind != .Ref {
 			return {}, fmt.tprintf("expected CARTESIAN_POINT reference at index %d", i), false
 		}
-		pt, resolved := resolve_cartesian_point(f, ref.ref_id, scale_mm)
+		pt, is_2d, resolved := resolve_cartesian_point_any(f, ref.ref_id, scale_mm)
 		if !resolved {
-			return {}, fmt.tprintf("unresolved 3D CARTESIAN_POINT #%d", ref.ref_id), false
+			return {}, fmt.tprintf("unresolved CARTESIAN_POINT #%d", ref.ref_id), false
 		}
-		result.ctrl[i] = pt
+		// Keep 2D UV pcurve control points in their unscaled parametric space.
+		result.ctrl[i] = pt if !is_2d else {pt[0] / scale_mm, pt[1] / scale_mm, 0.0}
 	}
 	if len(weights) > 0 {
 		result.weights = make([]f64, len(weights), allocator)

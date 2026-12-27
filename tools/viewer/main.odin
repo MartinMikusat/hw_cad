@@ -1,0 +1,437 @@
+package viewer
+
+import "core:fmt"
+import "core:image"
+import "core:image/png"
+import "core:math"
+import "core:math/linalg"
+import "core:os"
+import "core:strconv"
+import "core:strings"
+import "core:time"
+import CF "core:sys/darwin/CoreFoundation"
+import NS "core:sys/darwin/Foundation"
+import MTL "vendor:darwin/Metal"
+import "hwcad:mesh"
+import "hwcad:nurbs"
+import "hwcad:step_brep"
+import p21 "hwcad:step_p21"
+import "rune:platform"
+
+// Role: Apple Silicon-native Metal 3D CAD viewer (live CAMetalLayer + headless --png offscreen capture).
+// Wiring: Uploads SoA Tri_Mesh or tessellated STEP NURBS directly to Metal unified memory; zero browser/Python.
+
+METALLIB_BYTES :: #load("../../build/viewer.metallib")
+
+GPU_Vertex :: struct {
+	pos:    [3]f32,
+	normal: [3]f32,
+}
+
+Uniforms :: struct #align(16) {
+	mvp:          matrix[4, 4]f32,
+	key_overhang: [4]f32,
+	fill_zfloor:  [4]f32,
+	rim_mode:     [4]f32,
+	cam_pos:      [4]f32,
+	base_color:   [4]f32,
+}
+#assert(size_of(Uniforms) == 144)
+
+App :: struct {
+	mesh_data:    mesh.Tri_Mesh,
+	verts:        []GPU_Vertex,
+	center:       [3]f32,
+	radius:       f32,
+	azimuth_deg:  f32,
+	elevation_deg: f32,
+	zoom:         f32,
+	pan:          [2]f32,
+	mode:         u32, // 0=studio, 1=normal, 2=overhang
+	dragging:     bool,
+	last_mouse:   [2]f32,
+	title:        string,
+
+	device:       ^MTL.Device,
+	pipeline:     ^MTL.RenderPipelineState,
+	depth_state:  ^MTL.DepthStencilState,
+	depth_tex:    ^MTL.Texture,
+	depth_w:      int,
+	depth_h:      int,
+	vbuf:         ^MTL.Buffer,
+	vert_count:   int,
+}
+
+build_gpu_verts :: proc(m: ^mesh.Tri_Mesh, allocator := context.allocator) -> []GPU_Vertex {
+	n := m.tri_count * 3
+	out := make([]GPU_Vertex, n, allocator)
+	for t := 0; t < m.tri_count; t += 1 {
+		norm := [3]f32{m.nx[t], m.ny[t], m.nz[t]}
+		for k := 0; k < 3; k += 1 {
+			vi := m.idx[t * 3 + k]
+			out[t * 3 + k] = GPU_Vertex{
+				pos    = {m.vx[vi], m.vy[vi], m.vz[vi]},
+				normal = norm,
+			}
+		}
+	}
+	return out
+}
+
+load_cad_file :: proc(path: string, app: ^App) -> bool {
+	lower := strings.to_lower(path, context.temp_allocator)
+	if strings.has_suffix(lower, ".stl") {
+		m, msg, ok := mesh.stl_load_file(path, context.allocator, false)
+		if !ok {
+			fmt.eprintln("viewer: STL load failed:", msg)
+			return false
+		}
+		app.mesh_data = m
+	} else if strings.has_suffix(lower, ".step") || strings.has_suffix(lower, ".stp") {
+		data, err := os.read_entire_file_from_path(path, context.allocator)
+		if err != nil {
+			fmt.eprintln("viewer: STEP read failed:", err)
+			return false
+		}
+		defer delete(data)
+		f: p21.File
+		perr := p21.parse(data, &f)
+		if perr.message != "" {
+			fmt.eprintf("viewer: STEP parse line %d: %s\n", perr.line, perr.message)
+			return false
+		}
+		defer p21.file_destroy(&f)
+		sum := step_brep.summarize(&f)
+		tris := make([dynamic][3][3]f32, context.temp_allocator)
+		for &ent in f.entities {
+			is_bs := (!ent.is_complex && ent.type_name == "B_SPLINE_SURFACE_WITH_KNOTS")
+			if ent.is_complex {
+				for i := u32(0); i < ent.parts.count; i += 1 {
+					if f.complex_parts[ent.parts.offset + i].type_name == "B_SPLINE_SURFACE_WITH_KNOTS" {
+						is_bs = true
+						break
+					}
+				}
+			}
+			if !is_bs { continue }
+			surf, _, ok_s := step_brep.extract_bspline_surface(&f, &ent, sum.length_scale_mm, context.temp_allocator)
+			if !ok_s { continue }
+			tb, terr := nurbs.surface_tessellate_grid(&surf, 10, 10, context.temp_allocator)
+			if terr != .None { continue }
+			for tri in tb.tris {
+				append(&tris, tri)
+			}
+		}
+		if len(tris) == 0 {
+			fmt.eprintln("viewer: STEP file contains no tessellatable B-spline surfaces (analytic face-loop trimming pending)")
+			return false
+		}
+		app.mesh_data = mesh.mesh_from_triangles(tris[:], context.allocator, false)
+	} else {
+		fmt.eprintln("viewer: unsupported format (expected .stl, .step, or .stp):", path)
+		return false
+	}
+
+	app.verts = build_gpu_verts(&app.mesh_data, context.allocator)
+	app.vert_count = len(app.verts)
+	app.center = {
+		(app.mesh_data.bounds_min[0] + app.mesh_data.bounds_max[0]) * 0.5,
+		(app.mesh_data.bounds_min[1] + app.mesh_data.bounds_max[1]) * 0.5,
+		(app.mesh_data.bounds_min[2] + app.mesh_data.bounds_max[2]) * 0.5,
+	}
+	ext := [3]f32{
+		app.mesh_data.bounds_max[0] - app.mesh_data.bounds_min[0],
+		app.mesh_data.bounds_max[1] - app.mesh_data.bounds_min[1],
+		app.mesh_data.bounds_max[2] - app.mesh_data.bounds_min[2],
+	}
+	app.radius = max(math.sqrt(ext[0]*ext[0] + ext[1]*ext[1] + ext[2]*ext[2]) * 0.5, 1.0)
+	_, base := os.split_path(path)
+	app.title = fmt.aprintf("hw_cad — %s (%d tris)", base, app.mesh_data.tri_count)
+	return true
+}
+
+init_metal :: proc(device: ^MTL.Device, format: MTL.PixelFormat, user: rawptr) -> bool {
+	app := (^App)(user)
+	app.device = device
+
+	lib_bytes := METALLIB_BYTES
+	lib_data := CF.dispatch_data_create(raw_data(lib_bytes), len(lib_bytes), nil, nil)
+	lib, l_err := device->newLibraryWithData(lib_data)
+	if lib == nil {
+		fmt.eprintln("viewer: failed to load viewer.metallib:", l_err)
+		return false
+	}
+	defer lib->release()
+
+	vs_fn := lib->newFunctionWithName(NS.AT("cad_vs"))
+	fs_fn := lib->newFunctionWithName(NS.AT("cad_fs"))
+	if vs_fn == nil || fs_fn == nil {
+		fmt.eprintln("viewer: missing cad_vs or cad_fs shader function")
+		return false
+	}
+	defer vs_fn->release()
+	defer fs_fn->release()
+
+	pdesc := MTL.RenderPipelineDescriptor.alloc()->init()
+	defer pdesc->release()
+	pdesc->setVertexFunction(vs_fn)
+	pdesc->setFragmentFunction(fs_fn)
+	pdesc->colorAttachments()->object(0)->setPixelFormat(format)
+	pdesc->setDepthAttachmentPixelFormat(.Depth32Float)
+
+	pso, p_err := device->newRenderPipelineStateWithDescriptor(pdesc)
+	if pso == nil {
+		fmt.eprintln("viewer: pipeline creation failed:", p_err)
+		return false
+	}
+	app.pipeline = pso
+
+	dsdesc := MTL.DepthStencilDescriptor.alloc()->init()
+	defer dsdesc->release()
+	dsdesc->setDepthCompareFunction(.Less)
+	dsdesc->setDepthWriteEnabled(true)
+	app.depth_state = device->newDepthStencilStateWithDescriptor(dsdesc)
+
+	if app.vert_count > 0 {
+		byte_len := NS.UInteger(len(app.verts) * size_of(GPU_Vertex))
+		app.vbuf = device->newBufferWithBytes(raw_data(app.verts), byte_len, MTL.ResourceOptions{})
+	}
+	return true
+}
+
+ensure_depth :: proc(app: ^App, w, h: int) {
+	if app.depth_tex != nil && app.depth_w == w && app.depth_h == h {
+		return
+	}
+	if app.depth_tex != nil {
+		app.depth_tex->release()
+	}
+	tdesc := MTL.TextureDescriptor.texture2DDescriptorWithPixelFormat(.Depth32Float, NS.UInteger(w), NS.UInteger(h), false)
+	tdesc->setUsage({.RenderTarget})
+	tdesc->setStorageMode(.Private)
+	app.depth_tex = app.device->newTextureWithDescriptor(tdesc)
+	app.depth_w = w
+	app.depth_h = h
+}
+
+make_uniforms :: proc(app: ^App, w, h: int) -> Uniforms {
+	az := app.azimuth_deg * math.PI / 180.0
+	el := clamp(app.elevation_deg, -85.0, 85.0) * math.PI / 180.0
+	fov := f32(35.0 * math.PI / 180.0)
+	dist := app.radius / math.sin(fov * 0.5) * 1.25 * max(app.zoom, 0.15)
+	cam_dir := [3]f32{math.cos(el) * math.cos(az), math.cos(el) * math.sin(az), math.sin(el)}
+	target := app.center + [3]f32{app.pan[0], app.pan[1], 0}
+	cam_pos := target + cam_dir * dist
+
+	aspect := f32(max(w, 1)) / f32(max(h, 1))
+	near_p := max(dist - app.radius * 3.0, 0.05)
+	far_p := dist + app.radius * 4.0
+
+	// Right-handed Metal perspective matrix mapping eye-space z in [-near, -far] -> clip z/w in [0, 1].
+	fov_tan := math.tan(fov * 0.5)
+	focal := f32(1.0) / fov_tan
+	proj: matrix[4, 4]f32
+	proj[0, 0] = focal / aspect
+	proj[1, 1] = focal
+	proj[2, 2] = -far_p / (far_p - near_p)
+	proj[3, 2] = -1.0
+	proj[2, 3] = -(far_p * near_p) / (far_p - near_p)
+	// Explicit right-handed look-at matrix (avoids empty rows observed with linalg.matrix4_look_at_f32 on -o:speed).
+	fwd := linalg.normalize(target - cam_pos)
+	right := linalg.normalize(linalg.cross(fwd, [3]f32{0, 0, 1}))
+	up := linalg.cross(right, fwd)
+	view := matrix[4, 4]f32{
+		 right.x,  right.y,  right.z, -linalg.dot(right, cam_pos),
+		    up.x,     up.y,     up.z, -linalg.dot(up, cam_pos),
+		  -fwd.x,   -fwd.y,   -fwd.z,  linalg.dot(fwd, cam_pos),
+		       0,        0,        0,  1,
+	}
+	mvp := proj * view
+
+	kdir := linalg.normalize(right * 0.55 + up * 0.65 - fwd * 0.55)
+	fdir := linalg.normalize(-right * 0.7 + up * 0.25 - fwd * 0.4)
+	rdir := linalg.normalize(fwd * 0.6 + up * 0.7)
+
+	return Uniforms{
+		mvp          = mvp,
+		key_overhang = {kdir.x, kdir.y, kdir.z, -math.sin(f32(45.0 * math.PI / 180.0))},
+		fill_zfloor  = {fdir.x, fdir.y, fdir.z, app.mesh_data.bounds_min[2] + 0.05},
+		rim_mode     = {rdir.x, rdir.y, rdir.z, f32(app.mode)},
+		cam_pos      = {cam_pos.x, cam_pos.y, cam_pos.z, 0},
+		base_color   = {0.72, 0.71, 0.68, 1.0},
+	}
+}
+
+encode_frame :: proc(app: ^App, cmd: ^MTL.CommandBuffer, target: ^MTL.Texture) {
+	w := int(target->width())
+	h := int(target->height())
+	ensure_depth(app, w, h)
+
+	rpass := MTL.RenderPassDescriptor.renderPassDescriptor()
+	ca := rpass->colorAttachments()->object(0)
+	ca->setTexture(target)
+	ca->setLoadAction(.Clear)
+	ca->setStoreAction(.Store)
+	ca->setClearColor(MTL.ClearColor{0.016, 0.019, 0.024, 1.0})
+
+	da := rpass->depthAttachment()
+	da->setTexture(app.depth_tex)
+	da->setLoadAction(.Clear)
+	da->setStoreAction(.DontCare)
+	da->setClearDepth(1.0)
+
+	enc := cmd->renderCommandEncoderWithDescriptor(rpass)
+	if app.vbuf != nil && app.vert_count > 0 {
+		u := make_uniforms(app, w, h)
+		enc->setRenderPipelineState(app.pipeline)
+		enc->setDepthStencilState(app.depth_state)
+		enc->setVertexBuffer(app.vbuf, 0, 0)
+		enc->setVertexBytes(&u, size_of(u), 1)
+		enc->setFragmentBytes(&u, size_of(u), 1)
+		enc->drawPrimitives(.Triangle, 0, NS.UInteger(app.vert_count))
+	}
+	enc->endEncoding()
+}
+
+on_frame :: proc(f: ^platform.Frame) -> bool {
+	app := (^App)(f.user)
+	for ev in f.events {
+		switch ev.kind {
+		case .Mouse_Down:
+			if ev.button == .Left {
+				app.dragging = true
+				app.last_mouse = ev.pos
+			}
+		case .Mouse_Up:
+			if ev.button == .Left {
+				app.dragging = false
+			}
+		case .Mouse_Move:
+			if app.dragging {
+				d := ev.pos - app.last_mouse
+				app.last_mouse = ev.pos
+				app.azimuth_deg -= d.x * 0.45
+				app.elevation_deg = clamp(app.elevation_deg + d.y * 0.45, -85.0, 85.0)
+			}
+		case .Scroll:
+			factor := f32(math.exp(f64(-ev.delta.y * 0.01)))
+			app.zoom = clamp(app.zoom * factor, 0.15, 8.0)
+		case .Key_Down:
+			#partial switch ev.key {
+			case .N1: app.mode = 0
+			case .N2: app.mode = 1
+			case .N3, .O: app.mode = 2
+			case .R:
+				app.azimuth_deg = 42.0
+				app.elevation_deg = 24.0
+				app.zoom = 1.0
+				app.pan = {0, 0}
+			case .Escape:
+				os.exit(0)
+			case:
+			}
+		case .Mouse_Exit, .Key_Up, .Text, .Marked_Text:
+		}
+	}
+	encode_frame(app, f.command, f.target)
+	return false
+}
+
+render_headless_png :: proc(app: ^App, out_path: string, w, h: int) -> bool {
+	t0 := time.now()
+	device := MTL.CreateSystemDefaultDevice()
+	if device == nil {
+		fmt.eprintln("viewer: no Metal device available")
+		return false
+	}
+	queue := device->newCommandQueue()
+	if !init_metal(device, .RGBA8Unorm_sRGB, app) {
+		return false
+	}
+
+	tdesc := MTL.TextureDescriptor.texture2DDescriptorWithPixelFormat(.RGBA8Unorm_sRGB, NS.UInteger(w), NS.UInteger(h), false)
+	tdesc->setUsage({.RenderTarget})
+	tdesc->setStorageMode(.Shared)
+	tex := device->newTextureWithDescriptor(tdesc)
+	defer tex->release()
+
+	cmd := queue->commandBuffer()
+	encode_frame(app, cmd, tex)
+	cmd->commit()
+	cmd->waitUntilCompleted()
+	if cmd->status() == .Error {
+		fmt.eprintln("viewer: GPU command buffer error:", cmd->error() != nil ? cmd->error()->localizedDescription()->odinString() : "unknown")
+	}
+
+	rgba := make([]u8, w * h * 4, context.allocator)
+	defer delete(rgba)
+	region := MTL.Region{origin = {0, 0, 0}, size = {NS.UInteger(w), NS.UInteger(h), 1}}
+	tex->getBytes(raw_data(rgba), NS.UInteger(w * 4), region, 0)
+
+	pixels := (cast([^][4]u8)raw_data(rgba))[:w * h]
+	img, ok := image.pixels_to_image(pixels, w, h)
+	if !ok {
+		fmt.eprintln("viewer: failed to wrap RGBA pixels")
+		return false
+	}
+	if err := png.save_to_file(out_path, &img); err != nil {
+		fmt.eprintln("viewer: PNG save failed:", err)
+		return false
+	}
+	ms := time.duration_milliseconds(time.since(t0))
+	fmt.printf("Metal snapshot saved: %s (%dx%d, %d tris, %.1f ms)\n", out_path, w, h, app.mesh_data.tri_count, ms)
+	return true
+}
+
+main :: proc() {
+	if len(os.args) < 2 {
+		fmt.eprintln("usage: viewer <file.stl|file.step> [--png out.png] [--width W] [--height H] [--mode studio|normal|overhang] [--az DEG] [--el DEG]")
+		os.exit(2)
+	}
+	in_path := os.args[1]
+	png_path := ""
+	width := 960
+	height := 720
+	app := App{
+		azimuth_deg   = 42.0,
+		elevation_deg = 24.0,
+		zoom          = 1.0,
+	}
+	for i := 2; i + 1 < len(os.args); i += 1 {
+		switch os.args[i] {
+		case "--png":    png_path = os.args[i + 1]; i += 1
+		case "--width":  width, _ = strconv.parse_int(os.args[i + 1]); i += 1
+		case "--height": height, _ = strconv.parse_int(os.args[i + 1]); i += 1
+		case "--az":     app.azimuth_deg, _ = strconv.parse_f32(os.args[i + 1]); i += 1
+		case "--el":     app.elevation_deg, _ = strconv.parse_f32(os.args[i + 1]); i += 1
+		case "--mode":
+			switch os.args[i + 1] {
+			case "studio":   app.mode = 0
+			case "normal":   app.mode = 1
+			case "overhang": app.mode = 2
+			}
+			i += 1
+		}
+	}
+	if !load_cad_file(in_path, &app) {
+		os.exit(1)
+	}
+	defer delete(app.verts)
+	defer mesh.mesh_destroy(&app.mesh_data)
+	defer delete(app.title)
+
+	if png_path != "" {
+		ok := render_headless_png(&app, png_path, max(width, 64), max(height, 64))
+		os.exit(0 if ok else 1)
+	}
+
+	ok := platform.run(platform.Config{
+		title    = app.title,
+		size     = {f32(width), f32(height)},
+		min_size = {480, 360},
+		init     = init_metal,
+		frame    = on_frame,
+		user     = &app,
+	})
+	os.exit(0 if ok else 1)
+}

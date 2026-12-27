@@ -1,0 +1,275 @@
+package brep
+
+import "core:math"
+import ir "hwcad:ir"
+import "hwcad:mesh"
+import "hwcad:sketch2d"
+import poly "polygon:"
+
+// Role: Sweep grid-snapped profiles into closed, oriented triangle meshes.
+// Wiring: Publish features and semantic faces only after validating the mesh.
+
+profile_record_faces :: proc(doc: ^ir.Document, fid: ir.Feature_Id, walls: int, capped: bool) {
+	body := ir.derive_entity_id(fid, ir.ROLE_BODY, 0, 0)
+	ir.document_record_provenance(doc, fid, .Created, .Body, body, nil, ir.ROLE_BODY)
+	if capped {
+		for role in ([2]u16{ir.ROLE_CAP_START, ir.ROLE_CAP_END}) {
+			face := ir.derive_entity_id(fid, role, 0, 0)
+			ir.document_record_provenance(doc, fid, .Created, .Face, face, nil, role)
+		}
+	}
+	for i in 0 ..< walls {
+		face := ir.derive_entity_id(fid, ir.ROLE_SIDE_WALL, 0, u32(i))
+		ir.document_record_provenance(doc, fid, .Created, .Face, face, nil, ir.ROLE_SIDE_WALL)
+	}
+}
+
+profile_caps :: proc(paths: poly.Paths64, scale: i64) -> (poly.Paths64, bool) {
+	caps, ok := poly.triangulate(paths, context.temp_allocator, true)
+	if !ok || len(caps) == 0 {
+		return nil, false
+	}
+	for tri in caps {
+		if len(tri) != 3 {
+			return nil, false
+		}
+		area := sketch2d.paths_area_mm2(poly.Paths64{tri}, scale)
+		if area == 0 {
+			return nil, false
+		}
+		if area < 0 {
+			tri[1], tri[2] = tri[2], tri[1]
+		}
+	}
+	return caps, true
+}
+
+profile_mesh_valid :: proc(m: ^mesh.Tri_Mesh) -> bool {
+	if !m.watertight || !(m.volume_mm3 > 0) {
+		return false
+	}
+	for area in m.tri_area {
+		if !(area > 0) {
+			return false
+		}
+	}
+	return true
+}
+
+extrude_point :: proc(p: poly.Point64, scale: i64, z: f64) -> [3]f32 {
+	return {f32(sketch2d.grid_to_mm(p.x, scale)), f32(sketch2d.grid_to_mm(p.y, scale)), f32(z)}
+}
+
+extrude_profile_mesh :: proc(
+	doc: ^ir.Document,
+	label: string,
+	loops_mm: [][][2]f64,
+	height_mm: f64,
+	z0_mm: f64 = 0.0,
+	tol := ir.DEFAULT_TOLERANCE,
+	allocator := context.allocator,
+) -> (m: mesh.Tri_Mesh, fid: ir.Feature_Id, err: ir.Eval_Error) {
+	scale := tol.polygon_scale_inv
+	if !(height_mm > 0) || scale <= 0 {
+		return {}, 0, ir.Eval_Error{
+			kind = .Param_Out_Of_Range, message = "extrude requires a positive height and grid scale",
+		}
+	}
+	scaled_loops := make(poly.Paths64, len(loops_mm), context.temp_allocator)
+	for loop, i in loops_mm {
+		if len(loop) < 3 {
+			return {}, 0, ir.Eval_Error{
+				kind = .Sketch_Open_Profile, message = "supply at least three points per extrusion loop",
+			}
+		}
+		scaled_loops[i] = sketch2d.loop_to_path64(loop, scale, context.temp_allocator)
+	}
+	paths, ok := poly.boolean(.Union, .Even_Odd, scaled_loops, nil, context.temp_allocator)
+	area := sketch2d.paths_area_mm2(paths, scale)
+	if !ok || area == 0 {
+		return {}, 0, ir.Eval_Error{
+			kind = .Topology_Invalid, message = "use closed extrusion loops with nonzero filled area",
+		}
+	}
+	caps, capped := profile_caps(paths, scale)
+	if !capped {
+		return {}, 0, ir.Eval_Error{
+			kind = .Topology_Invalid, message = "extrusion cap triangulation failed, check loop intersections",
+		}
+	}
+
+	walls := 0
+	for path in paths {
+		walls += len(path)
+	}
+	Triangle :: [3][3]f32
+	tris := make([dynamic]Triangle, 0, 2 * (len(caps) + walls), context.temp_allocator)
+	z1 := z0_mm + height_mm
+	for tri in caps {
+		bottom, top: Triangle
+		for p, i in tri {
+			bottom[2 - i] = extrude_point(p, scale, z0_mm)
+			top[i] = extrude_point(p, scale, z1)
+		}
+		append(&tris, bottom, top)
+	}
+	// Even-odd union winds holes opposite to outer loops. Keep material on
+	// the left of each directed edge so the wall normal points right.
+	for path in paths {
+		for p, i in path {
+			a, b := p, path[(i + 1) % len(path)]
+			if area < 0 {
+				a, b = b, a
+			}
+			a0, b0 := extrude_point(a, scale, z0_mm), extrude_point(b, scale, z0_mm)
+			a1, b1 := extrude_point(a, scale, z1), extrude_point(b, scale, z1)
+			append(&tris, Triangle{a0, b0, b1}, Triangle{a0, b1, a1})
+		}
+	}
+	m = mesh.mesh_from_triangles(tris[:], allocator, true)
+	expected := math.abs(area) * height_mm
+	if !profile_mesh_valid(&m) || math.abs(m.volume_mm3 - expected) > expected * 1e-5 {
+		mesh.mesh_destroy(&m)
+		return {}, 0, ir.Eval_Error{
+			kind = .Topology_Invalid, message = "extrusion failed closure or volume checks, check thin walls and grid precision",
+		}
+	}
+	fid = ir.document_add_feature(doc, label, .Extrude, {height_mm, z0_mm, 0, 0, 0, 0})
+	profile_record_faces(doc, fid, walls, true)
+	return m, fid, {}
+}
+
+revolve_profile_mesh :: proc(
+	doc: ^ir.Document,
+	label: string,
+	profile_rz: [][2]f64,
+	angle_deg: f64 = 360.0,
+	tol := ir.DEFAULT_TOLERANCE,
+	allocator := context.allocator,
+) -> (m: mesh.Tri_Mesh, fid: ir.Feature_Id, err: ir.Eval_Error) {
+	scale := tol.polygon_scale_inv
+	if !(angle_deg > 0 && angle_deg <= 360) || scale <= 0 || !(tol.chordal_mm > 0) {
+		return {}, 0, ir.Eval_Error{
+			kind = .Param_Out_Of_Range, message = "revolve requires an angle in (0, 360] and positive grid and chord settings",
+		}
+	}
+	if len(profile_rz) < 3 {
+		return {}, 0, ir.Eval_Error{
+			kind = .Sketch_Open_Profile, message = "supply at least three points for the revolution profile",
+		}
+	}
+	raw := make(poly.Path64, len(profile_rz), context.temp_allocator)
+	for p, i in profile_rz {
+		if !(p[0] >= 0) {
+			return {}, 0, ir.Eval_Error{
+				kind = .Param_Out_Of_Range, measured = p[0], message = "keep revolution radii nonnegative",
+			}
+		}
+		r := f64(0) if p[0] <= 1e-6 else p[0]
+		raw[i] = poly.Point64{x = sketch2d.mm_to_grid(r, scale), y = sketch2d.mm_to_grid(p[1], scale)}
+	}
+	paths, ok := poly.boolean(.Union, .Even_Odd, poly.Paths64{raw}, nil, context.temp_allocator)
+	if !ok || len(paths) != 1 || len(paths[0]) < 3 {
+		return {}, 0, ir.Eval_Error{
+			kind = .Topology_Invalid, message = "use one simple revolution profile with nonzero area",
+		}
+	}
+	path := paths[0]
+	clockwise := sketch2d.paths_area_mm2(paths, scale) < 0
+	full := angle_deg == 360
+	caps: poly.Paths64
+	if !full {
+		caps, ok = profile_caps(paths, scale)
+		if !ok {
+			return {}, 0, ir.Eval_Error{
+				kind = .Topology_Invalid, message = "sector cap triangulation failed, check the revolution profile",
+			}
+		}
+	}
+
+	// Each off-axis point traces a ring. A pole needs only one vertex and
+	// contributes one triangle per step for each incident off-axis edge.
+	max_r: f64
+	rings := 0
+	for p in path {
+		if p.x > 0 {
+			rings += 1
+			max_r = max(max_r, sketch2d.grid_to_mm(p.x, scale))
+		}
+	}
+	// With at least 64 steps per turn, sin(step)/step exceeds 0.998.
+	per_turn := max(64, circle_segments_for_chord(max_r, tol.chordal_mm))
+	steps := max(1, int(math.ceil(f64(per_turn) * angle_deg / 360.0)))
+	samples := steps if full else steps + 1
+	vc := rings * samples + len(path) - rings
+	tc := 2 * (rings * steps + len(caps))
+	m.allocator = allocator
+	m.vx = make([]f32, vc, allocator)
+	m.vy = make([]f32, vc, allocator)
+	m.vz = make([]f32, vc, allocator)
+	m.idx = make([]u32, 3 * tc, allocator)
+	directions := make([][2]f64, samples, context.temp_allocator)
+	for &dir, i in directions {
+		theta := angle_deg * (math.PI / 180.0) * f64(i) / f64(steps)
+		dir = {math.cos(theta), math.sin(theta)}
+	}
+	base := make(map[poly.Point64]u32, len(path), context.temp_allocator)
+	v := 0
+	for p in path {
+		base[p] = u32(v)
+		r := sketch2d.grid_to_mm(p.x, scale)
+		z := f32(sketch2d.grid_to_mm(p.y, scale))
+		count := 1 if p.x == 0 else samples
+		for dir in directions[:count] {
+			m.vx[v], m.vy[v], m.vz[v] = f32(r * dir[0]), f32(r * dir[1]), z
+			v += 1
+		}
+	}
+	walls, k := 0, 0
+	for p, i in path {
+		a, b := p, path[(i + 1) % len(path)]
+		if a.x == 0 && b.x == 0 {
+			continue
+		}
+		if clockwise {
+			a, b = b, a
+		}
+		walls += 1
+		aa, bb := base[a], base[b]
+		a0, b0 := aa, bb
+		for j in 0 ..< steps {
+			next := u32((j + 1) % samples)
+			a1 := aa + next if a.x > 0 else aa
+			b1 := bb + next if b.x > 0 else bb
+			if a.x > 0 {
+				m.idx[k], m.idx[k + 1], m.idx[k + 2] = a0, a1, b1
+				k += 3
+			}
+			if b.x > 0 {
+				m.idx[k], m.idx[k + 1], m.idx[k + 2] = a0, b1, b0
+				k += 3
+			}
+			a0, b0 = a1, b1
+		}
+	}
+	// CCW in (r,z) points along negative azimuth at the start of the sweep.
+	for tri in caps {
+		for p, i in tri {
+			start := base[p]
+			m.idx[k + i] = start
+			m.idx[k + 5 - i] = start + u32(steps) if p.x > 0 else start
+		}
+		k += 6
+	}
+	mesh.mesh_compute_derived(&m)
+	_ = mesh.mesh_check_watertight(&m)
+	if !profile_mesh_valid(&m) {
+		mesh.mesh_destroy(&m)
+		return {}, 0, ir.Eval_Error{
+			kind = .Topology_Invalid, message = "revolution failed closure or winding checks, check radii and axis contacts",
+		}
+	}
+	fid = ir.document_add_feature(doc, label, .Revolve, {angle_deg, 0, 0, 0, 0, 0})
+	profile_record_faces(doc, fid, walls, !full)
+	return m, fid, {}
+}
