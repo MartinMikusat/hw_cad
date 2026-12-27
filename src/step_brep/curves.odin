@@ -289,13 +289,15 @@ extract_assembly_transforms :: proc(
 			continue
 		}
 		pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+		defer p21.parsed_args_destroy(&pa)
 		args := step_values(&pa, pa.top)
-		if len(args) < 5 || args[1].kind != .String || args[3].kind != .Ref || args[4].kind != .Ref {
+		if len(args) < 5 || (args[1].kind != .String && args[1].kind != .Null) || args[3].kind != .Ref || args[4].kind != .Ref {
 			continue
 		}
+		name := args[1].str_val if args[1].kind == .String else ""
 		append(&instances, Assembly_Instance{
 			occ_id      = ent.id,
-			name        = args[1].str_val,
+			name        = name,
 			relating_pd = args[3].ref_id,
 			related_pd  = args[4].ref_id,
 		})

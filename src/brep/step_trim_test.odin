@@ -1,5 +1,6 @@
 package brep
 
+import "core:math"
 import "core:testing"
 import "hwcad:nurbs"
 import "hwcad:step_brep"
@@ -41,4 +42,58 @@ test_step_bspline_square_trim :: proc(t: ^testing.T) {
 		testing.expect(t, tessellate_bspline_face(&s, &rf, RES, &tris))
 		testing.expect(t, len(tris) == FULL)
 	}
+}
+
+@(test)
+test_step_cone_apex_and_sphere_meridian_slit :: proc(t: ^testing.T) {
+	// Cone tip bounded by a single full-circle constant-v loop (no explicit VERTEX_LOOP).
+	cone := step_brep.Analytic_Surface{
+		kind       = .Cone,
+		frame      = {origin = {0, 0, 0}, x_dir = {1, 0, 0}, y_dir = {0, 1, 0}, z_dir = {0, 0, 1}},
+		radius     = 2.0,
+		semi_angle = math.PI / 4.0,
+	}
+	ring: [16][3]f64
+	v_rim := 2.0
+	for &p, i in ring {
+		u := 2.0 * math.PI * f64(i) / f64(len(ring))
+		p, _ = step_brep.analytic_surface_eval(&cone, u, v_rim)
+	}
+	cone_loops := [1]step_brep.Face_Loop_3D{{is_outer = true, pts = ring[:]}}
+	cone_rf := step_brep.Resolved_Face_Loops{loops = cone_loops[:], same_sense = true}
+	tris := make([dynamic][3][3]f32)
+	defer delete(tris)
+	testing.expect(t, tessellate_curved_analytic_face(&cone, &cone_rf, 8, &tris))
+	testing.expect_value(t, len(tris), len(ring))
+
+	// Full closed sphere bounded by a single pole-to-pole meridian seam-slit (forward + back).
+	sphere := step_brep.Analytic_Surface{
+		kind   = .Sphere,
+		frame  = {origin = {0, 0, 0}, x_dir = {1, 0, 0}, y_dir = {0, 1, 0}, z_dir = {0, 0, 1}},
+		radius = 1.75,
+	}
+	slit: [16][3]f64
+	for i in 0 ..= 8 {
+		v := math.PI * 0.5 - math.PI * f64(i) / 8.0
+		slit[i], _ = step_brep.analytic_surface_eval(&sphere, -math.PI, v)
+	}
+	for i in 9 ..< 16 {
+		slit[i] = slit[16 - i]
+	}
+	sph_loops := [1]step_brep.Face_Loop_3D{{is_outer = true, pts = slit[:]}}
+	sph_rf := step_brep.Resolved_Face_Loops{loops = sph_loops[:], same_sense = true}
+	clear(&tris)
+	testing.expect(t, tessellate_curved_analytic_face(&sphere, &sph_rf, 8, &tris))
+	testing.expect(t, len(tris) >= 200, "meridian seam-slit must tessellate full sphere")
+	area := 0.0
+	for tri in tris {
+		ab := tri[1] - tri[0]
+		ac := tri[2] - tri[0]
+		cx := f64(ab[1] * ac[2] - ab[2] * ac[1])
+		cy := f64(ab[2] * ac[0] - ab[0] * ac[2])
+		cz := f64(ab[0] * ac[1] - ab[1] * ac[0])
+		area += 0.5 * math.sqrt(cx * cx + cy * cy + cz * cz)
+	}
+	expected_area := 4.0 * math.PI * sphere.radius * sphere.radius
+	testing.expectf(t, math.abs(area / expected_area - 1.0) < 0.03, "sphere area %.4f vs %.4f", area, expected_area)
 }

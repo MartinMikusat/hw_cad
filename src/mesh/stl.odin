@@ -20,10 +20,26 @@ stl_load_bytes :: proc(data: []byte, allocator := context.allocator, check_water
 	return stl_load_ascii(string(data), allocator, check_watertight)
 }
 
+STL_MAX_FILE_BYTES :: i64(512 * 1024 * 1024)
+
 stl_load_file :: proc(path: string, allocator := context.allocator, check_watertight := true) -> (Tri_Mesh, string, bool) {
+	fi, serr := os.stat(path, context.temp_allocator)
+	if serr != nil {
+		return {}, fmt.tprintf("failed to stat STL '%s': %v", path, serr), false
+	}
+	if fi.type != .Regular {
+		return {}, fmt.tprintf("STL path '%s' is not a regular file", path), false
+	}
+	if fi.size > STL_MAX_FILE_BYTES {
+		return {}, fmt.tprintf("STL '%s' exceeds maximum size (%d bytes > %d bytes)", path, fi.size, STL_MAX_FILE_BYTES), false
+	}
 	data, err := os.read_entire_file_from_path(path, context.temp_allocator)
 	if err != nil {
 		return {}, fmt.tprintf("failed to read STL '%s': %v", path, err), false
+	}
+	defer delete(data, context.temp_allocator)
+	if i64(len(data)) > STL_MAX_FILE_BYTES {
+		return {}, fmt.tprintf("STL '%s' grew past maximum size during read (%d bytes)", path, len(data)), false
 	}
 	return stl_load_bytes(data, allocator, check_watertight)
 }

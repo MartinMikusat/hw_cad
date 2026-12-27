@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:mem"
 import "core:slice"
 import "core:strings"
+import "core:unicode/utf8"
 
 import "hwcad:step_brep"
 import p21 "hwcad:step_p21"
@@ -15,8 +16,14 @@ import p21 "hwcad:step_p21"
 //         Every part name is cloned into BOM_Report.allocator, so bom_destroy releases all of it
 //         and the report owns nothing borrowed from the Part 21 source buffer.
 
-// One aggregated part line. `ref_id` is the related PRODUCT_DEFINITION entity id of the first
-// occurrence that introduced the part, kept as human-traceable provenance in the exported report.
+// Deeper nesting than this is treated as a malformed or hostile (cyclic) assembly: the quantity
+// walk stops multiplying instead of unbounded recursion on a corrupt NAUO graph.
+@(private = "file")
+BOM_MAX_HIERARCHY_DEPTH :: 16
+
+// One aggregated part line. `ref_id` is the lowest related PRODUCT_DEFINITION entity id among the
+// occurrences that introduced the part, so it is a stable, entity-order independent provenance
+// anchor for the exported report.
 BOM_Entry :: struct {
 	part_name: string,
 	qty:       int,
@@ -30,6 +37,14 @@ BOM_Report :: struct {
 	total_instances: int,
 	unique_parts:    int,
 	allocator:       mem.Allocator,
+}
+
+// Occurrence hierarchy index: `parents` maps a child PRODUCT_DEFINITION to every parent
+// PRODUCT_DEFINITION that instances it, and `memo` caches the resulting instance multiplicity.
+@(private = "file")
+BOM_Hierarchy :: struct {
+	parents: map[u32][dynamic]u32,
+	memo:    map[u32]int,
 }
 
 // Releases every cloned part name and the entry slice, then clears the report so a double destroy
@@ -50,10 +65,11 @@ bom_destroy :: proc(r: ^BOM_Report) {
 	r^ = {}
 }
 
-// Aggregates one assembly file into a BOM. Duplicate part names merge by exact (trimmed) name and
-// keep the first occurrence's ref_id; names never borrowed from the file survive as clones in
-// `allocator`. Sorting happens before the owned copy is taken, so the report is byte-deterministic
-// for a given file regardless of entity order changes upstream.
+// Aggregates one assembly file into a BOM. Duplicate part names merge on a normalized key
+// (ASCII-lowercased with collapsed whitespace) while the first occurrence keeps its display
+// spelling; names never borrowed from the file survive as UTF-8-validated clones in `allocator`.
+// Sorting happens before the owned copy is taken, so the report is byte-deterministic for a given
+// file regardless of entity order changes upstream.
 build_step_bom :: proc(f: ^p21.File, allocator := context.allocator) -> BOM_Report {
 	report := BOM_Report {
 		allocator = allocator,
@@ -62,35 +78,75 @@ build_step_bom :: proc(f: ^p21.File, allocator := context.allocator) -> BOM_Repo
 		return report
 	}
 
+	// Every transient (occurrence list, hierarchy index, memo tables, merge keys) dies with this
+	// arena instead of accumulating monotonic temp-allocator growth on a huge assembly.
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	scratch := mem.dynamic_arena_allocator(&arena)
+
 	// Occurrence names borrow temp storage from the file; the map keys below are the owned clones,
 	// so no name outlives the temp arena.
-	occurrences := step_brep.extract_assembly_transforms(f, 1.0, context.temp_allocator)
+	occurrences := step_brep.extract_assembly_transforms(f, 1.0, scratch)
 	if len(occurrences) == 0 {
 		return report
 	}
-	counts := make(map[string]int, len(occurrences), context.temp_allocator)
-	entries := make([dynamic]BOM_Entry, 0, len(occurrences), context.temp_allocator)
+
+	hierarchy := BOM_Hierarchy {
+		parents = make(map[u32][dynamic]u32, len(occurrences), scratch),
+		memo    = make(map[u32]int, len(occurrences), scratch),
+	}
+	for occ in occurrences {
+		direct, has := hierarchy.parents[occ.related_pd]
+		if !has {
+			direct = make([dynamic]u32, 0, 4, scratch)
+		}
+		append(&direct, occ.relating_pd)
+		hierarchy.parents[occ.related_pd] = direct
+	}
+
+	names := make(map[u32]string, len(occurrences), scratch)
+	index_of := make(map[string]int, len(occurrences), scratch)
+	entries := make([dynamic]BOM_Entry, 0, len(occurrences), scratch)
 
 	for occ in occurrences {
 		// A real exporter writes the instance label into the NAUO name field and the real part name
 		// on the referenced PRODUCT, so resolve the product chain first and only fall back to the
 		// occurrence label (then to a stable synthetic id) when the chain is broken or blank.
-		name := bom_product_name(f, occ.related_pd)
+		// Memoized per related PRODUCT_DEFINITION: the chain is parsed once per unique part.
+		name, cached := names[occ.related_pd]
+		if !cached {
+			name = bom_product_name(f, occ.related_pd, scratch)
+			names[occ.related_pd] = name
+		}
 		if len(strings.trim_space(name)) == 0 {
 			name = occ.name
 		}
 		name = strings.trim_space(name)
+
+		display := name
+		key := ""
 		if len(name) == 0 {
-			name = fmt.tprintf("product_%d", occ.related_pd)
+			synthetic := fmt.tprintf("product_%d", occ.related_pd)
+			display = synthetic
+			key = synthetic
+		} else {
+			key = bom_merge_key(name, scratch)
 		}
 
-		if index, exists := counts[name]; exists {
-			entries[index].qty += 1
+		// Multi-level assemblies multiply parent quantities down: one bolt under a sub-assembly that
+		// is instanced twice contributes two bolts, not one.
+		qty := bom_multiplicity(&hierarchy, occ.relating_pd, 0)
+		if index, exists := index_of[key]; exists {
+			entries[index].qty += qty
+			if occ.related_pd < entries[index].ref_id {
+				entries[index].ref_id = occ.related_pd
+			}
 			continue
 		}
-		owned := strings.clone(name, allocator)
-		counts[owned] = len(entries)
-		append(&entries, BOM_Entry{part_name = owned, qty = 1, ref_id = occ.related_pd})
+		owned := bom_sanitize_clone(display, allocator)
+		index_of[key] = len(entries)
+		append(&entries, BOM_Entry{part_name = owned, qty = qty, ref_id = occ.related_pd})
 	}
 
 	slice.sort_by(entries[:], bom_entry_less)
@@ -100,45 +156,80 @@ build_step_bom :: proc(f: ^p21.File, allocator := context.allocator) -> BOM_Repo
 	for entry in report.entries {
 		report.total_instances += entry.qty
 	}
-	delete(entries)
 	return report
 }
 
-// RFC-4180 CSV: header row, then `part_name,qty,ref_id`. Fields are quoted only when the name
-// contains a comma, a double quote or a line break, and inner quotes are doubled.
+// Instance multiplicity of `pd` inside the assembly: the number of NAUO paths that reach it, i.e.
+// the sum of the multiplicities of every parent that instances it. A root (no incoming NAUO) is 1.
+// The `-1` memo marker breaks cycles and the depth cap bounds a pathological graph.
+@(private = "file")
+bom_multiplicity :: proc(h: ^BOM_Hierarchy, pd: u32, depth: int) -> int {
+	if h == nil || depth >= BOM_MAX_HIERARCHY_DEPTH {
+		return 1
+	}
+	if cached, ok := h.memo[pd]; ok {
+		if cached > 0 {
+			return cached
+		}
+		// Still being computed deeper in this walk: a cycle contributes one instance, not infinite.
+		return 1
+	}
+	h.memo[pd] = -1
+	total := 0
+	if direct, has := h.parents[pd]; has {
+		for parent in direct {
+			total += bom_multiplicity(h, parent, depth + 1)
+		}
+	}
+	if total <= 0 {
+		total = 1
+	}
+	h.memo[pd] = total
+	return total
+}
+
+// RFC-4180 CSV: header row, then `part_name,qty,ref_id`. The field writer is pre-sized so a large
+// assembly renders in one pass without builder regrowth.
 bom_format_csv :: proc(r: ^BOM_Report, allocator := context.allocator) -> string {
 	if r == nil {
 		return ""
 	}
-	sb := strings.builder_make(allocator)
+	sb := strings.builder_make_len_cap(0, 64 + 40 * len(r.entries), allocator)
 	strings.write_string(&sb, "part_name,qty,ref_id\n")
 	for entry in r.entries {
 		bom_csv_field(&sb, entry.part_name)
-		fmt.sbprintf(&sb, ",%d,%d\n", entry.qty, entry.ref_id)
+		strings.write_byte(&sb, ',')
+		strings.write_int(&sb, entry.qty)
+		strings.write_byte(&sb, ',')
+		strings.write_uint(&sb, uint(entry.ref_id))
+		strings.write_byte(&sb, '\n')
 	}
 	return strings.to_string(sb)
 }
 
-// Markdown table: `| Part | Qty | Ref |` plus a summary footer line. Cell text escapes `|` so a
-// part name can never break the table grid, and line breaks collapse to spaces.
+// Markdown table: `| Part | Qty | Ref |` plus a summary footer line. Cell text is HTML-escaped and
+// pipe-escaped so a part name can never break the table grid, and control bytes become spaces.
 bom_format_markdown :: proc(r: ^BOM_Report, allocator := context.allocator) -> string {
 	if r == nil {
 		return ""
 	}
-	sb := strings.builder_make(allocator)
+	sb := strings.builder_make_len_cap(0, 64 + 40 * len(r.entries), allocator)
 	strings.write_string(&sb, "| Part | Qty | Ref |\n")
 	strings.write_string(&sb, "| --- | ---: | ---: |\n")
 	for entry in r.entries {
 		strings.write_string(&sb, "| ")
 		bom_markdown_cell(&sb, entry.part_name)
-		fmt.sbprintf(&sb, " | %d | %d |\n", entry.qty, entry.ref_id)
+		strings.write_string(&sb, " | ")
+		strings.write_int(&sb, entry.qty)
+		strings.write_string(&sb, " | ")
+		strings.write_uint(&sb, uint(entry.ref_id))
+		strings.write_string(&sb, " |\n")
 	}
-	fmt.sbprintf(
-		&sb,
-		"\n**Total:** %d instances across %d unique parts.\n",
-		r.total_instances,
-		r.unique_parts,
-	)
+	strings.write_string(&sb, "\n**Total:** ")
+	strings.write_int(&sb, r.total_instances)
+	strings.write_string(&sb, " instances across ")
+	strings.write_int(&sb, r.unique_parts)
+	strings.write_string(&sb, " unique parts.\n")
 	return strings.to_string(sb)
 }
 
@@ -152,67 +243,193 @@ bom_entry_less :: proc(a, b: BOM_Entry) -> bool {
 	return a.part_name < b.part_name
 }
 
+// Zero-copy window into a parsed argument buffer. A span that runs past the buffer (corrupt or
+// hostile input) yields nil instead of an out-of-bounds slice.
 @(private = "file")
 bom_args :: proc(pa: ^p21.Parsed_Args, span: p21.Span_U32) -> []p21.Value {
-	return pa.values[span.offset:span.offset + span.count]
+	if pa == nil {
+		return nil
+	}
+	if u64(span.offset) + u64(span.count) > u64(len(pa.values)) {
+		return nil
+	}
+	offset := int(span.offset)
+	return pa.values[offset:offset + int(span.count)]
 }
 
 // Walks PRODUCT_DEFINITION -> PRODUCT_DEFINITION_FORMATION -> PRODUCT to recover the human part
-// name. Returns "" (empty) when any hop is missing, complex, or carries no name string, so the
-// caller can fall back to the occurrence label.
+// name. Any hop may be an AND-composed complex entity, so every step scans the complex parts.
+// Returns "" (empty) when any hop is missing or carries no name/id string, so the caller can fall
+// back to the occurrence label.
 @(private = "file")
-bom_product_name :: proc(f: ^p21.File, pd_id: u32) -> string {
+bom_product_name :: proc(f: ^p21.File, pd_id: u32, allocator: mem.Allocator) -> string {
 	pd, pd_ok := p21.file_find_entity(f, pd_id)
 	if !pd_ok {
 		return ""
 	}
-	if pd.is_complex {
+	pd_args, pd_has := bom_type_args(
+		f,
+		pd,
+		[]string{"PRODUCT_DEFINITION", "PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS"},
+	)
+	if !pd_has {
 		return ""
 	}
-	if pd.type_name != "PRODUCT_DEFINITION" && pd.type_name != "PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS" {
-		return ""
-	}
-	formation_id, formation_ok := bom_entity_ref_at(pd, 2)
+	formation_id, formation_ok := bom_entity_ref_at(pd_args, 2, allocator)
 	if !formation_ok {
 		return ""
 	}
 	formation, formation_ent_ok := p21.file_find_entity(f, formation_id)
-	if !formation_ent_ok || formation.is_complex {
+	if !formation_ent_ok {
 		return ""
 	}
-	if formation.type_name != "PRODUCT_DEFINITION_FORMATION" && formation.type_name != "PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE" {
+	formation_args, formation_has := bom_type_args(
+		f,
+		formation,
+		[]string{"PRODUCT_DEFINITION_FORMATION", "PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE"},
+	)
+	if !formation_has {
 		return ""
 	}
-	product_id, product_ref_ok := bom_entity_ref_at(formation, 2)
+	product_id, product_ref_ok := bom_entity_ref_at(formation_args, 2, allocator)
 	if !product_ref_ok {
 		return ""
 	}
 	product, product_ok := p21.file_find_entity(f, product_id)
-	if !product_ok || product.is_complex || product.type_name != "PRODUCT" {
+	if !product_ok {
 		return ""
 	}
-	pa := p21.parse_args(product.args_raw, context.temp_allocator)
+	product_args, product_has := bom_type_args(f, product, []string{"PRODUCT"})
+	if !product_has {
+		return ""
+	}
+	pa := p21.parse_args(product_args, allocator)
 	defer p21.parsed_args_destroy(&pa)
 	args := bom_args(&pa, pa.top)
-	// PRODUCT(id, name, description, frame_of_reference): the display name is field 1.
-	if len(args) < 2 || args[1].kind != .String {
-		return ""
+	// PRODUCT(id, name, description, frame_of_reference): the display name is field 1, with the
+	// part id in field 0 as the fallback when an exporter leaves the name blank.
+	if len(args) >= 2 && args[1].kind == .String && len(strings.trim_space(args[1].str_val)) > 0 {
+		return args[1].str_val
 	}
-	return args[1].str_val
+	if len(args) >= 1 && args[0].kind == .String && len(strings.trim_space(args[0].str_val)) > 0 {
+		return args[0].str_val
+	}
+	return ""
 }
 
-// Resolves a reference-valued argument at `index`, tolerating short or non-reference argument lists.
+// Returns the raw Part-21 argument text of `ent` when it — or, for an AND-composed complex entity,
+// one of its parts — matches one of `wanted`; ("", false) when no hop matches.
 @(private = "file")
-bom_entity_ref_at :: proc(ent: ^p21.Entity, index: int) -> (u32, bool) {
-	pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+bom_type_args :: proc(f: ^p21.File, ent: ^p21.Entity, wanted: []string) -> (string, bool) {
+	if ent == nil || f == nil {
+		return "", false
+	}
+	if !ent.is_complex {
+		for name in wanted {
+			if ent.type_name == name {
+				return ent.args_raw, true
+			}
+		}
+		return "", false
+	}
+	for i := 0; i < int(ent.parts.count); i += 1 {
+		offset := ent.parts.offset + u32(i)
+		if offset >= u32(len(f.complex_parts)) {
+			break
+		}
+		part := f.complex_parts[offset]
+		for name in wanted {
+			if part.type_name == name {
+				return part.args_raw, true
+			}
+		}
+	}
+	return "", false
+}
+
+// Resolves a reference-valued argument at `index` from raw argument text, tolerating short or
+// non-reference argument lists.
+@(private = "file")
+bom_entity_ref_at :: proc(args_raw: string, index: int, allocator: mem.Allocator) -> (u32, bool) {
+	if index < 0 {
+		return 0, false
+	}
+	pa := p21.parse_args(args_raw, allocator)
 	defer p21.parsed_args_destroy(&pa)
 	args := bom_args(&pa, pa.top)
-	if index < 0 || index >= len(args) || args[index].kind != .Ref {
+	if index >= len(args) || args[index].kind != .Ref {
 		return 0, false
 	}
 	return args[index].ref_id, true
 }
 
+// Normalized duplicate-merge key: ASCII-lowercased with every whitespace run collapsed to a single
+// space. " Hex  Bolt " and "hex bolt" therefore aggregate into one line while the first spelling is
+// kept as the display name.
+@(private = "file")
+bom_merge_key :: proc(s: string, allocator: mem.Allocator) -> string {
+	sb := strings.builder_make(len(s), allocator)
+	pending_space := false
+	for i := 0; i < len(s); i += 1 {
+		c := s[i]
+		// Every C0 byte and the space itself act as a separator, so control bytes never leak into
+		// the key and no two spellings of the same part stay apart.
+		if c <= ' ' {
+			pending_space = len(sb.buf) > 0
+			continue
+		}
+		if pending_space {
+			strings.write_byte(&sb, ' ')
+			pending_space = false
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		strings.write_byte(&sb, c)
+	}
+	return strings.to_string(sb)
+}
+
+// Clones `s` into `allocator`, replacing every invalid UTF-8 byte with '?' so no downstream
+// consumer (JSON, CSV, Markdown) can ever see a broken code unit. Valid input clones verbatim.
+@(private = "file")
+bom_sanitize_clone :: proc(s: string, allocator: mem.Allocator) -> string {
+	if utf8.valid_string(s) {
+		return strings.clone(s, allocator)
+	}
+	sb := strings.builder_make(len(s), allocator)
+	for i := 0; i < len(s); {
+		r, size := utf8.decode_rune(s[i:])
+		if size <= 0 {
+			strings.write_byte(&sb, '?')
+			i += 1
+			continue
+		}
+		if r == utf8.RUNE_ERROR && size == 1 {
+			strings.write_byte(&sb, '?')
+			i += 1
+			continue
+		}
+		strings.write_string(&sb, s[i:i + size])
+		i += size
+	}
+	return strings.to_string(sb)
+}
+
+// True when the byte can start a spreadsheet formula (or a quote-prefixed one), which a CSV writer
+// must neutralize. Tab and CR count because some importers strip them before evaluating the cell.
+@(private = "file")
+bom_csv_formula_prefix :: proc(c: byte) -> bool {
+	switch c {
+	case '=', '+', '-', '@', '\'', '\t', '\r':
+		return true
+	}
+	return false
+}
+
+// RFC-4180 field writer hardened against spreadsheet formula injection: a field whose first byte can
+// start a formula is always quoted and prefixed with a single quote, inner quotes are doubled, and
+// control bytes other than tab collapse to spaces so a record never gains a stray line break.
 @(private = "file")
 bom_csv_field :: proc(sb: ^strings.Builder, s: string) {
 	if !bom_csv_needs_quotes(s) {
@@ -220,36 +437,61 @@ bom_csv_field :: proc(sb: ^strings.Builder, s: string) {
 		return
 	}
 	strings.write_byte(sb, '"')
+	if len(s) > 0 && bom_csv_formula_prefix(s[0]) {
+		strings.write_byte(sb, '\'')
+	}
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
-		if c == '"' {
+		switch {
+		case c == '"':
 			strings.write_string(sb, `""`)
-		} else {
+		case c < 0x20 && c != '\t':
+			strings.write_byte(sb, ' ')
+		case:
 			strings.write_byte(sb, c)
 		}
 	}
 	strings.write_byte(sb, '"')
 }
 
+// Any C0 control byte, comma or double quote forces quoting; a formula-leading byte forces it too
+// so bom_csv_field can inject the neutralizing prefix.
 @(private = "file")
 bom_csv_needs_quotes :: proc(s: string) -> bool {
+	if len(s) > 0 && bom_csv_formula_prefix(s[0]) {
+		return true
+	}
 	for i := 0; i < len(s); i += 1 {
-		switch s[i] {
-		case ',', '"', '\n', '\r':
+		c := s[i]
+		if c < 0x20 {
+			return true
+		}
+		switch c {
+		case ',', '"':
 			return true
 		}
 	}
 	return false
 }
 
+// Markdown cell writer: backslashes escape first (`\` -> `\\`) so an existing escape cannot absorb
+// the pipe escape, then pipes, `<`, `>` and `&` are escaped, and control bytes become spaces.
 @(private = "file")
 bom_markdown_cell :: proc(sb: ^strings.Builder, s: string) {
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
-		switch c {
-		case '|':
+		switch {
+		case c == '\\':
+			strings.write_string(sb, `\\`)
+		case c == '|':
 			strings.write_string(sb, `\|`)
-		case '\n', '\r':
+		case c == '<':
+			strings.write_string(sb, "&lt;")
+		case c == '>':
+			strings.write_string(sb, "&gt;")
+		case c == '&':
+			strings.write_string(sb, "&amp;")
+		case c < 0x20:
 			strings.write_byte(sb, ' ')
 		case:
 			strings.write_byte(sb, c)

@@ -30,7 +30,11 @@ point_to_triangle_closest :: proc(p, a, b, c: [3]f64) -> (closest: [3]f64, dist_
 	ab, ac := b - a, c - a
 	n := sdf_cross(ab, ac)
 	n2 := sdf_dot(n, n)
-	if n2 == 0 {
+	// Relative sliver guard: `n2 == 0` only catches exactly degenerate triangles,
+	// but needle/sliver triangles produce a tiny non-zero normal where the plane
+	// projection is ill-conditioned. Comparing against the edge lengths falls
+	// through to the exact segment-union distance for those.
+	if !(n2 > 1e-24 * sdf_dot(ab, ab) * sdf_dot(ac, ac)) {
 		// The union of the segments also covers repeated vertices and singletons.
 		closest = sdf_segment(p, a, b)
 		dist_sq = sdf_dot(p - closest, p - closest)
@@ -67,10 +71,62 @@ point_to_triangle_closest :: proc(p, a, b, c: [3]f64) -> (closest: [3]f64, dist_
 	return closest, sdf_dot(delta, delta)
 }
 
+sdf_finite3 :: #force_inline proc(p: [3]f64) -> bool {
+	for x in p {
+		if math.is_nan(x) || math.is_inf(x, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// O(1) header checks (shapes, spans, allocator). Single-query entry points use
+// this plus the checked traversal; bulk queries use sdf_deep_valid once.
 sdf_valid :: proc(m: ^Tri_Mesh, b: ^BVH) -> bool {
-	return m != nil && b != nil && m.tri_count > 0 && len(m.idx) == 3 * m.tri_count &&
+	if m == nil || b == nil {
+		return false
+	}
+	return m.tri_count > 0 && len(m.idx) == 3 * m.tri_count &&
 	       len(m.vx) > 0 && len(m.vy) == len(m.vx) && len(m.vz) == len(m.vx) &&
 	       b.nodes_used > 0 && int(b.nodes_used) <= len(b.nodes) && len(b.tri_indices) == m.tri_count
+}
+
+// One-time payload validation: every triangle index is < tri_count, every vertex
+// index is < len(vx), and every node either points at a forward interior child
+// pair or at an in-range leaf span inside tri_indices. After this passes the
+// inner traversal loops can run unchecked, which removes per-triangle checks
+// from the hot path instead of paying them per query.
+sdf_deep_valid :: proc(m: ^Tri_Mesh, b: ^BVH) -> bool {
+	if !sdf_valid(m, b) {
+		return false
+	}
+	vertex_count := len(m.vx)
+	tri_count := m.tri_count
+	for id in b.tri_indices {
+		if int(id) >= tri_count {
+			return false
+		}
+	}
+	for i in 0 ..< tri_count {
+		for k in 0 ..< 3 {
+			if int(m.idx[3 * i + k]) >= vertex_count {
+				return false
+			}
+		}
+	}
+	index_count := u64(len(b.tri_indices))
+	for i in 0 ..< int(b.nodes_used) {
+		node := &b.nodes[i]
+		if node.tri_count == 0 {
+			// Interior: children must be forward-allocated so traversal terminates.
+			if node.left_first <= u32(i) || u64(node.left_first) + 1 >= u64(b.nodes_used) {
+				return false
+			}
+		} else if u64(node.left_first) + u64(node.tri_count) > index_count {
+			return false
+		}
+	}
+	return true
 }
 
 sdf_vertex :: #force_inline proc(m: ^Tri_Mesh, i: int) -> [3]f64 {
@@ -87,15 +143,30 @@ sdf_box_dist_sq :: #force_inline proc(node: ^BVH_Node, p: [3]f64) -> f64 {
 }
 
 // Keep centroids and distance bounds in double precision throughout traversal.
-sdf_nearest :: proc(m: ^Tri_Mesh, b: ^BVH, p: [3]f64) -> (point: [3]f64, best: f64, tri: u32, found: bool) {
-	Entry :: struct {
-		index: u32,
-		bound: f64,
-	}
-	stack: [BVH_MAX_STACK]Entry
+SDF_Entry :: struct {
+	index: u32,
+	bound: f64,
+}
+
+// Traversal core. `validate` adds per-triangle index validation for callers that
+// cannot afford a one-time sdf_deep_valid pass; bulk callers pass false after
+// validating the payload once, so the index compares leave the inner loop.
+sdf_nearest_impl :: proc(
+	m: ^Tri_Mesh,
+	b: ^BVH,
+	p: [3]f64,
+	validate: bool,
+) -> (
+	point: [3]f64,
+	best: f64,
+	tri: u32,
+	found: bool,
+) {
+	stack: [BVH_MAX_STACK]SDF_Entry
 	stack[0] = {0, sdf_box_dist_sq(&b.nodes[0], p)}
 	top := 1
 	best = math.F64_MAX
+	best_tri := ~u32(0)
 	for top > 0 {
 		top -= 1
 		entry := stack[top]
@@ -105,19 +176,28 @@ sdf_nearest :: proc(m: ^Tri_Mesh, b: ^BVH, p: [3]f64) -> (point: [3]f64, best: f
 		node := &b.nodes[entry.index]
 		if node.tri_count == 0 {
 			left := node.left_first
-			if left <= entry.index || left + 1 >= b.nodes_used || top + 2 > BVH_MAX_STACK {
-				return {}, 0, 0, false
+			if left <= entry.index || left + 1 >= b.nodes_used {
+				continue // malformed interior link: skip it, keep the best hit
 			}
-			near := Entry{left, sdf_box_dist_sq(&b.nodes[left], p)}
-			far := Entry{left + 1, sdf_box_dist_sq(&b.nodes[left + 1], p)}
+			near := SDF_Entry{left, sdf_box_dist_sq(&b.nodes[left], p)}
+			far := SDF_Entry{left + 1, sdf_box_dist_sq(&b.nodes[left + 1], p)}
 			if far.bound < near.bound {
 				near, far = far, near
 			}
+			// Only the entries actually pushed need stack room. On exhaustion we
+			// stop descending and return the best hit found so far rather than
+			// discarding a valid answer.
 			if far.bound < best {
+				if top >= BVH_MAX_STACK - 1 {
+					break
+				}
 				stack[top] = far
 				top += 1
 			}
 			if near.bound < best {
+				if top >= BVH_MAX_STACK {
+					break
+				}
 				stack[top] = near
 				top += 1
 			}
@@ -126,34 +206,62 @@ sdf_nearest :: proc(m: ^Tri_Mesh, b: ^BVH, p: [3]f64) -> (point: [3]f64, best: f
 		start := int(node.left_first)
 		end := start + int(node.tri_count)
 		if end > len(b.tri_indices) {
-			return {}, 0, 0, false
+			continue
 		}
 		for id in b.tri_indices[start:end] {
-			if int(id) >= m.tri_count {
+			if validate && int(id) >= m.tri_count {
 				return {}, 0, 0, false
 			}
 			v: [3][3]f64
 			for k in 0 ..< 3 {
-				i := int(m.idx[3 * int(id) + k])
-				if i >= len(m.vx) {
+				index := int(m.idx[3 * int(id) + k])
+				if validate && index >= len(m.vx) {
 					return {}, 0, 0, false
 				}
-				v[k] = sdf_vertex(m, i)
+				v[k] = sdf_vertex(m, index)
 			}
 			q, d2 := point_to_triangle_closest(p, v[0], v[1], v[2])
-			if d2 < best {
+			// Deterministic tie-break: equal distances resolve to the lower triangle id.
+			if d2 < best || (d2 == best && (!found || id < best_tri)) {
 				point, best, tri, found = q, d2, id, true
+				best_tri = id
 			}
 		}
 	}
 	return
 }
 
+// Unchecked: caller must have run sdf_deep_valid (or sdf_valid + trusted data).
+sdf_nearest_unchecked :: proc(
+	m: ^Tri_Mesh,
+	b: ^BVH,
+	p: [3]f64,
+) -> (
+	point: [3]f64,
+	best: f64,
+	tri: u32,
+	found: bool,
+) {
+	return sdf_nearest_impl(m, b, p, false)
+}
+
+sdf_nearest :: proc(m: ^Tri_Mesh, b: ^BVH, p: [3]f64) -> (point: [3]f64, best: f64, tri: u32, found: bool) {
+	if !sdf_valid(m, b) || !sdf_finite3(p) {
+		return {}, 0, 0, false
+	}
+	return sdf_nearest_impl(m, b, p, true)
+}
+
 bvh_closest_point :: proc(m: ^Tri_Mesh, b: ^BVH, p: [3]f32) -> (closest: [3]f32, dist: f32, tri_idx: u32, ok: bool) {
 	if !sdf_valid(m, b) {
 		return {}, 0, 0, false
 	}
-	q, d2, id, found := sdf_nearest(m, b, {f64(p[0]), f64(p[1]), f64(p[2])})
+	pq := [3]f64{f64(p[0]), f64(p[1]), f64(p[2])}
+	// A NaN/Inf query poisons every box test, so reject it immediately.
+	if !sdf_finite3(pq) {
+		return {}, 0, 0, false
+	}
+	q, d2, id, found := sdf_nearest_impl(m, b, pq, true)
 	if !found {
 		return {}, 0, 0, false
 	}
@@ -161,18 +269,35 @@ bvh_closest_point :: proc(m: ^Tri_Mesh, b: ^BVH, p: [3]f32) -> (closest: [3]f32,
 }
 
 bvh_signed_distance :: proc(m: ^Tri_Mesh, b: ^BVH, p: [3]f32) -> (sd: f32, ok: bool) {
-	_, d, _, found := bvh_closest_point(m, b, p)
-	if !found || d == 0 {
-		return d, found
-	}
-	hits := make([dynamic]f64, 0, 8, b.allocator)
-	defer delete(hits)
-	voxel_column_hits(m, b, f64(p[0]), f64(p[1]), &hits)
-	if len(hits) % 2 != 0 {
+	// Validate the payload once here; the traversal and column loops below then
+	// run without per-index checks.
+	if !sdf_deep_valid(m, b) {
 		return 0, false
 	}
+	pq := [3]f64{f64(p[0]), f64(p[1]), f64(p[2])}
+	if !sdf_finite3(pq) {
+		return 0, false
+	}
+	_, d2, _, found := sdf_nearest_unchecked(m, b, pq)
+	if !found {
+		return 0, false
+	}
+	d := f32(math.sqrt(d2))
+	if d == 0 {
+		return 0, true
+	}
+	// Scratch lives in the temp allocator: no per-query heap churn.
+	hits := make([dynamic]f64, 0, 16, context.temp_allocator)
+	defer delete(hits)
+	voxel_column_hits(m, b, pq[0], pq[1], &hits)
+	// Odd parity means the column crossed an open crack or a sliver edge, so the
+	// inside/outside signal is unreliable: report the unsigned distance instead
+	// of a bogus zero.
+	if len(hits) % 2 != 0 {
+		return d, false
+	}
 	for z, i in hits {
-		if z > f64(p[2]) {
+		if z > pq[2] {
 			return i % 2 == 1 ? -d : d, true
 		}
 	}
@@ -188,6 +313,38 @@ Hausdorff_Report :: struct {
 	b_to_a_max:   f64,
 }
 
+sdf_gcd :: proc(a, b: int) -> int {
+	x, y := a, b
+	for y != 0 {
+		x, y = y, x % y
+	}
+	return x
+}
+
+// Deterministic coprime stride. A plain `i * n / k` ramp aliases on
+// grid-structured meshes (every sampled row lands on the same columns), so walk
+// the domain by a step coprime to the element count: bijective, reproducible,
+// and no RNG involved.
+sdf_coprime_stride :: proc(n: int) -> int {
+	if n <= 2 {
+		return 1
+	}
+	s := int(f64(n) * 0.6180339887498949) // golden-ratio low-discrepancy start
+	if s <= 0 {
+		s = 1
+	}
+	if s % 2 == 0 {
+		s += 1
+	}
+	for s < n && sdf_gcd(s, n) != 1 {
+		s += 2
+	}
+	if s >= n || sdf_gcd(s, n) != 1 {
+		s = 1
+	}
+	return s
+}
+
 // Sample vertices first, then spread the remaining budget over triangle centers.
 // The maximum bounds the sampled distances only, not the continuous surfaces.
 mesh_hausdorff_deviation :: proc(
@@ -197,7 +354,8 @@ mesh_hausdorff_deviation :: proc(
 	bb: ^BVH,
 	max_samples := 2048,
 ) -> (rep: Hausdorff_Report, ok: bool) {
-	if max_samples <= 0 || !sdf_valid(a, ba) || !sdf_valid(b, bb) {
+	// One deep pass per mesh keeps the sampling loop free of index checks.
+	if max_samples <= 0 || !sdf_deep_valid(a, ba) || !sdf_deep_valid(b, bb) {
 		return {}, false
 	}
 	sum, sum_sq: f64
@@ -206,12 +364,14 @@ mesh_hausdorff_deviation :: proc(
 	for direction in 0 ..< 2 {
 		nv := min(len(src.vx), max_samples)
 		nc := min(src.tri_count, max_samples - nv)
+		stride_v := sdf_coprime_stride(len(src.vx))
+		stride_c := sdf_coprime_stride(src.tri_count)
 		for i in 0 ..< nv + nc {
 			p: [3]f64
 			if i < nv {
-				p = sdf_vertex(src, i * len(src.vx) / nv)
+				p = sdf_vertex(src, (i * stride_v) % len(src.vx))
 			} else {
-				face := (i - nv) * src.tri_count / nc
+				face := ((i - nv) * stride_c) % src.tri_count
 				for k in 0 ..< 3 {
 					index := int(src.idx[3 * face + k])
 					if index >= len(src.vx) {
@@ -221,7 +381,7 @@ mesh_hausdorff_deviation :: proc(
 				}
 				p /= 3.0
 			}
-			_, d2, _, found := sdf_nearest(dst, tree, p)
+			_, d2, _, found := sdf_nearest_unchecked(dst, tree, p)
 			if !found {
 				return {}, false
 			}

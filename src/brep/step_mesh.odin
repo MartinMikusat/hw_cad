@@ -479,17 +479,52 @@ tessellate_curved_analytic_face :: proc(
 			}
 			return true
 		}
-		// Pole-touching spherical lune/sector (e.g. v reaches +-pi/2 and u spans cleanly in [u0_min, u0_max]).
-		if (v0_min < -math.PI * 0.49 || v0_max > math.PI * 0.49) && (u0_max - u0_min) > 1e-3 && (v0_max - v0_min) > 1e-3 {
-			// Compute raw (non-unwrapped) angle range so pole jump doesn't blow up u span.
+		// Pole-touching spherical lune/sector (e.g. v reaches +-pi/2 and u spans cleanly in [u0_min, u0_max])
+		// OR a full closed sphere bounded by a single pole-to-pole meridian seam-slit.
+		if (v0_min < -math.PI * 0.49 || v0_max > math.PI * 0.49) && (v0_max - v0_min) > 1e-3 {
+			// Compute raw (non-unwrapped) angle range and wrapped deviation from the first
+			// non-pole longitude so a seam at +-pi never splits into two fake extremes.
 			raw_u_min, raw_u_max := math.F64_MAX, -math.F64_MAX
+			u_ref := 0.0
+			have_ref := false
+			max_meridian_dev := 0.0
 			for p in rf.loops[0].pts {
 				uv := analytic_project_uv(s, p)
 				if math.abs(uv[1]) > math.PI * 0.49 { continue }
+				if !have_ref {
+					u_ref = uv[0]
+					have_ref = true
+				}
+				dev := math.abs(math.remainder(uv[0] - u_ref, 2.0 * math.PI))
+				if dev > max_meridian_dev { max_meridian_dev = dev }
 				if uv[0] < raw_u_min { raw_u_min = uv[0] }
 				if uv[0] > raw_u_max { raw_u_max = uv[0] }
 			}
-			if raw_u_max > raw_u_min + 1e-3 {
+			// Special case 3b: Full closed 360-degree sphere bounded by a single pole-to-pole
+			// meridian seam-slit (forward + backward along one longitude, e.g. SolidWorks/RatRig).
+			if v0_min < -math.PI * 0.49 && v0_max > math.PI * 0.49 && have_ref && max_meridian_dev <= 1e-3 {
+				nu := clamp(max(grid_res, 12) * 2, 16, 48)
+				nv := clamp(max(grid_res, 10), 12, 24)
+				step_u := 2.0 * math.PI / f64(nu)
+				step_v := math.PI / f64(nv)
+				for iv := 0; iv < nv; iv += 1 {
+					va := -math.PI * 0.5 + f64(iv) * step_v
+					vb := va + step_v
+					for iu := 0; iu < nu; iu += 1 {
+						ua := f64(iu) * step_u
+						ub := ua + step_u
+						p00, n00 := step_brep.analytic_surface_eval(s, ua, va)
+						p10, _ := step_brep.analytic_surface_eval(s, ub, va)
+						p11, _ := step_brep.analytic_surface_eval(s, ub, vb)
+						p01, _ := step_brep.analytic_surface_eval(s, ua, vb)
+						tn := n00 if rf.same_sense else [3]f64{-n00[0], -n00[1], -n00[2]}
+						append_oriented_tri(out, p00, p10, p11, tn)
+						append_oriented_tri(out, p00, p11, p01, tn)
+					}
+				}
+				return true
+			}
+			if (u0_max - u0_min) > 1e-3 && raw_u_max > raw_u_min + 1e-3 {
 				nu := clamp(int(math.ceil((raw_u_max - raw_u_min) / (2.0 * math.PI) * f64(max(grid_res, 12) * 2))), 6, 48)
 				nv := clamp(int(math.ceil((v0_max - v0_min) / math.PI * f64(max(grid_res, 10)))), 6, 24)
 				for iv := 0; iv < nv; iv += 1 {

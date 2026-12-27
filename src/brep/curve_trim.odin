@@ -16,6 +16,10 @@ conformal_trim_stats :: struct {
 // preserve containment and give even the shorter span a full grid of precision.
 CONFORMAL_TRIM_SPAN :: 1 << 20
 
+// Upper bound on grid cells: protects the upfront grid allocations from a
+// caller-requested nu * nv that would otherwise ask for multi-terabyte makes.
+CONFORMAL_TRIM_MAX_CELLS :: 1 << 20
+
 conformal_trim_grid :: struct {
 	surf:       ^nurbs.Surface,
 	origin:     [2]f64,
@@ -41,26 +45,42 @@ conformal_trim_cell :: proc(
 	bboxes: []conformal_trim_loop_bbox,
 ) -> poly.Location {
 	lo, hi := quad[0], quad[2]
+	// A loop that lies strictly inside the cell crosses no edge, so the scan
+	// below cannot see it. Treat the cell as a boundary cell instead of silently
+	// dropping a small interior island (or hole and the island it encloses).
+	for bb in bboxes {
+		if bb.lo.x > bb.hi.x || bb.lo.y > bb.hi.y {
+			continue // inverted sentinel of an empty loop
+		}
+		if bb.lo.x > lo.x && bb.hi.x < hi.x && bb.lo.y > lo.y && bb.hi.y < hi.y {
+			return .On_Boundary
+		}
+	}
 	inside := false
 	for path, pi in region {
 		bb := bboxes[pi]
 		if bb.hi.x < lo.x || bb.lo.x > hi.x || bb.hi.y < lo.y || bb.lo.y > hi.y {
 			continue
 		}
-		for a, i in path {
-			b := path[(i + 1) % len(path)]
-			if max(a.x, b.x) < lo.x || min(a.x, b.x) > hi.x ||
-			   max(a.y, b.y) < lo.y || min(a.y, b.y) > hi.y {
-				continue
+		if len(path) == 0 {
+			continue
+		}
+		// Hoisted wrap-around vertex: no modulo in the per-edge hot loop.
+		a := path[len(path) - 1]
+		for b in path {
+			if max(a.x, b.x) >= lo.x && min(a.x, b.x) <= hi.x &&
+			   max(a.y, b.y) >= lo.y && min(a.y, b.y) <= hi.y {
+				low := poly.cross(a, b, lo)
+				high := low
+				for k in 1 ..< 4 {
+					side := poly.cross(a, b, quad[k])
+					low, high = min(low, side), max(high, side)
+				}
+				if low <= 0 && high >= 0 {
+					return .On_Boundary
+				}
 			}
-			low, high := poly.cross(a, b, lo), poly.cross(a, b, lo)
-			for k in 1 ..< 4 {
-				side := poly.cross(a, b, quad[k])
-				low, high = min(low, side), max(high, side)
-			}
-			if low <= 0 && high >= 0 {
-				return .On_Boundary
-			}
+			a = b
 		}
 		if poly.point_location(lo, path) == .Inside {
 			inside = !inside
@@ -135,6 +155,38 @@ conformal_trim_emit :: proc(grid: ^conformal_trim_grid, points: [3]poly.Point64)
 	return true
 }
 
+// A single even-odd ring is already normalized when it has three distinct
+// vertices and nonzero doubled signed area; the sign is its orientation.
+conformal_trim_ring_doubled_area :: proc(ring: poly.Path64) -> (area: i64, ok: bool) {
+	if len(ring) < 3 {
+		return 0, false
+	}
+	unique_count := 0
+	for p, i in ring {
+		unique := true
+		for q in ring[:i] {
+			if q == p {
+				unique = false
+				break
+			}
+		}
+		if unique {
+			unique_count += 1
+			if unique_count >= 3 {
+				break
+			}
+		}
+	}
+	if unique_count < 3 {
+		return 0, false
+	}
+	for a, i in ring {
+		b := ring[(i + 1) % len(ring)]
+		area += a.x * b.y - b.x * a.y
+	}
+	return area, area != 0
+}
+
 // The caller owns the returned slice. The normalized rings and per-cell
 // polygons live only for this call, including when a later cell fails.
 conformal_trim_tessellate_nurbs :: proc(
@@ -146,6 +198,9 @@ conformal_trim_tessellate_nurbs :: proc(
 ) -> (tris: [][3][3]f32, stats: conformal_trim_stats, ok: bool) {
 	if surf == nil || len(loops) == 0 || nu < 1 || nv < 1 ||
 	   nu > CONFORMAL_TRIM_SPAN || nv > CONFORMAL_TRIM_SPAN {
+		return nil, {}, false
+	}
+	if u64(nu) * u64(nv) > CONFORMAL_TRIM_MAX_CELLS {
 		return nil, {}, false
 	}
 	lo, hi: [2]f64
@@ -182,7 +237,39 @@ conformal_trim_tessellate_nurbs :: proc(
 			paths[li][i] = {i64(math.round(p[0])), i64(math.round(p[1]))}
 		}
 	}
-	region, normalized := poly.boolean(.Union, .Even_Odd, paths, nil, temp)
+	// A lone ring needs no boolean sweep at all: copy it out (oriented like the
+	// boolean output would be) when it is already a valid normalized region.
+	region: poly.Paths64
+	normalized := false
+	if len(paths) == 1 {
+		ring := make(poly.Path64, len(paths[0]), temp)
+		rn := 0
+		for p in paths[0] {
+			if rn > 0 && ring[rn - 1] == p {
+				continue // rounded duplicates would be zero-length edges
+			}
+			ring[rn] = p
+			rn += 1
+		}
+		if rn > 1 && ring[rn - 1] == ring[0] {
+			rn -= 1
+		}
+		if area, ring_ok := conformal_trim_ring_doubled_area(ring[:rn]); ring_ok {
+			if area < 0 {
+				for k in 0 ..< rn / 2 {
+					ring[k], ring[rn - 1 - k] = ring[rn - 1 - k], ring[k]
+				}
+			}
+			region = make(poly.Paths64, 1, temp)
+			region[0] = ring[:rn]
+			normalized = true
+		} else {
+			delete(ring, temp)
+		}
+	}
+	if !normalized {
+		region, normalized = poly.boolean(.Union, .Even_Odd, paths, nil, temp)
+	}
 	defer poly.destroy_paths(region, temp)
 	if !normalized || len(region) == 0 {
 		return nil, {}, false
@@ -191,9 +278,9 @@ conformal_trim_tessellate_nurbs :: proc(
 	bboxes := make([]conformal_trim_loop_bbox, len(region), temp)
 	defer delete(bboxes, temp)
 	for path, pi in region {
-		if len(path) == 0 { continue }
-		b := conformal_trim_loop_bbox{lo = path[0], hi = path[0]}
-		for p in path[1:] {
+		// Inverted sentinel keeps an empty path out of every overlap test.
+		b := conformal_trim_loop_bbox{lo = {max(i64), max(i64)}, hi = {min(i64), min(i64)}}
+		for p in path {
 			b.lo.x = min(b.lo.x, p.x)
 			b.lo.y = min(b.lo.y, p.y)
 			b.hi.x = max(b.hi.x, p.x)
@@ -209,7 +296,7 @@ conformal_trim_tessellate_nurbs :: proc(
 	defer delete(grid_valid, temp)
 	grid := conformal_trim_grid{
 		surf = surf, origin = lo, step = step, same_sense = same_sense,
-		output     = make([dynamic][3][3]f32, 0, min(nu * nv * 2, 16384), temp),
+		output     = make([dynamic][3][3]f32, 0, min(nu * nv * 2 + 4 * (nu + nv), 65536), temp),
 		nu         = nu,
 		nv         = nv,
 		grid_pos   = make([][3]f32, grid_count, temp),
@@ -243,8 +330,10 @@ conformal_trim_tessellate_nurbs :: proc(
 	defer delete(xs, temp)
 	ys := make([]i64, rows, temp)
 	defer delete(ys, temp)
-	for i in 0 ..= nu { xs[i] = i64(i * CONFORMAL_TRIM_SPAN / nu) }
-	for j in 0 ..= nv { ys[j] = i64(j * CONFORMAL_TRIM_SPAN / nv) }
+	for i in 0 ..= nu { xs[i] = (i64(i) * CONFORMAL_TRIM_SPAN + i64(nu / 2)) / i64(nu) }
+	for j in 0 ..= nv { ys[j] = (i64(j) * CONFORMAL_TRIM_SPAN + i64(nv / 2)) / i64(nv) }
+	xs[nu] = CONFORMAL_TRIM_SPAN
+	ys[nv] = CONFORMAL_TRIM_SPAN
 
 	for j in 0..<nv {
 		y0, y1 := ys[j], ys[j + 1]
@@ -269,25 +358,63 @@ conformal_trim_tessellate_nurbs :: proc(
 				}
 				stats.full_cells += 1
 			case .On_Boundary:
-				cell := [1]poly.Path64{quad[:]}
-				cut, clipped := poly.boolean(.Intersection, .Even_Odd, cell[:], region, temp)
-				defer poly.destroy_paths(cut, temp)
+				// Only loops overlapping this cell matter to the clip; passing the
+				// whole region would make every boundary cell scan all loops.
+				near := make(poly.Paths64, len(region), temp)
+				nn := 0
+				for path, pi in region {
+					bb := bboxes[pi]
+					if bb.hi.x < x0 || bb.lo.x > x1 || bb.hi.y < y0 || bb.lo.y > y1 {
+						continue
+					}
+					near[nn] = path
+					nn += 1
+				}
+				// rect_clip clips individual loops independently (no even-odd hole subtraction),
+				// so use the fast rect_clip path when the face has a single outer loop and fall
+				// back to boolean(.Intersection) on the overlapping loops when holes are present.
+				cut: poly.Paths64
+				clipped: bool
+				if len(region) == 1 {
+					cut, clipped = poly.rect_clip(poly.BBox{min_x = x0, min_y = y0, max_x = x1, max_y = y1}, near[:nn], temp)
+				} else {
+					cell := [1]poly.Path64{quad[:]}
+					cut, clipped = poly.boolean(.Intersection, .Even_Odd, cell[:], near[:nn], temp)
+				}
+				delete(near, temp)
 				if !clipped {
+					poly.destroy_paths(cut, temp)
 					return nil, {}, false
 				}
 				if len(cut) == 0 {
+					poly.destroy_paths(cut, temp)
 					stats.skipped_cells += 1
 					continue
 				}
-				faces, triangulated := poly.triangulate(cut, temp, true)
-				defer poly.destroy_paths(faces, temp)
+				// Ear clipping is far cheaper than Delaunay on tiny clips.
+				max_len := 0
+				for path in cut {
+					if len(path) > max_len {
+						max_len = len(path)
+					}
+				}
+				faces, triangulated := poly.triangulate(cut, temp, max_len > 4)
 				if !triangulated || len(faces) == 0 {
+					poly.destroy_paths(faces, temp)
+					poly.destroy_paths(cut, temp)
 					return nil, {}, false
 				}
+				emit_ok := true
 				for face in faces {
 					if len(face) != 3 || !conformal_trim_emit(&grid, {face[0], face[1], face[2]}) {
-						return nil, {}, false
+						emit_ok = false
+						break
 					}
+				}
+				poly.destroy_paths(faces, temp)
+				poly.destroy_paths(cut, temp)
+				if !emit_ok {
+					return nil, {}, false
 				}
 				stats.clipped_cells += 1
 			}
