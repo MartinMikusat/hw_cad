@@ -1,0 +1,579 @@
+package mesh
+
+import "core:fmt"
+import "core:os"
+import "core:strconv"
+import "core:strings"
+
+// Role: Pure-Odin 3MF (`.3mf`) OPC/ZIP archive importer for Tri_Mesh.
+// Wiring: Inverse of threemf_encode in threemf_export.odin. The archive is walked entry by
+//         entry through its local file headers, the `3D/3dmodel.model` part is accepted only
+//         when it is stored uncompressed (method 0) and its payload matches the recorded
+//         IEEE CRC-32 exactly, and the `<vertex>` / `<triangle>` elements are parsed into a
+//         triangle soup handed to mesh_from_triangles (one explicit allocator, no globals).
+//         Every offset, length, count, and vertex index is bounds-checked: failures return a
+//         descriptive `err_msg` and ok == false, never a panic or an out-of-bounds read.
+
+// Read a little-endian u16. Callers guarantee off + 2 <= len(b).
+@(private = "file")
+threemf_import_u16 :: proc(b: []byte, off: int) -> u16 {
+	return u16(b[off]) | u16(b[off + 1]) << 8
+}
+
+// Read a little-endian u32. Callers guarantee off + 4 <= len(b).
+@(private = "file")
+threemf_import_u32 :: proc(b: []byte, off: int) -> u32 {
+	lo := u32(b[off + 0]) | u32(b[off + 1]) << 8
+	hi := u32(b[off + 2]) | u32(b[off + 3]) << 8
+	return lo | hi << 16
+}
+
+// ASCII lowercase of one byte (locale-free, no allocation).
+@(private = "file")
+threemf_import_lower :: proc(c: byte) -> byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + 32
+	}
+	return c
+}
+
+// Case-insensitive ASCII string equality.
+@(private = "file")
+threemf_import_eq_ci :: proc(a, b: string) -> bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i += 1 {
+		if threemf_import_lower(a[i]) != threemf_import_lower(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// Case-insensitive ASCII comparison of a raw ZIP entry name against a literal path.
+// `\` and `/` are treated as the same separator so Windows-produced archives still load.
+@(private = "file")
+threemf_import_name_eq :: proc(name: []byte, want: string) -> bool {
+	if len(name) != len(want) {
+		return false
+	}
+	for i := 0; i < len(name); i += 1 {
+		c := name[i]
+		if c == '\\' {
+			c = '/'
+		}
+		if threemf_import_lower(c) != threemf_import_lower(want[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// True when a ZIP entry name addresses the 3D model part (`3D/3dmodel.model`, any case).
+@(private = "file")
+threemf_import_is_model_part :: proc(name: []byte) -> bool {
+	if threemf_import_name_eq(name, THREEMF_PART_MODEL) {
+		return true
+	}
+	// Some producers prefix the part with a package root (`/3D/3dmodel.model`); accept any
+	// path that ends in the model part name.
+	suffix := "3dmodel.model"
+	if len(name) < len(suffix) {
+		return false
+	}
+	return threemf_import_name_eq(name[len(name) - len(suffix):], suffix)
+}
+
+// Human-readable ZIP compression method, so "not STORED" errors name what was found.
+@(private = "file")
+threemf_import_method_name :: proc(method: u16) -> string {
+	switch method {
+	case 0:
+		return "STORED"
+	case 1:
+		return "SHRUNK"
+	case 6:
+		return "IMPLODED"
+	case 8:
+		return "DEFLATE"
+	case 9:
+		return "DEFLATE64"
+	case 12:
+		return "BZIP2"
+	case 14:
+		return "LZMA"
+	case 93:
+		return "ZSTD"
+	case 95:
+		return "XZ"
+	case 98:
+		return "PPMD"
+	}
+	return "UNKNOWN"
+}
+
+// Index of `needle` in s at or after `from`, or -1.
+@(private = "file")
+threemf_import_index_from :: proc(s: string, from: int, needle: string) -> int {
+	if from >= len(s) {
+		return -1
+	}
+	k := strings.index(s[from:], needle)
+	if k < 0 {
+		return -1
+	}
+	return from + k
+}
+
+// True for ASCII XML whitespace.
+@(private = "file")
+threemf_import_ws :: proc(c: byte) -> bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+// Strip an XML namespace prefix (`ns:name` -> `name`).
+@(private = "file")
+threemf_import_local_name :: proc(name: string) -> string {
+	for i := len(name) - 1; i >= 0; i -= 1 {
+		if name[i] == ':' {
+			return name[i + 1:]
+		}
+	}
+	return name
+}
+
+// Look up one attribute value inside a tag body (everything after the element name).
+// Handles arbitrary attribute order, single or double quotes, and namespace prefixes.
+@(private = "file")
+threemf_import_attr :: proc(attrs, want: string) -> (val: string, found: bool) {
+	i := 0
+	for i < len(attrs) {
+		for i < len(attrs) && (threemf_import_ws(attrs[i]) || attrs[i] == '/') {
+			i += 1
+		}
+		if i >= len(attrs) {
+			break
+		}
+
+		name_start := i
+		for i < len(attrs) && !threemf_import_ws(attrs[i]) && attrs[i] != '=' && attrs[i] != '/' {
+			i += 1
+		}
+		name_end := i
+		name := threemf_import_local_name(attrs[name_start:name_end])
+
+		for i < len(attrs) && threemf_import_ws(attrs[i]) {
+			i += 1
+		}
+		if i >= len(attrs) || attrs[i] != '=' {
+			// Not a `name=value` pair; resume at the next whitespace-delimited token.
+			for i < len(attrs) && !threemf_import_ws(attrs[i]) {
+				i += 1
+			}
+			continue
+		}
+		i += 1 // '='
+		for i < len(attrs) && threemf_import_ws(attrs[i]) {
+			i += 1
+		}
+		if i >= len(attrs) {
+			break
+		}
+
+		quote := attrs[i]
+		if quote == '"' || quote == '\'' {
+			i += 1
+			val_start := i
+			for i < len(attrs) && attrs[i] != quote {
+				i += 1
+			}
+			val_end := i
+			if i < len(attrs) {
+				i += 1 // closing quote
+			}
+			if threemf_import_eq_ci(name, want) {
+				return attrs[val_start:val_end], true
+			}
+		} else {
+			// Tolerate unquoted values produced by hand-written fixtures.
+			val_start := i
+			for i < len(attrs) && !threemf_import_ws(attrs[i]) && attrs[i] != '/' {
+				i += 1
+			}
+			if threemf_import_eq_ci(name, want) {
+				return attrs[val_start:i], true
+			}
+		}
+	}
+	return "", false
+}
+
+// Scratch state for one model-part parse: indexed vertices and triangle indices, both owned
+// by the caller and always backed by an explicit allocator.
+ThreeMf_Import_Scratch :: struct {
+	verts: [dynamic][3]f32,
+	tris:  [dynamic][3]int,
+}
+
+@(private = "file")
+threemf_import_scratch_destroy :: proc(s: ^ThreeMf_Import_Scratch) {
+	delete(s.verts)
+	delete(s.tris)
+	s^ = {}
+}
+
+// Parse the model part XML into indexed vertex/triangle scratch arrays.
+// Elements may appear in any order relative to each other; index validity is checked once the
+// whole part has been scanned. Returns a descriptive error instead of panicking on malformed
+// input.
+@(private = "file")
+threemf_import_parse_model :: proc(
+	xml: string,
+	s: ^ThreeMf_Import_Scratch,
+) -> (
+	err_msg: string,
+	ok: bool,
+) {
+	i := 0
+	for i < len(xml) {
+		if xml[i] != '<' {
+			i += 1
+			continue
+		}
+
+		// Comments may carry `<vertex ...>` look-alikes, so skip them wholesale.
+		if strings.has_prefix(xml[i:], "<!--") {
+			end := threemf_import_index_from(xml, i + 4, "-->")
+			if end < 0 {
+				return fmt.tprintf(
+					"threemf_load_bytes: part %q has an unterminated XML comment at payload byte %d",
+					THREEMF_PART_MODEL,
+					i,
+				), false
+			}
+			i = end + 3
+			continue
+		}
+
+		// XML declaration or processing instruction.
+		if strings.has_prefix(xml[i:], "<?") {
+			end := threemf_import_index_from(xml, i + 2, "?>")
+			if end < 0 {
+				return fmt.tprintf(
+					"threemf_load_bytes: part %q has an unterminated processing instruction at payload byte %d",
+					THREEMF_PART_MODEL,
+					i,
+				), false
+			}
+			i = end + 2
+			continue
+		}
+
+		// Locate the end of this tag, ignoring `>` inside quoted attribute values.
+		j := i + 1
+		quote := byte(0)
+		found := false
+		for j < len(xml) {
+			c := xml[j]
+			if quote != 0 {
+				if c == quote {
+					quote = 0
+				}
+			} else if c == '"' || c == '\'' {
+				quote = c
+			} else if c == '>' {
+				found = true
+				break
+			}
+			j += 1
+		}
+		if !found {
+			return fmt.tprintf(
+				"threemf_load_bytes: part %q has an unterminated XML element at payload byte %d",
+				THREEMF_PART_MODEL,
+				i,
+			), false
+		}
+
+		body := xml[i + 1:j]
+		i = j + 1
+		if len(body) == 0 || body[0] == '/' || body[0] == '!' {
+			// Closing tag, declaration, or DOCTYPE: no geometry to collect.
+			continue
+		}
+
+		name_end := 0
+		for name_end < len(body) && !threemf_import_ws(body[name_end]) && body[name_end] != '/' {
+			name_end += 1
+		}
+		name := threemf_import_local_name(body[:name_end])
+		attrs := body[name_end:]
+
+		switch {
+		case threemf_import_eq_ci(name, "vertex"):
+			xs, okx := threemf_import_attr(attrs, "x")
+			ys, oky := threemf_import_attr(attrs, "y")
+			zs, okz := threemf_import_attr(attrs, "z")
+			if !okx || !oky || !okz {
+				return fmt.tprintf(
+					"threemf_load_bytes: part %q: vertex #%d is missing a coordinate attribute (need x, y and z)",
+					THREEMF_PART_MODEL,
+					len(s.verts),
+				), false
+			}
+			vx, px := strconv.parse_f32(xs)
+			vy, py := strconv.parse_f32(ys)
+			vz, pz := strconv.parse_f32(zs)
+			if !px || !py || !pz {
+				return fmt.tprintf(
+					"threemf_load_bytes: part %q: vertex #%d has a non-numeric coordinate (x=%q y=%q z=%q)",
+					THREEMF_PART_MODEL,
+					len(s.verts),
+					xs,
+					ys,
+					zs,
+				), false
+			}
+			append(&s.verts, [3]f32{vx, vy, vz})
+
+		case threemf_import_eq_ci(name, "triangle"):
+			v1s, ok1 := threemf_import_attr(attrs, "v1")
+			v2s, ok2 := threemf_import_attr(attrs, "v2")
+			v3s, ok3 := threemf_import_attr(attrs, "v3")
+			if !ok1 || !ok2 || !ok3 {
+				return fmt.tprintf(
+					"threemf_load_bytes: part %q: triangle #%d is missing a vertex reference (need v1, v2 and v3)",
+					THREEMF_PART_MODEL,
+					len(s.tris),
+				), false
+			}
+			v1, pi1 := strconv.parse_int(v1s, 10)
+			v2, pi2 := strconv.parse_int(v2s, 10)
+			v3, pi3 := strconv.parse_int(v3s, 10)
+			if !pi1 || !pi2 || !pi3 {
+				return fmt.tprintf(
+					"threemf_load_bytes: part %q: triangle #%d has a non-integer vertex reference (v1=%q v2=%q v3=%q)",
+					THREEMF_PART_MODEL,
+					len(s.tris),
+					v1s,
+					v2s,
+					v3s,
+				), false
+			}
+			if v1 < 0 || v2 < 0 || v3 < 0 {
+				return fmt.tprintf(
+					"threemf_load_bytes: part %q: triangle #%d uses a negative vertex index (v1=%d v2=%d v3=%d); 3MF indices are 0-based and non-negative",
+					THREEMF_PART_MODEL,
+					len(s.tris),
+					v1,
+					v2,
+					v3,
+				), false
+			}
+			append(&s.tris, [3]int{v1, v2, v3})
+
+		case:
+			// `<mesh>`, `<vertices>`, `<triangles>`, `<object>`, `<build>`, `<metadata>`, ...:
+			// structural elements carry no geometry of their own.
+		}
+	}
+
+	if len(s.verts) == 0 {
+		return fmt.tprintf(
+			"threemf_load_bytes: part %q contains no <vertex> elements; the mesh is empty",
+			THREEMF_PART_MODEL,
+		), false
+	}
+	if len(s.tris) == 0 {
+		return fmt.tprintf(
+			"threemf_load_bytes: part %q contains no <triangle> elements (%d vertices parsed); a mesh needs at least one triangle",
+			THREEMF_PART_MODEL,
+			len(s.verts),
+		), false
+	}
+
+	for tri, t in s.tris {
+		for k := 0; k < 3; k += 1 {
+			vi := tri[k]
+			if vi >= len(s.verts) {
+				return fmt.tprintf(
+					"threemf_load_bytes: part %q: triangle #%d references vertex %d but the part only defines %d vertices",
+					THREEMF_PART_MODEL,
+					t,
+					vi,
+					len(s.verts),
+				), false
+			}
+		}
+	}
+	return "", true
+}
+
+// Parse a 3MF (`.3mf`) archive held in `data` into a Tri_Mesh.
+// The `3D/3dmodel.model` entry must be STORED (ZIP method 0) and its payload must match the
+// CRC-32 recorded in its local file header. On failure returns a zero mesh, a descriptive
+// `err_msg`, and ok == false; `allocator` backs every allocation the returned mesh owns.
+threemf_load_bytes :: proc(
+	data: []byte,
+	allocator := context.allocator,
+	compute_watertight := false,
+) -> (
+	m: Tri_Mesh,
+	err_msg: string,
+	ok: bool,
+) {
+	if len(data) == 0 {
+		err_msg = "threemf_load_bytes: archive is empty (0 bytes); expected a ZIP local file header signature 0x04034b50"
+		return {}, err_msg, false
+	}
+
+	model_data_off := -1
+	model_size := 0
+	model_crc := u32(0)
+	entries := 0
+
+	p := 0
+	for {
+		if p + THREEMF_LOCAL_HEADER_BYTES > len(data) {
+			break
+		}
+		if threemf_import_u32(data, p) != THREEMF_ZIP_LOCAL {
+			if entries == 0 {
+				return {}, fmt.tprintf(
+					"threemf_load_bytes: byte %d carries signature 0x%08x, not the ZIP local file header 0x%08x; the input is not a ZIP/3MF archive",
+					p,
+					threemf_import_u32(data, p),
+					THREEMF_ZIP_LOCAL,
+				), false
+			}
+			// The central directory starts here; every local entry has been visited.
+			break
+		}
+
+		flags := threemf_import_u16(data, p + 6)
+		method := threemf_import_u16(data, p + 8)
+		crc := threemf_import_u32(data, p + 14)
+		csize := int(threemf_import_u32(data, p + 18))
+		usize := int(threemf_import_u32(data, p + 22))
+		name_len := int(threemf_import_u16(data, p + 26))
+		extra_len := int(threemf_import_u16(data, p + 28))
+
+		name_off := p + THREEMF_LOCAL_HEADER_BYTES
+		name_end := name_off + name_len
+		data_off := name_end + extra_len
+		if name_end > len(data) || data_off > len(data) {
+			return {}, fmt.tprintf(
+				"threemf_load_bytes: local header at byte %d declares a %d-byte name and %d-byte extra field that run past the end of the %d-byte archive (truncated or corrupt ZIP)",
+				p,
+				name_len,
+				extra_len,
+				len(data),
+			), false
+		}
+		if csize > len(data) - data_off {
+			return {}, fmt.tprintf(
+				"threemf_load_bytes: local header at byte %d declares a %d-byte payload but only %d bytes remain in the archive (truncated ZIP)",
+				p,
+				csize,
+				len(data) - data_off,
+			), false
+		}
+
+		name := data[name_off:name_end]
+		if threemf_import_is_model_part(name) {
+			if method != THREEMF_ZIP_METHOD_STORED {
+				return {}, fmt.tprintf(
+					"threemf_load_bytes: part %q uses ZIP compression method %d (%s) but only method 0 (STORED) is supported; re-save the .3mf with uncompressed entries",
+					THREEMF_PART_MODEL,
+					method,
+					threemf_import_method_name(method),
+				), false
+			}
+			if flags & 0x0008 != 0 {
+				return {}, fmt.tprintf(
+					"threemf_load_bytes: part %q uses a streaming data descriptor (general purpose flag 0x0008), which is unsupported; re-save the .3mf with sizes written in the local header",
+					THREEMF_PART_MODEL,
+				), false
+			}
+			if usize != csize {
+				return {}, fmt.tprintf(
+					"threemf_load_bytes: part %q declares an uncompressed size of %d bytes but stores %d bytes; STORED entries must agree",
+					THREEMF_PART_MODEL,
+					usize,
+					csize,
+				), false
+			}
+			model_data_off = data_off
+			model_size = csize
+			model_crc = crc
+			break
+		}
+
+		entries += 1
+		p = data_off + csize
+	}
+
+	if model_data_off < 0 {
+		return {}, fmt.tprintf(
+			"threemf_load_bytes: no %q part found after walking %d local ZIP entries; a .3mf archive must contain that 3D model part",
+			THREEMF_PART_MODEL,
+			entries,
+		), false
+	}
+
+	// Same text view idiom as stl.odin / obj_import.odin: the model part is handed to the CRC
+	// helper and the XML scanner as text that stays owned by the caller's archive buffer.
+	model_xml := string(data[model_data_off:model_data_off + model_size])
+
+	actual_crc := threemf_crc32(model_xml)
+	if actual_crc != model_crc {
+		return {}, fmt.tprintf(
+			"threemf_load_bytes: CRC-32 mismatch in part %q: the ZIP local header declares 0x%08x but the %d payload bytes hash to 0x%08x; the archive is corrupt",
+			THREEMF_PART_MODEL,
+			model_crc,
+			model_size,
+			actual_crc,
+		), false
+	}
+
+	scratch: ThreeMf_Import_Scratch
+	scratch.verts = make([dynamic][3]f32, 0, 256, context.temp_allocator)
+	scratch.tris = make([dynamic][3]int, 0, 512, context.temp_allocator)
+	defer threemf_import_scratch_destroy(&scratch)
+
+	parse_err, parse_ok := threemf_import_parse_model(model_xml, &scratch)
+	if !parse_ok {
+		return {}, parse_err, false
+	}
+
+	flat := make([][3][3]f32, len(scratch.tris), context.temp_allocator)
+	defer delete(flat)
+	for tri, t in scratch.tris {
+		flat[t] = [3][3]f32{scratch.verts[tri[0]], scratch.verts[tri[1]], scratch.verts[tri[2]]}
+	}
+
+	m = mesh_from_triangles(flat[:], allocator, compute_watertight)
+	return m, "", true
+}
+
+// Read and parse a 3MF archive from path.
+// The file bytes are owned locally and freed before returning; the mesh owns `allocator`.
+threemf_load_file :: proc(
+	path: string,
+	allocator := context.allocator,
+	compute_watertight := false,
+) -> (
+	m: Tri_Mesh,
+	err_msg: string,
+	ok: bool,
+) {
+	data, read_err := os.read_entire_file_from_path(path, context.allocator)
+	if read_err != nil {
+		return {}, fmt.tprintf("threemf_load_file: cannot read %q: %v", path, read_err), false
+	}
+	defer delete(data)
+
+	m, err_msg, ok = threemf_load_bytes(data, allocator, compute_watertight)
+	return
+}

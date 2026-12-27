@@ -72,5 +72,8 @@
 - [x] Expand stdio MCP server (`src/mcp/`) to 18 JSON-validated native tools (`cad_pmi`, `cad_slice`, `cad_export_3mf`, `cad_export_glb`).
 - [x] Fix pole-touching spherical lunes (`#404` in `split-dimple-rim-fillet/operand.step`) in `src/brep/step_mesh.odin` -> **12/12 `arris` NX fixtures, 113/113 faces (100.00%)**.
 - [x] Add `$param` substitution in `.hwcad` feature arguments (`src/hwcad_text/hwcad_text.odin`).
+- [x] Continue `references/usd-brep` port: NURBS surface constructors (`src/nurbs/surfaces.odin` — `surface_extrude`, knot-merging `surface_ruled`, exact rational `surface_revolve`, `surface_coons_bilinear`).
+- [x] Add pure-Odin 3MF archive importer with CRC-32 validation (`src/mesh/threemf_import.odin`, round-trip verified) and wire `.3mf` into `tools/viewer/`.
+- [x] Re-swept 609 real STEP files after pole-lune sphere fix: **606/609 OK (0 err)**, **261,543/261,838 faces (99.89%, 295 skipped)**, **16.26M tris**.
 - [ ] Continue `references/usd-brep` port: general trimmed NURBS surface-surface intersection & B-rep boolean parity against `acid-1` to `acid-10` / `arris` blend operand pairs.
 - [ ] Close remaining 244/261,838 (0.09%) STEP tessellation skips (starting with `hd17-output-preloader.step` 30 cylinder faces) and add true curved-face boundary loop clipping for zero-gap rendering.

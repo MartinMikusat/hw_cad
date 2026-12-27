@@ -117,6 +117,13 @@ load_cad_file :: proc(path: string, app: ^App) -> bool {
 			return false
 		}
 		app.mesh_data = m
+	} else if strings.has_suffix(lower, ".3mf") {
+		m, msg, ok := mesh.threemf_load_file(path, context.allocator, false)
+		if !ok {
+			fmt.eprintln("viewer: 3MF load failed:", msg)
+			return false
+		}
+		app.mesh_data = m
 	} else if strings.has_suffix(lower, ".step") || strings.has_suffix(lower, ".stp") {
 		data, err := os.read_entire_file_from_path(path, context.allocator)
 		if err != nil {
