@@ -153,13 +153,14 @@ Note: total wall time **47.0 s**, `exit 0` (previously SIGSEGV due to concurrent
 
 Down from `27.6 s` (**2.0× faster**); `FACETED_BREP` fallback lifted OK files from `606` to `607` (`2` empty, `0` err). *(Measured under light concurrent background activity; re-run on idle host for final IQR intervals.)*
 
-### 4g. Goal 3 Final Refresh (`e767c99`, `-o:speed`, trimmed B-rep + rim-matched cylinders + rounded-plate reverse)
+### 4g. Goal 3 Final Refresh (`d91387b`, `-o:speed`, trimmed B-rep + chamfered plates + corner-chamfer reverse)
 
-- **Codebase:** **145,652 LOC** pure Odin (**0** Python), **919/919** tests passing across all 12 packages under `mem.Tracking_Allocator` (zero leaks), **65** JSON-validated MCP tools.
-- **203-STL `dfm_bench` (`9,152.0 ms` total):** `all-1T` median **`9.66 ms`** (p95 `23.11 ms`, max `89.45 ms`), `all-4T` median **`3.74 ms`** (p95 `11.35 ms`, max `24.31 ms`), `thickness` median `6.41 ms`, `cnc` `2.67 ms`, `molding` `2.72 ms`, `printing` `0.10 ms`, `sheet` `0.01 ms`.
-- **609-file `step_tess_sweep`:** `607 ok / 2 empty / 0 err`, **`261,827 / 261,842`** faces (`99.99%`, `15` skipped), **`13,380,107` tris** (`-15.6%` redundant cylinder tris vs `15.87M`), `19.48 s`. `brep_plate.step` (`--res 10`) open edges dropped **`108 -> 24` (`-77.8%`)**.
+- **Codebase:** **150,332 LOC** pure Odin (**0** Python), **959/959** tests passing across all 12 packages under `mem.Tracking_Allocator` (zero leaks), **65** JSON-validated MCP tools (incl. 9 analytic shapes in `cad_export_analytic_step` and corner-fillet + corner-chamfer recovery in `cad_reverse_brep_step`).
+- **203-STL `dfm_bench` (`9,550.0 ms` total):** `all-1T` median **`10.71 ms`** (p95 `29.33 ms`, max `65.23 ms`), `all-4T` median **`3.41 ms`** (p95 `12.95 ms`, max `48.83 ms`), `thickness` median `6.84 ms`, `cnc` `2.69 ms`, `molding` `2.71 ms`, `printing` `0.10 ms`, `sheet` `0.01 ms`.
+- **609-file `step_tess_sweep`:** `607 ok / 2 empty / 0 err`, **`261,827 / 261,842`** faces (`99.99%`, `15` skipped), **`13,380,107` tris** (`-15.6%` redundant cylinder tris vs `15.87M`), `20.37 s`. `brep_plate.step` (`--res 10`) open edges dropped **`108 -> 24` (`-77.8%`)**.
 - **NEMA-17 rounded-plate round-trip:** `bolt-plate -> reverse -> eval -> diff` Hausdorff **`0.0455 mm`** (down from `1.24 mm`, `-96.3%`), RMS `0.0124 mm`, `vol_delta +0.158%`, `area_delta +0.044%`, `wt=true`.
-- **Lossless AP242 `ADVANCED_FACE` export round-trips (`step-to-stl`):** `box` (`6.5 KB`, 6/6, `wt=true`), `cylinder` (`3.0 KB`, 3/3, `wt=true`), `cone` (`2.5 KB`, 2/2, `wt=true`), `frustum` (`3.0 KB`, 3/3, `wt=true`), `torus` (`1.85 KB`, 1/1, `wt=true`), `rounded-plate` (54/54, `wt=true`), `reverse-brep` NEMA-17 (59/59, `3.0 ms`), plus polynomial & rational `B_SPLINE_SURFACE_WITH_KNOTS` patches (0 skipped).
+- **Chamfered-plate `reverse-brep` round-trip:** `export-brep chamfered-plate 60 40 8 5 -> step-to-stl -> reverse-brep -> step-to-stl -> deviation` recovered `10/10` faces, `chamfer=5.00 mm`, **`max=0.0000 mm` / `rms=0.0000 mm` / `mean=0.0000 mm`** (`0.9 ms` / `1.1 ms`).
+- **Lossless AP242 `ADVANCED_FACE` export round-trips (`step-to-stl`):** `box` (`6.5 KB`, 6/6, `wt=true`), `cylinder` (`3.0 KB`, 3/3, `wt=true`), `cone` (`2.5 KB`, 2/2, `wt=true`), `frustum` (`3.0 KB`, 3/3, `wt=true`), `torus` (`1.85 KB`, 1/1, `wt=true`), `rounded-plate` (54/54, `wt=true`), `chamfered-plate` (10/10, `wt=true`, `vol=7008.000`), `chamfered-plate-with-holes` (14/14, `wt=true`), `reverse-brep` NEMA-17 (59/59, `3.0 ms`), plus polynomial & rational `B_SPLINE_SURFACE_WITH_KNOTS` patches (0 skipped).
 
 ## 5. Next Verification Step (Idle-Host Re-run)
 
