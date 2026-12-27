@@ -2037,6 +2037,15 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 				return wrap(tool_overwrite_msg("path", path, "out_3mf", allocator), true, allocator)
 			}
 		}
+		if len(out_stl) > 0 && len(out_glb) > 0 && tool_same_path(out_stl, out_glb) {
+			return wrap(tool_overwrite_msg("out_stl", out_stl, "out_glb", allocator), true, allocator)
+		}
+		if len(out_stl) > 0 && len(out_3mf) > 0 && tool_same_path(out_stl, out_3mf) {
+			return wrap(tool_overwrite_msg("out_stl", out_stl, "out_3mf", allocator), true, allocator)
+		}
+		if len(out_glb) > 0 && len(out_3mf) > 0 && tool_same_path(out_glb, out_3mf) {
+			return wrap(tool_overwrite_msg("out_glb", out_glb, "out_3mf", allocator), true, allocator)
+		}
 		if len(out_stl) > 0 {
 			bin := mesh.stl_encode_binary(&merged, "hw_cad eval", context.temp_allocator)
 			if werr := os.write_entire_file_from_bytes(out_stl, bin); werr != nil {
@@ -2070,6 +2079,10 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 	case "cad_simplify":
 		path := get_str_arg(args, "path")
 		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		out_p := get_str_arg(args, "out_path")
+		if len(out_p) > 0 && tool_same_path(path, out_p) {
+			return wrap(tool_overwrite_msg("path", path, "out_path", allocator), true, allocator)
+		}
 		if guard := tool_file_check(path); len(guard) > 0 { return wrap(guard, true, allocator) }
 		// Both knobs are validated in f64 space: NaN/Inf/<=0 must never narrow into the kernel.
 		cell_req := get_f64_arg(args, "cell_mm", 0.0)
@@ -2081,10 +2094,15 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			}
 		}
 		target_req := get_f64_arg(args, "target_tris", 0.0)
+		has_target := false
 		if _, exists := args["target_tris"]; exists {
+			has_target = true
 			if !f64_is_finite(target_req) || !(target_req > 0) {
 				return wrap(fmt.tprintf("invalid target_tris %g (must be finite and > 0)", target_req), true, allocator)
 			}
+		}
+		if has_cell && has_target {
+			return wrap("'cell_mm' and 'target_tris' are mutually exclusive", true, allocator)
 		}
 		m, load_msg, ok := load_mesh_any(path, context.temp_allocator, false)
 		if !ok { return wrap(load_msg, true, allocator) }
@@ -2105,10 +2123,6 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			return wrap(fmt.tprintf("simplification failed for '%s' (%d tris)", path, m.tri_count), true, allocator)
 		}
 		defer mesh.mesh_destroy(&res.mesh)
-		out_p := get_str_arg(args, "out_path")
-		if len(out_p) > 0 && tool_same_path(path, out_p) {
-			return wrap(tool_overwrite_msg("path", path, "out_path", allocator), true, allocator)
-		}
 		if len(out_p) > 0 {
 			bin := mesh.stl_encode_binary(&res.mesh, "hw_cad simplify", context.temp_allocator)
 			if werr := os.write_entire_file_from_bytes(out_p, bin); werr != nil {
@@ -2243,9 +2257,12 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if !dxf_ok { return wrap(dxf_msg, true, allocator) }
 		defer sketch2d.dxf_import_destroy(&res)
 		closed := make([dynamic][][2]f64, context.temp_allocator)
+		loops_skipped := 0
 		for loop, i in res.loops {
 			if res.is_closed[i] && len(loop) >= 3 {
 				append(&closed, loop)
+			} else {
+				loops_skipped += 1
 			}
 		}
 		if len(closed) == 0 {
@@ -2258,13 +2275,14 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if eerr.kind != .None { return wrap(eerr.message, true, allocator) }
 		defer mesh.mesh_destroy(&m)
 		bin := mesh.stl_encode_binary(&m, "hw_cad dxf extrude", context.temp_allocator)
+		defer delete(bin, context.temp_allocator)
 		if werr := os.write_entire_file_from_bytes(out_p, bin); werr != nil {
 			return wrap(fmt.tprintf("write failed for '%s': %v", out_p, werr), true, allocator)
 		}
 		sb := strings.builder_make(allocator)
 		strings.write_string(&sb, `{"loops":`)
-		fmt.sbprintf(&sb, `%d,"tris":%d,"watertight":%v,"volume_mm3":%s,"scale_to_mm":%s,"out_path":`,
-			len(closed), m.tri_count, m.watertight,
+		fmt.sbprintf(&sb, `%d,"loops_skipped":%d,"tris":%d,"watertight":%v,"volume_mm3":%s,"scale_to_mm":%s,"out_path":`,
+			len(closed), loops_skipped, m.tri_count, m.watertight,
 			json_f64_3(f64(m.volume_mm3), allocator), json_f64_3(res.stats.scale_to_mm, allocator))
 		strings.write_string(&sb, json_quote(out_p, allocator))
 		strings.write_byte(&sb, '}')
@@ -2356,7 +2374,7 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 				wrote_err = fmt.tprintf("%v", werr)
 			}
 		case "obj":
-			if !mesh.obj_write_file(out_p, &m, true, 45.0) {
+			if !mesh.obj_write_file(out_p, &m, true, 45.0, name_p) {
 				wrote = false
 				wrote_err = "OBJ export returned false"
 			}
@@ -2404,10 +2422,10 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if len(rmsg) > 0 { return wrap(rmsg, true, allocator) }
 		f: p21.File
 		perr := p21.parse(data, &f, context.temp_allocator)
+		defer p21.file_destroy(&f)
 		if perr.message != "" {
 			return wrap(fmt.tprintf("STEP parse error line %d: %s", perr.line, perr.message), true, allocator)
 		}
-		defer p21.file_destroy(&f)
 		// The report clones every part name, so it must be released through bom_destroy.
 		report := brep.build_step_bom(&f, context.temp_allocator)
 		defer brep.bom_destroy(&report)

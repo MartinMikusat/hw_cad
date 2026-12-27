@@ -263,16 +263,16 @@ tessellate_single_face :: proc(
 			drew = tessellate_planar_face(&asum, &rf, tris)
 			if drew { stats.faces_plane += 1 }
 		case .Cylinder:
-			drew = tessellate_curved_analytic_face(&asum, &rf, grid_res, tris)
+			drew = tessellate_curved_analytic_face(&asum, &rf, max(grid_res, 8), tris)
 			if drew { stats.faces_cyl += 1 }
 		case .Cone:
-			drew = tessellate_curved_analytic_face(&asum, &rf, grid_res, tris)
+			drew = tessellate_curved_analytic_face(&asum, &rf, max(grid_res, 8), tris)
 			if drew { stats.faces_cone += 1 }
 		case .Sphere:
-			drew = tessellate_curved_analytic_face(&asum, &rf, grid_res, tris)
+			drew = tessellate_curved_analytic_face(&asum, &rf, max(grid_res, 8), tris)
 			if drew { stats.faces_sphere += 1 }
 		case .Torus:
-			drew = tessellate_curved_analytic_face(&asum, &rf, grid_res, tris)
+			drew = tessellate_curved_analytic_face(&asum, &rf, max(grid_res, 8), tris)
 			if drew { stats.faces_torus += 1 }
 		}
 		if !drew {
@@ -410,6 +410,7 @@ resolve_cdsr_edge :: proc(
 
 	p_rep := rep1
 	c_rep := rep2
+	resolved_nauo := false
 	if len(args) >= 2 && args[1].kind == .Ref {
 		pds_ent, ok_p := p21.file_find_entity(f, args[1].ref_id)
 		if ok_p && pds_ent.type_name == "PRODUCT_DEFINITION_SHAPE" {
@@ -427,9 +428,11 @@ resolve_cdsr_edge :: proc(
 							if rel_rep == rep2 && cld_rep == rep1 {
 								p_rep = rep2
 								c_rep = rep1
+								resolved_nauo = true
 							} else if rel_rep == rep1 && cld_rep == rep2 {
 								p_rep = rep1
 								c_rep = rep2
+								resolved_nauo = true
 							}
 						}
 					}
@@ -441,14 +444,17 @@ resolve_cdsr_edge :: proc(
 	m1 := mat4_from_frame(fr1)
 	m2 := mat4_from_frame(fr2)
 	// Map child local coords -> parent coords: xf = M(parent_frame) * inv(M(child_frame)).
-	// Ownership comes from the resolved reps first: ITEM_DEFINED_TRANSFORMATION's item_1 (frame m1)
+	// Ownership comes from the resolved NAUO first: ITEM_DEFINED_TRANSFORMATION's item_1 (frame m1)
 	// belongs to rep1 and item_2 (frame m2) to rep2, so `rep1 == c_rep` means m1 is the child-side
-	// frame. Only when that resolution is degenerate do the `items` lists decide; relying on
-	// `rep_contains_item` alone inverted every placement whose frames are not listed in `items`.
+	// frame. When the NAUO chain did not resolve (or rep1 == rep2), fall back to `items` ownership.
 	child_owns_first := rep1 == c_rep
-	if p_rep == c_rep || (p_rep != rep1 && p_rep != rep2) {
-		child_owns_first = rep_contains_item(f, c_rep, ax1_id, alloc) ||
-			rep_contains_item(f, p_rep, ax2_id, alloc)
+	if !resolved_nauo || p_rep == c_rep {
+		if rep_contains_item(f, c_rep, ax1_id, alloc) || rep_contains_item(f, p_rep, ax2_id, alloc) {
+			child_owns_first = true
+		} else if rep_contains_item(f, p_rep, ax1_id, alloc) || rep_contains_item(f, c_rep, ax2_id, alloc) {
+			child_owns_first = false
+			p_rep, c_rep = c_rep, p_rep
+		}
 	}
 	if child_owns_first {
 		xf = mat4_mul(m2, mat4_inv_rigid(m1))
@@ -597,6 +603,7 @@ tessellate_step_assembly :: proc(
 			}
 		}
 		for cid in cand_reps {
+			if len(face_ids) >= asm_max_faces_per_rep { break }
 			cent, ok_c := p21.file_find_entity(f, cid)
 			if !ok_c || cent.is_complex { continue }
 			if !rep_is_geometry_rep(cent.type_name) { continue }
@@ -617,12 +624,24 @@ tessellate_step_assembly :: proc(
 		if want > asm_max_total_tris { want = asm_max_total_tris }
 		local_tris := make([dynamic][3][3]f32, 0, want, alloc)
 		seen := make(map[u32]bool, len(face_ids), alloc)
+		face_arena: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&face_arena, context.allocator)
+		defer mem.dynamic_arena_destroy(&face_arena)
+		face_tmp := mem.dynamic_arena_allocator(&face_arena)
+		saved_tmp := context.temp_allocator
+		context.temp_allocator = face_tmp
+		defer context.temp_allocator = saved_tmp
+		emitted_faces := 0
 		for fid in face_ids {
 			if len(local_tris) >= asm_max_total_tris { break }
 			if seen[fid] { continue }
 			seen[fid] = true
 			if fent, ok_f := p21.file_find_entity(f, fid); ok_f {
 				tessellate_single_face(f, fent, length_scale_mm, angle_scale_rad, grid_res, &local_tris, stats)
+				emitted_faces += 1
+				if (emitted_faces & 63) == 0 {
+					mem.dynamic_arena_free_all(&face_arena)
+				}
 			}
 		}
 		res := local_tris[:]
@@ -675,8 +694,10 @@ tessellate_step_assembly :: proc(
 		local := get_rep_tris(f, rep_id, length_scale_mm, angle_scale_rad, grid_res, rep_to_brep, rep_cache, stats, alloc)
 		if len(local) > 0 {
 			room := max_world_tris - len(world_tris^)
-			if room <= 0 { return }
-			if len(local) > room { local = local[:room] }
+			if len(local) > room {
+				// Never slice mid-face and emit a holey mesh: stop before appending an incomplete instance.
+				return
+			}
 			instances^ += 1
 			reserve(world_tris, len(world_tris^) + len(local))
 			// A mirrored placement (negative determinant) reverses handedness, so winding must flip

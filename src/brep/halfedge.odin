@@ -294,13 +294,13 @@ he_mef :: proc(
 
 he_make_box :: proc(b: ^HE_BRep, sx, sy, sz: f64, origin: [3]f64 = {}) -> bool {
 	// Every failure below empties `b`: callers never observe a half-built B-rep.
+	he_clear(b)
 	dims := [3]f64{sx, sy, sz}
 	for d, i in dims {
 		if !(d > 0 && origin[i] + d > origin[i]) || math.is_inf(origin[i] + d, 0) {
 			return false
 		}
 	}
-	he_clear(b)
 	base := [4][3]f64{{}, {sx, 0, 0}, {sx, sy, 0}, {0, sy, 0}}
 	_, _, l := he_mvfs(b, origin)
 	for i in 1 ..< 4 {
@@ -488,18 +488,43 @@ he_vertex_valence :: proc(b: ^HE_BRep, v_idx: u32) -> int {
 	if int(v_idx) >= len(b.verts) {
 		return 0
 	}
-	// Count incident edges once, including incoming boundary edges.
+	start := b.verts[v_idx].halfedge
+	if start == HE_NONE || int(start) >= len(b.halfedges) {
+		return 0
+	}
+	// Rotate around the vertex fan (O(valence) instead of scanning all edges).
 	n := 0
-	for edge in b.edges {
-		if int(edge.halfedge) >= len(b.halfedges) {
-			continue
+	h := start
+	closed := false
+	for _ in 0 ..= len(b.halfedges) {
+		n += 1
+		t := b.halfedges[h].twin
+		if t == HE_NONE || int(t) >= len(b.halfedges) {
+			break
 		}
-		h := b.halfedges[edge.halfedge]
-		if int(h.next) >= len(b.halfedges) || int(h.vertex) >= len(b.verts) {
-			continue
+		h = b.halfedges[t].next
+		if int(h) >= len(b.halfedges) {
+			break
 		}
-		if h.vertex == v_idx || b.halfedges[h.next].vertex == v_idx {
+		if h == start {
+			closed = true
+			break
+		}
+	}
+	// On an open fan, walk backwards via prev->twin as well so incoming boundary edges are counted.
+	if !closed {
+		h = start
+		for _ in 0 ..= len(b.halfedges) {
+			p := b.halfedges[h].prev
+			if p == HE_NONE || int(p) >= len(b.halfedges) {
+				break
+			}
+			t := b.halfedges[p].twin
+			if t == HE_NONE || int(t) >= len(b.halfedges) || t == start {
+				break
+			}
 			n += 1
+			h = t
 		}
 	}
 	return n
@@ -660,8 +685,14 @@ he_validate :: proc(b: ^HE_BRep) -> HE_Validation {
 		if uses[i] == 0 || int(edge.halfedge) >= len(b.halfedges) ||
 		   b.halfedges[edge.halfedge].edge != u32(i) {
 			r.loop_broken += 1
-		} else if uses[i] == 2 && b.halfedges[edge.halfedge].twin == HE_NONE {
-			r.twin_mismatch += 1
+		} else if uses[i] == 2 {
+			t := b.halfedges[edge.halfedge].twin
+			if t == HE_NONE || int(t) >= len(b.halfedges) {
+				r.twin_mismatch += 1
+			} else if b.halfedges[t].loop == b.halfedges[edge.halfedge].loop {
+				// Dangling / slit edge: both sides lie in the same face loop.
+				r.non_manifold_edges += 1
+			}
 		}
 	}
 	// Two edges between the same unordered vertex pair are never a valid B-rep edge.

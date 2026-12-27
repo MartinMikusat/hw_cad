@@ -651,9 +651,11 @@ threemf_import_parse_model :: proc(
 		if body[0] == '/' {
 			closing := threemf_import_local_name(strings.trim_space(body[1:]))
 			if threemf_import_eq_ci(closing, "vertices") {
-				in_vertices = false
-				has_vertices = true
-				obj_v_count = len(s.verts) - obj_base_v
+				if in_vertices {
+					in_vertices = false
+					has_vertices = true
+					obj_v_count = len(s.verts) - obj_base_v
+				}
 			} else if threemf_import_eq_ci(closing, "triangles") {
 				in_triangles = false
 			} else if threemf_import_eq_ci(closing, "mesh") || threemf_import_eq_ci(closing, "object") {
@@ -1124,7 +1126,8 @@ threemf_load_bytes :: proc(
 	est_v := min(max(len(model_xml) / 30, 256), 1 << 16)
 	est_t := min(max(len(model_xml) / 40, 512), 1 << 17)
 	scratch.verts = make([dynamic][3]f32, 0, est_v, context.temp_allocator)
-	scratch.tris = make([dynamic][3]int, 0, est_t, context.temp_allocator)
+	// Allocate the index scratch on a freeing allocator so the early delete below releases RSS before mesh_from_triangles.
+	scratch.tris = make([dynamic][3]int, 0, est_t, allocator)
 	defer threemf_import_scratch_destroy(&scratch)
 
 	parse_err, parse_ok := threemf_import_parse_model(model_xml, &scratch)
