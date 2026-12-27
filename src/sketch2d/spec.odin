@@ -298,6 +298,10 @@ parse_sketch_spec :: proc(
 	if sys == nil {
 		return spec_error(0, allocator, "sketch spec: nil Solver_System — call solver_init(&sys) before parse_sketch_spec")
 	}
+	spec_src := text
+	if len(spec_src) >= 3 && spec_src[0] == 0xEF && spec_src[1] == 0xBB && spec_src[2] == 0xBF {
+		spec_src = spec_src[3:]
+	}
 
 	names := make(map[string]Spec_Name, allocator)
 	defer delete(names)
@@ -313,11 +317,11 @@ parse_sketch_spec :: proc(
 
 	line := 0
 	pos := 0
-	for pos < len(text) {
+	for pos < len(spec_src) {
 		start := pos
-		for pos < len(text) && text[pos] != '\n' { pos += 1 }
-		raw := text[start:pos]
-		if pos < len(text) { pos += 1 } // consume the newline
+		for pos < len(spec_src) && spec_src[pos] != '\n' { pos += 1 }
+		raw := spec_src[start:pos]
+		if pos < len(spec_src) { pos += 1 } // consume the newline
 		line += 1
 
 		toks: [SKETCH_SPEC_MAX_FIELDS]string
@@ -429,6 +433,9 @@ parse_sketch_spec :: proc(
 			if e0.message != "" { return e0, false }
 			p1, e1 := spec_entity(&names, toks[2], head, .Point, line, allocator)
 			if e1.message != "" { return e1, false }
+			if p0 == p1 {
+				return spec_error(line, allocator, "`coincident` needs two distinct points, got '%s' twice", toks[1])
+			}
 			// Both endpoints already pinned by their own variables: the row would be all zeros, so
 			// it only inflates the equation count (turning honest Overconstrained into noise).
 			// Require the pins to agree instead, and emit nothing when they do.
@@ -463,6 +470,9 @@ parse_sketch_spec :: proc(
 			if e0.message != "" { return e0, false }
 			p1, e1 := spec_entity(&names, toks[2], head, .Point, line, allocator)
 			if e1.message != "" { return e1, false }
+			if p0 == p1 {
+				return spec_error(line, allocator, "`distance` needs two distinct points, got '%s' twice", toks[1])
+			}
 			v, verr := spec_value(toks[3], head, "distance", line, allocator)
 			if verr.message != "" { return verr, false }
 			// A negative separation is not a direction: the solver compares squared distances, so a
@@ -505,11 +515,15 @@ parse_sketch_spec :: proc(
 			if e0.message != "" { return e0, false }
 			l1, e1 := spec_entity(&names, toks[2], head, .Line, line, allocator)
 			if e1.message != "" { return e1, false }
+			if l0 == l1 {
+				return spec_error(line, allocator, "`angle` needs two distinct lines, got '%s' twice", toks[1])
+			}
 			deg, derr := spec_value(toks[3], head, "angle in degrees", line, allocator)
 			if derr.message != "" { return derr, false }
+			deg_w := deg - 360.0 * math.round(deg / 360.0)
 			spec_add_constraint(
 				sys,
-				Solver_Constraint{kind = .Angle, line0 = l0, line1 = l1, value = deg * SKETCH_SPEC_DEG_TO_RAD})
+				Solver_Constraint{kind = .Angle, line0 = l0, line1 = l1, value = deg_w * SKETCH_SPEC_DEG_TO_RAD})
 
 		case "radius":
 			if n_tok != 3 {
@@ -533,6 +547,9 @@ parse_sketch_spec :: proc(
 			if perr.message != "" { return perr, false }
 			l, lerr := spec_entity(&names, toks[2], head, .Line, line, allocator)
 			if lerr.message != "" { return lerr, false }
+			if p == sys.lines[l].p0 || p == sys.lines[l].p1 {
+				return spec_error(line, allocator, "`on_line`: point '%s' is already an endpoint of line '%s'", toks[1], toks[2])
+			}
 			spec_add_constraint(sys, Solver_Constraint{kind = .Point_On_Line, p0 = p, line0 = l})
 
 		case "on_circle":
@@ -543,6 +560,9 @@ parse_sketch_spec :: proc(
 			if perr.message != "" { return perr, false }
 			c, cerr := spec_entity(&names, toks[2], head, .Circle, line, allocator)
 			if cerr.message != "" { return cerr, false }
+			if p == sys.circles[c].center {
+				return spec_error(line, allocator, "`on_circle`: point '%s' is the center of circle '%s' — pick a point on the circumference", toks[1], toks[2])
+			}
 			spec_add_constraint(sys, Solver_Constraint{kind = .Point_On_Circle, p0 = p, circle0 = c})
 
 		case "tangent_lc":
@@ -650,8 +670,16 @@ parse_sketch_spec :: proc(
 					"`collinear` needs two distinct lines, but both names are the same line '%s' — pass the two line names that must lie on one supporting line",
 					toks[1])
 			}
+			// Pick an endpoint of l1 not shared with l0 so shared-vertex polylines never emit a dead row.
+			l1p := sys.lines[l1].p0
+			if l1p == sys.lines[l0].p0 || l1p == sys.lines[l0].p1 {
+				l1p = sys.lines[l1].p1
+			}
+			if l1p == sys.lines[l0].p0 || l1p == sys.lines[l0].p1 {
+				return spec_error(line, allocator, "`collinear`: lines '%s' and '%s' share both endpoints", toks[1], toks[2])
+			}
 			spec_add_constraint(sys, Solver_Constraint{kind = .Parallel, line0 = l0, line1 = l1})
-			spec_add_constraint(sys, Solver_Constraint{kind = .Point_On_Line, p0 = sys.lines[l1].p0, line0 = l0})
+			spec_add_constraint(sys, Solver_Constraint{kind = .Point_On_Line, p0 = l1p, line0 = l0})
 
 		// Option-free spellings of `tangent_cc <c0> <c1> internal|external`, so a spec can read
 		// `tangent_cc_internal bore shaft` without the trailing flag; same `.Tangent_CC` value.

@@ -98,7 +98,7 @@ intersect_plane_plane :: proc(a, b: SSI_Plane, eps := 1e-12) -> (line: SSI_Line,
 intersect_plane_sphere :: proc(plane: SSI_Plane, sphere: SSI_Sphere, eps := 1e-12) -> (circle: SSI_Circle, is_point, ok: bool) {
 	n := ssi_unit(plane.normal)
 	r := sphere.radius
-	if !(r > 0) || ssi_dot(n, n) == 0 {return {}, false, false}
+	if !(r > 0) || !(ssi_dot(n, n) > 0) {return {}, false, false}
 	h := ssi_dot(sphere.center - plane.origin, n)
 	if abs(h) > r + eps {return {}, false, false}
 	// Radius-relative tangency: a fixed 1e-12 slack would call a grazing plane
@@ -117,7 +117,7 @@ intersect_plane_cylinder :: proc(
 ) {
 	n, axis := ssi_unit(plane.normal), ssi_unit(cyl.axis)
 	r := cyl.radius
-	if r <= 0 || ssi_dot(n, n) == 0 || ssi_dot(axis, axis) == 0 {return}
+	if !(r > 0) || !(ssi_dot(n, n) > 0) || !(ssi_dot(axis, axis) > 0) {return}
 	h := ssi_dot(plane.origin - cyl.origin, n)
 	c := ssi_dot(axis, n)
 	// Near-grazing: treat a nearly parallel plane as the line section so that
@@ -302,9 +302,13 @@ ssi_copy :: proc(data: []$T, allocator := context.allocator) -> []T {
 }
 
 ssi_domain :: proc(s: ^Surface) -> (lo, hi: [2]f64, ok: bool) {
-	if s == nil || s.deg_u < 1 || s.deg_v < 1 || s.nu <= s.deg_u || s.nv <= s.deg_v ||
+	if s == nil || s.deg_u < 1 || s.deg_u > MAX_DEGREE || s.deg_v < 1 || s.deg_v > MAX_DEGREE ||
+	   s.nu <= s.deg_u || s.nv <= s.deg_v ||
 	   len(s.knots_u) != s.nu + s.deg_u + 1 || len(s.knots_v) != s.nv + s.deg_v + 1 ||
 	   len(s.ctrl) != s.nu * s.nv {
+		return {}, {}, false
+	}
+	if !knots_sane(s.knots_u) || !knots_sane(s.knots_v) {
 		return {}, {}, false
 	}
 	lo = {s.knots_u[s.deg_u], s.knots_v[s.deg_v]}
@@ -333,7 +337,7 @@ ssi_crossing :: proc(s: ^Surface, plane: SSI_Plane, a, b: SSI_Node, lo, hi: [2]f
 	if b.h == 0 {return b.pos, true}
 	uv := a.uv + (b.uv - a.uv)*(a.h/(a.h - b.h))
 	for i in 0..=3 {
-		q, err := surface_eval_sample(s, uv[0], uv[1])
+		q, err := surface_eval_sample_unchecked(s, uv[0], uv[1])
 		if err != .None {return {}, false}
 		h := ssi_dot(q.pos - plane.origin, plane.normal)
 		if abs(h) <= tol*1e-5 || i == 3 {return q.pos, abs(h) <= tol}
@@ -352,7 +356,7 @@ intersect_surface_plane :: proc(
 ) -> (segments: [][2][3]f64, ok: bool) {
 	lo, hi, valid := ssi_domain(s)
 	n := ssi_unit(plane.normal)
-	if !valid || ssi_dot(n, n) == 0 {return nil, false}
+	if !valid || !(ssi_dot(n, n) > 0) {return nil, false}
 	// Bounded sampling: a hostile or accidental count would otherwise overflow
 	// the grid allocation (u_samples*v_samples nodes).
 	us := int(clamp(u_samples, 1, 4096))
@@ -374,7 +378,7 @@ intersect_surface_plane :: proc(
 		u := tess_parameter(lo[0], hi[0], i, us)
 		for j in 0..=vs {
 			v := tess_parameter(lo[1], hi[1], j, vs)
-			q, err := surface_eval_sample(s, u, v)
+			q, err := surface_eval_sample_unchecked(s, u, v)
 			if err != .None {return nil, false}
 			h := ssi_dot(q.pos - plane.origin, n)
 			for k in 0..<3 {scale = max(scale, abs(q.pos[k]))}
@@ -472,7 +476,7 @@ intersect_curve_plane :: proc(
 ) -> (params: []f64, points: [][3]f64) {
 	n := ssi_unit(plane.normal)
 	if c == nil || c.degree < 1 || len(c.ctrl) <= c.degree || len(c.knots) != len(c.ctrl) + c.degree + 1 ||
-	   samples < 1 || tol <= 0 || ssi_dot(n, n) == 0 {return nil, nil}
+	   samples < 1 || samples > 4096 || !ssi_finite(tol) || !(tol > 0) || !(ssi_dot(n, n) > 0) {return nil, nil}
 	lo, hi := c.knots[c.degree], c.knots[len(c.ctrl)]
 	if hi <= lo {return nil, nil}
 	us := make([dynamic]f64, 0, 4, allocator)
@@ -531,7 +535,7 @@ ssi_uv_delta :: proc(q: Surface_Sample, d: [3]f64) -> ([2]f64, bool) {
 	// Relative singularity guard: the Jacobian area must be meaningful against
 	// the tangent vector lengths, otherwise the dual basis is ill-conditioned.
 	lu, lv := ssi_length(q.du), ssi_length(q.dv)
-	if !(lu*lv > 0) || abs(area) <= 1e-12*lu*lv {return {}, false}
+	if !(lu*lv > 0) || abs(area) <= 1e-8*lu*lv {return {}, false}
 	du := ssi_dot(ssi_cross(d, q.dv), q.normal)/area
 	dv := ssi_dot(ssi_cross(q.du, d), q.normal)/area
 	if !(du == du) || !(dv == dv) {return {}, false}
@@ -574,8 +578,8 @@ ssi_march_surfaces :: proc(
 		converged := false
 		for _ in 0..<24 {
 			e1, e2: Basis_Error
-			a, e1 = surface_eval_sample(s1, u[0], u[1])
-			b, e2 = surface_eval_sample(s2, v[0], v[1])
+			a, e1 = surface_eval_sample_unchecked(s1, u[0], u[1])
+			b, e2 = surface_eval_sample_unchecked(s2, v[0], v[1])
 			if e1 != .None || e2 != .None || !a.has_norm || !b.has_norm {break}
 			tangent = ssi_cross(a.normal, b.normal)
 			den := ssi_dot(tangent, tangent)
@@ -622,10 +626,9 @@ ssi_march_surfaces :: proc(
 		prev_dir = dir
 		if count > 0 && ssi_length(p - ps[count - 1]) <= tol {break}
 		// Closure: from two points on, a point that returns to the seed and keeps
-		// walking in the seed direction closes the loop.
+		// walking in the seed direction closes the loop (also catches small loops < step_mm).
 		if count >= 2 && ssi_length(p - ps[0]) < step_mm*0.6 &&
-		   ssi_dot(dir, first_dir) > 0 &&
-		   ssi_length(p - ps[count - 1]) <= step_mm*1.5 {
+		   ssi_dot(dir, first_dir) > 0 {
 			ps[count], us[count], vs[count] = ps[0], us[0], vs[0]
 			count += 1
 			break
