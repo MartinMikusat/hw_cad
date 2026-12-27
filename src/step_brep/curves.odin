@@ -99,7 +99,7 @@ extract_bspline_curve :: proc(
 			nurbs.curve_destroy(&result)
 		}
 	}
-	expanded, valid := expand_knots(mults, knots, allocator)
+	expanded, valid := expand_knots(mults, knots, len(points) + degree + 1, allocator)
 	result.knots = expanded
 	if !valid || expanded[degree] >= expanded[len(points)] {
 		return {}, "empty B-spline parameter domain", false
