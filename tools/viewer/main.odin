@@ -13,6 +13,8 @@ import CF "core:sys/darwin/CoreFoundation"
 import NS "core:sys/darwin/Foundation"
 import MTL "vendor:darwin/Metal"
 import "hwcad:brep"
+import "hwcad:hwcad_text"
+import "hwcad:ir"
 import "hwcad:mesh"
 import p21 "hwcad:step_p21"
 import "rune:platform"
@@ -41,6 +43,7 @@ Uniforms :: struct #align(16) {
 
 App :: struct {
 	mesh_data:    mesh.Tri_Mesh,
+	bvh_data:     mesh.BVH,
 	verts:        []GPU_Vertex,
 	center:       [3]f32,
 	radius:       f32,
@@ -58,8 +61,18 @@ App :: struct {
 	step_res:     int,
 	dragging:     bool,
 	panning:      bool,
+	down_pos:     [2]f32,
 	last_mouse:   [2]f32,
 	title:        string,
+	in_path:      string,
+	watch:        bool,
+	last_mtime:   time.Time,
+	last_poll:    time.Time,
+	caliper_mode: bool,
+	has_pick_a:   bool,
+	pick_a:       [3]f32,
+	view_w:       int,
+	view_h:       int,
 
 	device:       ^MTL.Device,
 	pipeline:     ^MTL.RenderPipelineState,
@@ -238,11 +251,43 @@ load_cad_file :: proc(path: string, app: ^App) -> bool {
 				stats.faces_bspline, stats.faces_skipped, m.tri_count)
 		}
 		app.mesh_data = m
+	} else if strings.has_suffix(lower, ".hwcad") {
+		raw, rerr := os.read_entire_file_from_path(path, context.allocator)
+		if rerr != nil {
+			fmt.eprintln("viewer: .hwcad read failed:", rerr)
+			return false
+		}
+		defer delete(raw)
+		doc: ir.Document
+		perr := hwcad_text.parse(string(raw), &doc, context.allocator)
+		if perr.kind != .None {
+			fmt.eprintf("viewer: .hwcad parse error: %s\n", perr.message)
+			return false
+		}
+		defer ir.document_destroy(&doc)
+		res, eerr := brep.evaluate_document(&doc, context.allocator)
+		if eerr.kind != .None {
+			fmt.eprintf("viewer: .hwcad eval error: %s\n", eerr.message)
+			return false
+		}
+		defer brep.eval_result_destroy(&res)
+		m := brep.eval_result_merge_mesh(&res, context.allocator)
+		if m.tri_count == 0 {
+			mesh.mesh_destroy(&m)
+			fmt.eprintln("viewer: .hwcad document produced 0 triangles")
+			return false
+		}
+		fmt.printf(".hwcad eval: %d bodies | %d tris | vol=%.2f mm^3\n", len(res.bodies), m.tri_count, res.total_vol)
+		app.mesh_data = m
 	} else {
-		fmt.eprintln("viewer: unsupported format (expected .stl, .step, or .stp):", path)
+		fmt.eprintln("viewer: unsupported format (expected .stl, .obj, .3mf, .hwcad, .step, or .stp):", path)
 		return false
 	}
 
+	if app.bvh_data.nodes != nil {
+		mesh.bvh_destroy(&app.bvh_data)
+	}
+	app.bvh_data = mesh.bvh_build(&app.mesh_data, context.allocator)
 	app.verts = build_gpu_verts(&app.mesh_data, false, context.allocator)
 	app.vert_count = len(app.verts)
 	app.center = {
@@ -258,7 +303,75 @@ load_cad_file :: proc(path: string, app: ^App) -> bool {
 	app.radius = max(math.sqrt(ext[0]*ext[0] + ext[1]*ext[1] + ext[2]*ext[2]) * 0.5, 1.0)
 	_, base := os.split_path(path)
 	app.title = fmt.aprintf("hw_cad — %s (%d tris)", base, app.mesh_data.tri_count)
+	app.in_path = path
+	if fi, serr := os.stat(path, context.temp_allocator); serr == nil {
+		app.last_mtime = fi.modification_time
+	}
 	return true
+}
+
+reupload_gpu_buffers :: proc(app: ^App) {
+	if app.device == nil || app.vert_count == 0 { return }
+	if app.vbuf_flat != nil { app.vbuf_flat->release(); app.vbuf_flat = nil }
+	if app.vbuf_smooth != nil { app.vbuf_smooth->release(); app.vbuf_smooth = nil }
+	byte_len := NS.UInteger(len(app.verts) * size_of(GPU_Vertex))
+	app.vbuf_flat = app.device->newBufferWithBytes(raw_data(app.verts), byte_len, MTL.ResourceOptions{})
+	sverts := build_gpu_verts(&app.mesh_data, true, context.temp_allocator)
+	app.vbuf_smooth = app.device->newBufferWithBytes(raw_data(sverts), byte_len, MTL.ResourceOptions{})
+}
+
+maybe_hot_reload :: proc(app: ^App) {
+	if !app.watch || app.in_path == "" { return }
+	now := time.now()
+	if time.duration_milliseconds(time.diff(app.last_poll, now)) < 250.0 { return }
+	app.last_poll = now
+	fi, serr := os.stat(app.in_path, context.temp_allocator)
+	if serr != nil || fi.modification_time == app.last_mtime { return }
+
+	old_mesh := app.mesh_data
+	old_bvh := app.bvh_data
+	old_verts := app.verts
+	old_title := app.title
+	app.mesh_data = {}
+	app.bvh_data = {}
+	app.verts = nil
+	app.title = ""
+	if !load_cad_file(app.in_path, app) {
+		app.mesh_data = old_mesh
+		app.bvh_data = old_bvh
+		app.verts = old_verts
+		app.title = old_title
+		app.last_mtime = fi.modification_time
+		return
+	}
+	mesh.bvh_destroy(&old_bvh)
+	mesh.mesh_destroy(&old_mesh)
+	delete(old_verts)
+	delete(old_title)
+	reupload_gpu_buffers(app)
+	fmt.printf("viewer: hot-reloaded %s (%d tris)\n", app.in_path, app.mesh_data.tri_count)
+}
+
+pick_at_uv :: proc(app: ^App, u, v: f32, w, h: int) -> (hit: mesh.Ray_Hit, pt: [3]f32, norm: [3]f32, ok: bool) {
+	if app.mesh_data.tri_count == 0 || app.bvh_data.nodes_used == 0 { return {}, {}, {}, false }
+	fov := f32(35.0 * math.PI / 180.0)
+	dist := app.radius / math.sin(fov * 0.5) * 1.25 * max(app.zoom, 0.15)
+	cam_dir, cam_right, cam_up := camera_basis(app)
+	target := app.center + cam_right * app.pan[0] + cam_up * app.pan[1]
+	cam_pos := target + cam_dir * dist
+	fwd := linalg.normalize(target - cam_pos)
+	aspect := f32(max(w, 1)) / f32(max(h, 1))
+	half_h := math.tan(fov * 0.5)
+	half_w := half_h * aspect
+	ndc_x := u * 2.0 - 1.0
+	ndc_y := 1.0 - v * 2.0
+	ray_dir := linalg.normalize(fwd + cam_right * (ndc_x * half_w) + cam_up * (ndc_y * half_h))
+	rh := mesh.bvh_ray_nearest(&app.bvh_data, &app.mesh_data, cam_pos, ray_dir)
+	if !rh.hit { return rh, {}, {}, false }
+	pt = cam_pos + ray_dir * rh.t
+	ti := int(rh.tri)
+	norm = {app.mesh_data.nx[ti], app.mesh_data.ny[ti], app.mesh_data.nz[ti]}
+	return rh, pt, norm, true
 }
 
 init_metal :: proc(device: ^MTL.Device, format: MTL.PixelFormat, user: rawptr) -> bool {
@@ -515,11 +628,17 @@ encode_frame :: proc(app: ^App, cmd: ^MTL.CommandBuffer, target: ^MTL.Texture) {
 
 on_frame :: proc(f: ^platform.Frame) -> bool {
 	app := (^App)(f.user)
+	if f.target != nil {
+		app.view_w = int(f.target->width())
+		app.view_h = int(f.target->height())
+	}
+	maybe_hot_reload(app)
 	for ev in f.events {
 		switch ev.kind {
 		case .Mouse_Down:
 			if ev.button == .Left {
 				app.dragging = true
+				app.down_pos = ev.pos
 				app.last_mouse = ev.pos
 			} else if ev.button == .Right {
 				app.panning = true
@@ -527,7 +646,30 @@ on_frame :: proc(f: ^platform.Frame) -> bool {
 			}
 		case .Mouse_Up:
 			if ev.button == .Left {
+				moved := linalg.length(ev.pos - app.down_pos)
 				app.dragging = false
+				if moved < 4.0 && app.view_w > 0 && app.view_h > 0 {
+					u := ev.pos.x / f32(app.view_w)
+					v := ev.pos.y / f32(app.view_h)
+					if rh, pt, norm, hit := pick_at_uv(app, u, v, app.view_w, app.view_h); hit {
+						fmt.printf("pick: tri=%d pt=[%.3f, %.3f, %.3f] mm n=[%.3f, %.3f, %.3f]\n",
+							rh.tri, pt[0], pt[1], pt[2], norm[0], norm[1], norm[2])
+						if app.caliper_mode {
+							if !app.has_pick_a {
+								app.pick_a = pt
+								app.has_pick_a = true
+								fmt.printf("caliper A set: [%.3f, %.3f, %.3f] mm (click point B)\n", pt[0], pt[1], pt[2])
+							} else {
+								d := pt - app.pick_a
+								fmt.printf("caliper: dist=%.3f mm (dx=%.3f dy=%.3f dz=%.3f)\n",
+									linalg.length(d), d[0], d[1], d[2])
+								app.has_pick_a = false
+							}
+						}
+					} else {
+						fmt.println("pick: miss")
+					}
+				}
 			} else if ev.button == .Right {
 				app.panning = false
 			}
@@ -556,6 +698,10 @@ on_frame :: proc(f: ^platform.Frame) -> bool {
 			case .W: app.wireframe = !app.wireframe
 			case .G: app.show_grid = !app.show_grid
 			case .P: app.color_parts = !app.color_parts
+			case .C:
+				app.caliper_mode = !app.caliper_mode
+				app.has_pick_a = false
+				fmt.printf("viewer: caliper mode %v\n", app.caliper_mode)
 			case .M: app.material_idx = (app.material_idx + 1) % len(MATERIAL_PRESETS)
 			case .F: _ = apply_view_preset(app, "front")
 			case .B: _ = apply_view_preset(app, "back")
@@ -629,11 +775,12 @@ render_headless_png :: proc(app: ^App, out_path: string, w, h: int) -> bool {
 
 main :: proc() {
 	if len(os.args) < 2 {
-		fmt.eprintln("usage: viewer <file.stl|file.obj|file.3mf|file.step|file.stp> [--png out.png] [--width W] [--height H] [--mode studio|normal|overhang] [--view iso|front|back|left|right|top|bottom] [--material aluminum|titanium|steel|brass|copper|pla|slate] [--az DEG] [--el DEG] [--clip-z FRAC]")
+		fmt.eprintln("usage: viewer <file.stl|file.obj|file.3mf|file.hwcad|file.step|file.stp> [--png out.png] [--width W] [--height H] [--mode studio|normal|overhang] [--view iso|front|back|left|right|top|bottom] [--material aluminum|titanium|steel|brass|copper|pla|slate] [--az DEG] [--el DEG] [--clip-z FRAC] [--watch] [--pick U,V]")
 		os.exit(2)
 	}
 	in_path := os.args[1]
 	png_path := ""
+	pick_spec := ""
 	width := 960
 	height := 720
 	app := App{
@@ -652,6 +799,8 @@ main :: proc() {
 		case "--wire":        app.wireframe = true
 		case "--no-grid":     app.show_grid = false
 		case "--color-parts": app.color_parts = true
+		case "--watch":       app.watch = true
+		case "--pick":     if i + 1 < len(os.args) { pick_spec = os.args[i + 1]; i += 1 }
 		case "--clip-z":   if i + 1 < len(os.args) { app.clip_frac, _ = strconv.parse_f32(os.args[i + 1]); i += 1 }
 		case "--png":      if i + 1 < len(os.args) { png_path = os.args[i + 1]; i += 1 }
 		case "--width":    if i + 1 < len(os.args) { width, _ = strconv.parse_int(os.args[i + 1]); i += 1 }
@@ -676,8 +825,25 @@ main :: proc() {
 		os.exit(1)
 	}
 	defer delete(app.verts)
+	defer mesh.bvh_destroy(&app.bvh_data)
 	defer mesh.mesh_destroy(&app.mesh_data)
 	defer delete(app.title)
+
+	if pick_spec != "" {
+		comma := strings.index_byte(pick_spec, ',')
+		if comma > 0 {
+			pu, ok_u := strconv.parse_f32(pick_spec[:comma])
+			pv, ok_v := strconv.parse_f32(pick_spec[comma + 1:])
+			if ok_u && ok_v {
+				if rh, pt, norm, hit := pick_at_uv(&app, pu, pv, max(width, 64), max(height, 64)); hit {
+					fmt.printf("pick(%.2f,%.2f): tri=%d pt=[%.3f, %.3f, %.3f] mm n=[%.3f, %.3f, %.3f]\n",
+						pu, pv, rh.tri, pt[0], pt[1], pt[2], norm[0], norm[1], norm[2])
+				} else {
+					fmt.printf("pick(%.2f,%.2f): miss\n", pu, pv)
+				}
+			}
+		}
+	}
 
 	if png_path != "" {
 		ok := render_headless_png(&app, png_path, max(width, 64), max(height, 64))
