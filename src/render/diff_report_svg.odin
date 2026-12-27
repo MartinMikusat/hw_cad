@@ -184,9 +184,13 @@ drs_write_metric :: proc(sb: ^strings.Builder, value: f64, digits: int) {
 		return
 	}
 	v := value
-	// Fold -0 into +0 so a metric exactly at rest never prints "-0.000".
+	// Fold values that round to zero (and -0) into +0 so a metric never prints "-0.000".
+	half_ulp := 0.5 * math.pow10_f64(f64(-digits))
 	if v == 0 {
 		v = 0
+	} else if v > -half_ulp && v < half_ulp {
+		fmt.sbprintf(sb, "%g", v)
+		return
 	}
 	if v >= DRS_METRIC_COMPACT_AT || v <= -DRS_METRIC_COMPACT_AT {
 		fmt.sbprintf(sb, "%g", v)
@@ -355,7 +359,11 @@ drs_header :: proc(
 	badge_y := 28.0
 	verdict_label, verdict_color := "FAIL", DRS_FAIL
 	if data.pass_tol {
-		verdict_label, verdict_color = "PASS", DRS_PASS
+		if !drs_is_finite(hauss) || !drs_is_finite(data.tol_mm) || !(data.tol_mm > 0) {
+			verdict_label, verdict_color = "WARN", DRS_ACCENT
+		} else {
+			verdict_label, verdict_color = "PASS", DRS_PASS
+		}
 	}
 	fmt.sbprintf(
 		sb,
@@ -533,19 +541,21 @@ drs_distance_panel :: proc(
 	drs_write_metric(sb, tol, 3)
 	strings.write_string(sb, " MM</text>")
 
-	// The scale is guaranteed finite and positive: a sheet full of poisoned
-	// readings still lays out, it just draws empty tracks.
-	scale := max(drs_non_negative(hauss), tol)
-	if !drs_is_finite(scale) || !(scale > 0) {
-		scale = 1.0
-	}
-
 	track_x0 := x + 96.0
 	track_x1 := x + w - 96.0
 	track_w := max(track_x1 - track_x0, 1.0)
 
 	labels := [4]string{"MAX A&#8594;B", "MAX B&#8594;A", "RMS", "MEAN"}
 	values := [4]f64{data.max_a_to_b_mm, data.max_b_to_a_mm, data.rms_mm, data.mean_mm}
+
+	// Scale covers Hausdorff, every plotted row, and tolerance so bars stay informative when Hausdorff is 0/NaN.
+	scale := max(drs_non_negative(hauss), tol)
+	for v in values {
+		scale = max(scale, drs_non_negative(v))
+	}
+	if !drs_is_finite(scale) || !(scale > 0) {
+		scale = 1.0
+	}
 
 	for i in 0..<4 {
 		row_y := y + 44.0 + f64(i) * 22.0
@@ -736,9 +746,9 @@ drs_footer :: proc(
 
 	// Cell 3: per-axis bounding-box drift, then the worst axis against tolerance.
 	cell3_x := x + 2.0 * cell_w + 14.0
-	dx := drs_non_negative(data.bbox_delta_mm[0])
-	dy := drs_non_negative(data.bbox_delta_mm[1])
-	dz := drs_non_negative(data.bbox_delta_mm[2])
+	dx := math.abs(drs_finite(data.bbox_delta_mm[0], 0.0))
+	dy := math.abs(drs_finite(data.bbox_delta_mm[1], 0.0))
+	dz := math.abs(drs_finite(data.bbox_delta_mm[2], 0.0))
 	fmt.sbprintf(
 		sb,
 		`<text x="%.2f" y="%.2f" font-size="8" font-weight="700" letter-spacing="1.6" fill="%s">BBOX DELTA [DX DY DZ] MM</text>`,
@@ -915,5 +925,16 @@ write_diff_report_svg :: proc(path: string, data: Diff_SVG_Data) -> bool {
 	if len(doc) == 0 {
 		return false
 	}
-	return os.write_entire_file_from_string(path, doc) == nil
+	// Atomic temp-then-rename write so a failure never leaves a truncated SVG file.
+	tmp_path := strings.concatenate({path, ".tmp"}, context.temp_allocator)
+	defer delete(tmp_path, context.temp_allocator)
+	if os.write_entire_file_from_string(tmp_path, doc) != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	if os.rename(tmp_path, path) != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	return true
 }

@@ -714,6 +714,32 @@ extract_multi_loop :: proc(
 		for v, i in order {
 			pts[i] = verts[v].pos
 		}
+		// Reject self-intersecting (bowtie) rings before outer selection or shoelace cancellation.
+		n_pts := len(pts)
+		for i in 0 ..< n_pts {
+			a := pts[i]
+			b := pts[(i + 1) % n_pts]
+			for j := i + 2; j < n_pts; j += 1 {
+				if i == 0 && j == n_pts - 1 {
+					continue
+				}
+				c := pts[j]
+				d := pts[(j + 1) % n_pts]
+				abx, aby := b[0] - a[0], b[1] - a[1]
+				cdx, cdy := d[0] - c[0], d[1] - c[1]
+				o1 := abx * (c[1] - a[1]) - aby * (c[0] - a[0])
+				o2 := abx * (d[1] - a[1]) - aby * (d[0] - a[0])
+				o3 := cdx * (a[1] - c[1]) - cdy * (a[0] - c[0])
+				o4 := cdx * (b[1] - c[1]) - cdy * (b[0] - c[0])
+				if ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) &&
+				   ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0)) {
+					delete(pts, allocator)
+					return {}, fmt.aprintf(
+						"extract_multi_loop: self-intersecting sketch loop between edges %d and %d near (%v, %v); remove crossing lines",
+						i, j, a[0], a[1], allocator = allocator), false
+				}
+			}
+		}
 		append(&loops, pts)
 	}
 
@@ -841,6 +867,8 @@ extract_multi_loop :: proc(
 	segs := circle_segs
 	if segs < 8 {
 		segs = 8
+	} else if segs > 4096 {
+		segs = 4096
 	}
 	for circle, ci in sys.circles {
 		cp := sys.points[circle.center]
@@ -882,7 +910,7 @@ extract_multi_loop :: proc(
 			radius = circle.radius,
 			point = hole[0],
 		})
-		hole_area_sum += math.abs(ml_signed_area(hole))
+		hole_area_sum += math.PI * circle.radius * circle.radius
 	}
 
 	// C1/H3: a single outer + holes contract cannot express a depth-2 nest (an island inside a hole)

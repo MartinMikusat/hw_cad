@@ -382,11 +382,10 @@ plate_mesh_from_loops :: proc(
 		if len(tri) != 3 {
 			return {}, "plate cap triangulation emitted a non-triangular face, reduce hole_count or segs", false
 		}
-		// Exact integer cross product: a negative sign means the cap triangle is
-		// wound clockwise, which would flip its outward normal.
-		cross := f64(tri[0].x) * f64(tri[1].y - tri[2].y) +
-			f64(tri[1].x) * f64(tri[2].y - tri[0].y) +
-			f64(tri[2].x) * f64(tri[0].y - tri[1].y)
+		// Exact i128 cross product: coordinates at 1e6/mm exceed f64's 2^53 mantissa near PLATE_MAX_DIM_MM.
+		cross := i128(tri[0].x) * i128(tri[1].y - tri[2].y) +
+			i128(tri[1].x) * i128(tri[2].y - tri[0].y) +
+			i128(tri[2].x) * i128(tri[0].y - tri[1].y)
 		if cross == 0 {
 			continue // collinear sliver surviving the snap
 		}
@@ -514,8 +513,9 @@ make_bolt_circle_plate_mesh :: proc(
 	defer delete(centers, temp)
 	if spec.hole_count > 0 {
 		step := 2.0 * math.PI / f64(spec.hole_count)
+		base_angle := math.mod(spec.start_angle_rad, 2.0 * math.PI)
 		for i in 0 ..< spec.hole_count {
-			theta := spec.start_angle_rad + step * f64(i)
+			theta := base_angle + step * f64(i)
 			centers[i] = [2]f64{spec.bolt_circle_r_mm * math.cos(theta), spec.bolt_circle_r_mm * math.sin(theta)}
 		}
 	}
@@ -533,8 +533,8 @@ make_bolt_circle_plate_mesh :: proc(
 		}
 	}
 	if bore_r > 0 {
-		if !(bore_r < min(hw, hh)) {
-			return {}, "bolt-circle plate center bore exceeds the plate, lower center_bore_r_mm or raise outer_w_mm/outer_h_mm", false
+		if !plate_hole_inside([2]f64{}, bore_r, hw, hh, corner) {
+			return {}, "bolt-circle plate center bore exceeds the plate boundary (including rounded corners), lower center_bore_r_mm or corner_r_mm or raise outer_w_mm/outer_h_mm", false
 		}
 		for center in centers {
 			if !(plate_point_distance(center, [2]f64{}) > bore_r + spec.hole_r_mm) {
