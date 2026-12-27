@@ -40,7 +40,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [21]string{
+	names := [24]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -62,6 +62,9 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_voxelize",
 		"cad_thread",
 		"cad_eval",
+		"cad_simplify",
+		"cad_print_est",
+		"cad_he_validate",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -271,4 +274,157 @@ test_mcp_voxelize_tool :: proc(t: ^testing.T) {
 	}, context.temp_allocator))
 	testing.expect(t, strings.contains(bad_pitch, `"id":74`), "bad pitch must preserve the id")
 	testing.expect(t, strings.contains(bad_pitch, `"isError":true`), "a non-positive pitch must be rejected")
+}
+
+// cad_simplify, cad_print_est, and cad_he_validate must run on a generated box STL and fail cleanly
+// on missing inputs. The mesh comes from cad_primitive so no binary fixture needs to be checked in.
+@(test)
+test_mcp_simplify_print_he_tools :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	box_stl := "mcp_mesh_ops_tmp_box.stl"
+	lod_stl := "mcp_mesh_ops_tmp_lod.stl"
+	gcode_path := "mcp_mesh_ops_tmp.gcode"
+	defer os.remove(box_stl)
+	defer os.remove(lod_stl)
+	defer os.remove(gcode_path)
+
+	// Missing inputs must surface as tool errors while keeping the JSON-RPC id intact.
+	miss_simplify := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":81,"method":"tools/call","params":{"name":"cad_simplify","arguments":{"path":"`,
+		MISSING_STL,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(miss_simplify, `"id":81`), "cad_simplify must preserve the id")
+	testing.expect(t, strings.contains(miss_simplify, `"isError":true`), "missing mesh must produce a tool error")
+
+	miss_print := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":82,"method":"tools/call","params":{"name":"cad_print_est","arguments":{"path":"`,
+		MISSING_STL,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(miss_print, `"id":82`), "cad_print_est must preserve the id")
+	testing.expect(t, strings.contains(miss_print, `"isError":true`), "missing mesh must produce a tool error")
+
+	miss_he := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":83,"method":"tools/call","params":{"name":"cad_he_validate","arguments":{"path":"`,
+		MISSING_STL,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(miss_he, `"id":83`), "cad_he_validate must preserve the id")
+	testing.expect(t, strings.contains(miss_he, `"isError":true`), "missing mesh must produce a tool error")
+
+	prim := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":84,"method":"tools/call","params":{"name":"cad_primitive","arguments":{"kind":"box","out":"`,
+		box_stl,
+		`","a":20,"b":16,"c":12}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(prim, `"isError":false`), prim)
+	if !os.exists(box_stl) {
+		testing.expect(t, false, "cad_primitive must write the mesh-operations test STL")
+		return
+	}
+
+	// Cluster-cell mode with an explicit STL export.
+	simplified := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":85,"method":"tools/call","params":{"name":"cad_simplify","arguments":{"path":"`,
+		box_stl,
+		`","cell_mm":2.0,"out_path":"`,
+		lod_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(simplified, `"id":85`), "cad_simplify must preserve the id")
+	testing.expect(t, strings.contains(simplified, `"isError":false`), simplified)
+	simplify_json, simplify_err := json.parse_string(simplified, .JSON, true, context.temp_allocator)
+	testing.expectf(t, simplify_err == .None, "cad_simplify must emit valid JSON (err=%v): %s", simplify_err, simplified)
+	_ = simplify_json
+	simplify_keys := [4]string{"src_tris", "dst_tris", "reduction_ratio", "cell_mm"}
+	for key in simplify_keys {
+		testing.expectf(t, strings.contains(simplified, key), "cad_simplify must report %s", key)
+	}
+	testing.expect(t, strings.contains(simplified, `out_path`), "cad_simplify must echo the requested STL path")
+	testing.expect(t, os.exists(lod_stl), "cad_simplify must write out_path when asked")
+
+	// Target-triangle mode (no cell_mm) must succeed on the same mesh.
+	targeted := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":86,"method":"tools/call","params":{"name":"cad_simplify","arguments":{"path":"`,
+		box_stl,
+		`","target_tris":100}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(targeted, `"isError":false`), targeted)
+	testing.expect(t, strings.contains(targeted, `dst_tris`), "cad_simplify must report the output triangle count")
+
+	bad_cell := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":87,"method":"tools/call","params":{"name":"cad_simplify","arguments":{"path":"`,
+		box_stl,
+		`","cell_mm":0}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(bad_cell, `"id":87`), "bad cell must preserve the id")
+	testing.expect(t, strings.contains(bad_cell, `"isError":true`), "a non-positive cell_mm must be rejected")
+
+	// FDM estimate plus G-code export.
+	printed := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":88,"method":"tools/call","params":{"name":"cad_print_est","arguments":{"path":"`,
+		box_stl,
+		`","layer_height_mm":0.5,"infill_ratio":0.25,"perimeters":2,"out_gcode":"`,
+		gcode_path,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(printed, `"id":88`), "cad_print_est must preserve the id")
+	testing.expect(t, strings.contains(printed, `"isError":false`), printed)
+	print_json, print_err := json.parse_string(printed, .JSON, true, context.temp_allocator)
+	testing.expectf(t, print_err == .None, "cad_print_est must emit valid JSON (err=%v): %s", print_err, printed)
+	_ = print_json
+	print_keys := [8]string{
+		"layer_count",
+		"perimeter_len_mm",
+		"infill_len_mm",
+		"travel_len_mm",
+		"extruded_vol_mm3",
+		"filament_len_mm",
+		"filament_mass_g",
+		"estimated_time_s",
+	}
+	for key in print_keys {
+		testing.expectf(t, strings.contains(printed, key), "cad_print_est must report %s", key)
+	}
+	testing.expect(t, strings.contains(printed, `gcode_bytes`), "cad_print_est must report the program size")
+	testing.expect(t, os.exists(gcode_path), "cad_print_est must write out_gcode when asked")
+
+	bad_layer := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":89,"method":"tools/call","params":{"name":"cad_print_est","arguments":{"path":"`,
+		box_stl,
+		`","layer_height_mm":-0.2}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(bad_layer, `"id":89`), "bad layer height must preserve the id")
+	testing.expect(t, strings.contains(bad_layer, `"isError":true`), "a non-positive layer height must be rejected")
+
+	// Half-edge topology kernel validation of the same watertight box.
+	validated := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"name":"cad_he_validate","arguments":{"path":"`,
+		box_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(validated, `"id":90`), "cad_he_validate must preserve the id")
+	testing.expect(t, strings.contains(validated, `"isError":false`), validated)
+	he_json, he_err := json.parse_string(validated, .JSON, true, context.temp_allocator)
+	testing.expectf(t, he_err == .None, "cad_he_validate must emit valid JSON (err=%v): %s", he_err, validated)
+	_ = he_json
+	he_keys := [11]string{
+		"verts",
+		"edges",
+		"faces",
+		"halfedges",
+		"euler_chi",
+		"genus_hint",
+		"boundary_halfedges",
+		"non_manifold_edges",
+		"twin_mismatch",
+		"loop_broken",
+		"valid",
+	}
+	for key in he_keys {
+		testing.expectf(t, strings.contains(validated, key), "cad_he_validate must report %s", key)
+	}
+	testing.expect(t, strings.contains(validated, `euler_chi`), "cad_he_validate must report the Euler characteristic")
 }

@@ -86,5 +86,7 @@
 - [x] Continue `references/usd-brep` port: index-based Half-Edge B-rep topology kernel with Euler operators (`mvfs`/`mev`/`mef`), `he_from_mesh` face-sewing, and manifold/Euler validation (`src/brep/halfedge.odin`).
 - [x] Add pure-Odin FDM layer toolpath, filament/print-time estimator, and RepRap/Marlin G-code emitter (`src/brep/toolpath.odin`) + `hw_cad print-est` CLI.
 - [x] Re-swept 609 real STEP files after Wave 6 `face_loops` closed B-spline fix: **606/609 OK (0 err)**, **261,667/261,838 faces (99.93%, 171 skipped — down from 295!)**, **16.27M tris**.
+- [x] Wire UV-trimmed B-spline face tessellation into `src/brep/step_mesh.odin` (loop projection + `nurbs.trimmed_surface_tessellate` with safe full-grid fallback; verified `hd17-base-preloader` 571/571 faces & `Honda B16A1` 45 instances / 1,533/1,533 unique faces / 467k tris).
+- [x] Expand stdio MCP server (`src/mcp/`) to 24 JSON-validated native tools (added `cad_simplify`, `cad_print_est`, `cad_he_validate`).
 - [ ] Continue `references/usd-brep` port: general trimmed NURBS surface-surface intersection & B-rep boolean parity against `acid-1` to `acid-10` / `arris` blend operand pairs.
 - [ ] Close remaining 244/261,838 (0.09%) STEP tessellation skips (starting with `hd17-output-preloader.step` 30 cylinder faces) and add true curved-face boundary loop clipping for zero-gap rendering.

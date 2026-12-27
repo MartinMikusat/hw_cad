@@ -9,7 +9,7 @@ import p21 "hwcad:step_p21"
 import poly "polygon:"
 
 // Role: Tessellate real STEP ADVANCED_FACEs (analytic planes/cylinders/cones/spheres/tori + B-spline surfaces) into Tri_Mesh.
-// Wiring: Consumes step_brep.extract_face_loops_3d + hw_polygon CDT triangulation + nurbs.surface_tessellate_grid.
+// Wiring: Uses STEP face loops, hw_polygon CDT and NURBS UV trimming with a full-grid fallback.
 
 STEP_Tess_Stats :: struct {
 	faces_total:   int,
@@ -399,6 +399,92 @@ tessellate_curved_analytic_face :: proc(
 	return true
 }
 
+@(private = "file")
+try_trim_bspline_face :: proc(
+	bsurf: ^nurbs.Surface,
+	rf: ^step_brep.Resolved_Face_Loops,
+	res: int,
+	out: ^[dynamic][3][3]f32,
+) -> bool {
+	MAX_LOOP_POINTS :: 128
+	MAX_FACE_POINTS :: 512
+	if len(rf.loops) == 0 || len(rf.loops) > MAX_FACE_POINTS / 3 { return false }
+	if nurbs.validate_tess_grid(bsurf, res, res) != .None { return false }
+	u0, u1 := bsurf.knots_u[bsurf.deg_u], bsurf.knots_u[bsurf.nu]
+	v0, v1 := bsurf.knots_v[bsurf.deg_v], bsurf.knots_v[bsurf.nv]
+	lo, hi := [2]f64{u1, v1}, [2]f64{u0, v0}
+	loops := make([]nurbs.Trim_Loop_2D, len(rf.loops), context.temp_allocator)
+	uv: [MAX_LOOP_POINTS][2]f64
+	remaining := MAX_FACE_POINTS
+	for loop, li in rf.loops {
+		pts := loop.pts
+		if len(pts) > 1 && pts[0] == pts[len(pts) - 1] {
+			pts = pts[:len(pts) - 1]
+		}
+		count := min(len(pts), MAX_LOOP_POINTS)
+		if count < 3 || count > remaining { return false }
+		remaining -= count
+		n := 0
+		for i in 0 ..< count {
+			// Use a small seed grid before Newton refinement for each boundary sample.
+			p, err := nurbs.surface_closest_point(bsurf, pts[i * len(pts) / count], 4, 4)
+			if err != .None || !p.converged {
+				if (i + 1 - n) * 4 > count { return false }
+				continue
+			}
+			uv[n] = {clamp(p.u, u0, u1), clamp(p.v, v0, v1)}
+			n += 1
+		}
+		if n < 3 { return false }
+		// Use nesting parity because STEP can omit the explicit outer bound.
+		loops[li] = nurbs.trim_loop_make(uv[:n], false, context.temp_allocator)
+		if loops[li].signed_area == 0 { return false }
+		for d in 0 ..< 2 {
+			lo[d] = min(lo[d], loops[li].bmin[d])
+			hi[d] = max(hi[d], loops[li].bmax[d])
+		}
+	}
+	du, dv := hi[0] - lo[0], hi[1] - lo[1]
+	if !(du > 0 && dv > 0) { return false }
+	ts := nurbs.Trimmed_Surface{
+		surf = bsurf, loops = loops,
+		u_min = lo[0], u_max = hi[0], v_min = lo[1], v_max = hi[1],
+		tol = max(du, dv) * 0.02,
+	}
+	// Preserve the full patch's sampling density over the smaller UV rectangle.
+	nu := max(1, int(math.ceil(f64(res) * (du / (u1 - u0)))))
+	nv := max(1, int(math.ceil(f64(res) * (dv / (v1 - v0)))))
+	verts, norms, tris, ok := nurbs.trimmed_surface_tessellate(&ts, nu, nv, context.temp_allocator)
+	if !ok || len(tris) == 0 { return false }
+	for tri in tris {
+		a, b, c := tri[0], tri[1], tri[2]
+		normal := norms[a] + norms[b] + norms[c]
+		if !rf.same_sense { normal = -normal }
+		append(out, orient_tri_to_normal(verts[a], verts[b], verts[c], normal))
+	}
+	return true
+}
+
+tessellate_bspline_face :: proc(
+	bsurf: ^nurbs.Surface,
+	rf: ^step_brep.Resolved_Face_Loops,
+	grid_res: int,
+	out: ^[dynamic][3][3]f32,
+) -> bool {
+	res := max(grid_res, 8)
+	if try_trim_bspline_face(bsurf, rf, res, out) { return true }
+	tb, err := nurbs.surface_tessellate_grid(bsurf, res, res, context.temp_allocator)
+	if err != .None || len(tb.tris) == 0 { return false }
+	for tri in tb.tris {
+		if rf.same_sense {
+			append(out, tri)
+		} else {
+			append(out, [3][3]f32{tri[0], tri[2], tri[1]})
+		}
+	}
+	return true
+}
+
 // Tessellates all ADVANCED_FACEs (analytic + B-spline) in a parsed STEP file into a single Tri_Mesh.
 tessellate_step_file :: proc(
 	f: ^p21.File,
@@ -453,11 +539,7 @@ tessellate_step_file :: proc(
 
 		// Try B-spline surface.
 		if bsurf, _, ok_b := step_brep.extract_bspline_surface(f, surf_ent, length_scale_mm, context.temp_allocator); ok_b {
-			tb, terr := nurbs.surface_tessellate_grid(&bsurf, max(grid_res, 8), max(grid_res, 8), context.temp_allocator)
-			if terr == .None && len(tb.tris) > 0 {
-				for tri in tb.tris {
-					append(&tris, tri)
-				}
+			if tessellate_bspline_face(&bsurf, &rf, grid_res, &tris) {
 				stats.faces_bspline += 1
 				continue
 			}

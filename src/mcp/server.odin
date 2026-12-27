@@ -47,6 +47,19 @@ VOXEL_MIN_DIM         :: 4
 VOXEL_MAX_DIM         :: 256
 VOXEL_DEFAULT_MAX_DIM :: 64
 
+// Mesh-LOD bounds. The target triangle count is sanitised in f64 space BEFORE narrowing to int,
+// so NaN/Inf/huge requests can never saturate a cast; the cluster cell window rejects nonsense
+// pitches instead of silently clamping a hostile value into a valid grid.
+SIMPLIFY_MAX_TARGET_TRIS :: 50_000_000
+SIMPLIFY_MIN_CELL_MM     :: 1e-6
+SIMPLIFY_MAX_CELL_MM     :: 1e6
+
+// FDM print-estimate bounds: a sane layer window keeps the slice count bounded (a 1e-9 mm layer
+// over a 100 mm part is ~1e11 planes) and the perimeter budget keeps the toolpath loop count small.
+PRINT_MIN_LAYER_MM    :: 0.01
+PRINT_MAX_LAYER_MM    :: 10.0
+PRINT_MAX_PERIMETERS  :: 64
+
 // Thread tessellation bounds: 12 segments/turn is the helix resolution floor.
 THREAD_MIN_SEGS              :: 12
 THREAD_MAX_SEGS              :: 128
@@ -229,6 +242,31 @@ json_quote :: proc(s: string, allocator := context.temp_allocator) -> string {
 	return string(b)
 }
 
+// Shared loader for the mesh-consuming tools: dispatches on the extension so `.stl`, `.obj`, and
+// `.3mf` inputs all reach the right importer through one stat-guarded code path.
+// The returned mesh owns `allocator`: release it with mesh_destroy.
+load_mesh_any :: proc(
+	path: string,
+	allocator := context.temp_allocator,
+	check_watertight := false,
+) -> (
+	m: mesh.Tri_Mesh,
+	msg: string,
+	ok: bool,
+) {
+	lower := strings.to_lower(path, context.temp_allocator)
+	if strings.has_suffix(lower, ".stl") {
+		return mesh.stl_load_file(path, allocator, check_watertight)
+	}
+	if strings.has_suffix(lower, ".obj") {
+		return mesh.obj_load_file(path, allocator, check_watertight)
+	}
+	if strings.has_suffix(lower, ".3mf") {
+		return mesh.threemf_load_file(path, allocator, check_watertight)
+	}
+	return {}, fmt.tprintf("unsupported mesh extension for '%s' (expected .stl, .obj, or .3mf)", path), false
+}
+
 // Maps a DFM severity to its wire name; ranks compare severities monotonically.
 dfm_sev_rank :: proc(s: dfm.Severity) -> int {
 	switch s {
@@ -351,7 +389,10 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`{"name":"cad_export_glb","description":"Export an STL mesh as a glTF 2.0 binary GLB with optional smooth (crease-angle) normals.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL path"},"out":{"type":"string","description":"Output GLB path"},"smooth":{"type":"boolean","description":"Smooth normals with a 45 degree crease angle (default true)"}},"required":["path","out"]}},` +
 	`{"name":"cad_voxelize","description":"Voxelize a solid STL or OBJ mesh through its BVH, optionally estimate vertical FDM support volume, and optionally write the voxel surface as STL.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL or OBJ path"},"pitch_mm":{"type":"number","description":"Voxel pitch in mm (default 1.0, must be > 0)"},"max_dim":{"type":"integer","description":"Max cells per axis, clamped to 4..256 (default 64)"},"include_supports":{"type":"boolean","description":"Also mark and export vertical FDM support cells (default false)"},"out_path":{"type":"string","description":"Optional output voxel-surface STL path"}},"required":["path"]}},` +
 	`{"name":"cad_thread","description":"Generate a watertight ISO 68-1 metric threaded shaft solid (helical thread, flat crest/root) and report triangle count and volume.","inputSchema":{"type":"object","properties":{"major_d_mm":{"type":"number","description":"Thread major diameter in mm (> 0)"},"pitch_mm":{"type":"number","description":"Thread pitch in mm (> 0 and < half the major diameter)"},"length_mm":{"type":"number","description":"Shaft length in mm (>= one full pitch)"},"segs_per_turn":{"type":"integer","description":"Helix segments per turn, clamped to 12..128 (default 32)"},"out_path":{"type":"string","description":"Optional output STL path"}},"required":["major_d_mm","pitch_mm","length_mm"]}},` +
-	`{"name":"cad_eval","description":"Parse inline .hwcad text or a .hwcad file, evaluate the parametric document, merge the live bodies, and optionally export the merged mesh as STL, GLB, or 3MF.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .hwcad document text"},"path":{"type":"string","description":"Path to a .hwcad file"},"out_stl":{"type":"string","description":"Optional output STL path"},"out_glb":{"type":"string","description":"Optional output GLB path"},"out_3mf":{"type":"string","description":"Optional output 3MF path"}},"required":[]}}` +
+	`{"name":"cad_eval","description":"Parse inline .hwcad text or a .hwcad file, evaluate the parametric document, merge the live bodies, and optionally export the merged mesh as STL, GLB, or 3MF.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .hwcad document text"},"path":{"type":"string","description":"Path to a .hwcad file"},"out_stl":{"type":"string","description":"Optional output STL path"},"out_glb":{"type":"string","description":"Optional output GLB path"},"out_3mf":{"type":"string","description":"Optional output 3MF path"}},"required":[]}},` +
+		`{"name":"cad_simplify","description":"Deterministic LOD simplification of an STL, OBJ, or 3MF mesh by spatial vertex clustering, either to a target triangle count or a fixed cluster cell size, with optional STL export.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL, OBJ, or 3MF path"},"target_tris":{"type":"integer","description":"Target triangle count (> 0; default is a quarter of the source count, at least 100)"},"cell_mm":{"type":"number","description":"Cluster cell size in mm (> 0); when given it overrides target_tris"},"out_path":{"type":"string","description":"Optional output STL path"}},"required":["path"]}},` +
+		`{"name":"cad_print_est","description":"Slice a mesh and report FDM material and time estimates: layer count, perimeter and infill length, travel, extruded volume, filament length and mass, and print time, plus an optional RepRap-flavoured G-code program.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL, OBJ, or 3MF path"},"layer_height_mm":{"type":"number","description":"Layer height in mm (default 0.2)"},"infill_ratio":{"type":"number","description":"Infill ratio 0..1 (default 0.2)"},"perimeters":{"type":"integer","description":"Wall perimeters per layer (default 2)"},"out_gcode":{"type":"string","description":"Optional output .gcode path"}},"required":["path"]}},` +
+		`{"name":"cad_he_validate","description":"Import a mesh into the half-edge B-rep topology kernel and validate it: vertex, edge, face, and half-edge counts, Euler characteristic, genus hint, boundary and non-manifold edges, twin mismatches, and broken loops.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL, OBJ, or 3MF path"}},"required":["path"]}}` +
 	`]}`
 }
 
@@ -1058,6 +1099,152 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		strings.write_string(&sb, json_quote(out_glb, allocator))
 		strings.write_string(&sb, `,"out_3mf":`)
 		strings.write_string(&sb, json_quote(out_3mf, allocator))
+		strings.write_string(&sb, "}")
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_simplify":
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		if guard := tool_file_check(path); len(guard) > 0 { return wrap(guard, true, allocator) }
+		// Both knobs are validated in f64 space: NaN/Inf/<=0 must never narrow into the kernel.
+		cell_req := get_f64_arg(args, "cell_mm", 0.0)
+		has_cell := false
+		if _, exists := args["cell_mm"]; exists {
+			has_cell = true
+			if !f64_is_finite(cell_req) || !(cell_req > 0) {
+				return wrap(fmt.tprintf("invalid cell_mm %g (must be finite and > 0 mm)", cell_req), true, allocator)
+			}
+		}
+		target_req := get_f64_arg(args, "target_tris", 0.0)
+		if _, exists := args["target_tris"]; exists {
+			if !f64_is_finite(target_req) || !(target_req > 0) {
+				return wrap(fmt.tprintf("invalid target_tris %g (must be finite and > 0)", target_req), true, allocator)
+			}
+		}
+		m, load_msg, ok := load_mesh_any(path, context.temp_allocator, false)
+		if !ok { return wrap(load_msg, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		res: mesh.Simplify_Result
+		sok: bool
+		if has_cell {
+			cell := f32(clamp(cell_req, f64(SIMPLIFY_MIN_CELL_MM), f64(SIMPLIFY_MAX_CELL_MM)))
+			res, sok = mesh.mesh_simplify_cluster(&m, cell, context.temp_allocator)
+		} else {
+			target := max(m.tri_count / 4, 100)
+			if target_req > 0 {
+				target = int(clamp(target_req, 1.0, f64(SIMPLIFY_MAX_TARGET_TRIS)))
+			}
+			res, sok = mesh.mesh_simplify_target(&m, target, context.temp_allocator)
+		}
+		if !sok {
+			return wrap(fmt.tprintf("simplification failed for '%s' (%d tris)", path, m.tri_count), true, allocator)
+		}
+		defer mesh.mesh_destroy(&res.mesh)
+		out_p := get_str_arg(args, "out_path")
+		if len(out_p) > 0 {
+			bin := mesh.stl_encode_binary(&res.mesh, "hw_cad simplify", context.temp_allocator)
+			if werr := os.write_entire_file_from_bytes(out_p, bin); werr != nil {
+				return wrap(fmt.tprintf("write failed for '%s': %v", out_p, werr), true, allocator)
+			}
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{`)
+		fmt.sbprintf(&sb, `"src_tris":%d,"dst_tris":%d,"reduction_ratio":%s,"cell_mm":%s`,
+			res.src_tris, res.dst_tris,
+			json_f64_3(res.reduction_ratio, allocator),
+			json_f64_3(f64(res.cell_mm), allocator))
+		if len(out_p) > 0 {
+			strings.write_string(&sb, `,"out_path":`)
+			strings.write_string(&sb, json_quote(out_p, allocator))
+		}
+		strings.write_string(&sb, "}")
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_print_est":
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		if guard := tool_file_check(path); len(guard) > 0 { return wrap(guard, true, allocator) }
+		// Every numeric argument is checked for finiteness before it reaches the slicer config.
+		layer_req := get_f64_arg(args, "layer_height_mm", 0.2)
+		if !f64_is_finite(layer_req) || !(layer_req > 0) {
+			return wrap(fmt.tprintf("invalid layer_height_mm %g (must be finite and > 0 mm)", layer_req), true, allocator)
+		}
+		infill_req := get_f64_arg(args, "infill_ratio", 0.2)
+		if !f64_is_finite(infill_req) {
+			return wrap(fmt.tprintf("invalid infill_ratio %g (must be finite)", infill_req), true, allocator)
+		}
+		per_req := get_f64_arg(args, "perimeters", 2.0)
+		if !f64_is_finite(per_req) {
+			return wrap(fmt.tprintf("invalid perimeters %g (must be finite)", per_req), true, allocator)
+		}
+		cfg := brep.DEFAULT_TOOLPATH_CONFIG
+		cfg.layer_height_mm = clamp(layer_req, f64(PRINT_MIN_LAYER_MM), f64(PRINT_MAX_LAYER_MM))
+		cfg.infill_ratio = clamp(infill_req, 0.0, 1.0)
+		cfg.perimeters = int(clamp(per_req, 1.0, f64(PRINT_MAX_PERIMETERS)))
+		m, load_msg, ok := load_mesh_any(path, context.temp_allocator, false)
+		if !ok { return wrap(load_msg, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		out_p := get_str_arg(args, "out_gcode")
+		stats: brep.Toolpath_Stats
+		gcode_bytes := 0
+		if len(out_p) > 0 {
+			gcode, gstats, gok := brep.toolpath_emit_gcode(&m, cfg, allocator)
+			if !gok {
+				return wrap(fmt.tprintf("G-code emission failed for '%s' (%d tris)", path, m.tri_count), true, allocator)
+			}
+			defer delete(gcode, allocator)
+			if werr := os.write_entire_file_from_string(out_p, gcode); werr != nil {
+				return wrap(fmt.tprintf("write failed for '%s': %v", out_p, werr), true, allocator)
+			}
+			gcode_bytes = len(gcode)
+			stats = gstats
+		} else {
+			est, eok := brep.toolpath_estimate(&m, cfg, context.temp_allocator)
+			if !eok {
+				return wrap(fmt.tprintf("print estimate failed for '%s' (%d tris)", path, m.tri_count), true, allocator)
+			}
+			stats = est
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{`)
+		fmt.sbprintf(&sb, `"layer_count":%d,"perimeter_len_mm":%s,"infill_len_mm":%s,"travel_len_mm":%s,"extruded_vol_mm3":%s,"filament_len_mm":%s,"filament_mass_g":%s,"estimated_time_s":%s`,
+			stats.layer_count,
+			json_f64_3(stats.perimeter_len_mm, allocator),
+			json_f64_3(stats.infill_len_mm, allocator),
+			json_f64_3(stats.travel_len_mm, allocator),
+			json_f64_3(stats.extruded_vol_mm3, allocator),
+			json_f64_3(stats.filament_len_mm, allocator),
+			json_f64_3(stats.filament_mass_g, allocator),
+			json_f64_3(stats.estimated_time_s, allocator))
+		if len(out_p) > 0 {
+			strings.write_string(&sb, `,"out_gcode":`)
+			strings.write_string(&sb, json_quote(out_p, allocator))
+			fmt.sbprintf(&sb, `,"gcode_bytes":%d`, gcode_bytes)
+		}
+		strings.write_string(&sb, "}")
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_he_validate":
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		if guard := tool_file_check(path); len(guard) > 0 { return wrap(guard, true, allocator) }
+		m, load_msg, ok := load_mesh_any(path, context.temp_allocator, false)
+		if !ok { return wrap(load_msg, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		b: brep.HE_BRep
+		brep.he_init(&b, context.temp_allocator)
+		defer brep.he_destroy(&b)
+		imported, _, _ := brep.he_from_mesh(&b, &m, 1000.0)
+		if !imported {
+			return wrap(fmt.tprintf("half-edge import produced no faces for '%s' (%d tris)", path, m.tri_count), true, allocator)
+		}
+		report := brep.he_validate(&b)
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{`)
+		fmt.sbprintf(&sb, `"verts":%d,"edges":%d,"faces":%d,"halfedges":%d,"euler_chi":%d,"genus_hint":%d,"boundary_halfedges":%d,"non_manifold_edges":%d,"twin_mismatch":%d,"loop_broken":%d,"valid":%v`,
+			len(b.verts), len(b.edges), len(b.faces), len(b.halfedges),
+			report.euler_chi, report.genus_hint, report.boundary_halfedges,
+			report.non_manifold_edges, report.twin_mismatch, report.loop_broken, report.valid)
 		strings.write_string(&sb, "}")
 		return wrap(strings.to_string(sb), false, allocator)
 	}
