@@ -300,13 +300,15 @@ toolpath_run :: proc(
 	e_total: f64
 	last: [3]f64
 	have_last: bool
+	z_shift := -f64(m.bounds_min[2])
 	for layer_index in 0 ..< len(stack) {
 		layer := &stack[layer_index]
 		if len(layer.loops) == 0 {
 			continue
 		}
+		bed_z := layer.z_mm + z_shift
 		if sb != nil {
-			fmt.sbprintf(sb, ";LAYER_CHANGE\n;Z:%.3f\nG0 Z%.3f F%.1f\n", layer.z_mm, layer.z_mm, travel_feed)
+			fmt.sbprintf(sb, ";LAYER_CHANGE\n;Z:%.3f\nG0 Z%.3f F%.1f\n", bed_z, bed_z, travel_feed)
 		}
 		for loop in layer.loops {
 			loop_len := toolpath_loop_length_mm(loop) * TOOLPATH_INNER_PERIMETER_SCALE
@@ -315,7 +317,7 @@ toolpath_run :: proc(
 			// extra travel is exactly zero and no inflated distance is added.
 			for pass := 0; pass < c.perimeters; pass += 1 {
 				start := loop[0]
-				seam := [3]f64{start[0], start[1], layer.z_mm}
+				seam := [3]f64{start[0], start[1], bed_z}
 				if have_last {
 					stats.travel_len_mm += toolpath_distance3(last, seam)
 				}
@@ -331,7 +333,11 @@ toolpath_run :: proc(
 					toolpath_gcode_extrude(sb, at, to, e_per_mm, print_feed, &e_total)
 					at = to
 				}
-				last = {at[0], at[1], layer.z_mm}
+				if at != start {
+					toolpath_gcode_extrude(sb, at, start, e_per_mm, print_feed, &e_total)
+					at = start
+				}
+				last = {at[0], at[1], bed_z}
 			}
 		}
 		if c.infill_ratio > 0 {
@@ -345,7 +351,7 @@ toolpath_run :: proc(
 				for seg in segments {
 					fmt.sbprintf(sb, "G0 X%.3f Y%.3f F%.1f\n", seg.a[0], seg.a[1], travel_feed)
 					toolpath_gcode_extrude(sb, seg.a, seg.b, e_per_mm, print_feed, &e_total)
-					last = {seg.b[0], seg.b[1], layer.z_mm}
+					last = {seg.b[0], seg.b[1], bed_z}
 				}
 			}
 		}
