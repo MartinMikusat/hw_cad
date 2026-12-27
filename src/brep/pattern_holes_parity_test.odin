@@ -615,14 +615,15 @@ test_pattern_plate_invalid_guards :: proc(t: ^testing.T) {
 	}
 	php_reject_bolt(t, "bolt hole piercing the outer edge", piercing, alloc)
 
-	// Excessive corner radius: the request clamps to just under half the short
-	// side, which starves the corner quadrant and pushes the 45 deg hole out.
+	// Excessive corner radius: the request clamps to 21.149 mm (a circle of radius
+	// 21.149 mm), so a 45 deg hole at r=20.0 with radius 1.65 (outer reach 21.65 mm)
+	// genuinely escapes the rounded corner boundary.
 	huge_corner := Bolt_Circle_Plate_Spec{
 		outer_w_mm       = 42.3,
 		outer_h_mm       = 42.3,
 		thickness_mm     = 5.0,
 		corner_r_mm      = 1.0e3,
-		bolt_circle_r_mm = 15.5,
+		bolt_circle_r_mm = 20.0,
 		hole_count       = 4,
 		hole_r_mm        = 1.65,
 		center_bore_r_mm = 0.0,
@@ -700,9 +701,12 @@ test_pattern_plate_invalid_guards :: proc(t: ^testing.T) {
 	grid_piercing.outer_w_mm = 60.0
 	php_reject_grid(t, "grid holes piercing the outer edge", grid_piercing, alloc)
 
-	// Excessive corner radius starving the corner-most hole.
+	// Excessive corner radius: clamps to 44.999 mm (stadium centers at (+-15, 0)),
+	// so moving the corner hole to (45, 36) gives distance sqrt(30^2+36^2)=46.9 > 44.999.
 	grid_huge_corner := base_grid
 	grid_huge_corner.corner_r_mm = 1.0e3
+	grid_huge_corner.pitch_x_mm = 45.0
+	grid_huge_corner.pitch_y_mm = 24.0
 	php_reject_grid(t, "grid excessive corner radius", grid_huge_corner, alloc)
 
 	grid_overlap := base_grid

@@ -270,21 +270,12 @@ plate_hole_inside :: proc(center: [2]f64, radius, hw, hh, corner: f64) -> bool {
 	if !(corner > 0) {
 		return true
 	}
-	for sx in ([2]f64{-1, 1}) {
-		for sy in ([2]f64{-1, 1}) {
-			cx := sx * (hw - corner)
-			cy := sy * (hh - corner)
-			if sx * center[0] <= sx * cx || sy * center[1] <= sy * cy {
-				continue // beside a flat span, already covered by the rectangle test
-			}
-			dx := center[0] - cx
-			dy := center[1] - cy
-			if !(math.sqrt(dx * dx + dy * dy) - corner - radius >= min_wall) {
-				return false
-			}
-		}
-	}
-	return true
+	// Exact Euclidean signed distance to a rounded rectangle (negative inside):
+	// a circular hole clears all four flat sides and all four corner arcs iff -sdf >= radius + min_wall.
+	qx := math.abs(center[0]) - (hw - corner)
+	qy := math.abs(center[1]) - (hh - corner)
+	sdf := math.hypot(max(qx, 0.0), max(qy, 0.0)) + min(max(qx, qy), 0.0) - corner
+	return -(sdf + radius) >= min_wall
 }
 
 // plate_path_area64 is the exact doubled signed area of one integer ring. A zero
