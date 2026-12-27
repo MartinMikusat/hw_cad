@@ -18,7 +18,8 @@
 - [x] Implement `.hwcad` text parser/formatter (`src/hwcad_text`) and `.hwcb` flat binary snapshot round-trip with checksum verification (`src/hwcb`).
 - [x] Wire `hw_polygon` for exact integer 2D booleans and offsetting (`src/sketch2d`).
 - [ ] Extend `src/sketch2d` with `ir.Sketch` arc/spline discretization, DXF export, and triangulation.
-- [ ] Implement native STL/3MF/GLB I/O, BVH, collision/interference, and parallel CPU + Metal DFM checks (`cnc`, `sheet`, `molding`, `printing`) targeting >= 10x speedup over `docs/baselines.md`.
+- [x] Implement native SoA mesh, binary/ASCII STL I/O, watertightness check, 32-byte flat BVH (`src/mesh`), geometry-based DFM checks for `printing`/`molding`/`cnc`/`sheet` (`src/dfm`), and pure-Odin `tools/dfm_bench` (`scripts/dfm-bench.sh`). First 1T run across 203 real STLs (812 checks, up to 225k tris): median `molding` 37.5 ms, `printing` 22.8 ms, `cnc` 38.4 ms, `sheet` 23.4 ms.
+- [ ] Extend `src/mesh` + `src/dfm` with 3MF/GLB I/O, shared multi-process thickness pass, interference broad-phase/narrow-phase, and Metal compute kernels + full OCCT rule parity.
 - [ ] Stand up native CLI, daemon/MCP server, and `CAMetalLayer` + `hw_odin_rune` viewer.
 - [ ] Add optional dev-only `OCCT` C shim behind a build flag for immediate STEP viewing.
 - [x] Set up multi-domain CAD test corpus (`tests/corpus/manifest.json`, `tools/fetch_corpus`, `tools/corpus_check`, `scripts/fetch-corpus.sh`, `scripts/corpus-check.sh`, `docs/test-suite.md`) — 100% Odin (zero Python), 609 validated STEP files (981.7 MB) + 530 SMLib fixtures + 11 torture specs + 5 planetary-gearbox meshes.

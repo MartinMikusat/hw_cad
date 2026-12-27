@@ -67,6 +67,21 @@ Even on trivial 6–23 face mechanical parts (a chamfered shaft, M3/M5 screws, h
 | **4** | **Python/OCCT DFM checking on small parts** | 10.7–32.6 s (`molding`), 1.86–18.0 s (`printing`) for 6–23 face parts | SoA mesh + BVH + parallel CPU/Metal compute kernels for draft/overhang/wall/undercut |
 | **5** | **Topology query churn & wrapper overhead** | `1.53M–1.88M` `dict.get` calls, `13.3k` `MapShapes_s`, `147k` `FindKey`, `2.18k` queries | Deterministic 64-bit `Entity_Id`s + explicit `Provenance_Entry` records in contiguous arrays |
 
-## 4. Next Verification Step (Idle-Host Re-run)
+## 4. Phase 1 Native `hw_cad` DFM Check (1T Odin, `-o:speed`, 2026-12-27)
+
+Ran `./scripts/dfm-bench.sh` across **203 real STL parts** (`planetary-nema17`, `hw_printer` resources & AB fixtures — 12 to 225,706 triangles, **812 checks** in **31.5 s total**):
+
+| Process | `hw_cad` 1T Median (ms) | p95 (ms) | Max (ms) | `text-to-cad` Baseline Median (s)* |
+| --- | ---: | ---: | ---: | ---: |
+| `cnc` | 38.4 | 109 | 240 | 3.33 |
+| `sheet` | 23.4 | 69.1 | 147 | 0.745 |
+| `molding` | 37.5 | 96.2 | 348 | 18.2 |
+| `printing` | 22.8 | 59.9 | 174 | 8.25 |
+
+*\*Apples-to-oranges note: `text-to-cad` ran full B-rep/OCCT rule checks on 6–23 face STEP parts; `hw_cad` Wave 2 ran mesh+BVH ray-cast DFM on real STLs (single-threaded, before Metal compute or shared thickness pass).*
+
+Headline single-part timing (`benchy.stl`, 225,706 tris): load **70.5 ms**, BVH build **42.3 ms**, `printing` **55.6 ms**, `sheet` **49.4 ms**, `cnc` **68.2 ms**, `molding` **96.2 ms**.
+
+## 5. Next Verification Step (Idle-Host Re-run)
 
 Once the host load drops below ~2.0, re-run an interleaved idle-host baseline for both `profile_phase0.py` and `dfm_bench.py` (including `wall_cleat.step`, `dirigera_holder.step`, and `cr_box_assembly.step`) to tighten wall-time confidence intervals (median ± IQR) for Phase 1 A/B comparisons.

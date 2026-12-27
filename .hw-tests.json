@@ -5,6 +5,8 @@
     { "name": "ir", "path": "src/ir" },
     { "name": "hwcb", "path": "src/hwcb" },
     { "name": "hwcad_text", "path": "src/hwcad_text" },
-    { "name": "sketch2d", "path": "src/sketch2d" }
+    { "name": "sketch2d", "path": "src/sketch2d" },
+    { "name": "mesh", "path": "src/mesh" },
+    { "name": "dfm", "path": "src/dfm" }
   ]
 }

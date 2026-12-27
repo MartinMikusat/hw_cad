@@ -9,5 +9,7 @@ hw-odin test src/ir "${FLAGS[@]}"
 hw-odin test src/hwcb "${FLAGS[@]}"
 hw-odin test src/hwcad_text "${FLAGS[@]}"
 hw-odin test src/sketch2d "${FLAGS[@]}"
+hw-odin test src/mesh "${FLAGS[@]}"
+hw-odin test src/dfm "${FLAGS[@]}"
 
 echo "all tests passed"
