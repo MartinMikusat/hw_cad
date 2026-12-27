@@ -7,13 +7,19 @@ import "core:math"
 
 BVH_LEAF_SIZE :: 8
 SAH_BINS      :: 8
-BVH_MAX_STACK :: 128
+// H1: tree depth is bounded independently of the traversal stack. A BVH built by `bvh_build`
+// can never be deeper than BVH_MAX_DEPTH, so a 2-child-push traversal needs at most
+// BVH_MAX_DEPTH + 1 slots. Keeping BVH_MAX_STACK strictly larger means `voxelize.odin` /
+// `sdf.odin` style callers can never exhaust the stack on a legitimately built tree.
+BVH_MAX_DEPTH :: 64
+BVH_MAX_STACK :: 256
 
 BVH_Node :: struct {
-	bmin:       [3]f32,
+	// Perf: bmin/bmax are adjacent so the 24-byte AABB is contiguous (single 16B + 8B load).
+	bmin:      [3]f32,
+	bmax:      [3]f32,
 	left_first: u32, // Leaf: start offset into tri_indices; Inner: left child index (right = left + 1)
-	bmax:       [3]f32,
-	tri_count:  u32, // 0 = interior node; >0 = leaf
+	tri_count: u32, // 0 = interior node; >0 = leaf
 }
 #assert(size_of(BVH_Node) == 32)
 
@@ -64,6 +70,20 @@ aabb_grow :: #force_inline proc(mn, mx: ^[3]f32, pmn, pmx: [3]f32) {
 	mx[0] = max(mx[0], pmx[0]); mx[1] = max(mx[1], pmx[1]); mx[2] = max(mx[2], pmx[2])
 }
 
+// H3: NaN/Inf-safe growth. A single non-finite vertex must not poison a node (and thus the root) AABB.
+// `a <= F32_MAX` is false for both NaN and +/-Inf, so this needs no libm helpers.
+is_finite_f32 :: #force_inline proc(x: f32) -> bool {
+	return math.abs(x) <= math.F32_MAX
+}
+
+aabb_grow_finite :: #force_inline proc(mn, mx: ^[3]f32, pmn, pmx: [3]f32) {
+	if !is_finite_f32(pmn[0]) || !is_finite_f32(pmn[1]) || !is_finite_f32(pmn[2]) ||
+	   !is_finite_f32(pmx[0]) || !is_finite_f32(pmx[1]) || !is_finite_f32(pmx[2]) {
+		return // skip non-finite triangle bounds entirely
+	}
+	aabb_grow(mn, mx, pmn, pmx)
+}
+
 node_update_bounds_cached :: proc(b: ^BVH, sc: ^Build_Scratch, node_idx: u32) {
 	node := &b.nodes[node_idx]
 	start := int(node.left_first)
@@ -71,8 +91,17 @@ node_update_bounds_cached :: proc(b: ^BVH, sc: ^Build_Scratch, node_idx: u32) {
 	mn := [3]f32{math.F32_MAX, math.F32_MAX, math.F32_MAX}
 	mx := [3]f32{-math.F32_MAX, -math.F32_MAX, -math.F32_MAX}
 	for i := start; i < end; i += 1 {
-		ti := b.tri_indices[i]
-		aabb_grow(&mn, &mx, sc.bmin[ti], sc.bmax[ti])
+		ti := int(b.tri_indices[i])
+		if ti < 0 || ti >= len(sc.bmin) {
+			continue // H2/H3: never index past the scratch bounds
+		}
+		aabb_grow_finite(&mn, &mx, sc.bmin[ti], sc.bmax[ti])
+	}
+	if mn[0] > mx[0] || mn[1] > mx[1] || mn[2] > mx[2] {
+		// Every triangle in this node was non-finite/degenerate: collapse to a point at the origin
+		// rather than leaving an inverted AABB that breaks slab tests.
+		mn = {}
+		mx = {}
 	}
 	node.bmin = mn
 	node.bmax = mx
@@ -171,7 +200,7 @@ find_best_sah_split :: proc(b: ^BVH, m: ^Tri_Mesh, sc: ^Build_Scratch, node: ^BV
 
 bvh_subdivide :: proc(b: ^BVH, m: ^Tri_Mesh, sc: ^Build_Scratch, node_idx: u32, depth: int) {
 	node := &b.nodes[node_idx]
-	if node.tri_count <= BVH_LEAF_SIZE || depth >= BVH_MAX_STACK - 2 {
+	if node.tri_count <= BVH_LEAF_SIZE || depth >= BVH_MAX_DEPTH {
 		return
 	}
 	extent := [3]f32{
@@ -209,6 +238,7 @@ bvh_subdivide :: proc(b: ^BVH, m: ^Tri_Mesh, sc: ^Build_Scratch, node_idx: u32, 
 		left_count = node.tri_count / 2
 	}
 	left_idx := b.nodes_used
+	assert(b.nodes_used + 2 <= u32(len(b.nodes)), "bvh_subdivide: node arena exhausted (max_nodes must be >= 2 * tri_count)")
 	b.nodes_used += 2
 	b.nodes[left_idx].left_first = node.left_first
 	b.nodes[left_idx].tri_count = left_count
@@ -227,6 +257,13 @@ bvh_build :: proc(m: ^Tri_Mesh, allocator := context.allocator) -> BVH {
 	if m.tri_count == 0 {
 		return BVH{allocator = allocator}
 	}
+	// H2: derived arrays may be absent after `repair_free_derived()`/partial loads. Fail safe with an
+	// empty (query-safe) BVH instead of panicking or reading out of bounds mid-build.
+	if len(m.idx) < int(m.tri_count) * 3 ||
+	   len(m.cx) < int(m.tri_count) || len(m.cy) < int(m.tri_count) || len(m.cz) < int(m.tri_count) ||
+	   len(m.vx) == 0 || len(m.vy) == 0 || len(m.vz) == 0 {
+		return {}
+	}
 	max_nodes := m.tri_count * 2
 	b := BVH{
 		nodes       = make([]BVH_Node, max_nodes, allocator),
@@ -239,21 +276,40 @@ bvh_build :: proc(m: ^Tri_Mesh, allocator := context.allocator) -> BVH {
 		bmin = make([][3]f32, m.tri_count, context.temp_allocator),
 		bmax = make([][3]f32, m.tri_count, context.temp_allocator),
 	}
+	// M6: release scratch at the end of this call so repeated builds inside one temp scope do not
+	// accumulate scratch allocations until the enclosing scope finally frees them.
+	defer {
+		delete(sc.bmin, context.temp_allocator)
+		delete(sc.bmax, context.temp_allocator)
+	}
+	vcount := min(len(m.vx), min(len(m.vy), len(m.vz)))
 	for t := 0; t < m.tri_count; t += 1 {
 		b.tri_indices[t] = u32(t)
-		i0 := m.idx[t * 3 + 0]
-		i1 := m.idx[t * 3 + 1]
-		i2 := m.idx[t * 3 + 2]
-		sc.bmin[t] = {
+		// H3: clamp any out-of-range vertex reference to vertex 0 (non-finite coords are skipped
+		// below) so a single corrupt triangle cannot poison the root AABB.
+		i0 := int(m.idx[t * 3 + 0]) if int(m.idx[t * 3 + 0]) < vcount else 0
+		i1 := int(m.idx[t * 3 + 1]) if int(m.idx[t * 3 + 1]) < vcount else 0
+		i2 := int(m.idx[t * 3 + 2]) if int(m.idx[t * 3 + 2]) < vcount else 0
+		mn := [3]f32{
 			min(m.vx[i0], min(m.vx[i1], m.vx[i2])),
 			min(m.vy[i0], min(m.vy[i1], m.vy[i2])),
 			min(m.vz[i0], min(m.vz[i1], m.vz[i2])),
 		}
-		sc.bmax[t] = {
+		mx := [3]f32{
 			max(m.vx[i0], max(m.vx[i1], m.vx[i2])),
 			max(m.vy[i0], max(m.vy[i1], m.vy[i2])),
 			max(m.vz[i0], max(m.vz[i1], m.vz[i2])),
 		}
+		if !is_finite_f32(mn[0]) || !is_finite_f32(mn[1]) || !is_finite_f32(mn[2]) ||
+		   !is_finite_f32(mx[0]) || !is_finite_f32(mx[1]) || !is_finite_f32(mx[2]) {
+			// H3: replace a non-finite triangle AABB with a degenerate point so it is culled by
+			// slab tests instead of widening every ancestor to +/-Inf/NaN.
+			zero := m.cx[t] if is_finite_f32(m.cx[t]) else f32(0)
+			mn = {zero, zero, zero}
+			mx = {zero, zero, zero}
+		}
+		sc.bmin[t] = mn
+		sc.bmax[t] = mx
 	}
 	b.nodes[0].left_first = 0
 	b.nodes[0].tri_count = u32(m.tri_count)
@@ -262,24 +318,42 @@ bvh_build :: proc(m: ^Tri_Mesh, allocator := context.allocator) -> BVH {
 	return b
 }
 
-ray_aabb_hit :: #force_inline proc(orig, inv_dir: [3]f32, bmin, bmax: [3]f32, max_t: f32) -> (f32, bool) {
-	tx1 := (bmin[0] - orig[0]) * inv_dir[0]
-	tx2 := (bmax[0] - orig[0]) * inv_dir[0]
+// Perf L6: per-ray slab constants. Pre-folding `-orig * inv_dir` turns each slab test into
+// 1 mul + 1 add per plane instead of (subtract, mul), and hoists the work out of the node loop.
+Ray_Slabs :: struct {
+	neg_orig_inv: [3]f32,
+	inv_dir:      [3]f32,
+}
+
+ray_slabs_init :: #force_inline proc(orig, inv_dir: [3]f32) -> Ray_Slabs {
+	return Ray_Slabs {
+		neg_orig_inv = [3]f32{-orig[0] * inv_dir[0], -orig[1] * inv_dir[1], -orig[2] * inv_dir[2]},
+		inv_dir      = inv_dir,
+	}
+}
+
+ray_aabb_hit_slabs :: #force_inline proc(sl: Ray_Slabs, bmin, bmax: [3]f32, max_t: f32) -> (f32, bool) {
+	tx1 := bmin[0] * sl.inv_dir[0] + sl.neg_orig_inv[0]
+	tx2 := bmax[0] * sl.inv_dir[0] + sl.neg_orig_inv[0]
 	tmin := min(tx1, tx2)
 	tmax := max(tx1, tx2)
 
-	ty1 := (bmin[1] - orig[1]) * inv_dir[1]
-	ty2 := (bmax[1] - orig[1]) * inv_dir[1]
+	ty1 := bmin[1] * sl.inv_dir[1] + sl.neg_orig_inv[1]
+	ty2 := bmax[1] * sl.inv_dir[1] + sl.neg_orig_inv[1]
 	tmin = max(tmin, min(ty1, ty2))
 	tmax = min(tmax, max(ty1, ty2))
 
-	tz1 := (bmin[2] - orig[2]) * inv_dir[2]
-	tz2 := (bmax[2] - orig[2]) * inv_dir[2]
+	tz1 := bmin[2] * sl.inv_dir[2] + sl.neg_orig_inv[2]
+	tz2 := bmax[2] * sl.inv_dir[2] + sl.neg_orig_inv[2]
 	tmin = max(tmin, min(tz1, tz2))
 	tmax = min(tmax, max(tz1, tz2))
 
 	ok := tmax >= max(tmin, 0.0) && tmin <= max_t
 	return tmin, ok
+}
+
+ray_aabb_hit :: #force_inline proc(orig, inv_dir: [3]f32, bmin, bmax: [3]f32, max_t: f32) -> (f32, bool) {
+	return ray_aabb_hit_slabs(ray_slabs_init(orig, inv_dir), bmin, bmax, max_t)
 }
 
 ray_tri_intersect :: #force_inline proc(m: ^Tri_Mesh, tri: u32, orig, dir: [3]f32, max_t: f32) -> (t, u, v: f32, ok: bool) {
@@ -295,13 +369,22 @@ ray_tri_intersect :: #force_inline proc(m: ^Tri_Mesh, tri: u32, orig, dir: [3]f3
 		dir[0] * e2[1] - dir[1] * e2[0],
 	}
 	a := e1[0] * h[0] + e1[1] * h[1] + e1[2] * h[2]
-	if a > -1e-7 && a < 1e-7 {
+	// M1: scale-relative determinant guard. A hardcoded absolute epsilon rejects valid hits on tiny
+	// triangles (mm-scale features) and accepts garbage on huge ones. The magnitude product below is
+	// an upper bound on |a|, so `1e-9 * scale` is a well-conditioned relative threshold.
+	mag := (math.abs(e1[0]) + math.abs(e1[1]) + math.abs(e1[2])) *
+	       (math.abs(e2[0]) + math.abs(e2[1]) + math.abs(e2[2])) *
+	       (math.abs(dir[0]) + math.abs(dir[1]) + math.abs(dir[2]))
+	if !(math.abs(a) > 1e-9 * max(1e-12, mag)) {
 		return 0, 0, 0, false
 	}
 	f := 1.0 / a
 	s := [3]f32{orig[0] - v0[0], orig[1] - v0[1], orig[2] - v0[2]}
 	u = f * (s[0] * h[0] + s[1] * h[1] + s[2] * h[2])
-	if u < 0.0 || u > 1.0 {
+	// M3: small barycentric slack so rays through shared edges/vertices do not slip through the
+	// crack between two adjacent triangles (watertight-enough for CAD picking and shadow rays).
+	bary_eps := f32(1e-6)
+	if u < -bary_eps || u > 1.0 + bary_eps {
 		return 0, 0, 0, false
 	}
 	q := [3]f32{
@@ -310,7 +393,7 @@ ray_tri_intersect :: #force_inline proc(m: ^Tri_Mesh, tri: u32, orig, dir: [3]f3
 		s[0] * e1[1] - s[1] * e1[0],
 	}
 	v = f * (dir[0] * q[0] + dir[1] * q[1] + dir[2] * q[2])
-	if v < 0.0 || u + v > 1.0 {
+	if v < -bary_eps || u + v > 1.0 + bary_eps {
 		return 0, 0, 0, false
 	}
 	t = f * (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2])
@@ -335,12 +418,14 @@ ray_tri_intersect_z :: #force_inline proc(m: ^Tri_Mesh, tri: u32, ox, oy, oz: f3
 	inv := 1.0 / det
 	dx := ox - x0
 	dy := oy - y0
+	// M3: same barycentric slack as ray_tri_intersect so Z-rays through shared edges still hit.
+	bary_eps := f32(1e-6)
 	u := (dx * e2y - dy * e2x) * inv
-	if u < 0.0 || u > 1.0 {
+	if u < -bary_eps || u > 1.0 + bary_eps {
 		return false
 	}
 	v := (e1x * dy - e1y * dx) * inv
-	if v < 0.0 || u + v > 1.0 {
+	if v < -bary_eps || u + v > 1.0 + bary_eps {
 		return false
 	}
 	z_hit := z0 + u * (m.vz[i1] - z0) + v * (m.vz[i2] - z0)
@@ -361,15 +446,18 @@ safe_inv_dir :: #force_inline proc(dir: [3]f32) -> [3]f32 {
 }
 
 bvh_ray_nearest :: proc(b: ^BVH, m: ^Tri_Mesh, orig, dir: [3]f32, max_t: f32 = 1e30, skip_tri := max(u32)) -> Ray_Hit {
-	if b.nodes_used == 0 {
-		return {}
+	// M7: an empty/unbuilt tree must report "no hit at max_t", never a zero-t hit at index 0.
+	if b.nodes_used == 0 || len(b.nodes) == 0 {
+		return Ray_Hit{t = max_t}
 	}
 	inv_dir := safe_inv_dir(dir)
+	slabs := ray_slabs_init(orig, inv_dir)
 	best := Ray_Hit{t = max_t}
-	if _, root_ok := ray_aabb_hit(orig, inv_dir, b.nodes[0].bmin, b.nodes[0].bmax, best.t); !root_ok {
+	if _, root_ok := ray_aabb_hit_slabs(slabs, b.nodes[0].bmin, b.nodes[0].bmax, best.t); !root_ok {
 		return best
 	}
 
+	tri_count := u32(m.tri_count)
 	stack: [BVH_MAX_STACK]u32
 	node_idx: u32 = 0
 	sp := 0
@@ -380,7 +468,7 @@ bvh_ray_nearest :: proc(b: ^BVH, m: ^Tri_Mesh, orig, dir: [3]f32, max_t: f32 = 1
 			end := start + int(node.tri_count)
 			for i := start; i < end; i += 1 {
 				tri := b.tri_indices[i]
-				if tri == skip_tri { continue }
+				if tri == skip_tri || tri >= tri_count { continue } // M7: bounds-checked
 				if t, u, v, ok := ray_tri_intersect(m, tri, orig, dir, best.t); ok {
 					best = Ray_Hit{hit = true, t = t, tri = tri, u = u, v = v}
 				}
@@ -393,8 +481,8 @@ bvh_ray_nearest :: proc(b: ^BVH, m: ^Tri_Mesh, orig, dir: [3]f32, max_t: f32 = 1
 
 		c1 := node.left_first
 		c2 := c1 + 1
-		d1, ok1 := ray_aabb_hit(orig, inv_dir, b.nodes[c1].bmin, b.nodes[c1].bmax, best.t)
-		d2, ok2 := ray_aabb_hit(orig, inv_dir, b.nodes[c2].bmin, b.nodes[c2].bmax, best.t)
+		d1, ok1 := ray_aabb_hit_slabs(slabs, b.nodes[c1].bmin, b.nodes[c1].bmax, best.t)
+		d2, ok2 := ray_aabb_hit_slabs(slabs, b.nodes[c2].bmin, b.nodes[c2].bmax, best.t)
 		if ok1 && ok2 {
 			// Visit closer child first so best.t shrinks before testing the farther subtree.
 			if d1 > d2 {
@@ -419,14 +507,16 @@ bvh_ray_nearest :: proc(b: ^BVH, m: ^Tri_Mesh, orig, dir: [3]f32, max_t: f32 = 1
 }
 
 bvh_ray_occluded :: proc(b: ^BVH, m: ^Tri_Mesh, orig, dir: [3]f32, max_t: f32 = 1e30, skip_tri := max(u32)) -> bool {
-	if b.nodes_used == 0 {
+	if b.nodes_used == 0 || len(b.nodes) == 0 {
 		return false
 	}
 	inv_dir := safe_inv_dir(dir)
-	if _, root_ok := ray_aabb_hit(orig, inv_dir, b.nodes[0].bmin, b.nodes[0].bmax, max_t); !root_ok {
+	slabs := ray_slabs_init(orig, inv_dir)
+	if _, root_ok := ray_aabb_hit_slabs(slabs, b.nodes[0].bmin, b.nodes[0].bmax, max_t); !root_ok {
 		return false
 	}
 
+	tri_count := u32(m.tri_count)
 	stack: [BVH_MAX_STACK]u32
 	node_idx: u32 = 0
 	sp := 0
@@ -437,7 +527,7 @@ bvh_ray_occluded :: proc(b: ^BVH, m: ^Tri_Mesh, orig, dir: [3]f32, max_t: f32 = 
 			end := start + int(node.tri_count)
 			for i := start; i < end; i += 1 {
 				tri := b.tri_indices[i]
-				if tri == skip_tri { continue }
+				if tri == skip_tri || tri >= tri_count { continue }
 				if _, _, _, ok := ray_tri_intersect(m, tri, orig, dir, max_t); ok {
 					return true
 				}
@@ -450,8 +540,8 @@ bvh_ray_occluded :: proc(b: ^BVH, m: ^Tri_Mesh, orig, dir: [3]f32, max_t: f32 = 
 
 		c1 := node.left_first
 		c2 := c1 + 1
-		_, ok1 := ray_aabb_hit(orig, inv_dir, b.nodes[c1].bmin, b.nodes[c1].bmax, max_t)
-		_, ok2 := ray_aabb_hit(orig, inv_dir, b.nodes[c2].bmin, b.nodes[c2].bmax, max_t)
+		_, ok1 := ray_aabb_hit_slabs(slabs, b.nodes[c1].bmin, b.nodes[c1].bmax, max_t)
+		_, ok2 := ray_aabb_hit_slabs(slabs, b.nodes[c2].bmin, b.nodes[c2].bmax, max_t)
 		if ok1 && ok2 {
 			if sp < BVH_MAX_STACK {
 				stack[sp] = c2
@@ -471,15 +561,27 @@ bvh_ray_occluded :: proc(b: ^BVH, m: ^Tri_Mesh, orig, dir: [3]f32, max_t: f32 = 
 	return false
 }
 
+// Perf L7 helper: cheap XY containment + Z overlap test used to cull children before pushing them.
+node_hit_z :: #force_inline proc(b: ^BVH, idx: u32, ox, oy, z_lo, z_hi: f32) -> bool {
+	n := &b.nodes[idx]
+	return ox >= n.bmin[0] && ox <= n.bmax[0] &&
+	       oy >= n.bmin[1] && oy <= n.bmax[1] &&
+	       n.bmax[2] >= z_lo && n.bmin[2] <= z_hi
+}
+
 // Fast axis-aligned +Z (dir_z = +1) or -Z (dir_z = -1) occlusion query without slab division.
 bvh_ray_occluded_z :: proc(b: ^BVH, m: ^Tri_Mesh, orig: [3]f32, dir_z: f32, max_t: f32 = 1e30, skip_tri := max(u32)) -> bool {
-	if b.nodes_used == 0 {
+	if b.nodes_used == 0 || len(b.nodes) == 0 {
 		return false
 	}
 	ox, oy, oz := orig[0], orig[1], orig[2]
 	z_lo := oz if dir_z >= 0 else oz - max_t
 	z_hi := oz + max_t if dir_z >= 0 else oz
 
+	// Perf L7: a child that cannot contain the ray is never pushed, so the stack only ever holds
+	// subtrees with real overlap. This removes most push/pop churn in shadow / depth-peel queries.
+
+	tri_count := u32(m.tri_count)
 	stack: [BVH_MAX_STACK]u32
 	node_idx: u32 = 0
 	sp := 0
@@ -493,19 +595,31 @@ bvh_ray_occluded_z :: proc(b: ^BVH, m: ^Tri_Mesh, orig: [3]f32, dir_z: f32, max_
 				end := start + int(node.tri_count)
 				for i := start; i < end; i += 1 {
 					tri := b.tri_indices[i]
-					if tri == skip_tri { continue }
+					if tri == skip_tri || tri >= tri_count { continue }
 					if ray_tri_intersect_z(m, tri, ox, oy, oz, dir_z, max_t) {
 						return true
 					}
 				}
 			} else {
 				c1 := node.left_first
-				if sp < BVH_MAX_STACK {
-					stack[sp] = c1 + 1
-					sp += 1
+				c2 := c1 + 1
+				h1 := node_hit_z(b, c1, ox, oy, z_lo, z_hi)
+				h2 := node_hit_z(b, c2, ox, oy, z_lo, z_hi)
+				if h1 && h2 {
+					if sp < BVH_MAX_STACK {
+						stack[sp] = c2
+						sp += 1
+					}
+					node_idx = c1
+					continue
+				} else if h1 {
+					node_idx = c1
+					continue
+				} else if h2 {
+					node_idx = c2
+					continue
 				}
-				node_idx = c1
-				continue
+				// Neither child overlaps: fall through to pop the stack.
 			}
 		}
 		if sp == 0 { break }

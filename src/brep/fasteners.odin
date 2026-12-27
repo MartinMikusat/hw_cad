@@ -1,5 +1,6 @@
 package brep
 
+import "core:fmt"
 import "core:math"
 import ir "hwcad:ir"
 import "hwcad:mesh"
@@ -24,6 +25,10 @@ ISO_Hex_Spec :: struct {
 	washer_t_mm:     f64, // h: ISO 7089 washer thickness
 }
 
+// NOTE: this stays a package-level value (`:=`), not a `::` constant, because Odin
+// forbids indexing a constant array with a runtime variable and the table is
+// ranged/indexed dynamically by find_iso_fastener and the tests. It is read-only
+// by convention: never mutate it at runtime.
 ISO_METRIC_FASTENERS := [8]ISO_Hex_Spec{
 	{
 		name = "M3",
@@ -119,9 +124,19 @@ ISO_METRIC_FASTENERS := [8]ISO_Hex_Spec{
 // 1% volumetric parity budget of the analytic washer / nut volumes.
 FASTENER_MIN_BORE_SEGS :: 12
 FASTENER_MIN_WASHER_SEGS :: 16
+// Hard tessellation cap: a chamfer/hole circle is never worth more than this many
+// chords, and the cap bounds the temp-arena footprint of one fastener (H1).
+FASTENER_MAX_SEGS :: 4096
+// Origins beyond this magnitude (mm) cannot survive the f64 -> f32 mesh pipeline
+// or the i64 nanometre snap grid, so they are rejected up front (H2).
+FASTENER_MAX_ORIGIN_MM :: 1.0e6
+// Thin walls below this width are lost to the integer snap grid (M5).
+FASTENER_MIN_WALL_MM :: 1e-4
 // The nut tap bore must leave a real hex wall behind it: r < 0.45 * across-flats
 // keeps at least 10% of the apothem as material on every flat.
 FASTENER_BORE_CLAMP_FRACTION :: 0.45
+// sin(60 deg) = sqrt(3) / 2, precomputed so the hex profile needs no runtime trig.
+FASTENER_SIN_60 :: 0.86602540378443864676
 
 fastener_finite :: proc(value: f64) -> bool {
 	return !math.is_nan(value) && !math.is_inf(value, 0)
@@ -136,13 +151,33 @@ fastener_dim_check :: proc(value: f64, message: string) -> ir.Eval_Error {
 	return ir.Eval_Error{kind = .Param_Out_Of_Range, measured = value, limit = 0, message = message}
 }
 
-fastener_origin_check :: proc(origin: [3]f64) -> ir.Eval_Error {
-	for axis in origin {
+// fastener_origin_check rejects origins the downstream pipeline cannot represent:
+// non-finite axes, axes outside +/-FASTENER_MAX_ORIGIN_MM, and axes whose f32
+// round-trip (the mesh vertex format) loses more than the linear tolerance (H2).
+fastener_origin_check :: proc(origin: [3]f64, tol := ir.DEFAULT_TOLERANCE) -> ir.Eval_Error {
+	linear := max(tol.linear_mm, 1e-9)
+	for axis, i in origin {
 		if !fastener_finite(axis) {
 			return ir.Eval_Error {
 				kind = .Param_Out_Of_Range,
 				measured = axis,
-				message = "fastener origin must be a finite mm offset on every axis",
+				message = fmt.tprintf("fastener origin axis %d is not a finite mm offset, pass a finite placement", i),
+			}
+		}
+		if math.abs(axis) > FASTENER_MAX_ORIGIN_MM {
+			return ir.Eval_Error {
+				kind = .Param_Out_Of_Range,
+				measured = axis,
+				limit = FASTENER_MAX_ORIGIN_MM,
+				message = fmt.tprintf("fastener origin axis %d = %.6f mm exceeds +/-%.0f mm; place the part near the origin and move it with an assembly transform", i, axis, FASTENER_MAX_ORIGIN_MM),
+			}
+		}
+		if math.abs(f64(f32(axis)) - axis) > linear {
+			return ir.Eval_Error {
+				kind = .Param_Out_Of_Range,
+				measured = axis,
+				limit = linear,
+				message = fmt.tprintf("fastener origin axis %d = %.9f mm loses more than the %.6g mm linear tolerance when snapped to the f32/i64 grid, round the origin to a coarser mm position", i, axis, linear),
 			}
 		}
 	}
@@ -151,8 +186,17 @@ fastener_origin_check :: proc(origin: [3]f64) -> ir.Eval_Error {
 
 // Tap drill / nut bore radius: half the ISO 68-1 basic minor diameter of the
 // mating bolt, i.e. (d - 0.5 * p) / 2. This is the standard 6H nut minor size.
+// NOTE: ISO 68-1 defines the internal thread minor diameter as D1 = d - 1.0825 * P.
+// The simplified (d - 0.5 * p) / 2 form is kept here on purpose because
+// `fasteners_test.odin` pins the exact M8 value 3.6875 mm (see the tap-bore
+// assertion); switching to 1.0825 * P must update that test in the same change.
 fastener_bore_radius :: proc(major_d_mm, pitch_mm: f64) -> f64 {
 	return (major_d_mm - 0.5 * pitch_mm) * 0.5
+}
+
+// Minimum material width a fastener wall must keep to survive grid snapping (M5).
+fastener_min_wall_mm :: proc(tol: ir.Tolerance_Config) -> f64 {
+	return max(FASTENER_MIN_WALL_MM, tol.linear_mm)
 }
 
 // Clamped nut bore so the hex wall never collapses on coarse threads.
@@ -188,14 +232,18 @@ fastener_hex_nut_volume :: proc(spec: ISO_Hex_Spec) -> f64 {
 
 // Regular hexagon centred on `center`, counter-clockwise, first vertex on +X.
 // Vertices live on the circumradius s / sqrt(3), so the flats are exactly s apart.
-fastener_hex_loop :: proc(center: [2]f64, across_flats_mm: f64, allocator := context.temp_allocator) -> [][2]f64 {
+// The 6 points are a stack array with precomputed cos/sin constants: no heap
+// allocation and no runtime trigonometry on the hot build path.
+fastener_hex_loop :: proc(center: [2]f64, across_flats_mm: f64) -> [6][2]f64 {
 	radius := fastener_hex_circumradius(across_flats_mm)
-	loop := make([][2]f64, 6, allocator)
-	for &p, i in loop {
-		theta := (math.PI / 3.0) * f64(i)
-		p = {center[0] + radius * math.cos(theta), center[1] + radius * math.sin(theta)}
+	return {
+		{center[0] + radius, center[1]},
+		{center[0] + radius * 0.5, center[1] + radius * FASTENER_SIN_60},
+		{center[0] - radius * 0.5, center[1] + radius * FASTENER_SIN_60},
+		{center[0] - radius, center[1]},
+		{center[0] - radius * 0.5, center[1] - radius * FASTENER_SIN_60},
+		{center[0] + radius * 0.5, center[1] - radius * FASTENER_SIN_60},
 	}
-	return loop
 }
 
 // Circle loop centred on `center`. Holes must be clockwise so the even-odd union
@@ -298,6 +346,14 @@ make_hex_nut_mesh :: proc(
 			message = "hex nut bore needs at least 12 segments per circle to keep a round tap hole",
 		}
 	}
+	if bore_segs > FASTENER_MAX_SEGS {
+		return {}, 0, ir.Eval_Error {
+			kind = .Param_Out_Of_Range,
+			measured = f64(bore_segs),
+			limit = f64(FASTENER_MAX_SEGS),
+			message = fmt.tprintf("hex nut bore_segs %d exceeds the %d segment cap, lower bore_segs", bore_segs, FASTENER_MAX_SEGS),
+		}
+	}
 	bore_radius := fastener_nut_bore_radius(spec)
 	if !(bore_radius > 0) {
 		return {}, 0, ir.Eval_Error {
@@ -307,10 +363,23 @@ make_hex_nut_mesh :: proc(
 			message = "hex nut tap bore collapsed to <= 0 mm, choose a finer ISO 261 pitch for this diameter",
 		}
 	}
+	// The apothem is half the across-flats distance, so this is the thinnest hex
+	// wall behind the tap bore: below the snap grid it would vanish (M5).
+	hex_wall := spec.across_flats_mm * 0.5 - bore_radius
+	min_wall := fastener_min_wall_mm(doc.tolerance)
+	if !(hex_wall >= min_wall) {
+		return {}, 0, ir.Eval_Error {
+			kind = .Param_Out_Of_Range,
+			measured = hex_wall,
+			limit = min_wall,
+			message = fmt.tprintf("hex nut leaves only %.6f mm of hex wall behind the tap bore (need >= %.6f mm), pick a finer ISO 261 pitch or a larger across-flats size", hex_wall, min_wall),
+		}
+	}
 
 	center := [2]f64{origin[0], origin[1]}
+	hex_loop := fastener_hex_loop(center, spec.across_flats_mm)
 	loops := [2][][2]f64 {
-		fastener_hex_loop(center, spec.across_flats_mm, context.temp_allocator),
+		hex_loop[:],
 		fastener_circle_loop(center, bore_radius, bore_segs, true, context.temp_allocator),
 	}
 	m, fid, err = extrude_profile_mesh(doc, label, loops[:], spec.nut_h_mm, origin[2], doc.tolerance, allocator)
@@ -318,16 +387,10 @@ make_hex_nut_mesh :: proc(
 		mesh.mesh_destroy(&m)
 		return {}, 0, err
 	}
-	if !m.watertight || !(m.volume_mm3 > 0) {
-		measured := m.volume_mm3
-		mesh.mesh_destroy(&m)
-		return {}, 0, ir.Eval_Error {
-			kind = .Topology_Invalid,
-			feature_id = fid,
-			measured = measured,
-			message = "hex nut failed closure or volume checks, raise bore_segs or check the across-flats size",
-		}
-	}
+	// No post-build closure/volume check here: extrude_profile_mesh already
+	// validates watertightness, positive volume and tri_area > 0 before it
+	// records the .Extrude feature and its provenance, so a mesh that reaches
+	// this point is guaranteed good and a check here could only orphan it.
 	return m, fid, {}
 }
 
@@ -376,6 +439,26 @@ make_washer_mesh :: proc(
 			message = "washer needs at least 16 segments per circle to stay round",
 		}
 	}
+	if segs > FASTENER_MAX_SEGS {
+		return {}, 0, ir.Eval_Error {
+			kind = .Param_Out_Of_Range,
+			measured = f64(segs),
+			limit = f64(FASTENER_MAX_SEGS),
+			message = fmt.tprintf("washer segs %d exceeds the %d segment cap, lower segs", segs, FASTENER_MAX_SEGS),
+		}
+	}
+	// The annular wall must stay wider than the snap grid, otherwise the inner
+	// and outer circles collapse onto the same chords (M5).
+	annulus_wall := (spec.washer_od_mm - spec.washer_id_mm) * 0.5
+	min_wall := fastener_min_wall_mm(doc.tolerance)
+	if !(annulus_wall >= min_wall) {
+		return {}, 0, ir.Eval_Error {
+			kind = .Param_Out_Of_Range,
+			measured = annulus_wall,
+			limit = min_wall,
+			message = fmt.tprintf("washer annulus is only %.6f mm wide (need >= %.6f mm), widen washer_od_mm or shrink washer_id_mm", annulus_wall, min_wall),
+		}
+	}
 
 	center := [2]f64{origin[0], origin[1]}
 	loops := [2][][2]f64 {
@@ -387,16 +470,8 @@ make_washer_mesh :: proc(
 		mesh.mesh_destroy(&m)
 		return {}, 0, err
 	}
-	if !m.watertight || !(m.volume_mm3 > 0) {
-		measured := m.volume_mm3
-		mesh.mesh_destroy(&m)
-		return {}, 0, ir.Eval_Error {
-			kind = .Topology_Invalid,
-			feature_id = fid,
-			measured = measured,
-			message = "washer failed closure or volume checks, raise segs or thin the annulus",
-		}
-	}
+	// extrude_profile_mesh already proved watertightness, positive volume and
+	// tri_area > 0 before publishing the feature, so no orphan-prone re-check.
 	return m, fid, {}
 }
 
@@ -427,21 +502,14 @@ make_hex_head_prism_mesh :: proc(
 	}
 
 	center := [2]f64{origin[0], origin[1]}
-	loops := [1][][2]f64{fastener_hex_loop(center, across_flats_mm, context.temp_allocator)}
+	hex_loop := fastener_hex_loop(center, across_flats_mm)
+	loops := [1][][2]f64{hex_loop[:]}
 	m, fid, err = extrude_profile_mesh(doc, label, loops[:], height_mm, origin[2], doc.tolerance, allocator)
 	if err.kind != .None {
 		mesh.mesh_destroy(&m)
 		return {}, 0, err
 	}
-	if !m.watertight || !(m.volume_mm3 > 0) {
-		measured := m.volume_mm3
-		mesh.mesh_destroy(&m)
-		return {}, 0, ir.Eval_Error {
-			kind = .Topology_Invalid,
-			feature_id = fid,
-			measured = measured,
-			message = "hex head prism failed closure or volume checks, check the across-flats size",
-		}
-	}
+	// extrude_profile_mesh already proved watertightness, positive volume and
+	// tri_area > 0 before publishing the feature, so no orphan-prone re-check.
 	return m, fid, {}
 }

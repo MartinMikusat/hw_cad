@@ -91,6 +91,16 @@ DEVIATION_MAX_SAMPLES     :: 16384
 // Default neutral-axis K-factor shared by the sheet-metal tools; the kernel accepts (0, 1].
 SHEET_DEFAULT_K :: 0.40
 
+// Assembly occurrence report cap: keeps a hostile or mistyped `limit` from materialising a reply
+// proportional to an arbitrary integer.
+ASSEMBLY_DEFAULT_LIMIT :: 100
+ASSEMBLY_MAX_LIMIT     :: 10_000
+
+// Spur-gear tooth window. The involute generator tessellates every tooth flank, so the count is
+// bounded in f64 space BEFORE narrowing to int (NaN/Inf/huge values must never saturate a cast).
+GEAR_MIN_TEETH :: 3
+GEAR_MAX_TEETH :: 4096
+
 Tool_Def :: struct {
 	name:        string `json:"name"`,
 	description: string `json:"description"`,
@@ -181,6 +191,12 @@ json_f64_3 :: proc(v: f64, allocator := context.temp_allocator) -> string {
 	return fmt.aprintf("%.3f", v, allocator = allocator)
 }
 
+// Sub-millisecond timings need six decimals: `%.3f` would round a 0.4 ms GPU kernel to 0.000.
+json_f64_6 :: proc(v: f64, allocator := context.temp_allocator) -> string {
+	if !f64_is_finite(v) { return "null" }
+	return fmt.aprintf("%.6f", v, allocator = allocator)
+}
+
 // Clamps a requested primitive dimension into the supported mm window; 0 marks invalid input.
 primitive_dim_mm :: proc(v: f64) -> f64 {
 	if !f64_is_finite(v) || v <= 0 { return 0 }
@@ -218,6 +234,27 @@ tool_file_read :: proc(path: string, allocator := context.temp_allocator) -> (da
 		return nil, fmt.tprintf("read failed for '%s': %v", path, rerr)
 	}
 	return d, ""
+}
+
+// Trims the redundant "./" prefixes a client may prepend so logically identical paths compare equal.
+tool_path_key :: proc(p: string) -> string {
+	s := p
+	for strings.has_prefix(s, "./") { s = s[2:] }
+	return s
+}
+
+// True when both arguments name the same file: writing an output over the input would truncate the
+// source before it is read, so in-place overwrites are refused instead of silently corrupting data.
+tool_same_path :: proc(a: string, b: string) -> bool {
+	if len(a) == 0 || len(b) == 0 { return false }
+	return tool_path_key(a) == tool_path_key(b)
+}
+
+// Uniform, actionable refusal for tools that accept both an input and an output path.
+tool_overwrite_msg :: proc(in_field: string, in_path: string, out_field: string, allocator := context.temp_allocator) -> string {
+	return fmt.aprintf(
+		"refusing to overwrite the source: '%s' (%s) and '%s' are the same file; choose a different output path",
+		in_path, in_field, out_field, allocator = allocator)
 }
 
 get_str_arg :: proc(args: json.Object, key: string, default_val := "") -> string {
@@ -278,6 +315,11 @@ load_mesh_any :: proc(
 	msg: string,
 	ok: bool,
 ) {
+	// Every importer goes through the same stat gate: directories, devices (/dev/zero), and
+	// oversized files are rejected before any parser can touch them.
+	if guard := tool_file_check(path); len(guard) > 0 {
+		return {}, guard, false
+	}
 	lower := strings.to_lower(path, context.temp_allocator)
 	if strings.has_suffix(lower, ".stl") {
 		return mesh.stl_load_file(path, allocator, check_watertight)
@@ -403,6 +445,48 @@ product_name_of :: proc(f: ^p21.File, start_id: u32) -> string {
 		}
 	}
 	return ""
+}
+
+// Memoised product_name_of: an assembly repeats the same product-definition id many times, so one
+// map per request keeps name resolution linear instead of re-walking the ref chain per occurrence.
+cached_product_name :: proc(
+	f: ^p21.File,
+	cache: ^map[u32]string,
+	pd_id: u32,
+	allocator := context.temp_allocator,
+) -> string {
+	_ = allocator
+	if hit, found := cache[pd_id]; found {
+		return hit
+	}
+	name := product_name_of(f, pd_id)
+	cache[pd_id] = name
+	return name
+}
+
+// The unit extractor falls back to 1.0 when a file declares no unit at all, which would silently
+// mis-scale every reported measurement; callers surface that as a typed error instead.
+step_unit_scale :: proc(f: ^p21.File) -> (scale_mm: f64, msg: string) {
+	has_unit := false
+	for &ent in f.entities {
+		if !ent.is_complex { continue }
+		for j := u32(0); j < ent.parts.count; j += 1 {
+			kind := f.complex_parts[ent.parts.offset + j].type_name
+			if kind == "GLOBAL_UNIT_ASSIGNED_CONTEXT" || kind == "SI_UNIT" || kind == "CONVERSION_BASED_UNIT" {
+				has_unit = true
+				break
+			}
+		}
+		if has_unit { break }
+	}
+	if !has_unit {
+		return 0, "STEP file declares no unit (no GLOBAL_UNIT_ASSIGNED_CONTEXT/SI_UNIT entity); refusing to assume millimetres"
+	}
+	scale_mm, _ = step_brep.detect_unit_scales(f)
+	if !f64_is_finite(scale_mm) || !(scale_mm > 0) {
+		return 0, fmt.tprintf("STEP file has an unusable length unit scale %g; refusing to assume millimetres", scale_mm)
+	}
+	return scale_mm, ""
 }
 
 tools_list_json :: proc(allocator := context.temp_allocator) -> string {
@@ -537,6 +621,9 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		in_p := get_str_arg(args, "path")
 		out_p := get_str_arg(args, "out")
 		if len(in_p) == 0 || len(out_p) == 0 { return wrap("missing path or out", true, allocator) }
+		if tool_same_path(in_p, out_p) {
+			return wrap(tool_overwrite_msg("path", in_p, "out", allocator), true, allocator)
+		}
 		if guard := tool_file_check(in_p); len(guard) > 0 { return wrap(guard, true, allocator) }
 		cfg := render.DEFAULT_SNAPSHOT
 		// Clamp in f64 space first: NaN/huge inputs must never saturate an int conversion.
@@ -546,10 +633,14 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if !f64_is_finite(h_req) { h_req = f64(SNAPSHOT_DEFAULT_H) }
 		cfg.width = int(clamp(w_req, SNAPSHOT_MIN_PX, SNAPSHOT_MAX_PX))
 		cfg.height = int(clamp(h_req, SNAPSHOT_MIN_PX, SNAPSHOT_MAX_PX))
-		switch get_str_arg(args, "mode", "studio") {
+		// An unknown mode is an error, not a silent fall back to studio: the caller would otherwise
+		// receive a plausible PNG that answers a different question.
+		mode_s := get_str_arg(args, "mode", "studio")
+		switch mode_s {
 		case "studio":   cfg.mode = .Studio
 		case "normal":   cfg.mode = .Normal
 		case "overhang": cfg.mode = .DFM_Overhang
+		case: return wrap(fmt.tprintf("unknown mode '%s' (expected studio|normal|overhang)", mode_s), true, allocator)
 		}
 		m, msg, ok := mesh.stl_load_file(in_p, context.temp_allocator, false)
 		if !ok { return wrap(msg, true, allocator) }
@@ -644,8 +735,12 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if perr.message != "" {
 			return wrap(fmt.tprintf("STEP parse error line %d: %s", perr.line, perr.message), true, allocator)
 		}
-		// Only the unit scale is needed here, so skip the full document summary pass.
-		scale, _ := step_brep.detect_unit_scales(&f)
+		// Only the unit scale is needed here, so skip the full document summary pass. A file that
+		// declares no usable unit is an error: assuming 1.0 would mis-scale every extraction.
+		scale, unit_msg := step_unit_scale(&f)
+		if len(unit_msg) > 0 {
+			return wrap(fmt.tprintf("%s: %s", path, unit_msg), true, allocator)
+		}
 		crv_total, crv_ok, crv_fail, crv_rational: int
 		srf_total, srf_ok, srf_fail, srf_rational: int
 		max_degree: int
@@ -678,6 +773,9 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 				if srf.deg_u > max_degree { max_degree = srf.deg_u }
 				if srf.deg_v > max_degree { max_degree = srf.deg_v }
 				if srf.deg_u >= 0 && srf.deg_u < len(deg_hist) { deg_hist[srf.deg_u] += 1 }
+				// V-direction is histogrammed symmetrically, otherwise a surface whose U degree is
+				// low and V degree high would vanish from the reported distribution.
+				if srf.deg_v >= 0 && srf.deg_v < len(deg_hist) { deg_hist[srf.deg_v] += 1 }
 				nurbs.surface_destroy(&srf)
 				continue
 			}
@@ -702,8 +800,11 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if !strings.has_suffix(lower, ".step") && !strings.has_suffix(lower, ".stp") {
 			return wrap("cad_assembly_tree expects a .step or .stp file", true, allocator)
 		}
-		limit := int(get_f64_arg(args, "limit", 100))
-		if limit < 0 { limit = 0 }
+		// The limit is validated in f64 space before narrowing: JSON `limit: 1e300` (or NaN) must
+		// not saturate an int cast, and the reply size is bounded by ASSEMBLY_MAX_LIMIT.
+		limit_req := get_f64_arg(args, "limit", f64(ASSEMBLY_DEFAULT_LIMIT))
+		if !f64_is_finite(limit_req) { limit_req = f64(ASSEMBLY_DEFAULT_LIMIT) }
+		limit := int(clamp(limit_req, 0.0, f64(ASSEMBLY_MAX_LIMIT)))
 		data, rmsg := tool_file_read(path, context.temp_allocator)
 		if len(rmsg) > 0 { return wrap(rmsg, true, allocator) }
 		f: p21.File
@@ -711,10 +812,16 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if perr.message != "" {
 			return wrap(fmt.tprintf("STEP parse error line %d: %s", perr.line, perr.message), true, allocator)
 		}
-		// Only the unit scale is needed here, so skip the full document summary pass.
-		scale, _ := step_brep.detect_unit_scales(&f)
+		// Only the unit scale is needed here, so skip the full document summary pass. A file that
+		// declares no usable unit is an error: assuming 1.0 would mis-scale every transform.
+		scale, unit_msg := step_unit_scale(&f)
+		if len(unit_msg) > 0 {
+			return wrap(fmt.tprintf("%s: %s", path, unit_msg), true, allocator)
+		}
 		instances := step_brep.extract_assembly_transforms(&f, scale, context.temp_allocator)
 		defer delete(instances, context.temp_allocator)
+		// Occurrences share product-definition ids, so one name per pd_id is resolved per request.
+		name_cache := make(map[u32]string, 64, context.temp_allocator)
 		total := len(instances)
 		reported := limit
 		if reported > total { reported = total }
@@ -725,8 +832,8 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			if i > 0 { strings.write_byte(&sb, ',') }
 			fmt.sbprintf(&sb, `{"occ_id":%d,"label":%s,"relating_product":%s,"related_product":%s}`,
 				inst.occ_id, json_quote(inst.name, allocator),
-				json_quote(product_name_of(&f, inst.relating_pd), allocator),
-				json_quote(product_name_of(&f, inst.related_pd), allocator))
+				json_quote(cached_product_name(&f, &name_cache, inst.relating_pd, context.temp_allocator), allocator),
+				json_quote(cached_product_name(&f, &name_cache, inst.related_pd, context.temp_allocator), allocator))
 		}
 		strings.write_string(&sb, "]}")
 		return wrap(strings.to_string(sb), false, allocator)
@@ -746,6 +853,14 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		case "intersect": op = .Intersect
 		case: return wrap(fmt.tprintf("unknown csg op '%s'", op_s), true, allocator)
 		}
+		if tool_same_path(pa, out_p) {
+			return wrap(tool_overwrite_msg("path_a", pa, "out", allocator), true, allocator)
+		}
+		if tool_same_path(pb, out_p) {
+			return wrap(tool_overwrite_msg("path_b", pb, "out", allocator), true, allocator)
+		}
+		if guard := tool_file_check(pa); len(guard) > 0 { return wrap(guard, true, allocator) }
+		if guard := tool_file_check(pb); len(guard) > 0 { return wrap(guard, true, allocator) }
 		ma, msga, oka := mesh.stl_load_file(pa, context.temp_allocator, false)
 		if !oka { return wrap(msga, true, allocator) }
 		mb, msgb, okb := mesh.stl_load_file(pb, context.temp_allocator, false)
@@ -765,6 +880,10 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if len(path) == 0 || len(out_p) == 0 {
 			return wrap("missing required parameter (path, out)", true, allocator)
 		}
+		if tool_same_path(path, out_p) {
+			return wrap(tool_overwrite_msg("path", path, "out", allocator), true, allocator)
+		}
+		if guard := tool_file_check(path); len(guard) > 0 { return wrap(guard, true, allocator) }
 		m, msg, ok := mesh.stl_load_file(path, context.temp_allocator, true)
 		if !ok { return wrap(msg, true, allocator) }
 		if !brep.write_step_ap242_file(out_p, &m, name_p) {
@@ -788,7 +907,8 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		case "ti":     preset = .Ti6Al4V
 		case: return wrap(fmt.tprintf("unknown material '%s'", mat_s), true, allocator)
 		}
-		m, msg, ok := mesh.stl_load_file(path, context.temp_allocator, true)
+		// The schema documents STL *or* OBJ, so the shared extension-dispatching loader is used.
+		m, msg, ok := load_mesh_any(path, context.temp_allocator, true)
 		if !ok { return wrap(msg, true, allocator) }
 		mp := mesh.compute_mass_properties(&m)
 		est := mesh.estimate_material(mp, preset)
@@ -804,7 +924,11 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		path := get_str_arg(args, "path")
 		out_p := get_str_arg(args, "out")
 		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
-		m, msg, ok := mesh.stl_load_file(path, context.temp_allocator, true)
+		// An optional `out` that resolves to `path` would truncate the mesh before it is read.
+		if len(out_p) > 0 && tool_same_path(path, out_p) {
+			return wrap(tool_overwrite_msg("path", path, "out", allocator), true, allocator)
+		}
+		m, msg, ok := load_mesh_any(path, context.temp_allocator, true)
 		if !ok { return wrap(msg, true, allocator) }
 		topo := mesh.mesh_analyze_topology(&m)
 		if len(out_p) > 0 {
@@ -825,7 +949,10 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		path := get_str_arg(args, "path")
 		out_p := get_str_arg(args, "out")
 		if len(path) == 0 || len(out_p) == 0 { return wrap("missing required parameter (path, out)", true, allocator) }
-		m, msg, ok := mesh.stl_load_file(path, context.temp_allocator, true)
+		if tool_same_path(path, out_p) {
+			return wrap(tool_overwrite_msg("path", path, "out", allocator), true, allocator)
+		}
+		m, msg, ok := load_mesh_any(path, context.temp_allocator, true)
 		if !ok { return wrap(msg, true, allocator) }
 		b := mesh.bvh_build(&m, context.temp_allocator)
 		opts := render.DEFAULT_DRAWING_OPTIONS
@@ -837,12 +964,34 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		return wrap(fmt.tprintf("wrote SVG drawing %s (%d tris)", out_p, m.tri_count), false, allocator)
 
 	case "cad_gear":
-		teeth := int(get_f64_arg(args, "teeth"))
-		mod_mm := get_f64_arg(args, "module_mm")
-		width_mm := get_f64_arg(args, "width_mm")
-		bore_r := get_f64_arg(args, "bore_radius_mm", 0.0)
+		// Every knob is validated as f64 FIRST: a NaN/Inf/huge tooth count must never reach an int
+		// cast, and the involute tessellator allocates proportionally to teeth * module.
+		teeth_req := get_f64_arg(args, "teeth", 0.0)
+		mod_req := get_f64_arg(args, "module_mm", 0.0)
+		width_req := get_f64_arg(args, "width_mm", 0.0)
+		bore_req := get_f64_arg(args, "bore_radius_mm", 0.0)
 		out_p := get_str_arg(args, "out")
 		if len(out_p) == 0 { return wrap("missing required parameter 'out'", true, allocator) }
+		if !f64_is_finite(teeth_req) || !(teeth_req >= f64(GEAR_MIN_TEETH) && teeth_req <= f64(GEAR_MAX_TEETH)) {
+			return wrap(fmt.tprintf(
+				"invalid teeth %g (must be a finite integer in [%d, %d])", teeth_req, GEAR_MIN_TEETH, GEAR_MAX_TEETH), true, allocator)
+		}
+		if !f64_is_finite(mod_req) || !(mod_req > 0) {
+			return wrap(fmt.tprintf("invalid module_mm %g (must be finite and > 0 mm)", mod_req), true, allocator)
+		}
+		if !f64_is_finite(width_req) || !(width_req > 0) {
+			return wrap(fmt.tprintf("invalid width_mm %g (must be finite and > 0 mm)", width_req), true, allocator)
+		}
+		if !f64_is_finite(bore_req) || bore_req < 0 {
+			return wrap(fmt.tprintf("invalid bore_radius_mm %g (must be finite and >= 0 mm)", bore_req), true, allocator)
+		}
+		teeth := int(teeth_req)
+		mod_mm := clamp(mod_req, f64(PRIMITIVE_MIN_MM), f64(PRIMITIVE_MAX_MM))
+		width_mm := clamp(width_req, f64(PRIMITIVE_MIN_MM), f64(PRIMITIVE_MAX_MM))
+		bore_r: f64 = 0
+		if bore_req > 0 {
+			bore_r = clamp(bore_req, f64(PRIMITIVE_MIN_MM), f64(PRIMITIVE_MAX_MM))
+		}
 		doc: ir.Document
 		ir.document_init(&doc, "mcp_gear", ir.DEFAULT_TOLERANCE, context.temp_allocator)
 		m, _, gerr := brep.make_involute_spur_gear_mesh(&doc, "spur_gear", teeth, mod_mm, width_mm, 20.0, bore_r, 6, context.temp_allocator)
@@ -909,6 +1058,9 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			return wrap(fmt.tprintf("slice plane z=%.4f mm did not intersect mesh '%s'", z_mm, path), true, allocator)
 		}
 		dxf_out := get_str_arg(args, "dxf_out")
+		if len(dxf_out) > 0 && tool_same_path(path, dxf_out) {
+			return wrap(tool_overwrite_msg("path", path, "dxf_out", allocator), true, allocator)
+		}
 		wrote_dxf := false
 		if len(dxf_out) > 0 {
 			dxf := sketch2d.export_dxf_ascii(sr.loops, "SLICE", true, context.temp_allocator)
@@ -933,6 +1085,10 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			return wrap("missing required parameter (path, out)", true, allocator)
 		}
 		name_p := get_str_arg(args, "name", "hw_cad_part")
+		if tool_same_path(path, out_p) {
+			return wrap(tool_overwrite_msg("path", path, "out", allocator), true, allocator)
+		}
+		if guard := tool_file_check(path); len(guard) > 0 { return wrap(guard, true, allocator) }
 		m, msg, ok := mesh.stl_load_file(path, context.temp_allocator, true)
 		if !ok { return wrap(msg, true, allocator) }
 		if !mesh.threemf_write_file(out_p, &m, name_p) {
@@ -961,6 +1117,10 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 				smooth = x != 0
 			}
 		}
+		if tool_same_path(path, out_p) {
+			return wrap(tool_overwrite_msg("path", path, "out", allocator), true, allocator)
+		}
+		if guard := tool_file_check(path); len(guard) > 0 { return wrap(guard, true, allocator) }
 		m, msg, ok := mesh.stl_load_file(path, context.temp_allocator, false)
 		if !ok { return wrap(msg, true, allocator) }
 		if !mesh.glb_write_file(out_p, &m, "hw_cad_mesh", {0.72, 0.71, 0.68, 1.0}, smooth, 45.0) {
@@ -1017,6 +1177,9 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		res_pitch := f64(vg.pitch_mm)
 		solid_vol := f64(vg.solid_count) * res_pitch * res_pitch * res_pitch
 		out_p := get_str_arg(args, "out_path")
+		if len(out_p) > 0 && tool_same_path(path, out_p) {
+			return wrap(tool_overwrite_msg("path", path, "out_path", allocator), true, allocator)
+		}
 		out_tris := 0
 		out_watertight := false
 		if len(out_p) > 0 {
@@ -1125,6 +1288,18 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		out_stl := get_str_arg(args, "out_stl")
 		out_glb := get_str_arg(args, "out_glb")
 		out_3mf := get_str_arg(args, "out_3mf")
+		// cad_eval may read a .hwcad document from `path`, so no export may target that same file.
+		if len(path) > 0 {
+			if len(out_stl) > 0 && tool_same_path(path, out_stl) {
+				return wrap(tool_overwrite_msg("path", path, "out_stl", allocator), true, allocator)
+			}
+			if len(out_glb) > 0 && tool_same_path(path, out_glb) {
+				return wrap(tool_overwrite_msg("path", path, "out_glb", allocator), true, allocator)
+			}
+			if len(out_3mf) > 0 && tool_same_path(path, out_3mf) {
+				return wrap(tool_overwrite_msg("path", path, "out_3mf", allocator), true, allocator)
+			}
+		}
 		if len(out_stl) > 0 {
 			bin := mesh.stl_encode_binary(&merged, "hw_cad eval", context.temp_allocator)
 			if werr := os.write_entire_file_from_bytes(out_stl, bin); werr != nil {
@@ -1194,6 +1369,9 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		}
 		defer mesh.mesh_destroy(&res.mesh)
 		out_p := get_str_arg(args, "out_path")
+		if len(out_p) > 0 && tool_same_path(path, out_p) {
+			return wrap(tool_overwrite_msg("path", path, "out_path", allocator), true, allocator)
+		}
 		if len(out_p) > 0 {
 			bin := mesh.stl_encode_binary(&res.mesh, "hw_cad simplify", context.temp_allocator)
 			if werr := os.write_entire_file_from_bytes(out_p, bin); werr != nil {
@@ -1238,6 +1416,9 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if !ok { return wrap(load_msg, true, allocator) }
 		defer mesh.mesh_destroy(&m)
 		out_p := get_str_arg(args, "out_gcode")
+		if len(out_p) > 0 && tool_same_path(path, out_p) {
+			return wrap(tool_overwrite_msg("path", path, "out_gcode", allocator), true, allocator)
+		}
 		stats: brep.Toolpath_Stats
 		gcode_bytes := 0
 		if len(out_p) > 0 {
@@ -1287,16 +1468,16 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		b: brep.HE_BRep
 		brep.he_init(&b, context.temp_allocator)
 		defer brep.he_destroy(&b)
-		imported, _, _ := brep.he_from_mesh(&b, &m, 1000.0)
+		imported, open_edges, non_manifold := brep.he_from_mesh(&b, &m, 1000.0)
 		if !imported {
 			return wrap(fmt.tprintf("half-edge import produced no faces for '%s' (%d tris)", path, m.tri_count), true, allocator)
 		}
 		report := brep.he_validate(&b)
 		sb := strings.builder_make(allocator)
 		strings.write_string(&sb, `{`)
-		fmt.sbprintf(&sb, `"verts":%d,"edges":%d,"faces":%d,"halfedges":%d,"euler_chi":%d,"genus_hint":%d,"boundary_halfedges":%d,"non_manifold_edges":%d,"twin_mismatch":%d,"loop_broken":%d,"valid":%v`,
+		fmt.sbprintf(&sb, `"verts":%d,"edges":%d,"faces":%d,"halfedges":%d,"euler_chi":%d,"genus_hint":%d,"open_edges":%d,"import_non_manifold":%d,"boundary_halfedges":%d,"non_manifold_edges":%d,"twin_mismatch":%d,"loop_broken":%d,"valid":%v`,
 			len(b.verts), len(b.edges), len(b.faces), len(b.halfedges),
-			report.euler_chi, report.genus_hint, report.boundary_halfedges,
+			report.euler_chi, report.genus_hint, open_edges, non_manifold, report.boundary_halfedges,
 			report.non_manifold_edges, report.twin_mismatch, report.loop_broken, report.valid)
 		strings.write_string(&sb, "}")
 		return wrap(strings.to_string(sb), false, allocator)
@@ -1312,6 +1493,9 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			return wrap(fmt.tprintf("cad_dxf_extrude expects a .dxf file, got '%s'", path), true, allocator)
 		}
 		if guard := tool_file_check(path); len(guard) > 0 { return wrap(guard, true, allocator) }
+		if tool_same_path(path, out_p) {
+			return wrap(tool_overwrite_msg("path", path, "out_path", allocator), true, allocator)
+		}
 		// The height is validated in f64 space, then clamped so tessellation stays bounded.
 		h_req := get_f64_arg(args, "height_mm", 0.0)
 		if !f64_is_finite(h_req) || !(h_req > 0) {
@@ -1404,6 +1588,9 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		}
 		name_p := get_str_arg(args, "name", "hw_cad_part")
 		if guard := tool_file_check(path); len(guard) > 0 { return wrap(guard, true, allocator) }
+		if tool_same_path(path, out_p) {
+			return wrap(tool_overwrite_msg("path", path, "out_path", allocator), true, allocator)
+		}
 		lower := strings.to_lower(out_p, context.temp_allocator)
 		format := ""
 		if strings.has_suffix(lower, ".stl") {
@@ -1487,9 +1674,13 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		// The report clones every part name, so it must be released through bom_destroy.
 		report := brep.build_step_bom(&f, context.temp_allocator)
 		defer brep.bom_destroy(&report)
-		table := brep.bom_format_markdown(&report, context.temp_allocator)
+		// Only the requested renderer runs: building the Markdown table just to discard it doubles
+		// the work on large assemblies.
+		table: string
 		if format == "csv" {
 			table = brep.bom_format_csv(&report, context.temp_allocator)
+		} else {
+			table = brep.bom_format_markdown(&report, context.temp_allocator)
 		}
 		sb := strings.builder_make(allocator)
 		strings.write_string(&sb, `{"path":`)
@@ -1747,7 +1938,7 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			stats.zero_draft_tris, stats.bed_contact_tris)
 		strings.write_string(&sb, json_f64_3(stats.bed_area_mm2, allocator))
 		strings.write_string(&sb, `,"gpu_ms":`)
-		strings.write_string(&sb, json_f64_3(stats.gpu_ms, allocator))
+		strings.write_string(&sb, json_f64_6(stats.gpu_ms, allocator))
 		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
 
@@ -2062,6 +2253,16 @@ handle_request :: proc(line: string, allocator := context.temp_allocator) -> str
 	return make_error_json(id_raw, -32601, fmt.tprintf("method not found: %s", method), allocator)
 }
 
+// Discards the tail of an oversized request up to and including the next newline, so the session can
+// keep serving instead of desynchronising on a line the fixed buffer cannot hold.
+drain_stdio_line :: proc(r: ^bufio.Reader) -> bool {
+	for {
+		b, err := bufio.reader_read_byte(r)
+		if err != nil { return false }
+		if b == '\n' { return true }
+	}
+}
+
 serve_stdio :: proc() {
 	r: bufio.Reader
 	buf: [1 << 20]byte
@@ -2069,6 +2270,24 @@ serve_stdio :: proc() {
 	out_stream := os.to_stream(os.stdout)
 	for {
 		line, rerr := bufio.reader_read_string(&r, '\n', context.temp_allocator)
+		// A line longer than the read buffer surfaces as Buffer_Full: the rest of that line is
+		// drained, one JSON-RPC parse error is emitted, and the loop continues (never fatal).
+		if rerr == io.Error.Buffer_Full {
+			drained := drain_stdio_line(&r)
+			reply := make_error_json("null", -32700, "request too large", context.temp_allocator)
+			_, werr := io.write_string(out_stream, reply)
+			if werr == .None { werr = io.write_byte(out_stream, '\n') }
+			if werr == .None { werr = io.flush(out_stream) }
+			if werr != .None {
+				fmt.eprintln(fmt.tprintf("mcp: stdout write failed (%v); stopping server", werr))
+				free_all(context.temp_allocator)
+				break
+			}
+			fmt.eprintln(fmt.tprintf("mcp: dropped request larger than %d bytes (%d buffered)", len(buf), len(line)))
+			free_all(context.temp_allocator)
+			if !drained { break }
+			continue
+		}
 		trimmed := strings.trim_space(line)
 		if len(trimmed) > 0 {
 			reply := handle_request(trimmed, context.temp_allocator)
@@ -2086,7 +2305,7 @@ serve_stdio :: proc() {
 		}
 		free_all(context.temp_allocator)
 		if rerr != nil {
-			// EOF ends the session quietly; any other read error (e.g. an oversized line) is logged.
+			// EOF ends the session quietly; any other read error is logged then stops the loop.
 			if rerr != io.Error.EOF && len(line) > 0 {
 				fmt.eprintln(fmt.tprintf("mcp: request dropped after %d bytes: %v", len(line), rerr))
 			}
