@@ -2,7 +2,6 @@ package mesh
 
 import "core:fmt"
 import "core:math"
-import "core:os"
 import "core:strings"
 
 // Role: Crease-aware smooth vertex normals and Wavefront OBJ export for Tri_Mesh.
@@ -498,15 +497,5 @@ obj_write_file :: proc(
 	if len(txt) == 0 {
 		return false
 	}
-	tmp_path := strings.concatenate({path, ".tmp"}, context.temp_allocator)
-	defer delete(tmp_path, context.temp_allocator)
-	if os.write_entire_file_from_string(tmp_path, txt) != nil {
-		_ = os.remove(tmp_path)
-		return false
-	}
-	if os.rename(tmp_path, path) != nil {
-		_ = os.remove(tmp_path)
-		return false
-	}
-	return true
+	return mesh_write_file_atomic(path, transmute([]byte)txt)
 }

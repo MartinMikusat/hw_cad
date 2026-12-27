@@ -2,7 +2,6 @@ package render
 
 import "core:fmt"
 import "core:math"
-import "core:os"
 import "core:strings"
 
 // Role: Swiss-Grid Dark differential scorecard — one 800 x 460 sheet that answers
@@ -925,16 +924,5 @@ write_diff_report_svg :: proc(path: string, data: Diff_SVG_Data) -> bool {
 	if len(doc) == 0 {
 		return false
 	}
-	// Atomic temp-then-rename write so a failure never leaves a truncated SVG file.
-	tmp_path := strings.concatenate({path, ".tmp"}, context.temp_allocator)
-	defer delete(tmp_path, context.temp_allocator)
-	if os.write_entire_file_from_string(tmp_path, doc) != nil {
-		_ = os.remove(tmp_path)
-		return false
-	}
-	if os.rename(tmp_path, path) != nil {
-		_ = os.remove(tmp_path)
-		return false
-	}
-	return true
+	return render_write_file_atomic(path, doc)
 }

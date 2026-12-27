@@ -2,7 +2,6 @@ package mesh
 
 import "core:fmt"
 import "core:math"
-import "core:os"
 import "core:strings"
 
 // Role: Pure-Odin glTF 2.0 Binary (.glb) exporter for Tri_Mesh.
@@ -451,15 +450,5 @@ glb_write_file :: proc(
 		return false
 	}
 	defer delete(buf)
-	tmp_path := strings.concatenate({path, ".tmp"}, context.temp_allocator)
-	defer delete(tmp_path, context.temp_allocator)
-	if os.write_entire_file_from_bytes(tmp_path, buf) != nil {
-		_ = os.remove(tmp_path)
-		return false
-	}
-	if os.rename(tmp_path, path) != nil {
-		_ = os.remove(tmp_path)
-		return false
-	}
-	return true
+	return mesh_write_file_atomic(path, buf)
 }

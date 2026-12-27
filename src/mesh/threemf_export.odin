@@ -2,7 +2,6 @@ package mesh
 
 import "core:fmt"
 import "core:math"
-import "core:os"
 import "core:strings"
 
 // Role: Pure-Odin 3MF (`.3mf`) model archive exporter for Tri_Mesh.
@@ -630,17 +629,5 @@ threemf_write_file :: proc(path: string, m: ^Tri_Mesh, name := "hw_cad_part") ->
 	if len(buf) == 0 {
 		return false
 	}
-	// Write beside the destination and rename over it, so an interrupted or failed write can never
-	// truncate a good archive that is already on disk. The scratch name is released on both paths.
-	tmp_path := strings.concatenate({path, ".tmp"}, context.temp_allocator)
-	defer delete(tmp_path, context.temp_allocator)
-	if os.write_entire_file_from_bytes(tmp_path, buf) != nil {
-		_ = os.remove(tmp_path)
-		return false
-	}
-	if os.rename(tmp_path, path) != nil {
-		_ = os.remove(tmp_path)
-		return false
-	}
-	return true
+	return mesh_write_file_atomic(path, buf)
 }
