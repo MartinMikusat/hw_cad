@@ -56,5 +56,8 @@
 - [x] Fix bowtie bug in trimmed STEP `B_SPLINE_CURVE_WITH_KNOTS` edge sampling (`src/step_brep/face_loops.odin`: closest-parameter inversion on `[u0, u1]`); re-swept all 609 files: **606/609 OK (0 err)**, **261,464/261,838 faces (99.86%, 374 genuine sliver skips)** in 31.8 s.
 - [x] Add 3D transforms, winding-safe mirror, linear/circular patterns, and parametric ISO involute spur gear builder (`src/brep/patterns.odin`) + `hw_cad gear` CLI.
 - [x] Add pure-Odin glTF 2.0 Binary (`.glb`) exporter (`src/mesh/glb_export.odin` — validated JSON chunk, aligned BIN bufferViews, PBR material, smooth/flat normals) + `hw_cad export-glb` CLI.
+- [x] Add 4-view third-angle orthographic hidden-line SVG engineering drawing generator (`src/render/drawing.odin` — FRONT/TOP/RIGHT/ISO, BVH occlusion dashed hidden lines, bounding dimensions, Swiss-grid title block) + `hw_cad drawing` CLI.
+- [x] Add origin-shifted Mirtich/Eberly 3D inertia tensor, center of mass, and material mass/cost estimator (`src/mesh/mass_props.odin` — 8 engineering presets) + `hw_cad mass` CLI.
+- [x] Add live interactive Metal Z-section cutaway plane (`[`/`]`, `--clip-z FRAC`) with amber cut-edge highlight to `tools/viewer/`.
 - [ ] Continue `references/usd-brep` port: general trimmed NURBS surface-surface intersection & B-rep boolean parity against `acid-1` to `acid-10` / `arris` blend operand pairs, plus `extrude`/`revolve`/`loft`/`sweep`/`shell`/CSG ops in `evaluate_document`.
 - [ ] Close remaining 244/261,838 (0.09%) STEP tessellation skips (starting with `hd17-output-preloader.step` 30 cylinder faces) and add true curved-face boundary loop clipping for zero-gap rendering.

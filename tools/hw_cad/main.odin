@@ -35,6 +35,8 @@ print_usage :: proc() {
 	fmt.println("  hw_cad gear <teeth> <module_mm> <width_mm> <bore_r_mm> <out.stl>")
 	fmt.println("  hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>")
 	fmt.println("  hw_cad repair <in.stl|in.obj> [out.stl]")
+	fmt.println("  hw_cad mass <in.stl|in.obj> [--material pla|petg|abs|pa12|al6061|steel|brass|ti]")
+	fmt.println("  hw_cad drawing <in.stl|in.obj> <out.svg> [--title T] [--part P]")
 	fmt.println("  hw_cad interference <a.stl> <b.stl> [--dx N] [--dy N] [--dz N]")
 	fmt.println("  hw_cad snapshot <file.stl> <out.png> [--width N] [--height N] [--mode studio|normal|overhang] [--az DEG] [--el DEG]")
 	fmt.println("  hw_cad convert <in.hwcad|in.hwcb> <out.hwcb|out.hwcad>")
@@ -492,6 +494,77 @@ cmd_asm_tree :: proc(args: []string) -> int {
 	return 0
 }
 
+cmd_drawing :: proc(args: []string) -> int {
+	if len(args) < 2 { fmt.eprintln("usage: hw_cad drawing <in.stl|in.obj> <out.svg> [--title T] [--part P]"); return 2 }
+	opts := render.DEFAULT_DRAWING_OPTIONS
+	for i := 2; i + 1 < len(args); i += 1 {
+		switch args[i] {
+		case "--title": opts.title = args[i + 1]; i += 1
+		case "--part":  opts.part_number = args[i + 1]; i += 1
+		}
+	}
+	lower := strings.to_lower(args[0], context.temp_allocator)
+	m: mesh.Tri_Mesh
+	msg: string
+	ok: bool
+	if strings.has_suffix(lower, ".obj") {
+		m, msg, ok = mesh.obj_load_file(args[0], context.allocator, true)
+	} else {
+		m, msg, ok = mesh.stl_load_file(args[0], context.allocator, true)
+	}
+	if !ok { fmt.eprintln("error:", msg); return 1 }
+	defer mesh.mesh_destroy(&m)
+	b := mesh.bvh_build(&m)
+	defer mesh.bvh_destroy(&b)
+	if !render.write_engineering_drawing_svg(args[1], &m, &b, opts) {
+		fmt.eprintln("error: SVG drawing export failed")
+		return 1
+	}
+	fmt.printf("Wrote drawing: %s (%d tris, %.1fx%.1f mm sheet)\n", args[1], m.tri_count, opts.width_mm, opts.height_mm)
+	return 0
+}
+
+cmd_mass :: proc(args: []string) -> int {
+	if len(args) < 1 { fmt.eprintln("usage: hw_cad mass <in.stl|in.obj> [--material pla|petg|abs|pa12|al6061|steel|brass|ti]"); return 2 }
+	preset := mesh.Material_Preset.PLA
+	for i := 1; i + 1 < len(args); i += 1 {
+		if args[i] == "--material" {
+			switch strings.to_lower(args[i + 1], context.temp_allocator) {
+			case "pla":    preset = .PLA
+			case "petg":   preset = .PETG
+			case "abs":    preset = .ABS
+			case "pa12":   preset = .PA12
+			case "al6061": preset = .Al6061
+			case "steel":  preset = .Steel_304
+			case "brass":  preset = .Brass
+			case "ti":     preset = .Ti6Al4V
+			case: fmt.eprintln("error: unknown material:", args[i + 1]); return 2
+			}
+			i += 1
+		}
+	}
+	lower := strings.to_lower(args[0], context.temp_allocator)
+	m: mesh.Tri_Mesh
+	msg: string
+	ok: bool
+	if strings.has_suffix(lower, ".obj") {
+		m, msg, ok = mesh.obj_load_file(args[0], context.allocator, true)
+	} else {
+		m, msg, ok = mesh.stl_load_file(args[0], context.allocator, true)
+	}
+	if !ok { fmt.eprintln("error:", msg); return 1 }
+	defer mesh.mesh_destroy(&m)
+	mp := mesh.compute_mass_properties(&m)
+	est := mesh.estimate_material(mp, preset)
+	info := mesh.material_info(preset)
+	fmt.printf("mass: %s (material=%s, rho=%.2f g/cm^3)\n", args[0], info.name, info.density_g_cm3)
+	fmt.printf("  vol=%.3f mm^3  area=%.3f mm^2  mass=%.2f g (%.4f kg)  est_cost=$%.2f\n",
+		mp.volume_mm3, mp.surface_area_mm2, est.mass_g, est.mass_kg, est.est_cost_usd)
+	fmt.printf("  centroid=(%.3f, %.3f, %.3f) mm\n", mp.centroid_mm[0], mp.centroid_mm[1], mp.centroid_mm[2])
+	fmt.printf("  I_com (g*mm^2): Ixx=%.2f Iyy=%.2f Izz=%.2f\n", est.inertia_g_mm2[0][0], est.inertia_g_mm2[1][1], est.inertia_g_mm2[2][2])
+	return 0
+}
+
 cmd_repair :: proc(args: []string) -> int {
 	if len(args) < 1 { fmt.eprintln("usage: hw_cad repair <in.stl|in.obj> [out.stl]"); return 2 }
 	lower := strings.to_lower(args[0], context.temp_allocator)
@@ -700,6 +773,10 @@ main :: proc() {
 		code = cmd_csg(os.args[2:])
 	case "repair":
 		code = cmd_repair(os.args[2:])
+	case "mass":
+		code = cmd_mass(os.args[2:])
+	case "drawing":
+		code = cmd_drawing(os.args[2:])
 	case "interference":
 		code = cmd_interference(os.args[2:])
 	case "mcp":

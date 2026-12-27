@@ -13,6 +13,7 @@ struct Uniforms {
     float4   rim_mode;     // xyz = rim_dir, w = mode (as float: 0/1/2)
     float4   cam_pos;      // xyz = cam_pos, w = grid_step_mm
     float4   base_color;   // xyz = albedo, w = grid_radius_mm
+    float4   clip_params;  // x = clip_z_mm, y = clip_enabled (0/1), z = band_mm
 };
 
 struct Varyings {
@@ -40,6 +41,9 @@ fragment float4 cad_fs(
     constant Uniforms& u         [[buffer(1)]],
     bool is_front                [[front_facing]])
 {
+    if (u.clip_params.y > 0.5 && in.world_pos.z > u.clip_params.x) {
+        discard_fragment();
+    }
     float3 n = normalize(in.world_normal);
     if (!is_front) {
         n = -n;
@@ -51,7 +55,11 @@ fragment float4 cad_fs(
 
     float3 view_dir = normalize(u.cam_pos.xyz - in.world_pos);
     float3 albedo = u.base_color.xyz;
-    if (mode == 2u && in.world_pos.z > u.fill_zfloor.w && in.world_normal.z < u.key_overhang.w) {
+    if (u.clip_params.y > 0.5 && (u.clip_params.x - in.world_pos.z) < u.clip_params.z) {
+        albedo = float3(0.95, 0.58, 0.14); // Section-cut amber highlight band
+    } else if (!is_front && u.clip_params.y > 0.5) {
+        albedo = float3(0.28, 0.34, 0.42); // Distinct cool interior wall tone
+    } else if (mode == 2u && in.world_pos.z > u.fill_zfloor.w && in.world_normal.z < u.key_overhang.w) {
         albedo = float3(0.92, 0.16, 0.12);
     }
 

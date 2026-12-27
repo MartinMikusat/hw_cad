@@ -34,8 +34,9 @@ Uniforms :: struct #align(16) {
 	rim_mode:     [4]f32,
 	cam_pos:      [4]f32,
 	base_color:   [4]f32,
+	clip_params:  [4]f32,
 }
-#assert(size_of(Uniforms) == 144)
+#assert(size_of(Uniforms) == 160)
 
 App :: struct {
 	mesh_data:    mesh.Tri_Mesh,
@@ -50,6 +51,7 @@ App :: struct {
 	smooth:       bool,
 	wireframe:    bool,
 	show_grid:    bool,
+	clip_frac:    f32, // 1.0 = disabled, < 1.0 = slice at bounds_min.z + frac * extent_z
 	step_res:     int,
 	dragging:     bool,
 	panning:      bool,
@@ -316,6 +318,12 @@ make_uniforms :: proc(app: ^App, w, h: int) -> Uniforms {
 	case:                  grid_step = 50.0
 	}
 
+	z_min := app.mesh_data.bounds_min[2]
+	z_ext := max(app.mesh_data.bounds_max[2] - z_min, 0.001)
+	clip_on := f32(1.0) if app.clip_frac < 0.999 else f32(0.0)
+	clip_z := z_min + clamp(app.clip_frac, 0.02, 1.0) * z_ext
+	band_mm := max(z_ext * 0.015, 0.12)
+
 	return Uniforms{
 		mvp          = mvp,
 		key_overhang = {kdir.x, kdir.y, kdir.z, -math.sin(f32(45.0 * math.PI / 180.0))},
@@ -323,6 +331,7 @@ make_uniforms :: proc(app: ^App, w, h: int) -> Uniforms {
 		rim_mode     = {rdir.x, rdir.y, rdir.z, f32(app.mode)},
 		cam_pos      = {cam_pos.x, cam_pos.y, cam_pos.z, grid_step},
 		base_color   = {0.72, 0.71, 0.68, grid_rad},
+		clip_params  = {clip_z, clip_on, band_mm, 0},
 	}
 }
 
@@ -409,11 +418,14 @@ on_frame :: proc(f: ^platform.Frame) -> bool {
 			case .S: app.smooth = !app.smooth
 			case .W: app.wireframe = !app.wireframe
 			case .G: app.show_grid = !app.show_grid
+			case .Left_Bracket:  app.clip_frac = clamp(app.clip_frac - 0.05, 0.05, 1.0)
+			case .Right_Bracket: app.clip_frac = clamp(app.clip_frac + 0.05, 0.05, 1.0)
 			case .R:
 				app.azimuth_deg = 42.0
 				app.elevation_deg = 24.0
 				app.zoom = 1.0
 				app.pan = {0, 0}
+				app.clip_frac = 1.0
 			case .Escape:
 				os.exit(0)
 			case:
@@ -486,6 +498,7 @@ main :: proc() {
 		zoom          = 1.0,
 		smooth        = true,
 		show_grid     = true,
+		clip_frac     = 1.0,
 		step_res      = 12,
 	}
 	for i := 2; i < len(os.args); i += 1 {
@@ -494,6 +507,7 @@ main :: proc() {
 		case "--flat":     app.smooth = false
 		case "--wire":     app.wireframe = true
 		case "--no-grid":  app.show_grid = false
+		case "--clip-z":   if i + 1 < len(os.args) { app.clip_frac, _ = strconv.parse_f32(os.args[i + 1]); i += 1 }
 		case "--png":      if i + 1 < len(os.args) { png_path = os.args[i + 1]; i += 1 }
 		case "--width":    if i + 1 < len(os.args) { width, _ = strconv.parse_int(os.args[i + 1]); i += 1 }
 		case "--height":   if i + 1 < len(os.args) { height, _ = strconv.parse_int(os.args[i + 1]); i += 1 }
