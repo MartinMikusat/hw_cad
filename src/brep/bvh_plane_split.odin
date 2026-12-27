@@ -442,9 +442,55 @@ bps_emit_cap :: proc(poly: []BPS_Pt, i0, i1, i2: int, out_tris: ^[dynamic][3][3]
 	append(out_tris, [3][3]f64{a.p, b.p, c.p})
 }
 
-// Ear clipping for a general (convex or concave) simple CCW polygon. Collinear / bridge corners
-// are dropped without emitting, and a stalled ring falls back to a fan so the routine always
-// terminates with a full triangulation.
+// Fast, exact, T-junction-free cap for convex rings (including rings with collinear side
+// midpoints): a centroid fan keeps every single boundary vertex intact with zero slivers.
+@(private = "file")
+bps_try_convex_fan :: proc(poly: []BPS_Pt, idx: []int, out_tris: ^[dynamic][3][3]f64) -> bool {
+	rem := len(idx)
+	if rem < 3 {
+		return false
+	}
+	has_pos := false
+	for k in 0 ..< rem {
+		a := poly[idx[(k + rem - 1) % rem]]
+		b := poly[idx[k]]
+		c := poly[idx[(k + 1) % rem]]
+		cr := (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+		if cr < -BPS_AREA_TOL {
+			return false
+		}
+		if cr > BPS_AREA_TOL {
+			has_pos = true
+		}
+	}
+	if !has_pos {
+		return false
+	}
+	cx, cy := 0.0, 0.0
+	cp: [3]f64
+	inv_n := 1.0 / f64(rem)
+	for k in 0 ..< rem {
+		pk := poly[idx[k]]
+		cx += pk.x
+		cy += pk.y
+		cp += pk.p
+	}
+	cp *= inv_n
+	cx *= inv_n
+	cy *= inv_n
+	for k in 0 ..< rem {
+		a := poly[idx[k]]
+		b := poly[idx[(k + 1) % rem]]
+		cr := (a.x - cx) * (b.y - cy) - (a.y - cy) * (b.x - cx)
+		if cr > BPS_AREA_TOL {
+			append(out_tris, [3][3]f64{cp, a.p, b.p})
+		}
+	}
+	return true
+}
+
+// Ear clipping for a general (convex or concave) simple CCW polygon. Convex rings (or convex
+// remainders) finish through a centroid fan so collinear midpoints never punch T-junctions.
 @(private = "file")
 bps_ear_clip :: proc(poly: []BPS_Pt, out_tris: ^[dynamic][3][3]f64, alloc: type_of(context.allocator)) {
 	n := len(poly)
@@ -459,6 +505,9 @@ bps_ear_clip :: proc(poly: []BPS_Pt, out_tris: ^[dynamic][3][3]f64, alloc: type_
 	}
 	guard := 0
 	for rem > 3 {
+		if bps_try_convex_fan(poly, idx[:rem], out_tris) {
+			return
+		}
 		guard += 1
 		if guard > n * 3 + 16 {
 			break
@@ -481,7 +530,14 @@ bps_ear_clip :: proc(poly: []BPS_Pt, out_tris: ^[dynamic][3][3]f64, alloc: type_
 				if v == i0 || v == i1 || v == i2 {
 					continue
 				}
-				if bps_point_in_tri(poly[v], a, b, c) {
+				// Skip duplicate bridge-seam copies of the ear's own three corners.
+				pv := poly[v]
+				if (math.abs(pv.x - a.x) <= 1e-9 && math.abs(pv.y - a.y) <= 1e-9) ||
+				   (math.abs(pv.x - b.x) <= 1e-9 && math.abs(pv.y - b.y) <= 1e-9) ||
+				   (math.abs(pv.x - c.x) <= 1e-9 && math.abs(pv.y - c.y) <= 1e-9) {
+					continue
+				}
+				if bps_point_in_tri(pv, a, b, c) {
 					blocked = true
 					break
 				}
@@ -585,7 +641,7 @@ bps_merge_hole :: proc(
 	for k in 0 ..= best_i {
 		append(&rest, outer[k])
 	}
-	for k in 0 ..< hn {
+	for k in 0 ..= hn {
 		append(&rest, hole[(best_j + k) % hn])
 	}
 	append(&rest, outer[best_i])

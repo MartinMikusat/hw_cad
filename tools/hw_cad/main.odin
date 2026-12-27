@@ -20,7 +20,7 @@ import "hwcad:step_brep"
 import p21 "hwcad:step_p21"
 
 // Role: Unified native hw_cad CLI (zero Python).
-// Wiring: Dispatches info, dfm, batch-dfm, step-to-stl, nurbs-info, asm-tree, eval, interference, snapshot, convert, primitive, bolt-plate, grid-plate, solve-sketch, and mcp.
+// Wiring: Dispatches info, dfm, batch-dfm, step-to-stl, nurbs-info, asm-tree, eval, interference, snapshot, convert, primitive, bolt-plate, grid-plate, heal, split, reverse, solve-sketch, and mcp.
 
 print_usage :: proc() {
 	fmt.println("hw_cad — Apple Silicon-native CAD CLI (Odin)")
@@ -54,6 +54,8 @@ print_usage :: proc() {
 	fmt.println("  hw_cad enclosure <w> <d> <h> <wall> <floor> <out.stl> [--corner R] [--standoff-r R] [--standoff-h H] [--bore-r R] [--inset M] [--segs N]")
 	fmt.println("  hw_cad gt2-pulley <teeth> <belt_w> <bore_r> <out.stl> [--pitch P] [--flange-t T] [--flange-add A]")
 	fmt.println("  hw_cad heal <in.stl|in.obj|in.3mf> [out.stl] [--tol MM]")
+	fmt.println("  hw_cad split <in.stl|in.obj|in.3mf> --origin x,y,z --normal nx,ny,nz [--pos pos.stl] [--neg neg.stl] [--eps E]")
+	fmt.println("  hw_cad reverse <in.stl|in.obj|in.3mf> <out.hwcad> [--name N] [--pad MM] [--no-params]")
 	fmt.println("  hw_cad solve-sketch <spec.txt> [--svg out.svg] [--tol E] [--max-iters N]")
 	fmt.println("  hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>")
 	fmt.println("  hw_cad repair <in.stl|in.obj> [out.stl]")
@@ -781,6 +783,188 @@ cmd_heal :: proc(args: []string) -> int {
 		}
 		fmt.printf("  wrote STL: %s (%d tris)\n", out_path, res.mesh_data.tri_count)
 	}
+	return 0
+}
+
+// cli_load_mesh_any dispatches on the extension exactly like cmd_heal, so every mesh-taking
+// subcommand accepts the same `.stl` / `.obj` / `.3mf` inputs. The caller owns the returned mesh.
+cli_load_mesh_any :: proc(path: string) -> (m: mesh.Tri_Mesh, msg: string, ok: bool) {
+	lower := strings.to_lower(path, context.temp_allocator)
+	if strings.has_suffix(lower, ".obj") {
+		return mesh.obj_load_file(path, context.allocator, true)
+	}
+	if strings.has_suffix(lower, ".3mf") {
+		return mesh.threemf_load_file(path, context.allocator, true)
+	}
+	return mesh.stl_load_file(path, context.allocator, true)
+}
+
+// split_parse_vec3 parses an "x,y,z" f64 triple. A rejected token names the offending argument,
+// so a typo can never silently split on a zero vector or a wrong plane origin.
+split_parse_vec3 :: proc(token, label: string) -> (v: [3]f64, ok: bool) {
+	comps: [3]string
+	n := 0
+	start := 0
+	for i in 0 ..= len(token) {
+		if i < len(token) && token[i] != ',' {
+			continue
+		}
+		if n >= 3 {
+			fmt.eprintln("error:", label, "must be x,y,z, got", token)
+			return {}, false
+		}
+		comps[n] = token[start:i]
+		n += 1
+		start = i + 1
+	}
+	if n != 3 {
+		fmt.eprintln("error:", label, "must be x,y,z, got", token)
+		return {}, false
+	}
+	for k in 0 ..< 3 {
+		num, num_ok := strconv.parse_f64(strings.trim_space(comps[k]))
+		if !num_ok {
+			fmt.eprintln("error:", label, "component must be a number, got", comps[k])
+			return {}, false
+		}
+		v[k] = num
+	}
+	return v, true
+}
+
+SPLIT_DEFAULT_EPS :: 1e-7
+
+// reverse defaults mirror the MCP `cad_recognize_features` tool so CLI and MCP agree on which
+// tessellated faces count as planar vs. smooth.
+REVERSE_PLANAR_DEG :: 2.0
+REVERSE_SMOOTH_DEG :: 30.0
+
+cmd_split :: proc(args: []string) -> int {
+	if len(args) < 1 {
+		fmt.eprintln("usage: hw_cad split <in.stl|in.obj|in.3mf> --origin x,y,z --normal nx,ny,nz [--pos pos.stl] [--neg neg.stl] [--eps E]")
+		return 2
+	}
+	in_path := args[0]
+	origin := [3]f64{}
+	normal := [3]f64{}
+	pos_out := ""
+	neg_out := ""
+	eps := SPLIT_DEFAULT_EPS
+	for i := 1; i < len(args); i += 1 {
+		switch args[i] {
+		case "--origin":
+			if i + 1 >= len(args) { fmt.eprintln("error: --origin requires x,y,z"); return 2 }
+			v, vok := split_parse_vec3(args[i + 1], "--origin")
+			if !vok { return 2 }
+			origin = v
+			i += 1
+		case "--normal":
+			if i + 1 >= len(args) { fmt.eprintln("error: --normal requires nx,ny,nz"); return 2 }
+			v, vok := split_parse_vec3(args[i + 1], "--normal")
+			if !vok { return 2 }
+			normal = v
+			i += 1
+		case "--pos":
+			if i + 1 >= len(args) { fmt.eprintln("error: --pos requires a path"); return 2 }
+			pos_out = args[i + 1]
+			i += 1
+		case "--neg":
+			if i + 1 >= len(args) { fmt.eprintln("error: --neg requires a path"); return 2 }
+			neg_out = args[i + 1]
+			i += 1
+		case "--eps":
+			if i + 1 >= len(args) { fmt.eprintln("error: --eps requires a number"); return 2 }
+			if !plate_set_f64(args[i + 1], "--eps", &eps) { return 2 }
+			i += 1
+		case:
+			fmt.eprintln("error: unknown option:", args[i])
+			return 2
+		}
+	}
+	if normal == ([3]f64{}) {
+		fmt.eprintln("error: --normal nx,ny,nz is required (a zero normal has no plane)")
+		return 2
+	}
+	m, msg, lok := cli_load_mesh_any(in_path)
+	if !lok { fmt.eprintln("error:", msg); return 1 }
+	defer mesh.mesh_destroy(&m)
+
+	res, sok := brep.split_mesh_by_plane(&m, origin, normal, eps)
+	if !sok {
+		fmt.eprintln("error: plane split failed: empty mesh, degenerate normal, or non-finite plane")
+		return 1
+	}
+	defer brep.plane_split_result_destroy(&res)
+
+	fmt.printf("split: cut_area=%.3f mm^2 cut_segs=%d cap_loops=%d | pos: tris=%d wt=%v vol=%.3f | neg: tris=%d wt=%v vol=%.3f\n",
+		res.cut_area, res.cut_segs, res.cap_loops,
+		res.pos.tri_count, res.pos.watertight, res.pos.volume_mm3,
+		res.neg.tri_count, res.neg.watertight, res.neg.volume_mm3)
+
+	if len(pos_out) > 0 {
+		buf := mesh.stl_encode_binary(&res.pos, "hw_cad_split_pos", context.temp_allocator)
+		if werr := os.write_entire_file_from_bytes(pos_out, buf); werr != nil {
+			fmt.eprintln("error: failed to write pos STL:", pos_out)
+			return 1
+		}
+		fmt.printf("  wrote pos STL: %s (%d tris)\n", pos_out, res.pos.tri_count)
+	}
+	if len(neg_out) > 0 {
+		buf := mesh.stl_encode_binary(&res.neg, "hw_cad_split_neg", context.temp_allocator)
+		if werr := os.write_entire_file_from_bytes(neg_out, buf); werr != nil {
+			fmt.eprintln("error: failed to write neg STL:", neg_out)
+			return 1
+		}
+		fmt.printf("  wrote neg STL: %s (%d tris)\n", neg_out, res.neg.tri_count)
+	}
+	return 0
+}
+
+cmd_reverse :: proc(args: []string) -> int {
+	if len(args) < 2 {
+		fmt.eprintln("usage: hw_cad reverse <in.stl|in.obj|in.3mf> <out.hwcad> [--name N] [--pad MM] [--no-params]")
+		return 2
+	}
+	in_path := args[0]
+	out_path := args[1]
+	opts := brep.Reverse_HWCAD_Options{emit_params = true}
+	for i := 2; i < len(args); i += 1 {
+		switch args[i] {
+		case "--name":
+			if i + 1 >= len(args) { fmt.eprintln("error: --name requires a value"); return 2 }
+			opts.doc_name = args[i + 1]
+			i += 1
+		case "--pad":
+			if i + 1 >= len(args) { fmt.eprintln("error: --pad requires a number"); return 2 }
+			if !plate_set_f64(args[i + 1], "--pad", &opts.stock_pad_mm) { return 2 }
+			i += 1
+		case "--no-params":
+			opts.emit_params = false
+		case:
+			fmt.eprintln("error: unknown option:", args[i])
+			return 2
+		}
+	}
+
+	m, msg, lok := cli_load_mesh_any(in_path)
+	if !lok { fmt.eprintln("error:", msg); return 1 }
+	defer mesh.mesh_destroy(&m)
+
+	fr := brep.recognize_mesh_features(&m, REVERSE_PLANAR_DEG, REVERSE_SMOOTH_DEG, context.allocator)
+	defer brep.feature_recognition_destroy(&fr)
+
+	text, holes, rok := brep.reverse_features_to_hwcad(&m, &fr, opts, context.allocator)
+	if !rok {
+		fmt.eprintln("error: reverse failed: empty mesh or unusable (degenerate) bounding box")
+		return 1
+	}
+	defer delete(text)
+
+	if werr := os.write_entire_file_from_string(out_path, text); werr != nil {
+		fmt.eprintln("error: failed to write:", out_path)
+		return 1
+	}
+	fmt.printf("reverse: %s (holes=%d, features=%d, bytes=%d)\n", out_path, holes, len(fr.features), len(text))
 	return 0
 }
 
@@ -1879,6 +2063,10 @@ main :: proc() {
 		code = cmd_gt2_pulley(os.args[2:])
 	case "heal":
 		code = cmd_heal(os.args[2:])
+	case "split":
+		code = cmd_split(os.args[2:])
+	case "reverse":
+		code = cmd_reverse(os.args[2:])
 	case "solve-sketch":
 		code = cmd_solve_sketch(os.args[2:])
 	case "csg":
