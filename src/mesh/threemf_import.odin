@@ -639,7 +639,11 @@ threemf_import_parse_model :: proc(
 		if len(body) == 0 || body[0] == '!' {
 			// Declaration, DOCTYPE or CDATA trailer: no geometry to collect. Entity declarations
 			// are refused outright so the parser has no expansion path to be tricked into.
-			if threemf_import_contains_ci(body, "ENTITY") {
+			// Gate on the declaration head so a hostile non-DOCTYPE <!...> body avoids a full scan.
+			head := strings.trim_space(body[1:]) if len(body) > 1 else ""
+			is_dtd := (len(head) >= 7 && threemf_import_eq_ci(head[:7], "DOCTYPE")) ||
+				(len(head) >= 6 && threemf_import_eq_ci(head[:6], "ENTITY"))
+			if is_dtd && threemf_import_contains_ci(body, "ENTITY") {
 				return fmt.tprintf(
 					"threemf_load_bytes: part %q declares an XML entity at payload byte %d; 3MF forbids DTD entity declarations, so the payload is not a supported model part",
 					THREEMF_PART_MODEL,

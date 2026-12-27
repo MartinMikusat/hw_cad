@@ -198,7 +198,13 @@ simplify_vertex_weights :: proc(
 	m: ^Tri_Mesh,
 	allocator := context.temp_allocator,
 ) -> []f64 {
+	if m == nil {
+		return nil
+	}
 	vn := len(m.vx)
+	if len(m.vy) != vn || len(m.vz) != vn {
+		return nil
+	}
 	src_tc := m.tri_count
 	w := make([]f64, vn, allocator)
 	// `tc <= len(idx)/3` was enforced by simplify_mesh_valid; re-derive it locally so a direct call
@@ -277,9 +283,12 @@ simplify_cluster_cells :: proc(
 	tri_cells: [dynamic][3]u32,
 	ok: bool,
 ) {
+	if m == nil || !simplify_is_finite(cell) || !(cell > 0) {
+		return [dynamic]Simplify_Cell{}, [dynamic][3]u32{}, false
+	}
 	src_tc := m.tri_count
 	vn := len(m.vx)
-	if len(w) < vn {
+	if len(m.vy) != vn || len(m.vz) != vn || len(w) < vn {
 		return [dynamic]Simplify_Cell{}, [dynamic][3]u32{}, false
 	}
 	// Clamp against `idx`: `mesh_compute_derived` always keeps these equal, but a hand-built mesh

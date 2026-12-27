@@ -210,6 +210,9 @@ fit_interpolate_lines :: proc(
 	if len(knots) < n + p + 1 || !fit_system_fits(n) {
 		return .Invalid_Knots
 	}
+	if lines <= 0 || step <= 0 || (lines > 1 && line_step <= 0) {
+		return .Invalid_Knots
+	}
 	if (lines - 1)*line_step + (n - 1)*step >= len(ctrl) {
 		return .Invalid_Knots
 	}
@@ -329,6 +332,9 @@ curve_fit_least_squares :: proc(
 		return {}, .Invalid_Degree
 	}
 	if len(pts) <= num_ctrl {
+		return {}, .Invalid_Knots
+	}
+	if !fit_system_fits(num_ctrl - 2) {
 		return {}, .Invalid_Knots
 	}
 	if !fit_pts_finite(pts) {

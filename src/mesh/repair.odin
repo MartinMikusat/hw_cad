@@ -571,6 +571,7 @@ mesh_flip_winding :: proc(m: ^Tri_Mesh) {
 		m.idx[t * 3 + 2] = tmp
 	}
 	if m.allocator.procedure == nil {
+		m.volume_mm3 = -m.volume_mm3
 		return
 	}
 	repair_free_derived(m)

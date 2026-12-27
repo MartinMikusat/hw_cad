@@ -814,6 +814,9 @@ parse_statement :: proc(
 }
 
 parse :: proc(src: string, out: ^ir.Document, allocator := context.allocator) -> ir.Eval_Error {
+	if out == nil {
+		return ir.Eval_Error{kind = .Parse_Failed, message = "hwcad_text.parse requires a non-nil output document"}
+	}
 	doc: ir.Document
 	ir.document_init(&doc, "untitled", ir.DEFAULT_TOLERANCE, allocator)
 
