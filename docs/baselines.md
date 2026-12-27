@@ -82,6 +82,20 @@ Ran `./scripts/dfm-bench.sh` across **203 real STL parts** (`planetary-nema17`, 
 
 Headline single-part timing (`benchy.stl`, 225,706 tris): load **70.5 ms**, BVH build **42.3 ms**, `printing` **55.6 ms**, `sheet` **49.4 ms**, `cnc` **68.2 ms**, `molding` **96.2 ms**.
 
+### 4b. Wave D — Shared Wall-Thickness Pass & 4-Thread `dfm.check_all` (203 STLs)
+
+| Check | Wave B (1T unshared) | Wave D (shared thickness) | p95 | Max | Speedup vs Wave B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `thickness` (once) | — | 24.3 ms | 111.8 ms | 324.4 ms | shared across all 4 |
+| `cnc` | 38.4 ms | 7.67 ms | 42.5 ms | 122.6 ms | 5.0× |
+| `sheet` | 23.4 ms | 0.00 ms | 0.01 ms | 0.02 ms | >2,000× |
+| `molding` | 37.5 ms | 7.76 ms | 49.2 ms | 137.1 ms | 4.8× |
+| `printing` | 22.8 ms | 0.03 ms | 0.14 ms | 0.74 ms | 760× |
+| **`all-1T` (`check_all`, 1 thread)** | ~122.1 ms sum | **44.2 ms** | 165.1 ms | 369.3 ms | 2.8× |
+| **`all-4T` (`check_all`, 4 threads)** | ~122.1 ms sum | **34.3 ms** | **99.8 ms** | **234.9 ms** | **3.6×** |
+
+Total 203-STL sweep wall time (incl. disk load, BVH build, unshared per-process timing, **plus** both `all-1T` and `all-4T` runs): **37.7 s**.
+
 ## 5. Next Verification Step (Idle-Host Re-run)
 
 Once the host load drops below ~2.0, re-run an interleaved idle-host baseline for both `profile_phase0.py` and `dfm_bench.py` (including `wall_cleat.step`, `dirigera_holder.step`, and `cr_box_assembly.step`) to tighten wall-time confidence intervals (median ± IQR) for Phase 1 A/B comparisons.

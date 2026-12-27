@@ -10,6 +10,7 @@ import "hwcad:brep"
 import "hwcad:dfm"
 import "hwcad:ir"
 import "hwcad:mesh"
+import "hwcad:nurbs"
 import "hwcad:render"
 import "hwcad:step_brep"
 import p21 "hwcad:step_p21"
@@ -91,9 +92,94 @@ get_f64_arg :: proc(args: json.Object, key: string, default_val := 0.0) -> f64 {
 	return default_val
 }
 
+// Escapes a string into a JSON string literal (quotes included) for hand-built JSON payloads.
+json_quote :: proc(s: string, allocator := context.temp_allocator) -> string {
+	b, err := json.marshal(s, allocator = allocator)
+	if err != nil { return `""` }
+	return string(b)
+}
+
+// Maps a DFM severity to its wire name; ranks compare severities monotonically.
+dfm_sev_rank :: proc(s: dfm.Severity) -> int {
+	switch s {
+	case .Info:    return 0
+	case .Warning: return 1
+	case .Error:   return 2
+	}
+	return 0
+}
+
+// Severity name for an aggregate rank (-1 means "no findings").
+dfm_worst_name :: proc(rank: int) -> string {
+	switch rank {
+	case 0: return "info"
+	case 1: return "warning"
+	case 2: return "error"
+	}
+	return "none"
+}
+
+// Highest severity rank in one report, or -1 when it produced no findings.
+dfm_report_worst_rank :: proc(rep: ^dfm.Report) -> int {
+	worst := -1
+	for fnd in rep.findings {
+		r := dfm_sev_rank(fnd.severity)
+		if r > worst { worst = r }
+	}
+	return worst
+}
+
+// True when the entity is a standalone or complex-part carrier of `want`.
+p21_entity_has_type :: proc(f: ^p21.File, ent: ^p21.Entity, want: string) -> bool {
+	if !ent.is_complex {
+		return ent.type_name == want
+	}
+	for i := u32(0); i < ent.parts.count; i += 1 {
+		if f.complex_parts[ent.parts.offset + i].type_name == want {
+			return true
+		}
+	}
+	return false
+}
+
+// Resolves a product-definition reference chain down to the PRODUCT name ("" when absent).
+product_name_of :: proc(f: ^p21.File, start_id: u32) -> string {
+	stack: [16]u32
+	sp := 0
+	stack[sp] = start_id
+	sp += 1
+	visited := 0
+	for sp > 0 && visited < 32 {
+		sp -= 1
+		id := stack[sp]
+		visited += 1
+		ent, found := p21.file_find_entity(f, id)
+		if !found { continue }
+		pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+		if ent.type_name == "PRODUCT" {
+			if pa.top.count >= 2 {
+				v := pa.values[pa.top.offset + 1]
+				if v.kind == .String && len(v.str_val) > 0 { return v.str_val }
+			}
+			continue
+		}
+		for i := u32(0); i < pa.top.count && sp < len(stack); i += 1 {
+			v := pa.values[pa.top.offset + i]
+			if v.kind == .Ref {
+				stack[sp] = v.ref_id
+				sp += 1
+			}
+		}
+	}
+	return ""
+}
+
 tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 	_ = allocator
 	return `{"tools":[` +
+		`{"name":"cad_batch_dfm","description":"Run all four native DFM processes (printing, molding, cnc, sheet) on one STL mesh in a single shared-thickness pass and return JSON finding counts plus max severity per process.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STL file"}},"required":["path"]}},` +
+		`{"name":"cad_nurbs_info","description":"Parse a STEP file and report B-spline surface and curve counts, extraction success and failure counts, degree histogram, max degree, and rational counts.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP (.step/.stp) file"}},"required":["path"]}},` +
+		`{"name":"cad_assembly_tree","description":"Parse a STEP file and list NEXT_ASSEMBLY_USAGE_OCCURRENCE assembly occurrences with resolved product names.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP (.step/.stp) file"},"limit":{"type":"integer","description":"Max occurrences to report (default 100)"}},"required":["path"]}}` +
 		`{"name":"cad_info","description":"Inspect a STEP (.step/.stp) or STL (.stl) file and return schema, entity/face counts, bounds, volume, and watertightness.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP or STL file"}},"required":["path"]}},` +
 		`{"name":"cad_dfm","description":"Run native DFM checks (printing, molding, cnc, sheet) on an STL mesh using SoA BVH ray-casting.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STL file"},"process":{"type":"string","description":"printing | molding | cnc | sheet"}},"required":["path"]}},` +
 		`{"name":"cad_interference","description":"Check two STL meshes for exact triangle-triangle interference using dual-BVH SAT traversal.","inputSchema":{"type":"object","properties":{"path_a":{"type":"string","description":"First STL path"},"path_b":{"type":"string","description":"Second STL path"},"dx":{"type":"number","description":"Optional X offset for mesh B (mm)"},"dy":{"type":"number","description":"Optional Y offset for mesh B (mm)"},"dz":{"type":"number","description":"Optional Z offset for mesh B (mm)"}},"required":["path_a","path_b"]}},` +
@@ -229,7 +315,138 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			return wrap(fmt.tprintf("write failed: %v", werr), true, allocator)
 		}
 		return wrap(fmt.tprintf("wrote %s | tris=%d wt=%v analytic_vol=%.3f mesh_vol=%.3f mm^3", out_p, m.tri_count, m.watertight, mp.volume_mm3, m.volume_mm3), false, allocator)
+
+	case "cad_batch_dfm":
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		m, load_msg, ok := mesh.stl_load_file(path, context.temp_allocator, true)
+		if !ok { return wrap(load_msg, true, allocator) }
+		b := mesh.bvh_build(&m, context.temp_allocator)
+		ar := dfm.check_all(&m, &b, dfm.DEFAULT_CONFIG, 0, context.temp_allocator)
+		defer dfm.all_reports_destroy(&ar)
+		names := [4]string{"printing", "molding", "cnc", "sheet"}
+		reps := [4]^dfm.Report{&ar.printing, &ar.molding, &ar.cnc, &ar.sheet}
+		worst_all := -1
+		finding_total := 0
+		for rep in reps {
+			finding_total += len(rep.findings)
+			r := dfm_report_worst_rank(rep)
+			if r > worst_all { worst_all = r }
+		}
+		sb := strings.builder_make(allocator)
+		fmt.sbprintf(&sb, `{"path":%s,"tri_count":%d,"watertight":%v,"volume_mm3":%.3f,"finding_count":%d,"max_severity":%s,"processes":{`,
+			json_quote(path, allocator), m.tri_count, m.watertight, m.volume_mm3, finding_total, json_quote(dfm_worst_name(worst_all), allocator))
+		for rep, i in reps {
+			if i > 0 { strings.write_byte(&sb, ',') }
+			fmt.sbprintf(&sb, `%s:{"ok":%v,"finding_count":%d,"max_severity":%s,"thickness_min_mm":%.3f,"thickness_med_mm":%.3f,"thickness_p95_mm":%.3f,"overhang_tris":%d,"zero_draft_tris":%d,"undercut_tris":%d}`,
+				json_quote(names[i], allocator), rep.ok, len(rep.findings),
+				json_quote(dfm_worst_name(dfm_report_worst_rank(rep)), allocator),
+				rep.thickness_min_mm, rep.thickness_med_mm, rep.thickness_p95_mm,
+				rep.overhang_tris, rep.zero_draft_tris, rep.undercut_tris)
+		}
+		strings.write_string(&sb, "}}")
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_nurbs_info":
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		lower := strings.to_lower(path, context.temp_allocator)
+		if !strings.has_suffix(lower, ".step") && !strings.has_suffix(lower, ".stp") {
+			return wrap("cad_nurbs_info expects a .step or .stp file", true, allocator)
+		}
+		data, rerr := os.read_entire_file_from_path(path, context.temp_allocator)
+		if rerr != nil { return wrap(fmt.tprintf("read failed for '%s': %v", path, rerr), true, allocator) }
+		f: p21.File
+		perr := p21.parse(data, &f, context.temp_allocator)
+		if perr.message != "" {
+			return wrap(fmt.tprintf("STEP parse error line %d: %s", perr.line, perr.message), true, allocator)
+		}
+		scale := step_brep.summarize(&f).length_scale_mm
+		crv_total, crv_ok, crv_fail, crv_rational: int
+		srf_total, srf_ok, srf_fail, srf_rational: int
+		max_degree: int
+		deg_hist: [16]int
+		for ei := 0; ei < len(f.entities); ei += 1 {
+			ent := &f.entities[ei]
+			if p21_entity_has_type(&f, ent, "B_SPLINE_CURVE_WITH_KNOTS") {
+				crv_total += 1
+				crv, _, cok := step_brep.extract_bspline_curve(&f, ent, scale, context.temp_allocator)
+				if !cok {
+					crv_fail += 1
+					continue
+				}
+				crv_ok += 1
+				if len(crv.weights) > 0 { crv_rational += 1 }
+				if crv.degree > max_degree { max_degree = crv.degree }
+				if crv.degree >= 0 && crv.degree < len(deg_hist) { deg_hist[crv.degree] += 1 }
+				nurbs.curve_destroy(&crv)
+				continue
+			}
+			if p21_entity_has_type(&f, ent, "B_SPLINE_SURFACE_WITH_KNOTS") {
+				srf_total += 1
+				srf, _, sok := step_brep.extract_bspline_surface(&f, ent, scale, context.temp_allocator)
+				if !sok {
+					srf_fail += 1
+					continue
+				}
+				srf_ok += 1
+				if len(srf.weights) > 0 { srf_rational += 1 }
+				if srf.deg_u > max_degree { max_degree = srf.deg_u }
+				if srf.deg_v > max_degree { max_degree = srf.deg_v }
+				if srf.deg_u >= 0 && srf.deg_u < len(deg_hist) { deg_hist[srf.deg_u] += 1 }
+				nurbs.surface_destroy(&srf)
+				continue
+			}
+		}
+		sb := strings.builder_make(allocator)
+		fmt.sbprintf(&sb, `{"path":%s,"scale_mm":%g,"curves":{"total":%d,"extracted_ok":%d,"failed":%d,"rational":%d},"surfaces":{"total":%d,"extracted_ok":%d,"failed":%d,"rational":%d},"max_degree":%d,"degree_histogram":{`,
+			json_quote(path, allocator), scale, crv_total, crv_ok, crv_fail, crv_rational, srf_total, srf_ok, srf_fail, srf_rational, max_degree)
+		first_deg := true
+		for d := 0; d < len(deg_hist); d += 1 {
+			if deg_hist[d] == 0 { continue }
+			if !first_deg { strings.write_byte(&sb, ',') }
+			first_deg = false
+			fmt.sbprintf(&sb, `"%d":%d`, d, deg_hist[d])
+		}
+		strings.write_string(&sb, "}}")
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_assembly_tree":
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		lower := strings.to_lower(path, context.temp_allocator)
+		if !strings.has_suffix(lower, ".step") && !strings.has_suffix(lower, ".stp") {
+			return wrap("cad_assembly_tree expects a .step or .stp file", true, allocator)
+		}
+		limit := int(get_f64_arg(args, "limit", 100))
+		if limit < 0 { limit = 0 }
+		data, rerr := os.read_entire_file_from_path(path, context.temp_allocator)
+		if rerr != nil { return wrap(fmt.tprintf("read failed for '%s': %v", path, rerr), true, allocator) }
+		f: p21.File
+		perr := p21.parse(data, &f, context.temp_allocator)
+		if perr.message != "" {
+			return wrap(fmt.tprintf("STEP parse error line %d: %s", perr.line, perr.message), true, allocator)
+		}
+		scale := step_brep.summarize(&f).length_scale_mm
+		instances := step_brep.extract_assembly_transforms(&f, scale, context.temp_allocator)
+		defer delete(instances, context.temp_allocator)
+		total := len(instances)
+		reported := limit
+		if reported > total { reported = total }
+		sb := strings.builder_make(allocator)
+		fmt.sbprintf(&sb, `{"path":%s,"total_occurrences":%d,"reported":%d,"occurrences":[`, json_quote(path, allocator), total, reported)
+		for i := 0; i < reported; i += 1 {
+			inst := instances[i]
+			if i > 0 { strings.write_byte(&sb, ',') }
+			fmt.sbprintf(&sb, `{"occ_id":%d,"label":%s,"relating_product":%s,"related_product":%s}`,
+				inst.occ_id, json_quote(inst.name, allocator),
+				json_quote(product_name_of(&f, inst.relating_pd), allocator),
+				json_quote(product_name_of(&f, inst.related_pd), allocator))
+		}
+		strings.write_string(&sb, "]}")
+		return wrap(strings.to_string(sb), false, allocator)
 	}
+
 	return wrap(fmt.tprintf("unknown tool '%s'", name), true, allocator)
 }
 

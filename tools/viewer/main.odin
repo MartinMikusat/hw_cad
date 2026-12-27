@@ -12,9 +12,8 @@ import "core:time"
 import CF "core:sys/darwin/CoreFoundation"
 import NS "core:sys/darwin/Foundation"
 import MTL "vendor:darwin/Metal"
+import "hwcad:brep"
 import "hwcad:mesh"
-import "hwcad:nurbs"
-import "hwcad:step_brep"
 import p21 "hwcad:step_p21"
 import "rune:platform"
 
@@ -48,7 +47,11 @@ App :: struct {
 	zoom:         f32,
 	pan:          [2]f32,
 	mode:         u32, // 0=studio, 1=normal, 2=overhang
+	smooth:       bool,
+	wireframe:    bool,
+	step_res:     int,
 	dragging:     bool,
+	panning:      bool,
 	last_mouse:   [2]f32,
 	title:        string,
 
@@ -58,13 +61,28 @@ App :: struct {
 	depth_tex:    ^MTL.Texture,
 	depth_w:      int,
 	depth_h:      int,
-	vbuf:         ^MTL.Buffer,
+	vbuf_flat:    ^MTL.Buffer,
+	vbuf_smooth:  ^MTL.Buffer,
 	vert_count:   int,
 }
 
-build_gpu_verts :: proc(m: ^mesh.Tri_Mesh, allocator := context.allocator) -> []GPU_Vertex {
+build_gpu_verts :: proc(m: ^mesh.Tri_Mesh, smooth: bool, allocator := context.allocator) -> []GPU_Vertex {
 	n := m.tri_count * 3
 	out := make([]GPU_Vertex, n, allocator)
+	if smooth && m.tri_count > 0 {
+		vnx, vny, vnz := mesh.compute_vertex_normals(m, 45.0, context.temp_allocator)
+		for t := 0; t < m.tri_count; t += 1 {
+			for k := 0; k < 3; k += 1 {
+				c := t * 3 + k
+				vi := m.idx[c]
+				out[c] = GPU_Vertex{
+					pos    = {m.vx[vi], m.vy[vi], m.vz[vi]},
+					normal = {vnx[c], vny[c], vnz[c]},
+				}
+			}
+		}
+		return out
+	}
 	for t := 0; t < m.tri_count; t += 1 {
 		norm := [3]f32{m.nx[t], m.ny[t], m.nz[t]}
 		for k := 0; k < 3; k += 1 {
@@ -101,38 +119,32 @@ load_cad_file :: proc(path: string, app: ^App) -> bool {
 			return false
 		}
 		defer p21.file_destroy(&f)
-		sum := step_brep.summarize(&f)
-		tris := make([dynamic][3][3]f32, context.temp_allocator)
-		for &ent in f.entities {
-			is_bs := (!ent.is_complex && ent.type_name == "B_SPLINE_SURFACE_WITH_KNOTS")
-			if ent.is_complex {
-				for i := u32(0); i < ent.parts.count; i += 1 {
-					if f.complex_parts[ent.parts.offset + i].type_name == "B_SPLINE_SURFACE_WITH_KNOTS" {
-						is_bs = true
-						break
-					}
-				}
-			}
-			if !is_bs { continue }
-			surf, _, ok_s := step_brep.extract_bspline_surface(&f, &ent, sum.length_scale_mm, context.temp_allocator)
-			if !ok_s { continue }
-			tb, terr := nurbs.surface_tessellate_grid(&surf, 10, 10, context.temp_allocator)
-			if terr != .None { continue }
-			for tri in tb.tris {
-				append(&tris, tri)
-			}
+		m, stats, inst_count, used_asm, ok_m := brep.tessellate_step_assembly(&f, max(app.step_res, 6), context.allocator)
+		if !used_asm {
+			m, stats, ok_m = brep.tessellate_step_file(&f, max(app.step_res, 6), context.allocator)
 		}
-		if len(tris) == 0 {
-			fmt.eprintln("viewer: STEP file contains no tessellatable B-spline surfaces (analytic face-loop trimming pending)")
+		if !ok_m {
+			fmt.eprintln("viewer: STEP file produced 0 triangles (skipped:", stats.faces_skipped, "/", stats.faces_total, ")")
 			return false
 		}
-		app.mesh_data = mesh.mesh_from_triangles(tris[:], context.allocator, false)
+		if used_asm {
+			fmt.printf("STEP asm: %d instances | %d/%d unique faces (plane=%d cyl=%d cone=%d sph=%d tor=%d bsp=%d skip=%d) -> %d tris\n",
+				inst_count, stats.faces_total - stats.faces_skipped, stats.faces_total,
+				stats.faces_plane, stats.faces_cyl, stats.faces_cone, stats.faces_sphere, stats.faces_torus,
+				stats.faces_bspline, stats.faces_skipped, m.tri_count)
+		} else {
+			fmt.printf("STEP tess: %d/%d faces (plane=%d cyl=%d cone=%d sph=%d tor=%d bsp=%d skip=%d) -> %d tris\n",
+				stats.faces_total - stats.faces_skipped, stats.faces_total,
+				stats.faces_plane, stats.faces_cyl, stats.faces_cone, stats.faces_sphere, stats.faces_torus,
+				stats.faces_bspline, stats.faces_skipped, m.tri_count)
+		}
+		app.mesh_data = m
 	} else {
 		fmt.eprintln("viewer: unsupported format (expected .stl, .step, or .stp):", path)
 		return false
 	}
 
-	app.verts = build_gpu_verts(&app.mesh_data, context.allocator)
+	app.verts = build_gpu_verts(&app.mesh_data, false, context.allocator)
 	app.vert_count = len(app.verts)
 	app.center = {
 		(app.mesh_data.bounds_min[0] + app.mesh_data.bounds_max[0]) * 0.5,
@@ -194,7 +206,9 @@ init_metal :: proc(device: ^MTL.Device, format: MTL.PixelFormat, user: rawptr) -
 
 	if app.vert_count > 0 {
 		byte_len := NS.UInteger(len(app.verts) * size_of(GPU_Vertex))
-		app.vbuf = device->newBufferWithBytes(raw_data(app.verts), byte_len, MTL.ResourceOptions{})
+		app.vbuf_flat = device->newBufferWithBytes(raw_data(app.verts), byte_len, MTL.ResourceOptions{})
+		sverts := build_gpu_verts(&app.mesh_data, true, context.temp_allocator)
+		app.vbuf_smooth = device->newBufferWithBytes(raw_data(sverts), byte_len, MTL.ResourceOptions{})
 	}
 	return true
 }
@@ -281,11 +295,13 @@ encode_frame :: proc(app: ^App, cmd: ^MTL.CommandBuffer, target: ^MTL.Texture) {
 	da->setClearDepth(1.0)
 
 	enc := cmd->renderCommandEncoderWithDescriptor(rpass)
-	if app.vbuf != nil && app.vert_count > 0 {
+	vbuf := app.vbuf_smooth if app.smooth else app.vbuf_flat
+	if vbuf != nil && app.vert_count > 0 {
 		u := make_uniforms(app, w, h)
 		enc->setRenderPipelineState(app.pipeline)
 		enc->setDepthStencilState(app.depth_state)
-		enc->setVertexBuffer(app.vbuf, 0, 0)
+		enc->setTriangleFillMode(.Lines if app.wireframe else .Fill)
+		enc->setVertexBuffer(vbuf, 0, 0)
 		enc->setVertexBytes(&u, size_of(u), 1)
 		enc->setFragmentBytes(&u, size_of(u), 1)
 		enc->drawPrimitives(.Triangle, 0, NS.UInteger(app.vert_count))
@@ -301,10 +317,15 @@ on_frame :: proc(f: ^platform.Frame) -> bool {
 			if ev.button == .Left {
 				app.dragging = true
 				app.last_mouse = ev.pos
+			} else if ev.button == .Right {
+				app.panning = true
+				app.last_mouse = ev.pos
 			}
 		case .Mouse_Up:
 			if ev.button == .Left {
 				app.dragging = false
+			} else if ev.button == .Right {
+				app.panning = false
 			}
 		case .Mouse_Move:
 			if app.dragging {
@@ -312,6 +333,12 @@ on_frame :: proc(f: ^platform.Frame) -> bool {
 				app.last_mouse = ev.pos
 				app.azimuth_deg -= d.x * 0.45
 				app.elevation_deg = clamp(app.elevation_deg + d.y * 0.45, -85.0, 85.0)
+			} else if app.panning {
+				d := ev.pos - app.last_mouse
+				app.last_mouse = ev.pos
+				scale := app.radius * app.zoom * 0.0025
+				app.pan[0] -= d.x * scale
+				app.pan[1] += d.y * scale
 			}
 		case .Scroll:
 			factor := f32(math.exp(f64(-ev.delta.y * 0.01)))
@@ -321,6 +348,8 @@ on_frame :: proc(f: ^platform.Frame) -> bool {
 			case .N1: app.mode = 0
 			case .N2: app.mode = 1
 			case .N3, .O: app.mode = 2
+			case .S: app.smooth = !app.smooth
+			case .W: app.wireframe = !app.wireframe
 			case .R:
 				app.azimuth_deg = 42.0
 				app.elevation_deg = 24.0
@@ -396,21 +425,29 @@ main :: proc() {
 		azimuth_deg   = 42.0,
 		elevation_deg = 24.0,
 		zoom          = 1.0,
+		smooth        = true,
+		step_res      = 12,
 	}
-	for i := 2; i + 1 < len(os.args); i += 1 {
+	for i := 2; i < len(os.args); i += 1 {
 		switch os.args[i] {
-		case "--png":    png_path = os.args[i + 1]; i += 1
-		case "--width":  width, _ = strconv.parse_int(os.args[i + 1]); i += 1
-		case "--height": height, _ = strconv.parse_int(os.args[i + 1]); i += 1
-		case "--az":     app.azimuth_deg, _ = strconv.parse_f32(os.args[i + 1]); i += 1
-		case "--el":     app.elevation_deg, _ = strconv.parse_f32(os.args[i + 1]); i += 1
+		case "--smooth":   app.smooth = true
+		case "--flat":     app.smooth = false
+		case "--wire":     app.wireframe = true
+		case "--png":      if i + 1 < len(os.args) { png_path = os.args[i + 1]; i += 1 }
+		case "--width":    if i + 1 < len(os.args) { width, _ = strconv.parse_int(os.args[i + 1]); i += 1 }
+		case "--height":   if i + 1 < len(os.args) { height, _ = strconv.parse_int(os.args[i + 1]); i += 1 }
+		case "--step-res": if i + 1 < len(os.args) { app.step_res, _ = strconv.parse_int(os.args[i + 1]); i += 1 }
+		case "--az":       if i + 1 < len(os.args) { app.azimuth_deg, _ = strconv.parse_f32(os.args[i + 1]); i += 1 }
+		case "--el":       if i + 1 < len(os.args) { app.elevation_deg, _ = strconv.parse_f32(os.args[i + 1]); i += 1 }
 		case "--mode":
-			switch os.args[i + 1] {
-			case "studio":   app.mode = 0
-			case "normal":   app.mode = 1
-			case "overhang": app.mode = 2
+			if i + 1 < len(os.args) {
+				switch os.args[i + 1] {
+				case "studio":   app.mode = 0
+				case "normal":   app.mode = 1
+				case "overhang": app.mode = 2
+				}
+				i += 1
 			}
-			i += 1
 		}
 	}
 	if !load_cad_file(in_path, &app) {

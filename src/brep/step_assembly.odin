@@ -1,0 +1,475 @@
+package brep
+
+import "core:math"
+import "hwcad:mesh"
+import "hwcad:nurbs"
+import "hwcad:step_brep"
+import p21 "hwcad:step_p21"
+
+// Role: Resolve ISO 10303 STEP assembly hierarchy (CONTEXT_DEPENDENT_SHAPE_REPRESENTATION + ITEM_DEFINED_TRANSFORMATION)
+//       and instance cached per-part tessellations into world coordinates.
+// Wiring: Consumes step_p21 + step_brep + brep/step_mesh.odin; falls back cleanly to flat face traversal for single parts.
+
+Mat4_F64 :: struct {
+	m: [4][4]f64, // Row-major affine 4x4: p' = m * p
+}
+
+mat4_identity :: proc() -> Mat4_F64 {
+	return Mat4_F64{m = {
+		{1, 0, 0, 0},
+		{0, 1, 0, 0},
+		{0, 0, 1, 0},
+		{0, 0, 0, 1},
+	}}
+}
+
+mat4_mul :: proc(a, b: Mat4_F64) -> Mat4_F64 {
+	r: Mat4_F64
+	for i := 0; i < 4; i += 1 {
+		for j := 0; j < 4; j += 1 {
+			s := 0.0
+			for k := 0; k < 4; k += 1 {
+				s += a.m[i][k] * b.m[k][j]
+			}
+			r.m[i][j] = s
+		}
+	}
+	return r
+}
+
+mat4_from_frame :: proc(fr: step_brep.Axis2_Placement_3D) -> Mat4_F64 {
+	return Mat4_F64{m = {
+		{fr.x_dir[0], fr.y_dir[0], fr.z_dir[0], fr.origin[0]},
+		{fr.x_dir[1], fr.y_dir[1], fr.z_dir[1], fr.origin[1]},
+		{fr.x_dir[2], fr.y_dir[2], fr.z_dir[2], fr.origin[2]},
+		{0, 0, 0, 1},
+	}}
+}
+
+mat4_inv_rigid :: proc(a: Mat4_F64) -> Mat4_F64 {
+	// Transpose of upper-left 3x3, negated rotated translation.
+	tx := a.m[0][3]
+	ty := a.m[1][3]
+	tz := a.m[2][3]
+	return Mat4_F64{m = {
+		{a.m[0][0], a.m[1][0], a.m[2][0], -(a.m[0][0]*tx + a.m[1][0]*ty + a.m[2][0]*tz)},
+		{a.m[0][1], a.m[1][1], a.m[2][1], -(a.m[0][1]*tx + a.m[1][1]*ty + a.m[2][1]*tz)},
+		{a.m[0][2], a.m[1][2], a.m[2][2], -(a.m[0][2]*tx + a.m[1][2]*ty + a.m[2][2]*tz)},
+		{0, 0, 0, 1},
+	}}
+}
+
+mat4_apply_pt :: proc(xf: Mat4_F64, p: [3]f32) -> [3]f32 {
+	x := f64(p[0]); y := f64(p[1]); z := f64(p[2])
+	return {
+		f32(xf.m[0][0]*x + xf.m[0][1]*y + xf.m[0][2]*z + xf.m[0][3]),
+		f32(xf.m[1][0]*x + xf.m[1][1]*y + xf.m[1][2]*z + xf.m[1][3]),
+		f32(xf.m[2][0]*x + xf.m[2][1]*y + xf.m[2][2]*z + xf.m[2][3]),
+	}
+}
+
+Asm_Edge :: struct {
+	child_rep: u32,
+	xf:        Mat4_F64,
+}
+
+collect_shell_faces :: proc(f: ^p21.File, id: u32, out: ^[dynamic]u32, depth := 0) {
+	if depth > 6 { return }
+	ent, ok := p21.file_find_entity(f, id)
+	if !ok { return }
+	if !ent.is_complex {
+		switch ent.type_name {
+		case "ADVANCED_FACE":
+			append(out, id)
+		case "CLOSED_SHELL", "OPEN_SHELL":
+			pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+			args := pa.values[pa.top.offset:pa.top.offset + pa.top.count]
+			if len(args) >= 2 && args[1].kind == .List {
+				for r in pa.values[args[1].list.offset:args[1].list.offset + args[1].list.count] {
+					if r.kind == .Ref {
+						append(out, r.ref_id)
+					}
+				}
+			}
+		case "MANIFOLD_SOLID_BREP", "BREP_WITH_VOIDS":
+			pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+			args := pa.values[pa.top.offset:pa.top.offset + pa.top.count]
+			if len(args) >= 2 && args[1].kind == .Ref {
+				collect_shell_faces(f, args[1].ref_id, out, depth + 1)
+			}
+			if ent.type_name == "BREP_WITH_VOIDS" && len(args) >= 3 && args[2].kind == .List {
+				for r in pa.values[args[2].list.offset:args[2].list.offset + args[2].list.count] {
+					if r.kind == .Ref {
+						collect_shell_faces(f, r.ref_id, out, depth + 1)
+					}
+				}
+			}
+		case "SHELL_BASED_SURFACE_MODEL", "FACETED_BREP_SHAPE_REPRESENTATION":
+			pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+			args := pa.values[pa.top.offset:pa.top.offset + pa.top.count]
+			if len(args) >= 2 && args[1].kind == .List {
+				for r in pa.values[args[1].list.offset:args[1].list.offset + args[1].list.count] {
+					if r.kind == .Ref {
+						collect_shell_faces(f, r.ref_id, out, depth + 1)
+					}
+				}
+			}
+		}
+	}
+}
+
+tessellate_single_face :: proc(
+	f: ^p21.File,
+	ent: ^p21.Entity,
+	sum: ^step_brep.Summary,
+	grid_res: int,
+	tris: ^[dynamic][3][3]f32,
+	stats: ^STEP_Tess_Stats,
+) {
+	if ent.type_name != "ADVANCED_FACE" { return }
+	stats.faces_total += 1
+	rf, ok_rf := step_brep.extract_face_loops_3d(f, ent, sum.length_scale_mm, max(grid_res, 8), context.temp_allocator)
+	if !ok_rf {
+		stats.faces_skipped += 1
+		return
+	}
+	surf_ent, ok_se := p21.file_find_entity(f, rf.surface_id)
+	if !ok_se {
+		stats.faces_skipped += 1
+		return
+	}
+	if asum, ok_a := step_brep.extract_analytic_surface(f, surf_ent, sum.length_scale_mm, sum.angle_scale_rad); ok_a {
+		drew := false
+		switch asum.kind {
+		case .Plane:
+			drew = tessellate_planar_face(&asum, &rf, tris)
+			if drew { stats.faces_plane += 1 }
+		case .Cylinder:
+			drew = tessellate_curved_analytic_face(&asum, &rf, grid_res, tris)
+			if drew { stats.faces_cyl += 1 }
+		case .Cone:
+			drew = tessellate_curved_analytic_face(&asum, &rf, grid_res, tris)
+			if drew { stats.faces_cone += 1 }
+		case .Sphere:
+			drew = tessellate_curved_analytic_face(&asum, &rf, grid_res, tris)
+			if drew { stats.faces_sphere += 1 }
+		case .Torus:
+			drew = tessellate_curved_analytic_face(&asum, &rf, grid_res, tris)
+			if drew { stats.faces_torus += 1 }
+		}
+		if !drew {
+			stats.faces_skipped += 1
+		}
+		return
+	}
+	if bsurf, _, ok_b := step_brep.extract_bspline_surface(f, surf_ent, sum.length_scale_mm, context.temp_allocator); ok_b {
+		tb, terr := nurbs.surface_tessellate_grid(&bsurf, max(grid_res, 8), max(grid_res, 8), context.temp_allocator)
+		if terr == .None && len(tb.tris) > 0 {
+			for tri in tb.tris {
+				append(tris, tri)
+			}
+			stats.faces_bspline += 1
+			return
+		}
+	}
+	stats.faces_skipped += 1
+}
+
+// Checks whether a SHAPE_REPRESENTATION entity's item list directly references `item_id`.
+rep_contains_item :: proc(f: ^p21.File, rep_id, item_id: u32) -> bool {
+	ent, ok := p21.file_find_entity(f, rep_id)
+	if !ok || ent.is_complex { return false }
+	pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+	args := pa.values[pa.top.offset:pa.top.offset + pa.top.count]
+	if len(args) < 2 || args[1].kind != .List { return false }
+	for item in pa.values[args[1].list.offset:args[1].list.offset + args[1].list.count] {
+		if item.kind == .Ref && item.ref_id == item_id {
+			return true
+		}
+	}
+	return false
+}
+
+// Extracts the parent->child transform for a CONTEXT_DEPENDENT_SHAPE_REPRESENTATION.
+// Uses NAUO (relating_pd = parent, related_pd = child) via `pd_to_rep` so both SolidWorks
+// (parent, child) and CATIA/OCCT/Fusion (child, parent) REPRESENTATION_RELATIONSHIP orders work identically.
+resolve_cdsr_edge :: proc(
+	f: ^p21.File,
+	cdsr_ent: ^p21.Entity,
+	scale_mm: f64,
+	pd_to_rep: ^map[u32]u32,
+) -> (parent_rep, child_rep: u32, xf: Mat4_F64, ok: bool) {
+	pa := p21.parse_args(cdsr_ent.args_raw, context.temp_allocator)
+	args := pa.values[pa.top.offset:pa.top.offset + pa.top.count]
+	if len(args) < 1 || args[0].kind != .Ref {
+		return 0, 0, {}, false
+	}
+	rr_ent, found := p21.file_find_entity(f, args[0].ref_id)
+	if !found || !rr_ent.is_complex {
+		return 0, 0, {}, false
+	}
+	rep1, rep2, idt_id: u32
+	for i := u32(0); i < rr_ent.parts.count; i += 1 {
+		part := f.complex_parts[rr_ent.parts.offset + i]
+		if part.type_name == "REPRESENTATION_RELATIONSHIP" {
+			rpa := p21.parse_args(part.args_raw, context.temp_allocator)
+			rargs := rpa.values[rpa.top.offset:rpa.top.offset + rpa.top.count]
+			if len(rargs) >= 4 && rargs[2].kind == .Ref && rargs[3].kind == .Ref {
+				rep1 = rargs[2].ref_id
+				rep2 = rargs[3].ref_id
+			}
+		} else if part.type_name == "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION" {
+			tpa := p21.parse_args(part.args_raw, context.temp_allocator)
+			targs := tpa.values[tpa.top.offset:tpa.top.offset + tpa.top.count]
+			if len(targs) >= 1 && targs[0].kind == .Ref {
+				idt_id = targs[0].ref_id
+			}
+		}
+	}
+	if rep1 == 0 || rep2 == 0 || idt_id == 0 {
+		return 0, 0, {}, false
+	}
+	idt_ent, ok_i := p21.file_find_entity(f, idt_id)
+	if !ok_i || idt_ent.type_name != "ITEM_DEFINED_TRANSFORMATION" {
+		return 0, 0, {}, false
+	}
+	ipa := p21.parse_args(idt_ent.args_raw, context.temp_allocator)
+	iargs := ipa.values[ipa.top.offset:ipa.top.offset + ipa.top.count]
+	if len(iargs) < 4 || iargs[2].kind != .Ref || iargs[3].kind != .Ref {
+		return 0, 0, {}, false
+	}
+	ax1_id := iargs[2].ref_id
+	ax2_id := iargs[3].ref_id
+	fr1, ok1 := step_brep.resolve_axis2_placement(f, ax1_id, scale_mm)
+	fr2, ok2 := step_brep.resolve_axis2_placement(f, ax2_id, scale_mm)
+	if !ok1 || !ok2 {
+		return 0, 0, {}, false
+	}
+
+	p_rep := rep1
+	c_rep := rep2
+	if len(args) >= 2 && args[1].kind == .Ref {
+		pds_ent, ok_p := p21.file_find_entity(f, args[1].ref_id)
+		if ok_p && pds_ent.type_name == "PRODUCT_DEFINITION_SHAPE" {
+			ppa := p21.parse_args(pds_ent.args_raw, context.temp_allocator)
+			pargs := ppa.values[ppa.top.offset:ppa.top.offset + ppa.top.count]
+			if len(pargs) >= 3 && pargs[2].kind == .Ref {
+				nauo_ent, ok_n := p21.file_find_entity(f, pargs[2].ref_id)
+				if ok_n && nauo_ent.type_name == "NEXT_ASSEMBLY_USAGE_OCCURRENCE" {
+					npa := p21.parse_args(nauo_ent.args_raw, context.temp_allocator)
+					nargs := npa.values[npa.top.offset:npa.top.offset + npa.top.count]
+					if len(nargs) >= 5 && nargs[3].kind == .Ref && nargs[4].kind == .Ref {
+						rel_rep, has_rel := pd_to_rep[nargs[3].ref_id]
+						cld_rep, has_cld := pd_to_rep[nargs[4].ref_id]
+						if has_rel && has_cld {
+							if rel_rep == rep2 && cld_rep == rep1 {
+								p_rep = rep2
+								c_rep = rep1
+							} else if rel_rep == rep1 && cld_rep == rep2 {
+								p_rep = rep1
+								c_rep = rep2
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	m1 := mat4_from_frame(fr1)
+	m2 := mat4_from_frame(fr2)
+	// Map child local coords -> parent coords: xf = M(parent_frame) * inv(M(child_frame)).
+	if rep_contains_item(f, p_rep, ax2_id) || rep_contains_item(f, c_rep, ax1_id) {
+		xf = mat4_mul(m2, mat4_inv_rigid(m1))
+	} else {
+		xf = mat4_mul(m1, mat4_inv_rigid(m2))
+	}
+	return p_rep, c_rep, xf, true
+}
+
+// Tessellates a STEP file with full assembly instancing if CONTEXT_DEPENDENT_SHAPE_REPRESENTATION edges exist.
+// Returns used_assembly=false if no assembly links were found so the caller can run flat tessellation.
+tessellate_step_assembly :: proc(
+	f: ^p21.File,
+	grid_res := 10,
+	allocator := context.allocator,
+) -> (m: mesh.Tri_Mesh, stats: STEP_Tess_Stats, instances: int, used_assembly: bool, ok: bool) {
+	sum := step_brep.summarize(f)
+	children := make(map[u32][dynamic]Asm_Edge, 64, context.temp_allocator)
+	is_child := make(map[u32]bool, 64, context.temp_allocator)
+	all_parents := make(map[u32]bool, 64, context.temp_allocator)
+	rep_to_brep := make(map[u32][dynamic]u32, 64, context.temp_allocator)
+	pd_to_rep := make(map[u32]u32, 64, context.temp_allocator)
+
+	// Pass 1: build PRODUCT_DEFINITION -> SHAPE_REPRESENTATION map + SRR links.
+	for &ent in f.entities {
+		if ent.is_complex { continue }
+		if ent.type_name == "SHAPE_DEFINITION_REPRESENTATION" {
+			pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+			args := pa.values[pa.top.offset:pa.top.offset + pa.top.count]
+			if len(args) >= 2 && args[0].kind == .Ref && args[1].kind == .Ref {
+				pds_ent, ok_p := p21.file_find_entity(f, args[0].ref_id)
+				if ok_p && pds_ent.type_name == "PRODUCT_DEFINITION_SHAPE" {
+					ppa := p21.parse_args(pds_ent.args_raw, context.temp_allocator)
+					pargs := ppa.values[ppa.top.offset:ppa.top.offset + ppa.top.count]
+					if len(pargs) >= 3 && pargs[2].kind == .Ref {
+						// Prefer the primary SHAPE_REPRESENTATION over secondary ABSR entries.
+						if rent, ok_r := p21.file_find_entity(f, args[1].ref_id); ok_r && rent.type_name == "SHAPE_REPRESENTATION" {
+							pd_to_rep[pargs[2].ref_id] = args[1].ref_id
+						} else if pargs[2].ref_id not_in pd_to_rep {
+							pd_to_rep[pargs[2].ref_id] = args[1].ref_id
+						}
+					}
+				}
+			}
+		} else if ent.type_name == "SHAPE_REPRESENTATION_RELATIONSHIP" {
+			pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+			args := pa.values[pa.top.offset:pa.top.offset + pa.top.count]
+			if len(args) >= 4 && args[2].kind == .Ref && args[3].kind == .Ref {
+				a := args[2].ref_id
+				b := args[3].ref_id
+				if a not_in rep_to_brep {
+					rep_to_brep[a] = make([dynamic]u32, context.temp_allocator)
+				}
+				arr_a := rep_to_brep[a]
+				append(&arr_a, b)
+				rep_to_brep[a] = arr_a
+
+				if b not_in rep_to_brep {
+					rep_to_brep[b] = make([dynamic]u32, context.temp_allocator)
+				}
+				arr_b := rep_to_brep[b]
+				append(&arr_b, a)
+				rep_to_brep[b] = arr_b
+			}
+		}
+	}
+
+	// Pass 2: resolve CONTEXT_DEPENDENT_SHAPE_REPRESENTATION assembly edges.
+	cdsr_count := 0
+	for &ent in f.entities {
+		if ent.is_complex || ent.type_name != "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" {
+			continue
+		}
+		p_rep, c_rep, xf, ok_e := resolve_cdsr_edge(f, &ent, sum.length_scale_mm, &pd_to_rep)
+		if !ok_e { continue }
+		cdsr_count += 1
+		if p_rep not_in children {
+			children[p_rep] = make([dynamic]Asm_Edge, context.temp_allocator)
+		}
+		arr := children[p_rep]
+		append(&arr, Asm_Edge{child_rep = c_rep, xf = xf})
+		children[p_rep] = arr
+		is_child[c_rep] = true
+		all_parents[p_rep] = true
+	}
+	if cdsr_count == 0 {
+		return {}, {}, 0, false, false
+	}
+
+	// Tessellate each unique geometry-bearing representation once (cached by rep_id).
+	rep_cache := make(map[u32][][3][3]f32, 64, context.temp_allocator)
+
+	get_rep_tris :: proc(
+		f: ^p21.File,
+		rep_id: u32,
+		sum: ^step_brep.Summary,
+		grid_res: int,
+		rep_to_brep: ^map[u32][dynamic]u32,
+		rep_cache: ^map[u32][][3][3]f32,
+		stats: ^STEP_Tess_Stats,
+	) -> [][3][3]f32 {
+		if cached, found := rep_cache[rep_id]; found {
+			return cached
+		}
+		face_ids := make([dynamic]u32, context.temp_allocator)
+		// Inspect items directly on rep_id AND any linked ADVANCED_BREP_SHAPE_REPRESENTATION.
+		cand_reps := make([dynamic]u32, context.temp_allocator)
+		append(&cand_reps, rep_id)
+		if links, has := rep_to_brep[rep_id]; has {
+			for lid in links {
+				append(&cand_reps, lid)
+			}
+		}
+		for cid in cand_reps {
+			cent, ok_c := p21.file_find_entity(f, cid)
+			if !ok_c || cent.is_complex { continue }
+			if cent.type_name != "ADVANCED_BREP_SHAPE_REPRESENTATION" &&
+			   cent.type_name != "MANIFOLD_SURFACE_SHAPE_REPRESENTATION" &&
+			   cent.type_name != "FACETED_BREP_SHAPE_REPRESENTATION" &&
+			   cent.type_name != "GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION" {
+				continue
+			}
+			pa := p21.parse_args(cent.args_raw, context.temp_allocator)
+			args := pa.values[pa.top.offset:pa.top.offset + pa.top.count]
+			if len(args) >= 2 && args[1].kind == .List {
+				for item in pa.values[args[1].list.offset:args[1].list.offset + args[1].list.count] {
+					if item.kind == .Ref {
+						collect_shell_faces(f, item.ref_id, &face_ids)
+					}
+				}
+			}
+		}
+		local_tris := make([dynamic][3][3]f32, context.temp_allocator)
+		seen := make(map[u32]bool, len(face_ids), context.temp_allocator)
+		for fid in face_ids {
+			if seen[fid] { continue }
+			seen[fid] = true
+			if fent, ok_f := p21.file_find_entity(f, fid); ok_f {
+				tessellate_single_face(f, fent, sum, grid_res, &local_tris, stats)
+			}
+		}
+		res := local_tris[:]
+		rep_cache[rep_id] = res
+		return res
+	}
+
+	world_tris := make([dynamic][3][3]f32, context.temp_allocator)
+	max_instances := 10_000
+
+	walk :: proc(
+		f: ^p21.File,
+		rep_id: u32,
+		xf: Mat4_F64,
+		depth: int,
+		sum: ^step_brep.Summary,
+		grid_res: int,
+		children: ^map[u32][dynamic]Asm_Edge,
+		rep_to_brep: ^map[u32][dynamic]u32,
+		rep_cache: ^map[u32][][3][3]f32,
+		world_tris: ^[dynamic][3][3]f32,
+		stats: ^STEP_Tess_Stats,
+		instances: ^int,
+		max_instances: int,
+	) {
+		if depth > 16 || instances^ >= max_instances { return }
+		local := get_rep_tris(f, rep_id, sum, grid_res, rep_to_brep, rep_cache, stats)
+		if len(local) > 0 {
+			instances^ += 1
+			for tri in local {
+				append(world_tris, [3][3]f32{
+					mat4_apply_pt(xf, tri[0]),
+					mat4_apply_pt(xf, tri[1]),
+					mat4_apply_pt(xf, tri[2]),
+				})
+			}
+		}
+		if edges, has := children[rep_id]; has {
+			for e in edges {
+				walk(f, e.child_rep, mat4_mul(xf, e.xf), depth + 1, sum, grid_res, children, rep_to_brep, rep_cache, world_tris, stats, instances, max_instances)
+			}
+		}
+	}
+
+	for p_rep in all_parents {
+		if is_child[p_rep] { continue }
+		walk(f, p_rep, mat4_identity(), 0, &sum, grid_res, &children, &rep_to_brep, &rep_cache, &world_tris, &stats, &instances, max_instances)
+	}
+
+	if len(world_tris) == 0 {
+		return {}, stats, instances, true, false
+	}
+	_ = math.PI
+	m = mesh.mesh_from_triangles(world_tris[:], allocator, false)
+	return m, stats, instances, true, true
+}

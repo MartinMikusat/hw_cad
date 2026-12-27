@@ -1,0 +1,477 @@
+// Ported concepts from NVIDIA-Omniverse/usd-brep (SMLib, tag v2.0.0, commit f5aa90d)
+// Source: source/SMLib/src/SmSurfaceIntersector.cpp
+// SPDX-License-Identifier: Apache-2.0
+package nurbs
+
+import "core:math"
+
+// Role: Analytic intersections, sampled plane sections and seeded SSI tracing.
+// Wiring: eval.odin supplies rational derivatives. Delete each returned slice
+// with the supplied allocator. Ray parameters use the original direction.
+
+// === Section: Analytic geometry (ssi) ===
+
+SSI_Plane :: struct {
+	origin, normal: [3]f64,
+}
+
+SSI_Line :: struct {
+	origin, dir: [3]f64,
+}
+
+SSI_Circle :: struct {
+	center, normal, x_dir: [3]f64,
+	radius: f64,
+}
+
+SSI_Cylinder :: struct {
+	origin, axis: [3]f64,
+	radius: f64,
+}
+
+SSI_Sphere :: struct {
+	center: [3]f64,
+	radius: f64,
+}
+
+SSI_Cone :: struct {
+	apex, axis: [3]f64,
+	half_angle_rad: f64,
+}
+
+SSI_Cylinder_Section :: enum {
+	None,
+	Circle,
+	Ellipse,
+	Two_Lines,
+	One_Line,
+}
+
+ssi_dot :: proc(a, b: [3]f64) -> f64 {
+	return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
+}
+
+ssi_cross :: proc(a, b: [3]f64) -> [3]f64 {
+	return {a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]}
+}
+
+ssi_length :: proc(v: [3]f64) -> f64 {
+	return math.sqrt(ssi_dot(v, v))
+}
+
+ssi_unit :: proc(v: [3]f64) -> [3]f64 {
+	d := ssi_length(v)
+	if d == 0 {return {}}
+	return v / d
+}
+
+ssi_perp :: proc(n: [3]f64) -> [3]f64 {
+	if abs(n[0]) < 0.8 {return ssi_unit({0, n[2], -n[1]})}
+	return ssi_unit({-n[2], 0, n[0]})
+}
+
+intersect_line_plane :: proc(line: SSI_Line, plane: SSI_Plane, eps := 1e-12) -> (pt: [3]f64, t: f64, ok: bool) {
+	n := ssi_unit(plane.normal)
+	den := ssi_dot(line.dir, n)
+	if abs(den) <= eps * ssi_length(line.dir) {return {}, 0, false}
+	t = ssi_dot(plane.origin - line.origin, n) / den
+	return line.origin + line.dir*t, t, true
+}
+
+intersect_plane_plane :: proc(a, b: SSI_Plane, eps := 1e-12) -> (line: SSI_Line, ok: bool) {
+	n, m := ssi_unit(a.normal), ssi_unit(b.normal)
+	d := ssi_cross(n, m)
+	if ssi_length(d) <= eps {return {}, false}
+	offset := ssi_dot(b.origin - a.origin, m) / ssi_dot(d, d)
+	return {a.origin + ssi_cross(d, n)*offset, ssi_unit(d)}, true
+}
+
+intersect_plane_sphere :: proc(plane: SSI_Plane, sphere: SSI_Sphere, eps := 1e-12) -> (circle: SSI_Circle, is_point, ok: bool) {
+	n := ssi_unit(plane.normal)
+	r := sphere.radius
+	h := ssi_dot(sphere.center - plane.origin, n)
+	if r <= 0 || ssi_length(n) == 0 || abs(h) > r + eps {return {}, false, false}
+	is_point = abs(h) >= r - eps
+	rho := 0.0
+	if !is_point {rho = math.sqrt((r - abs(h)) * (r + abs(h)))}
+	return {sphere.center - n*h, n, ssi_perp(n), rho}, is_point, true
+}
+
+intersect_plane_cylinder :: proc(
+	plane: SSI_Plane, cyl: SSI_Cylinder, eps := 1e-12,
+) -> (
+	kind: SSI_Cylinder_Section, center, x_dir, y_dir: [3]f64,
+	r_major, r_minor: f64, line_a, line_b: SSI_Line,
+) {
+	n, axis := ssi_unit(plane.normal), ssi_unit(cyl.axis)
+	r := cyl.radius
+	if r <= 0 || ssi_length(n) == 0 || ssi_length(axis) == 0 {return}
+	h := ssi_dot(plane.origin - cyl.origin, n)
+	c := ssi_dot(axis, n)
+	if abs(c) <= eps {
+		if abs(h) > r + eps {return}
+		center = cyl.origin + n*h
+		kind = .One_Line
+		line_a = {center, axis}
+		if abs(h) < r - eps {
+			delta := ssi_cross(n, axis)*math.sqrt((r - abs(h))*(r + abs(h)))
+			line_a.origin += delta
+			line_b = {center - delta, axis}
+			kind = .Two_Lines
+		}
+		return
+	}
+	center = cyl.origin + axis*(h/c)
+	r_major, r_minor = r/abs(c), r
+	if ssi_length(ssi_cross(n, axis)) <= eps {
+		kind = .Circle
+		x_dir = ssi_perp(n)
+	} else {
+		kind = .Ellipse
+		x_dir = ssi_unit(axis - n*c)
+	}
+	y_dir = ssi_cross(n, x_dir)
+	return
+}
+
+// === Section: Rays (intersect_ray) ===
+
+// Solve a*t^2 + 2*b*t + c = 0. Use the root product to avoid cancellation.
+// A cone also clips roots to the forward half-space h + slope*t >= 0.
+ssi_roots :: proc(a, b, c, eps: f64, h := 0.0, slope := 0.0) -> (t0, t1: f64, hits: int) {
+	roots: [2]f64
+	count := 1
+	if abs(a) <= eps*eps {
+		if abs(b) <= eps {return}
+		roots[0] = -0.5*c/b
+	} else {
+		disc := b*b - a*c
+		if disc < -eps {return}
+		if disc <= eps {
+			roots[0] = -b/a
+		} else {
+			d := math.sqrt(disc)
+			q := -b - d if b >= 0 else -b + d
+			roots = {q/a, c/q}
+			if roots[0] > roots[1] {roots[0], roots[1] = roots[1], roots[0]}
+			count = 2
+		}
+	}
+	for root in roots[:count] {
+		if root < -eps || h + slope*root < -eps {continue}
+		t1 = max(0.0, root)
+		if hits == 0 {t0 = t1}
+		hits += 1
+	}
+	return
+}
+
+intersect_ray_sphere :: proc(origin, dir: [3]f64, sphere: SSI_Sphere, eps := 1e-12) -> (t0, t1: f64, hits: int) {
+	speed := ssi_length(dir)
+	if speed == 0 || sphere.radius <= 0 {return}
+	p := origin - sphere.center
+	t0, t1, hits = ssi_roots(1, ssi_dot(p, dir/speed), ssi_dot(p, p) - sphere.radius*sphere.radius, eps)
+	return t0/speed, t1/speed, hits
+}
+
+intersect_ray_cylinder :: proc(origin, dir: [3]f64, cyl: SSI_Cylinder, eps := 1e-12) -> (t0, t1: f64, hits: int) {
+	axis := ssi_unit(cyl.axis)
+	if ssi_length(axis) == 0 || cyl.radius <= 0 {return}
+	p := ssi_cross(origin - cyl.origin, axis)
+	d := ssi_cross(dir, axis)
+	speed := ssi_length(d)
+	if speed <= eps*ssi_length(dir) {return}
+	t0, t1, hits = ssi_roots(1, ssi_dot(p, d/speed), ssi_dot(p, p) - cyl.radius*cyl.radius, eps)
+	return t0/speed, t1/speed, hits
+}
+
+intersect_ray_cone :: proc(origin, dir: [3]f64, cone: SSI_Cone, eps := 1e-12) -> (t0, t1: f64, hits: int) {
+	axis := ssi_unit(cone.axis)
+	speed := ssi_length(dir)
+	if ssi_length(axis) == 0 || speed == 0 || cone.half_angle_rad <= 0 || cone.half_angle_rad >= math.PI/2 {return}
+	p, d := origin - cone.apex, dir/speed
+	h, slope := ssi_dot(p, axis), ssi_dot(d, axis)
+	k := math.cos(cone.half_angle_rad)
+	a := k*k - slope*slope
+	if abs(a) <= eps {a = 0}
+	b := k*k*ssi_dot(p, d) - h*slope
+	c := k*k*ssi_dot(p, p) - h*h
+	t0, t1, hits = ssi_roots(a, b, c, eps, h, slope)
+	return t0/speed, t1/speed, hits
+}
+
+// Sample two branches, each with samples points, around the smaller cylinder.
+// In the shared normal direction the two radial intervals may touch at one point.
+intersect_cylinder_cylinder_perp :: proc(
+	a, b: SSI_Cylinder, samples := 64, allocator := context.allocator,
+) -> (pts_a: [][3]f64, ok: bool) {
+	if samples < 4 || a.radius <= 0 || b.radius <= 0 {return nil, false}
+	small, large := a, b
+	if a.radius > b.radius {small, large = b, a}
+	x, y := ssi_unit(small.axis), ssi_unit(large.axis)
+	if ssi_length(x) == 0 || ssi_length(y) == 0 || abs(ssi_dot(x, y)) > 1e-12 {return nil, false}
+	z := ssi_unit(ssi_cross(x, y))
+	delta := large.origin - small.origin
+	base := small.origin + x*ssi_dot(delta, x)
+	offset := ssi_dot(delta, z)
+	r, big := small.radius, large.radius
+	if abs(offset) > r + big {return nil, false}
+	if abs(offset) == r + big {
+		pts_a = make([][3]f64, 1, allocator)
+		pts_a[0] = base + z*clamp(offset, -r, r)
+		return pts_a, true
+	}
+	if offset < 0 {
+		z = -z
+		offset = -offset
+	}
+	limit := math.acos(clamp((offset - big)/r, -1.0, 1.0))
+	pts_a = make([][3]f64, samples*2, allocator)
+	for i in 0..<samples {
+		angle := 2*math.PI*f64(i)/f64(samples)
+		if offset + r > big {angle = limit*(2*f64(i)/f64(samples - 1) - 1)}
+		height := r*math.cos(angle)
+		p := base + z*height + y*(r*math.sin(angle))
+		d := abs(height - offset)
+		span := x*math.sqrt(max(0.0, (big - d)*(big + d)))
+		pts_a[i], pts_a[samples + i] = p + span, p - span
+	}
+	return pts_a, true
+}
+
+// === Section: Plane sections (intersect_surface_plane) ===
+
+ssi_copy :: proc(data: []$T, allocator := context.allocator) -> []T {
+	if len(data) == 0 {return nil}
+	result := make([]T, len(data), allocator)
+	copy(result, data)
+	return result
+}
+
+ssi_domain :: proc(s: ^Surface) -> (lo, hi: [2]f64, ok: bool) {
+	if s == nil || s.deg_u < 1 || s.deg_v < 1 || s.nu <= s.deg_u || s.nv <= s.deg_v ||
+	   len(s.knots_u) != s.nu + s.deg_u + 1 || len(s.knots_v) != s.nv + s.deg_v + 1 {
+		return {}, {}, false
+	}
+	lo = {s.knots_u[s.deg_u], s.knots_v[s.deg_v]}
+	hi = {s.knots_u[s.nu], s.knots_v[s.nv]}
+	return lo, hi, lo[0] < hi[0] && lo[1] < hi[1]
+}
+
+ssi_clamp :: proc(uv, lo, hi: [2]f64) -> [2]f64 {
+	return {clamp(uv[0], lo[0], hi[0]), clamp(uv[1], lo[1], hi[1])}
+}
+
+SSI_Node :: struct {
+	uv: [2]f64,
+	pos: [3]f64,
+	h: f64,
+}
+
+ssi_crossing :: proc(s: ^Surface, plane: SSI_Plane, a, b: SSI_Node, lo, hi: [2]f64) -> ([3]f64, bool) {
+	if a.h == 0 {return a.pos, true}
+	if b.h == 0 {return b.pos, true}
+	uv := a.uv + (b.uv - a.uv)*(a.h/(a.h - b.h))
+	for i in 0..=3 {
+		q, err := surface_eval_sample(s, uv[0], uv[1])
+		if err != .None {return {}, false}
+		h := ssi_dot(q.pos - plane.origin, plane.normal)
+		if abs(h) <= 1e-12 || i == 3 {return q.pos, abs(h) < 1e-7}
+		g := [2]f64{ssi_dot(q.du, plane.normal), ssi_dot(q.dv, plane.normal)}
+		len2 := g[0]*g[0] + g[1]*g[1]
+		if len2 == 0 {return {}, false}
+		uv = ssi_clamp(uv - g*(h/len2), lo, hi)
+	}
+	return {}, false
+}
+
+intersect_surface_plane :: proc(
+	s: ^Surface, plane: SSI_Plane, u_samples := 16, v_samples := 16, allocator := context.allocator,
+) -> (segments: [][2][3]f64, ok: bool) {
+	lo, hi, valid := ssi_domain(s)
+	n := ssi_unit(plane.normal)
+	if !valid || ssi_length(n) == 0 || u_samples < 1 || v_samples < 1 {return nil, false}
+	stride := v_samples + 1
+	grid := make([]SSI_Node, (u_samples + 1)*stride, allocator)
+	defer delete(grid, allocator)
+	for i in 0..=u_samples {
+		u := tess_parameter(lo[0], hi[0], i, u_samples)
+		for j in 0..=v_samples {
+			v := tess_parameter(lo[1], hi[1], j, v_samples)
+			q, err := surface_eval_sample(s, u, v)
+			if err != .None {return nil, false}
+			h := ssi_dot(q.pos - plane.origin, n)
+			if abs(h) <= 1e-12 {h = 0}
+			grid[i*stride + j] = {{u, v}, q.pos, h}
+		}
+	}
+	out := make([dynamic][2][3]f64, 0, u_samples + v_samples, allocator)
+	defer delete(out)
+	for i in 0..<u_samples {
+		for j in 0..<v_samples {
+			k := i*stride + j
+			q := [4]SSI_Node{grid[k], grid[k + stride], grid[k + stride + 1], grid[k + 1]}
+			if q[0].h == 0 && q[1].h == 0 && q[2].h == 0 && q[3].h == 0 {continue}
+			p: [4][3]f64
+			count := 0
+			aligned := false
+			for a, edge in q {
+				b := q[(edge + 1)%4]
+				if a.h == 0 && b.h == 0 {
+					aligned = true
+					// Own bottom and left edges, plus the outer top and right.
+					if edge == 0 || edge == 3 || (edge == 1 && i + 1 == u_samples) ||
+					   (edge == 2 && j + 1 == v_samples) {
+						if a.pos != b.pos {append(&out, [2][3]f64{a.pos, b.pos})}
+					}
+					continue
+				}
+				if (a.h < 0) == (b.h < 0) {continue}
+				point, good := ssi_crossing(s, {plane.origin, n}, a, b, lo, hi)
+				if !good {return nil, false}
+				p[count] = point
+				count += 1
+			}
+			if aligned {continue}
+			// Bilinear asymptotic decider for alternating corner signs.
+			if count == 4 && q[0].h*q[2].h < q[1].h*q[3].h {
+				p[1], p[3] = p[3], p[1]
+			}
+			for e := 0; e < count; e += 2 {
+				if p[e] != p[e + 1] {append(&out, [2][3]f64{p[e], p[e + 1]})}
+			}
+		}
+	}
+	return ssi_copy(out[:], allocator), len(out) > 0
+}
+
+intersect_curve_plane :: proc(
+	c: ^Curve, plane: SSI_Plane, samples := 64, tol := 1e-10, allocator := context.allocator,
+) -> (params: []f64, points: [][3]f64) {
+	n := ssi_unit(plane.normal)
+	if c == nil || c.degree < 1 || len(c.ctrl) <= c.degree || len(c.knots) != len(c.ctrl) + c.degree + 1 ||
+	   samples < 1 || tol <= 0 || ssi_length(n) == 0 {return nil, nil}
+	lo, hi := c.knots[c.degree], c.knots[len(c.ctrl)]
+	if hi <= lo {return nil, nil}
+	us := make([dynamic]f64, 0, 4, allocator)
+	ps := make([dynamic][3]f64, 0, 4, allocator)
+	defer delete(us)
+	defer delete(ps)
+	prev, last_h := lo, 0.0
+	off_plane := false
+	for i in 0..=samples {
+		u := tess_parameter(lo, hi, i, samples)
+		p, err := curve_eval(c, u)
+		if err != .None {return nil, nil}
+		h := ssi_dot(p - plane.origin, n)
+		root, point := u, p
+		found := abs(h) <= tol
+		if !found {off_plane = true}
+		if !found && abs(last_h) > tol && (h < 0) != (last_h < 0) {
+			left, right := prev, u
+			root = (left + right)*0.5
+			for _ in 0..<64 {
+				q, d, _, e := curve_eval_derivs(c, root)
+				if e != .None {return nil, nil}
+				f := ssi_dot(q - plane.origin, n)
+				if abs(f) <= tol {
+					point, found = q, true
+					break
+				}
+				if (f < 0) == (last_h < 0) {left = root} else {right = root}
+				slope := ssi_dot(d, n)
+				next := (left + right)*0.5
+				if slope != 0 {
+					trial := root - f/slope
+					if trial > left && trial < right {next = trial}
+				}
+				root = next
+			}
+		}
+		if found {
+			append(&us, root)
+			append(&ps, point)
+		}
+		prev, last_h = u, h
+	}
+	if !off_plane {return nil, nil}
+	return ssi_copy(us[:], allocator), ssi_copy(ps[:], allocator)
+}
+
+// === Section: Tangent predictor and Newton corrector (ssi_march) ===
+
+// Convert a tangent displacement to parameter increments using the dual basis.
+ssi_uv_delta :: proc(q: Surface_Sample, d: [3]f64) -> [2]f64 {
+	area := ssi_dot(ssi_cross(q.du, q.dv), q.normal)
+	return {ssi_dot(ssi_cross(d, q.dv), q.normal)/area, ssi_dot(ssi_cross(q.du, d), q.normal)/area}
+}
+
+ssi_march_surfaces :: proc(
+	s1, s2: ^Surface, uv1_seed, uv2_seed: [2]f64, step_mm := 0.5,
+	max_steps := 256, tol := 1e-7, allocator := context.allocator,
+) -> (pts: [][3]f64, uv1s, uv2s: [][2]f64, ok: bool) {
+	l1, h1, valid1 := ssi_domain(s1)
+	l2, h2, valid2 := ssi_domain(s2)
+	if !valid1 || !valid2 || step_mm <= 0 || tol <= 0 || max_steps < 2 {return}
+	u := ssi_clamp(uv1_seed, l1, h1)
+	v := ssi_clamp(uv2_seed, l2, h2)
+	ps := make([][3]f64, max_steps, allocator)
+	us := make([][2]f64, max_steps, allocator)
+	vs := make([][2]f64, max_steps, allocator)
+	defer delete(ps, allocator)
+	defer delete(us, allocator)
+	defer delete(vs, allocator)
+	count := 0
+	first_dir: [3]f64
+	for count < max_steps {
+		a, b: Surface_Sample
+		tangent: [3]f64
+		converged := false
+		for _ in 0..<24 {
+			e1, e2: Basis_Error
+			a, e1 = surface_eval_sample(s1, u[0], u[1])
+			b, e2 = surface_eval_sample(s2, v[0], v[1])
+			if e1 != .None || e2 != .None || !a.has_norm || !b.has_norm {break}
+			tangent = ssi_cross(a.normal, b.normal)
+			den := ssi_dot(tangent, tangent)
+			if den <= 1e-20 {break}
+			gap := b.pos - a.pos
+			if ssi_length(gap) <= tol {
+				converged = true
+				break
+			}
+			// Intersect the two tangent planes at the point nearest their midpoint.
+			mid := gap*0.5
+			shift := (ssi_cross(tangent, a.normal)*ssi_dot(mid, b.normal) -
+			          ssi_cross(b.normal, tangent)*ssi_dot(mid, a.normal))/den
+			u = ssi_clamp(u + ssi_uv_delta(a, mid + shift), l1, h1)
+			v = ssi_clamp(v + ssi_uv_delta(b, shift - mid), l2, h2)
+		}
+		if !converged {break}
+		p := (a.pos + b.pos)*0.5
+		dir := ssi_unit(tangent)
+		if count == 0 {first_dir = dir}
+		if count > 0 && ssi_length(p - ps[count - 1]) <= tol {break}
+		if count >= 4 && ssi_length(p - ps[0]) < step_mm*0.6 && ssi_dot(dir, first_dir) > 0 {
+			ps[count], us[count], vs[count] = ps[0], us[0], vs[0]
+			count += 1
+			break
+		}
+		ps[count], us[count], vs[count] = p, u, v
+		count += 1
+		du, dv := ssi_uv_delta(a, dir), ssi_uv_delta(b, dir)
+		// Stop both predictors at the first parameter boundary.
+		step := step_mm
+		for k in 0..<2 {
+			if du[k] > 0 {step = min(step, (h1[k] - u[k])/du[k])}
+			if du[k] < 0 {step = min(step, (l1[k] - u[k])/du[k])}
+			if dv[k] > 0 {step = min(step, (h2[k] - v[k])/dv[k])}
+			if dv[k] < 0 {step = min(step, (l2[k] - v[k])/dv[k])}
+		}
+		if step <= tol {break}
+		u = ssi_clamp(u + du*step, l1, h1)
+		v = ssi_clamp(v + dv*step, l2, h2)
+	}
+	if count < 2 {return}
+	return ssi_copy(ps[:count], allocator), ssi_copy(us[:count], allocator), ssi_copy(vs[:count], allocator), true
+}

@@ -80,6 +80,10 @@ main :: proc() {
 	}
 	thick_times := make([dynamic]f64, 0, len(stls))
 	defer delete(thick_times)
+	all_1t_times := make([dynamic]f64, 0, len(stls))
+	defer delete(all_1t_times)
+	all_4t_times := make([dynamic]f64, 0, len(stls))
+	defer delete(all_4t_times)
 
 	fmt.printf("%-34s %8s %6s %7s %7s %7s %7s %7s %7s %7s\n",
 		"Model", "Tris", "WT", "Loadms", "BVHms", "Thkms", "cnc", "sheet", "molding", "print")
@@ -119,6 +123,18 @@ main :: proc() {
 		fmt.printf("%-34s %8d %6v %7.2f %7.2f %7.2f %7.2f %7.2f %7.2f %7.2f\n",
 			base, m.tri_count, m.watertight, load_ms, bvh_ms, thk_ms, ms[0], ms[1], ms[2], ms[3])
 
+		// Also accumulate 4T check_all vs 1T check_all delta.
+		t_4t := time.now()
+		ar := dfm.check_all(&m, &b, dfm.DEFAULT_CONFIG, 4, context.temp_allocator)
+		d_4t := time.duration_milliseconds(time.since(t_4t))
+		dfm.all_reports_destroy(&ar)
+		t_1t := time.now()
+		ar1 := dfm.check_all(&m, &b, dfm.DEFAULT_CONFIG, 1, context.temp_allocator)
+		d_1t := time.duration_milliseconds(time.since(t_1t))
+		dfm.all_reports_destroy(&ar1)
+		append(&all_1t_times, d_1t)
+		append(&all_4t_times, d_4t)
+
 		mesh.bvh_destroy(&b)
 		mesh.mesh_destroy(&m)
 		free_all(context.temp_allocator)
@@ -142,5 +158,14 @@ main :: proc() {
 		p95 := ts[min(len(ts) - 1, int(f64(len(ts) - 1) * 0.95))]
 		mx := ts[len(ts) - 1]
 		fmt.printf("  %-9s median=%6.2f ms  p95=%6.2f ms  max=%6.2f ms\n", process_name(p), med, p95, mx)
+	}
+	if len(all_1t_times) > 0 && len(all_4t_times) > 0 {
+		slice.sort(all_1t_times[:])
+		slice.sort(all_4t_times[:])
+		idx95 := min(len(all_1t_times) - 1, int(f64(len(all_1t_times) - 1) * 0.95))
+		fmt.printf("  %-9s median=%6.2f ms  p95=%6.2f ms  max=%6.2f ms\n",
+			"all-1T", all_1t_times[len(all_1t_times) / 2], all_1t_times[idx95], all_1t_times[len(all_1t_times) - 1])
+		fmt.printf("  %-9s median=%6.2f ms  p95=%6.2f ms  max=%6.2f ms\n",
+			"all-4T", all_4t_times[len(all_4t_times) / 2], all_4t_times[idx95], all_4t_times[len(all_4t_times) - 1])
 	}
 }

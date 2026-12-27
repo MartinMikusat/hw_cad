@@ -11,7 +11,13 @@ if [ ! -f "$METALLIB" ] || [ "$REPO_ROOT/tools/viewer/shaders.metal" -nt "$METAL
   xcrun -sdk macosx metallib "$AIR" -o "$METALLIB"
 fi
 
-if [ ! -x "$BIN" ] || [ "$REPO_ROOT/tools/viewer/main.odin" -nt "$BIN" ] || [ "$METALLIB" -nt "$BIN" ]; then
+NEEDS_BUILD=0
+if [ ! -x "$BIN" ] || [ "$METALLIB" -nt "$BIN" ] || [ "$REPO_ROOT/tools/viewer/main.odin" -nt "$BIN" ]; then
+  NEEDS_BUILD=1
+elif [ -n "$(find "$REPO_ROOT/src" -name '*.odin' -newer "$BIN" -print -quit 2>/dev/null)" ]; then
+  NEEDS_BUILD=1
+fi
+if [ "$NEEDS_BUILD" -eq 1 ]; then
   hw-odin build "$REPO_ROOT/tools/viewer" \
     -collection:hwcad="$REPO_ROOT/src" \
     -collection:polygon="$REPO_ROOT/../hw_polygon" \
