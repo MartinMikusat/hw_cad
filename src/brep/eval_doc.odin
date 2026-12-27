@@ -175,6 +175,28 @@ evaluate_document :: proc(
 			consumed[src_id] = true
 			append(&bodies, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_m})
 
+		case .Sweep:
+			switch feat.ref_path {
+			case "thread":
+				// params: major_d_mm, pitch_mm, length_mm, segs_per_turn (default 32)
+				segs := int(p[3]) if p[3] >= 12 else 32
+				m_t, _, t_err := make_threaded_shaft_mesh(&scratch, feat.label, p[0], p[1], p[2], segs, allocator)
+				if t_err.kind != .None { return {}, t_err }
+				append(&bodies, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_t})
+			case "gear":
+				// params: teeth, module_mm, width_mm, bore_r_mm, pressure_angle_deg (default 20)
+				pa := p[4] if p[4] > 0 else 20.0
+				m_g, _, g_err := make_involute_spur_gear_mesh(&scratch, feat.label, int(p[0]), p[1], p[2], pa, p[3], allocator = allocator)
+				if g_err.kind != .None { return {}, g_err }
+				append(&bodies, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_g})
+			case:
+				return {}, ir.Eval_Error{
+					kind       = .Topology_Invalid,
+					feature_id = feat.id,
+					message    = fmt.tprintf("sweep feature '%s' requires ref=\"thread\" or ref=\"gear\" in evaluate_document", feat.label),
+				}
+			}
+
 		case:
 			return {}, ir.Eval_Error{
 				kind       = .Topology_Invalid,
