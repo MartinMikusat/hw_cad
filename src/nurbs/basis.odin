@@ -19,7 +19,7 @@ MAX_DERIV  :: 2
 KNOT_REL_TOL :: 1e-12
 KNOT_ABS_FLOOR :: 1e-30
 
-knot_eq :: proc(a, b: f64) -> bool {
+knot_eq :: #force_inline proc(a, b: f64) -> bool {
 	return abs(a - b) <= KNOT_REL_TOL * max(abs(a), abs(b), KNOT_ABS_FLOOR)
 }
 
@@ -103,38 +103,34 @@ find_span_unchecked :: proc(knots: []f64, degree: int, u: f64, left_side := fals
 		return i_tmp
 	}
 
+	// Classic Piegl & Tiller bracketing search: hold the invariant knots[low] <= u < knots[high]
+	// (knots[low] < u <= knots[high] when left_side) and shrink the bracket until it has exactly one
+	// element. `mid` always lands strictly inside (low, high), so the bracket shrinks every step and
+	// the previous `last_mid` convergence check is dead weight: no extra compare/branch per iteration,
+	// no `knots[mid + 1]` load, and the answer is identical (the span satisfying the invariant is
+	// unique in a non-decreasing knot vector).
 	low := p
 	high := m - p
-	mid := (low + high) / 2
-	last_mid := mid
 	if left_side {
-		for u <= knots[mid] || u > knots[mid + 1] {
+		for high - low > 1 {
+			mid := (low + high) >> 1
 			if u <= knots[mid] {
 				high = mid
 			} else {
 				low = mid
 			}
-			mid = (low + high) / 2
-			if mid == last_mid {
-				break
-			}
-			last_mid = mid
 		}
 	} else {
-		for u < knots[mid] || u >= knots[mid + 1] {
+		for high - low > 1 {
+			mid := (low + high) >> 1
 			if u < knots[mid] {
 				high = mid
 			} else {
 				low = mid
 			}
-			mid = (low + high) / 2
-			if mid == last_mid {
-				break
-			}
-			last_mid = mid
 		}
 	}
-	return mid
+	return low
 }
 
 // Port of SMLib N_BasisEval (Piegl & Tiller A2.2) with zero heap allocation.
@@ -270,7 +266,7 @@ basis_derivs :: proc(
 // the latter forms `denom` as `right[1] + left[1]` and then `tmp = 1.0 / denom`, from which it
 // derives N0 = right[1] * tmp, N1 = left[1] * tmp, dN0 = -tmp, dN1 = +tmp (fac == 1.0).
 @(private)
-basis_derivs_p1_d1 :: proc(
+basis_derivs_p1_d1 :: #force_inline proc(
 	knots: []f64,
 	spn: int,
 	uc: f64,
@@ -296,7 +292,7 @@ basis_derivs_p1_d1 :: proc(
 // generic inner `j1..j2` loop is always empty (r - 1 <= p - k), so the whole recurrence reduces to
 // the unrolled triangle below; the *same* divisions in the *same* order keep the results bit-exact.
 @(private)
-basis_derivs_p3_d1 :: proc(
+basis_derivs_p3_d1 :: #force_inline proc(
 	knots: []f64,
 	spn: int,
 	uc: f64,

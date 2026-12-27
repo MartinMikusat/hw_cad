@@ -217,11 +217,131 @@ parse_u32 :: proc(src: []byte, pos: ^int) -> (u32, bool) {
 	return u32(val), true
 }
 
-// Decimal real token produced by the value lexer. `strconv.parse_f64` is the fast path;
-// Part 21 writers also emit trailing-dot forms (`0.`, `-12.`) whose digit run alone carries the
-// value, so those are recovered from the integer part instead of degrading to a silent 0.0.
+// Powers of ten that f64 represents exactly. Because both operands of the fast-path scale are
+// exact, `mant * / 10^exp10` rounds exactly once and therefore matches `strconv.parse_f64` bit
+// for bit. Kept as a package-level var so runtime indexing emits zero stack copy.
+@(private = "file")
+POW10_EXACT_F64 := [23]f64{
+	1.0, 1.0e1, 1.0e2, 1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7, 1.0e8, 1.0e9, 1.0e10, 1.0e11,
+	1.0e12, 1.0e13, 1.0e14, 1.0e15, 1.0e16, 1.0e17, 1.0e18, 1.0e19, 1.0e20, 1.0e21, 1.0e22,
+}
+
+// Mantissas up to 2^53 convert to f64 exactly; beyond that the fast path bails to `strconv`.
+@(private = "file")
+MAX_EXACT_MANT :: 1 << 53
+
+// Largest exact power-of-ten scale in `POW10_EXACT_F64`.
+@(private = "file")
+MAX_EXACT_EXP10 :: 22
+
+// Guard rails that keep the accumulator far away from u64 overflow on pathological digit runs.
+@(private = "file")
+MAX_FAST_DIGITS :: 30
+@(private = "file")
+MAX_FAST_EXP_DIGITS :: 3
+
+// Allocation-free exact decimal scan: `[-] digits [. [digits]] [(e|E) [+|-] digits]`.
+// Handles trailing-dot STEP reals (`0.`, `-12.`) directly. Anything the exact path cannot
+// reproduce (plus-signed tokens, extra trailing bytes, more digits than the limits above, or
+// |exp10| > 22) returns `false` so the caller keeps the original `strconv.parse_f64` behaviour.
+@(private = "file")
+parse_real_fast :: #force_inline proc(tok: string) -> (value: f64, ok: bool) {
+	n := len(tok)
+	if n == 0 {
+		return 0, false
+	}
+	p := 0
+	negative := false
+	if tok[0] == '-' {
+		negative = true
+		p = 1
+	}
+	mant: u64 = 0
+	digits := 0
+	frac_digits := 0
+	saw_dot := false
+	for p < n {
+		c := tok[p]
+		if c >= '0' && c <= '9' {
+			if mant > MAX_EXACT_MANT || digits >= MAX_FAST_DIGITS {
+				return 0, false
+			}
+			mant = mant * 10 + u64(c - '0')
+			digits += 1
+			if saw_dot {
+				frac_digits += 1
+			}
+			p += 1
+			continue
+		}
+		if c == '.' {
+			if saw_dot {
+				return 0, false
+			}
+			saw_dot = true
+			p += 1
+			continue
+		}
+		break
+	}
+	// Allow trailing-dot STEP reals (`0.`, `-12.`, `1.E-3`) on the fast path too.
+	if digits == 0 {
+		return 0, false
+	}
+	exp10 := -frac_digits
+	if p < n && (tok[p] == 'e' || tok[p] == 'E') {
+		p += 1
+		esign := 1
+		if p < n {
+			if tok[p] == '+' {
+				p += 1
+			} else if tok[p] == '-' {
+				esign = -1
+				p += 1
+			}
+		}
+		edigits := 0
+		eval := 0
+		for p < n && tok[p] >= '0' && tok[p] <= '9' {
+			edigits += 1
+			if edigits > MAX_FAST_EXP_DIGITS {
+				return 0, false
+			}
+			eval = eval * 10 + int(tok[p] - '0')
+			p += 1
+		}
+		if edigits == 0 {
+			return 0, false
+		}
+		exp10 += esign * eval
+	}
+	if p != n || mant > MAX_EXACT_MANT {
+		return 0, false
+	}
+	if exp10 < -MAX_EXACT_EXP10 || exp10 > MAX_EXACT_EXP10 {
+		return 0, false
+	}
+	v := f64(mant)
+	if exp10 > 0 {
+		v = v * POW10_EXACT_F64[exp10]
+	} else if exp10 < 0 {
+		v = v / POW10_EXACT_F64[-exp10]
+	}
+	if negative {
+		v = -v
+	}
+	return v, true
+}
+
+// Decimal real token produced by the value lexer. The inline exact scan above covers the
+// overwhelming majority of tokens; `strconv.parse_f64` remains the fallback (and its verbatim
+// behaviour, including the trailing-dot forms `0.` / `-12.` recovered from the integer part,
+// is unchanged).
 @(private = "file")
 parse_real_tok :: proc(tok: string) -> (value: f64, ok: bool) {
+	if v, fast := parse_real_fast(tok); fast {
+		return v, true
+	}
 	if v, good := strconv.parse_f64(tok); good {
 		return v, true
 	}

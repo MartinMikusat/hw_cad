@@ -1,6 +1,7 @@
 package step_p21
 
 import "core:math"
+import "core:strconv"
 import "core:testing"
 
 @(test)
@@ -92,4 +93,50 @@ END-ISO-10303-21;`
 	f2: File
 	e2 := parse(transmute([]byte)zero, &f2)
 	testing.expect(t, e2.message != "", "#0 must return an error")
+}
+
+@(test)
+test_p21_parse_real_fast_bit_exact :: proc(t: ^testing.T) {
+	cases := []string{
+		"0.0",
+		"-0.0",
+		"1.5",
+		"-2.25E+01",
+		"3.141592653589793",
+		"1e0",
+		"1E-0",
+		"1e+22",
+		"1e-22",
+		"1e+23",
+		"1e-23",
+		"9007199254740992.0",
+		"9007199254740993.0",
+		"0.0000000000000000000001",
+		"0.00000000000000000000001",
+		"0000000000000000000000000000001.5",
+		"+1.5",
+		"123.456E-12",
+		"-9999.875e+3",
+		"1234567890123456.7",
+		"9007199254740992e-22",
+		"0.00000000000000000001e+22",
+	}
+	for tok in cases {
+		want, want_ok := strconv.parse_f64(tok)
+		testing.expect(t, want_ok, "reference strconv.parse_f64 must accept test case")
+		pa := parse_args(tok)
+		testing.expect_value(t, pa.top.count, u32(1))
+		v := pa.values[pa.top.offset]
+		testing.expect_value(t, v.kind, Value_Kind.Real)
+		testing.expect_value(t, transmute(u64)v.real_val, transmute(u64)want)
+		parsed_args_destroy(&pa)
+	}
+
+	// Trailing-dot Part 21 reals fall back to integer recovery.
+	pa0 := parse_args("0.")
+	defer parsed_args_destroy(&pa0)
+	testing.expect(t, pa0.top.count == 1 && pa0.values[pa0.top.offset].real_val == 0.0, "0. must parse to 0.0")
+	pa12 := parse_args("-12.")
+	defer parsed_args_destroy(&pa12)
+	testing.expect(t, pa12.top.count == 1 && pa12.values[pa12.top.offset].real_val == -12.0, "-12. must parse to -12.0")
 }
