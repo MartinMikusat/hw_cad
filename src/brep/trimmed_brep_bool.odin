@@ -38,7 +38,6 @@ tbrep_bool_dot3 :: #force_inline proc(a, b: [3]f64) -> f64 {
 
 // Clockwise (as seen in the face UV frame) circular trim loop, matching the hole
 // winding convention of tbrep_make_box_with_through_hole (opposite the CCW outer loop).
-@(private = "file")
 tbrep_circle_uv_loop :: proc(center_uv: [2]f64, radius: f64, segs: int, alloc: mem.Allocator) -> [][2]f64 {
 	pts := make([][2]f64, segs, alloc)
 	if len(pts) != segs {
@@ -51,7 +50,6 @@ tbrep_circle_uv_loop :: proc(center_uv: [2]f64, radius: f64, segs: int, alloc: m
 	return pts
 }
 
-@(private = "file")
 tbrep_free_loop_scratch :: proc(loops: [][][2]f64, alloc: mem.Allocator) {
 	for l in loops {
 		if len(l) > 0 {

@@ -326,10 +326,14 @@ tbrep_analytic_bounds :: proc(s: ^TBRep_Solid) -> (lo, hi: [3]f64, ok: bool) {
 			r_max := math.abs(r)
 			axial_bounds(&flo, &fhi, frame, f.v_min, f.v_max, r_max)
 		case .Cone:
-			tan_ang := math.tan(f.analytic.semi_angle)
-			r0 := math.abs(r)
-			r1 := math.abs(r + f.v_max * tan_ang)
-			axial_bounds(&flo, &fhi, frame, f.v_min, f.v_max, max(r0, r1))
+			// STEP CONICAL_SURFACE parameterizes v as generator arc length: z(v) = v*cos(a), r(v) = r0 + v*sin(a).
+			cos_ang := math.cos(f.analytic.semi_angle)
+			sin_ang := math.sin(f.analytic.semi_angle)
+			z0 := f.v_min * cos_ang
+			z1 := f.v_max * cos_ang
+			r0 := math.abs(r + f.v_min * sin_ang)
+			r1 := math.abs(r + f.v_max * sin_ang)
+			axial_bounds(&flo, &fhi, frame, z0, z1, max(r0, r1))
 		case .Sphere:
 			fill_radial_bounds(&flo, &fhi, frame.origin, math.abs(r))
 		case .Torus:
