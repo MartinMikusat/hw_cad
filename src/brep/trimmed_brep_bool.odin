@@ -158,6 +158,9 @@ tbrep_validate_holes :: proc(origin: [3]f64, size: [3]f64, holes: []TBRep_Hole) 
 	y0 := origin[1]
 	x1 := origin[0] + size[0]
 	y1 := origin[1] + size[1]
+	if !tbrep_bool_finite(x1) || !tbrep_bool_finite(y1) {
+		return fmt.tprintf("tbrep_validate_holes: origin+size overflows f64 (%v + %v)", origin, size), false
+	}
 	margin := TBREP_BOOL_EPS
 	for h, hi in holes {
 		if !tbrep_bool_finite(h.center[0]) || !tbrep_bool_finite(h.center[1]) {
@@ -197,8 +200,9 @@ tbrep_validate_holes :: proc(origin: [3]f64, size: [3]f64, holes: []TBRep_Hole) 
 		for j in i + 1 ..< len(holes) {
 			du := holes[i].center[0] - holes[j].center[0]
 			dv := holes[i].center[1] - holes[j].center[1]
-			d := math.sqrt(du * du + dv * dv)
-			if d <= holes[i].radius + holes[j].radius + margin {
+			need := holes[i].radius + holes[j].radius + margin
+			if du*du + dv*dv <= need*need {
+				d := math.sqrt(du * du + dv * dv)
 				return fmt.tprintf(
 					"tbrep_validate_holes: hole[%d] (%v, %v, r=%v) and hole[%d] (%v, %v, r=%v) overlap or touch (center distance %v, required > %v); separate the holes or shrink their radii",
 					i,
@@ -210,7 +214,7 @@ tbrep_validate_holes :: proc(origin: [3]f64, size: [3]f64, holes: []TBRep_Hole) 
 					holes[j].center[1],
 					holes[j].radius,
 					d,
-					holes[i].radius + holes[j].radius + margin,
+					need,
 				), false
 			}
 		}
@@ -311,17 +315,23 @@ tbrep_subtract_through_hole :: proc(s: ^TBRep_Solid, cx, cy, radius: f64, hole_s
 			radius,
 		), false
 	}
+	// Pick the outermost -Z (lowest z) and +Z (highest z) planar caps respecting same_sense.
 	bot_idx, top_idx := -1, -1
+	bot_z, top_z := math.inf_f64(1), math.inf_f64(-1)
 	for f, fi in s.faces {
 		if f.surf_kind != .Analytic || f.analytic.kind != .Plane {
 			continue
 		}
-		zn := f.analytic.frame.z_dir
-		if bot_idx < 0 && tbrep_bool_dot3(zn, [3]f64{0, 0, -1}) > 0.999999 {
+		sign := 1.0 if f.same_sense else -1.0
+		zn := [3]f64{f.analytic.frame.z_dir[0] * sign, f.analytic.frame.z_dir[1] * sign, f.analytic.frame.z_dir[2] * sign}
+		fz := f.analytic.frame.origin[2]
+		if tbrep_bool_dot3(zn, [3]f64{0, 0, -1}) > 1.0 - 1e-9 && fz < bot_z {
 			bot_idx = fi
+			bot_z = fz
 		}
-		if top_idx < 0 && tbrep_bool_dot3(zn, [3]f64{0, 0, 1}) > 0.999999 {
+		if tbrep_bool_dot3(zn, [3]f64{0, 0, 1}) > 1.0 - 1e-9 && fz > top_z {
 			top_idx = fi
+			top_z = fz
 		}
 	}
 	if bot_idx < 0 || top_idx < 0 {
@@ -366,19 +376,8 @@ tbrep_subtract_through_hole :: proc(s: ^TBRep_Solid, cx, cy, radius: f64, hole_s
 	if alloc.procedure == nil {
 		alloc = context.allocator
 	}
-	base := ir.hash64_string(s.name)
-	bore_salt := ir.hash64_mix(base ~ ir.hash64_string("hole:bore"))
-	bid := ir.Entity_Id(ir.hash64_mix(bore_salt ~ u64(len(s.faces))))
-	if !tbrep_add_cylinder_face(s, {cx, cy, z_min}, {1, 0, 0}, {0, 0, 1}, radius, z_max - z_min, 2.0 * math.PI, false, bid) {
-		return fmt.tprintf(
-			"tbrep_subtract_through_hole: could not append the inward cylindrical bore face (center (%v, %v), radius %v, height %v)",
-			cx,
-			cy,
-			radius,
-			z_max - z_min,
-		), false
-	}
-
+	// Allocate trim loops and grown loop arrays BEFORE mutating `s`, so any
+	// failure leaves the solid completely untouched (no orphaned bore face).
 	bot_pts := tbrep_circle_uv_loop(uv_bot, radius, segs, alloc)
 	top_pts := tbrep_circle_uv_loop(uv_top, radius, segs, alloc)
 	if bot_pts == nil || top_pts == nil {
@@ -390,9 +389,12 @@ tbrep_subtract_through_hole :: proc(s: ^TBRep_Solid, cx, cy, radius: f64, hole_s
 		}
 		return fmt.tprintf("tbrep_subtract_through_hole: could not allocate %d-segment circular trim loops", segs), false
 	}
+	base := ir.hash64_string(s.name)
 	loop_salt := ir.hash64_mix(base ~ ir.hash64_string("hole:trim"))
-	bot_new, bot_ok := tbrep_bool_grow_loops(&s.faces[bot_idx], bot_pts, loop_salt ~ 0x110, alloc)
-	top_new, top_ok := tbrep_bool_grow_loops(&s.faces[top_idx], top_pts, loop_salt ~ 0x120, alloc)
+	bot_salt := ir.hash64_mix(loop_salt ~ u64(0x110) ~ u64(len(s.faces[bot_idx].loops)))
+	top_salt := ir.hash64_mix(loop_salt ~ u64(0x120) ~ u64(len(s.faces[top_idx].loops)))
+	bot_new, bot_ok := tbrep_bool_grow_loops(&s.faces[bot_idx], bot_pts, bot_salt, alloc)
+	top_new, top_ok := tbrep_bool_grow_loops(&s.faces[top_idx], top_pts, top_salt, alloc)
 	if !(bot_ok && top_ok) {
 		if bot_ok {
 			delete(bot_new, alloc)
@@ -403,6 +405,21 @@ tbrep_subtract_through_hole :: proc(s: ^TBRep_Solid, cx, cy, radius: f64, hole_s
 		delete(bot_pts, alloc)
 		delete(top_pts, alloc)
 		return "tbrep_subtract_through_hole: could not grow the cap trim-loop arrays (out of memory)", false
+	}
+	bore_salt := ir.hash64_mix(base ~ ir.hash64_string("hole:bore"))
+	bid := ir.Entity_Id(ir.hash64_mix(bore_salt ~ u64(len(s.faces))))
+	if !tbrep_add_cylinder_face(s, {cx, cy, z_min}, {1, 0, 0}, {0, 0, 1}, radius, z_max - z_min, 2.0 * math.PI, false, bid) {
+		delete(bot_new, alloc)
+		delete(top_new, alloc)
+		delete(bot_pts, alloc)
+		delete(top_pts, alloc)
+		return fmt.tprintf(
+			"tbrep_subtract_through_hole: could not append the inward cylindrical bore face (center (%v, %v), radius %v, height %v)",
+			cx,
+			cy,
+			radius,
+			z_max - z_min,
+		), false
 	}
 	// Commit: free the old loop slices on the solid's allocator, then install the grown ones.
 	if len(s.faces[bot_idx].loops) > 0 {

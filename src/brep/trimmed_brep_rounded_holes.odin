@@ -24,22 +24,27 @@ tbrep_rh_finite3 :: proc(p: [3]f64) -> bool {
 	return tbrep_rh_finite(p[0]) && tbrep_rh_finite(p[1]) && tbrep_rh_finite(p[2])
 }
 
-// Checks that every hole disc lies strictly inside the material left by the four
-// corner fillets. A hole is only at risk when its center projection enters one of
-// the four corner radius quadrants [0, r] x [0, r], [w-r, w] x [0, r], etc.; there
-// the plate boundary is the quarter arc of radius `corner_r` around the corner arc
-// center, so the whole disc must satisfy dist(center, arc_center) + hole_r < r.
+// Checks that every hole disc lies strictly inside the inscribed chord polyline
+// produced by reverse_build_rounded_plate_profile (not just the ideal arc),
+// accounting for the corner-arc sagitta `corner_r * (1 - cos(pi / (4 * arc_segs)))`.
 tbrep_rounded_plate_fillet_clearance :: proc(
 	w, d, corner_r: f64,
 	holes: []TBRep_Hole,
+	arc_segs := 12,
 ) -> (err: string, ok: bool) {
 	if !(corner_r > 0) || len(holes) == 0 {
 		return "", true
 	}
-	margin := 1e-6
+	eff_segs := arc_segs if arc_segs > 0 else RVX_PROFILE_DEFAULT_SEGS
+	eff_segs = clamp(eff_segs, 4, RVX_PROFILE_MAX_SEGS)
+	chord_r := corner_r * math.cos(0.25 * math.PI / f64(eff_segs))
+	margin := TBREP_BOOL_EPS
 	for hl, hi in holes {
 		lx := hl.center[0]
 		ly := hl.center[1]
+		if !tbrep_rh_finite(lx) || !tbrep_rh_finite(ly) || !tbrep_rh_finite(hl.radius) || !(hl.radius > 0) {
+			return fmt.tprintf("tbrep_make_rounded_plate_with_holes: hole[%d] has non-finite or non-positive parameters (%v, %v, r=%v)", hi, lx, ly, hl.radius), false
+		}
 		in_left := lx < corner_r
 		in_right := lx > w - corner_r
 		in_bot := ly < corner_r
@@ -58,9 +63,9 @@ tbrep_rounded_plate_fillet_clearance :: proc(
 		du := lx - arc_x
 		dv := ly - arc_y
 		dist := math.sqrt(du * du + dv * dv)
-		if !(dist + hl.radius < corner_r - margin) {
+		if !(dist + hl.radius < chord_r - margin) {
 			return fmt.tprintf(
-				"tbrep_make_rounded_plate_with_holes: hole[%d] at (%v, %v) r=%v clips the rounded corner fillet centered at (%v, %v) with radius %v (center distance %v requires %v < %v); move the hole inward or shrink its radius / the corner radius",
+				"tbrep_make_rounded_plate_with_holes: hole[%d] at local (%v, %v) r=%v clips the rounded corner chord centered at (%v, %v) (radius %v, inscribed chord radius %v at arc_segs=%d; center distance %v requires %v < %v); move the hole inward, increase arc_segs, or shrink its radius / the corner radius",
 				hi,
 				hl.center[0],
 				hl.center[1],
@@ -68,9 +73,11 @@ tbrep_rounded_plate_fillet_clearance :: proc(
 				arc_x,
 				arc_y,
 				corner_r,
+				chord_r,
+				eff_segs,
 				dist,
 				dist + hl.radius,
-				corner_r - margin,
+				chord_r - margin,
 			), false
 		}
 	}
@@ -149,11 +156,13 @@ tbrep_make_rounded_plate_with_holes :: proc(
 	for hl, hi in holes {
 		local_holes[hi] = {center = {hl.center[0] - origin[0], hl.center[1] - origin[1]}, radius = hl.radius}
 	}
-	if ferr, fok := tbrep_rounded_plate_fillet_clearance(w, d, corner_r, local_holes); !fok {
+	eff_arc_segs := arc_segs if arc_segs > 0 else RVX_PROFILE_DEFAULT_SEGS
+	eff_arc_segs = clamp(eff_arc_segs, 4, RVX_PROFILE_MAX_SEGS)
+	if ferr, fok := tbrep_rounded_plate_fillet_clearance(w, d, corner_r, local_holes, eff_arc_segs); !fok {
 		return {}, ferr, false
 	}
 
-	profile := reverse_build_rounded_plate_profile(w, d, corner_r, arc_segs, alloc)
+	profile := reverse_build_rounded_plate_profile(w, d, corner_r, eff_arc_segs, alloc)
 	if profile == nil {
 		return {}, fmt.tprintf(
 			"tbrep_make_rounded_plate_with_holes: reverse_build_rounded_plate_profile failed for %v x %v with corner_r %v and arc_segs %d; check the footprint and the segment count",
@@ -176,22 +185,15 @@ tbrep_make_rounded_plate_with_holes :: proc(
 	segs := clamp(hole_segs, 8, 128)
 	ox, oy, oz := origin[0], origin[1], origin[2]
 
-	// Top cap (+Z): x_dir=(1,0,0), z_dir=(0,0,1) -> (u, v) = (x - ox, y - oy); the
-	// profile is already CCW in that UV frame.
-	top_uv := make([][2]f64, n, alloc)
-	if top_uv == nil {
-		return {}, fmt.tprintf("tbrep_make_rounded_plate_with_holes: could not allocate the %d-point top cap loop", n), false
-	}
-	defer delete(top_uv, alloc)
 	// Bottom cap (-Z): x_dir=(0,1,0), z_dir=(0,0,-1) -> (u, v) = (y - oy, x - ox), which
-	// mirrors chirality, so the reversed profile is CCW in this UV space.
+	// mirrors chirality, so the reversed profile is CCW in this UV space. The top cap
+	// passes `profile[:]` directly because tbrep_add_plane_face copies its input loops.
 	bot_uv := make([][2]f64, n, alloc)
 	if bot_uv == nil {
 		return {}, fmt.tprintf("tbrep_make_rounded_plate_with_holes: could not allocate the %d-point bottom cap loop", n), false
 	}
 	defer delete(bot_uv, alloc)
-	for p, i in profile {
-		top_uv[i] = {p[0], p[1]}
+	for i in 0 ..< n {
 		q := profile[n - 1 - i]
 		bot_uv[i] = {q[1], q[0]}
 	}
@@ -224,6 +226,7 @@ tbrep_make_rounded_plate_with_holes :: proc(
 
 	tbrep_init(&s, name, alloc)
 	alloc = s.allocator
+	reserve(&s.faces, 2 + n + nh)
 	base := ir.hash64_string(name)
 
 	top_ok := tbrep_add_plane_face(
@@ -231,7 +234,7 @@ tbrep_make_rounded_plate_with_holes :: proc(
 		{ox, oy, oz + h},
 		{1, 0, 0},
 		{0, 0, 1},
-		top_uv[:],
+		profile[:],
 		top_holes[:],
 		true,
 		ir.Entity_Id(ir.hash64_mix(base ~ ir.hash64_string("rhp:+z"))),
@@ -271,7 +274,13 @@ tbrep_make_rounded_plate_with_holes :: proc(
 		dy := b[1] - a[1]
 		seg_len := math.sqrt(dx * dx + dy * dy)
 		if !(seg_len > 1e-12) {
-			continue
+			tbrep_destroy(&s)
+			return {}, fmt.tprintf(
+				"tbrep_make_rounded_plate_with_holes: profile segment %d/%d is degenerate (length %v); increase footprint or reduce arc_segs",
+				i,
+				n,
+				seg_len,
+			), false
 		}
 		tangent := [3]f64{dx / seg_len, dy / seg_len, 0}
 		normal := [3]f64{dy / seg_len, -dx / seg_len, 0}
@@ -352,13 +361,10 @@ tbrep_rounded_plate_with_holes_volume :: proc(w, d, h, corner_r: f64, holes: []T
 	if !tbrep_rh_finite(w) || !tbrep_rh_finite(d) || !tbrep_rh_finite(h) || !tbrep_rh_finite(corner_r) {
 		return 0
 	}
-	if !(w > 0 && d > 0 && h > 0) {
+	if !(w > 0 && d > 0 && h > 0) || corner_r < 0 {
 		return 0
 	}
 	r := corner_r
-	if r < 0 {
-		r = 0
-	}
 	if !(2.0 * r < min(w, d)) {
 		return 0
 	}
