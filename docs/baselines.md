@@ -96,6 +96,12 @@ Headline single-part timing (`benchy.stl`, 225,706 tris): load **70.5 ms**, BVH 
 
 Total 203-STL sweep wall time (incl. disk load, BVH build, unshared per-process timing, **plus** both `all-1T` and `all-4T` runs): **37.7 s**.
 
+### 4c. Wave L — Apple Silicon Metal GPU Compute DFM (`benchy.stl`, 225,706 tris)
+
+| Kernel | Triangles | Overhang | Zero-Draft | Bed Contact | GPU Compute | CPU Parity |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `gpu_dfm_classify` (MSL threadgroup reduce) | 225,706 | 26,944 (560.3 mm²) | 8,904 | 2,580 (447.7 mm²) | **0.09 ms** | exact (`bed_area` 447.7 = 447.7 mm²) |
+
 ## 5. Next Verification Step (Idle-Host Re-run)
 
 Once the host load drops below ~2.0, re-run an interleaved idle-host baseline for both `profile_phase0.py` and `dfm_bench.py` (including `wall_cleat.step`, `dirigera_holder.step`, and `cr_box_assembly.step`) to tighten wall-time confidence intervals (median ± IQR) for Phase 1 A/B comparisons.

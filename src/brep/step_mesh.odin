@@ -205,9 +205,9 @@ tessellate_curved_analytic_face :: proc(
 		}
 	}
 
-	// Special case 2: Closed full-turn cylinder/cone/sphere band bounded by two parallel constant-v loops
+	// Special case 2: Closed full-turn cylinder/cone/sphere/torus band bounded by two parallel constant-v loops
 	// (no seam edge, so each loop collapses to a flat horizontal line in (u, v)).
-	if len(uv_loops) == 2 && (s.kind == .Cylinder || s.kind == .Cone || s.kind == .Sphere) {
+	if len(uv_loops) == 2 && (s.kind == .Cylinder || s.kind == .Cone || s.kind == .Sphere || s.kind == .Torus) {
 		v0_min, v0_max := uv_loops[0][0][1], uv_loops[0][0][1]
 		v1_min, v1_max := uv_loops[1][0][1], uv_loops[1][0][1]
 		for uv in uv_loops[0] {
@@ -225,12 +225,47 @@ tessellate_curved_analytic_face :: proc(
 		   (v1_max - v1_min) < max(span_v * 0.05, 1e-3) &&
 		   span_v > 1e-6 {
 			nu := clamp(max(grid_res, 12) * 2, 16, 48)
-			nv := 2 if s.kind != .Sphere else clamp(grid_res, 4, 16)
+			nv := 2 if (s.kind == .Cylinder || s.kind == .Cone) else clamp(grid_res, 6, 16)
 			v_lo := min(v0_mid, v1_mid)
 			v_hi := max(v0_mid, v1_mid)
+			// For a torus, take the shorter arc across +/-pi if the two rings straddle the seam.
+			if s.kind == .Torus && (v_hi - v_lo) > math.PI {
+				v_lo, v_hi = v_hi, v_lo + 2.0 * math.PI
+			}
 			for iv := 0; iv < nv; iv += 1 {
 				va := v_lo + (v_hi - v_lo) * f64(iv) / f64(nv)
 				vb := v_lo + (v_hi - v_lo) * f64(iv + 1) / f64(nv)
+				for iu := 0; iu < nu; iu += 1 {
+					ua := 2.0 * math.PI * f64(iu) / f64(nu)
+					ub := 2.0 * math.PI * f64(iu + 1) / f64(nu)
+					p00, n00 := step_brep.analytic_surface_eval(s, ua, va)
+					p10, _ := step_brep.analytic_surface_eval(s, ub, va)
+					p11, _ := step_brep.analytic_surface_eval(s, ub, vb)
+					p01, _ := step_brep.analytic_surface_eval(s, ua, vb)
+					tn := n00 if rf.same_sense else [3]f64{-n00[0], -n00[1], -n00[2]}
+					append(out, orient_tri_to_normal(p00, p10, p11, tn))
+					append(out, orient_tri_to_normal(p00, p11, p01, tn))
+				}
+			}
+			return true
+		}
+	}
+
+	// Special case 3: Spherical cap/dimple bounded by 1 constant-latitude circle loop (no explicit pole VERTEX_LOOP).
+	if len(uv_loops) == 1 && s.kind == .Sphere {
+		v0_min, v0_max := uv_loops[0][0][1], uv_loops[0][0][1]
+		for uv in uv_loops[0] {
+			if uv[1] < v0_min { v0_min = uv[1] }
+			if uv[1] > v0_max { v0_max = uv[1] }
+		}
+		if (v0_max - v0_min) < 1e-2 {
+			v_rim := (v0_min + v0_max) * 0.5
+			v_pole := math.PI * 0.5 if v_rim >= 0 else -math.PI * 0.5
+			nu := clamp(max(grid_res, 12) * 2, 16, 48)
+			nv := clamp(grid_res, 6, 16)
+			for iv := 0; iv < nv; iv += 1 {
+				va := v_rim + (v_pole - v_rim) * f64(iv) / f64(nv)
+				vb := v_rim + (v_pole - v_rim) * f64(iv + 1) / f64(nv)
 				for iu := 0; iu < nu; iu += 1 {
 					ua := 2.0 * math.PI * f64(iu) / f64(nu)
 					ub := 2.0 * math.PI * f64(iu + 1) / f64(nu)

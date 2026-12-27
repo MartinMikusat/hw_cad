@@ -25,11 +25,11 @@ print_usage :: proc() {
 	fmt.println("usage:")
 	fmt.println("  hw_cad info <file.step|file.stl|file.hwcad|file.hwcb>")
 	fmt.println("  hw_cad dfm <file.stl> [--process printing|molding|cnc|sheet]")
-	fmt.println("  hw_cad batch-dfm <file.stl>")
+	fmt.println("  hw_cad batch-dfm <file.stl> [--gpu]")
 	fmt.println("  hw_cad step-to-stl <in.step> <out.stl> [--res N]")
 	fmt.println("  hw_cad nurbs-info <file.step>")
 	fmt.println("  hw_cad asm-tree <file.step> [--limit N]")
-	fmt.println("  hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--hwcb out.hwcb] [--step out.step]")
+	fmt.println("  hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--glb out.glb] [--3mf out.3mf] [--step out.step] [--svg out.svg] [--hwcb out.hwcb]")
 	fmt.println("  hw_cad export-step <in.stl> <out.step> [--name PART]")
 	fmt.println("  hw_cad export-glb <in.stl|in.obj> <out.glb> [--flat]")
 	fmt.println("  hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]")
@@ -369,7 +369,11 @@ cmd_primitive :: proc(args: []string) -> int {
 }
 
 cmd_batch_dfm :: proc(args: []string) -> int {
-	if len(args) < 1 { fmt.eprintln("usage: hw_cad batch-dfm <file.stl>"); return 2 }
+	if len(args) < 1 { fmt.eprintln("usage: hw_cad batch-dfm <file.stl> [--gpu]"); return 2 }
+	use_gpu := false
+	for i := 1; i < len(args); i += 1 {
+		if args[i] == "--gpu" { use_gpu = true }
+	}
 	t0 := time.now()
 	m, msg, ok := mesh.stl_load_file(args[0], context.allocator, true)
 	if !ok { fmt.eprintln("error:", msg); return 1 }
@@ -385,6 +389,14 @@ cmd_batch_dfm :: proc(args: []string) -> int {
 		len(ar.printing.findings), len(ar.molding.findings), len(ar.cnc.findings), len(ar.sheet.findings))
 	fmt.printf("  metrics: sharp_concave=%d bends=%d sheet_thk=%.2f mm bed_area=%.1f mm^2 aspect=%.2f overhang_ratio=%.2f\n",
 		v1.sharp_concave_edges, v1.bend_edge_count, v1.sheet_nominal_thickness_mm, v1.bed_contact_area_mm2, v1.bbox_aspect_ratio, v1.overhang_area_ratio)
+	if use_gpu {
+		if gs, gok := dfm.gpu_dfm_classify(&m); gok {
+			fmt.printf("  gpu-dfm: overhang=%d (%.1f mm^2) zero_draft=%d bed=%d (%.1f mm^2) | %.2f ms\n",
+				gs.overhang_tris, gs.overhang_area_mm2, gs.zero_draft_tris, gs.bed_contact_tris, gs.bed_area_mm2, gs.gpu_ms)
+		} else {
+			fmt.println("  gpu-dfm: unavailable")
+		}
+	}
 	return 0
 }
 
@@ -720,14 +732,17 @@ cmd_export_step :: proc(args: []string) -> int {
 }
 
 cmd_eval :: proc(args: []string) -> int {
-	if len(args) < 1 { fmt.eprintln("usage: hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--hwcb out.hwcb] [--step out.step]"); return 2 }
-	stl_out, obj_out, hwcb_out, step_out := "", "", "", ""
+	if len(args) < 1 { fmt.eprintln("usage: hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--glb out.glb] [--3mf out.3mf] [--step out.step] [--svg out.svg] [--hwcb out.hwcb]"); return 2 }
+	stl_out, obj_out, glb_out, tmf_out, hwcb_out, step_out, svg_out := "", "", "", "", "", "", ""
 	for i := 1; i + 1 < len(args); i += 1 {
 		switch args[i] {
 		case "--stl":  stl_out = args[i + 1]; i += 1
 		case "--obj":  obj_out = args[i + 1]; i += 1
+		case "--glb":  glb_out = args[i + 1]; i += 1
+		case "--3mf":  tmf_out = args[i + 1]; i += 1
 		case "--hwcb": hwcb_out = args[i + 1]; i += 1
 		case "--step": step_out = args[i + 1]; i += 1
+		case "--svg":  svg_out = args[i + 1]; i += 1
 		}
 	}
 	data, err := os.read_entire_file_from_path(args[0], context.allocator)
@@ -763,6 +778,22 @@ cmd_eval :: proc(args: []string) -> int {
 	if len(step_out) > 0 {
 		if !brep.write_step_ap242_file(step_out, &merged, doc.name) { fmt.eprintln("error: STEP export failed"); return 1 }
 		fmt.printf("  wrote STEP: %s\n", step_out)
+	}
+	if len(glb_out) > 0 {
+		if !mesh.glb_write_file(glb_out, &merged, doc.name) { fmt.eprintln("error: GLB export failed"); return 1 }
+		fmt.printf("  wrote GLB: %s\n", glb_out)
+	}
+	if len(tmf_out) > 0 {
+		if !mesh.threemf_write_file(tmf_out, &merged, doc.name) { fmt.eprintln("error: 3MF export failed"); return 1 }
+		fmt.printf("  wrote 3MF: %s\n", tmf_out)
+	}
+	if len(svg_out) > 0 {
+		b := mesh.bvh_build(&merged)
+		defer mesh.bvh_destroy(&b)
+		opts := render.DEFAULT_DRAWING_OPTIONS
+		opts.title = doc.name
+		if !render.write_engineering_drawing_svg(svg_out, &merged, &b, opts) { fmt.eprintln("error: SVG drawing export failed"); return 1 }
+		fmt.printf("  wrote SVG: %s\n", svg_out)
 	}
 	return 0
 }

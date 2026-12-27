@@ -62,5 +62,8 @@
 - [x] Continue `references/usd-brep` port: allocation-free NURBS closest-point projection, curve-curve minimum distance, and point-on-curve/surface classification (`src/nurbs/project.odin`).
 - [x] Add pure-Odin 3MF (`.3mf`) uncompressed ZIP-store archive exporter with CRC-32 (`src/mesh/threemf_export.odin`, verified with `unzip -t`) + `hw_cad export-3mf` CLI.
 - [x] Expand stdio MCP server (`src/mcp/`) to 14 JSON-validated tools (`cad_mass`, `cad_repair`, `cad_drawing`, `cad_gear`) and refresh `README.md`.
-- [ ] Continue `references/usd-brep` port: general trimmed NURBS surface-surface intersection & B-rep boolean parity against `acid-1` to `acid-10` / `arris` blend operand pairs, plus `extrude`/`revolve`/`loft`/`sweep`/`shell`/CSG ops in `evaluate_document`.
+- [x] Implement Apple Silicon Metal GPU compute DFM classifier (`src/dfm/metal_gpu.odin` — runtime inline MSL, unified-memory zero-repack SoA upload, threadgroup reduction + `f64` sum; **`0.09 ms` on `benchy.stl` 225k tris**, exact CPU parity) + `hw_cad batch-dfm --gpu`.
+- [x] Upgrade `src/brep/eval_doc.odin` into a full multi-feature DAG evaluator (`Box`/`Cylinder`/`Cone`/`Sphere`/`Torus`/`Fillet`/`Chamfer`/`Shell`/CSG Booleans/`Linear_Pattern`/`Circular_Pattern`/`Mirror`) and extend `hw_cad eval` to emit all 7 formats (`.stl`, `.obj`, `.glb`, `.3mf`, `.step`, `.svg`, `.hwcb`).
+- [x] Add multi-fixture `arris` NX & `acid-1` differential parity suite (`src/brep/arris_parity_test.odin` — inertia tensor, operand STEP sweep, genus-1 torus shell Euler χ=0).
+- [ ] Continue `references/usd-brep` port: general trimmed NURBS surface-surface intersection & B-rep boolean parity against `acid-1` to `acid-10` / `arris` blend operand pairs.
 - [ ] Close remaining 244/261,838 (0.09%) STEP tessellation skips (starting with `hd17-output-preloader.step` 30 cylinder faces) and add true curved-face boundary loop clipping for zero-gap rendering.
