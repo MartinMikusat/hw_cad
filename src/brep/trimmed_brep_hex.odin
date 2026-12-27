@@ -1,6 +1,5 @@
 package brep
 
-import "core:fmt"
 import "core:math"
 import ir "hwcad:ir"
 
@@ -31,6 +30,10 @@ tbhx_build :: proc(
 	segs: int,
 	allocator: type_of(context.allocator),
 ) -> (s: TBRep_Solid, ok: bool) {
+	alloc := allocator
+	if alloc.procedure == nil {
+		alloc = context.allocator
+	}
 	if !tbrep_finite(center_xy[0]) || !tbrep_finite(center_xy[1]) || !tbrep_finite(z0) {
 		return {}, false
 	}
@@ -38,7 +41,7 @@ tbhx_build :: proc(
 		return {}, false
 	}
 	if with_bore {
-		if !tbrep_finite(bore_r) || !(bore_r > 0) || !(2.0 * bore_r < across_flats) {
+		if !tbrep_finite(bore_r) || !(bore_r > 0) || !(across_flats * 0.5 - bore_r >= 1e-4) {
 			return {}, false
 		}
 		if segs < 8 || segs > 256 {
@@ -47,7 +50,9 @@ tbhx_build :: proc(
 	}
 	cx, cy := center_xy[0], center_xy[1]
 	r_circ := across_flats / math.SQRT_THREE
-	if !tbrep_finite(r_circ) || !tbrep_finite(z0 + h) || !tbrep_finite(cx + r_circ) || !tbrep_finite(cy + r_circ) {
+	if !tbrep_finite(r_circ) || !tbrep_finite(z0 + h) ||
+	   !tbrep_finite(cx + r_circ) || !tbrep_finite(cx - r_circ) ||
+	   !tbrep_finite(cy + r_circ) || !tbrep_finite(cy - r_circ) {
 		return {}, false
 	}
 
@@ -63,7 +68,7 @@ tbhx_build :: proc(
 		bot_verts[k] = {p[1], p[0]}
 	}
 
-	tbrep_init(&s, name, allocator)
+	tbrep_init(&s, name, alloc)
 	reserve(&s.faces, 9 if with_bore else 8)
 
 	top_holes_buf: [1][][2]f64
@@ -73,8 +78,8 @@ tbhx_build :: proc(
 	top_loop: [][2]f64
 	bot_loop: [][2]f64
 	if with_bore {
-		top_loop = make([][2]f64, segs, allocator)
-		bot_loop = make([][2]f64, segs, allocator)
+		top_loop = make([][2]f64, segs, alloc)
+		bot_loop = make([][2]f64, segs, alloc)
 		for i in 0 ..< segs {
 			ang := -2.0 * math.PI * f64(i) / f64(segs) // CW trim hole on +Z cap
 			top_loop[i] = {bore_r * math.cos(ang), bore_r * math.sin(ang)}
@@ -88,14 +93,15 @@ tbhx_build :: proc(
 		bot_holes = bot_holes_buf[:]
 	}
 	defer {
-		if len(top_loop) > 0 { delete(top_loop, allocator) }
-		if len(bot_loop) > 0 { delete(bot_loop, allocator) }
+		if len(top_loop) > 0 { delete(top_loop, alloc) }
+		if len(bot_loop) > 0 { delete(bot_loop, alloc) }
 	}
 
+	base_id := ir.hash64_string(name)
 	f_top := tbrep_add_plane_face(&s, {cx, cy, z0 + h}, {1, 0, 0}, {0, 0, 1}, verts[:], top_holes, true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:hx:+z", name))))
+		ir.Entity_Id(ir.hash64_mix(base_id ~ ir.hash64_string(":hx:+z"))))
 	f_bot := tbrep_add_plane_face(&s, {cx, cy, z0}, {0, 1, 0}, {0, 0, -1}, bot_verts[:], bot_holes, true,
-		ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:hx:-z", name))))
+		ir.Entity_Id(ir.hash64_mix(base_id ~ ir.hash64_string(":hx:-z"))))
 	if !(f_top && f_bot) {
 		tbrep_destroy(&s)
 		return {}, false
@@ -122,7 +128,7 @@ tbhx_build :: proc(
 			quad[:],
 			nil,
 			true,
-			ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:hx:w%d", name, k))),
+			ir.Entity_Id(ir.hash64_mix(base_id ~ (u64(0x9e3779b97f4a7c15) * u64(k + 1)))),
 		)
 		if !w_ok {
 			tbrep_destroy(&s)
@@ -140,7 +146,7 @@ tbhx_build :: proc(
 			h,
 			2.0 * math.PI,
 			false,
-			ir.Entity_Id(ir.hash64_string(fmt.tprintf("%s:hx:bore", name))),
+			ir.Entity_Id(ir.hash64_mix(base_id ~ ir.hash64_string(":hx:bore"))),
 		)
 		if !bore_ok {
 			tbrep_destroy(&s)
