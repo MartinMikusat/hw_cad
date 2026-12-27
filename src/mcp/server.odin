@@ -277,6 +277,10 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`{"name":"cad_assembly_tree","description":"Parse a STEP file and list NEXT_ASSEMBLY_USAGE_OCCURRENCE assembly occurrences with resolved product names.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP (.step/.stp) file"},"limit":{"type":"integer","description":"Max occurrences to report (default 100)"}},"required":["path"]}},` +
 		`{"name":"cad_csg","description":"Run a deterministic 3D f64 BSP CSG boolean (union, subtract, intersect) on two STL meshes and write the resulting STL.","inputSchema":{"type":"object","properties":{"op":{"type":"string","description":"union | subtract | intersect"},"path_a":{"type":"string","description":"First STL path"},"path_b":{"type":"string","description":"Second STL path"},"out":{"type":"string","description":"Output STL path"}},"required":["op","path_a","path_b","out"]}},` +
 		`{"name":"cad_export_step","description":"Export an STL mesh as an ISO 10303-21 STEP AP242 FACETED_BREP file.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL path"},"out":{"type":"string","description":"Output STEP path"},"name":{"type":"string","description":"Optional part name"}},"required":["path","out"]}},` +
+		`{"name":"cad_mass","description":"Compute exact origin-shifted 3D volume, surface area, centroid, inertia tensor, mass, and estimated material cost for an STL or OBJ mesh.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL or OBJ path"},"material":{"type":"string","description":"pla | petg | abs | pa12 | al6061 | steel | brass | ti"}},"required":["path"]}},` +
+		`{"name":"cad_repair","description":"Analyze welded mesh topology (V, E, F, Euler chi, boundary/non-manifold edges, components) and optionally write a welded outward-wound STL.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL or OBJ path"},"out":{"type":"string","description":"Optional output repaired STL path"}},"required":["path"]}},` +
+		`{"name":"cad_drawing","description":"Generate a 4-view third-angle orthographic hidden-line SVG engineering drawing (FRONT/TOP/RIGHT/ISO) with BVH occlusion and title block.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL or OBJ path"},"out":{"type":"string","description":"Output SVG path"},"title":{"type":"string","description":"Sheet title"},"part_number":{"type":"string","description":"Part number"}},"required":["path","out"]}},` +
+		`{"name":"cad_gear","description":"Generate a watertight parametric ISO involute spur gear as binary STL.","inputSchema":{"type":"object","properties":{"teeth":{"type":"integer","description":"Tooth count (Z)"},"module_mm":{"type":"number","description":"Gear module in mm"},"width_mm":{"type":"number","description":"Face width in mm"},"bore_radius_mm":{"type":"number","description":"Optional center bore radius in mm"},"out":{"type":"string","description":"Output STL path"}},"required":["teeth","module_mm","width_mm","out"]}},` +
 		`{"name":"cad_info","description":"Inspect a STEP (.step/.stp) or STL (.stl) file and return schema, entity/face counts, bounds, volume, and watertightness.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP or STL file"}},"required":["path"]}},` +
 		`{"name":"cad_dfm","description":"Run native DFM checks (printing, molding, cnc, sheet) on an STL mesh using SoA BVH ray-casting.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STL file"},"process":{"type":"string","description":"printing | molding | cnc | sheet"}},"required":["path"]}},` +
 		`{"name":"cad_interference","description":"Check two STL meshes for exact triangle-triangle interference using dual-BVH SAT traversal.","inputSchema":{"type":"object","properties":{"path_a":{"type":"string","description":"First STL path"},"path_b":{"type":"string","description":"Second STL path"},"dx":{"type":"number","description":"Optional X offset for mesh B (mm)"},"dy":{"type":"number","description":"Optional Y offset for mesh B (mm)"},"dz":{"type":"number","description":"Optional Z offset for mesh B (mm)"}},"required":["path_a","path_b"]}},` +
@@ -607,6 +611,87 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			return wrap("STEP AP242 export failed", true, allocator)
 		}
 		return wrap(fmt.tprintf("wrote STEP AP242 %s (%d facets)", out_p, m.tri_count), false, allocator)
+
+	case "cad_mass":
+		path := get_str_arg(args, "path")
+		mat_s := strings.to_lower(get_str_arg(args, "material", "pla"), context.temp_allocator)
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		preset := mesh.Material_Preset.PLA
+		switch mat_s {
+		case "pla":    preset = .PLA
+		case "petg":   preset = .PETG
+		case "abs":    preset = .ABS
+		case "pa12":   preset = .PA12
+		case "al6061": preset = .Al6061
+		case "steel":  preset = .Steel_304
+		case "brass":  preset = .Brass
+		case "ti":     preset = .Ti6Al4V
+		case: return wrap(fmt.tprintf("unknown material '%s'", mat_s), true, allocator)
+		}
+		m, msg, ok := mesh.stl_load_file(path, context.temp_allocator, true)
+		if !ok { return wrap(msg, true, allocator) }
+		mp := mesh.compute_mass_properties(&m)
+		est := mesh.estimate_material(mp, preset)
+		info := mesh.material_info(preset)
+		return wrap(fmt.tprintf(
+			"material=%s vol=%.3f mm^3 area=%.3f mm^2 mass=%.2f g est_cost=$%.2f centroid=(%.2f,%.2f,%.2f) Ixx=%.2f Iyy=%.2f Izz=%.2f",
+			info.name, mp.volume_mm3, mp.surface_area_mm2, est.mass_g, est.est_cost_usd,
+			mp.centroid_mm[0], mp.centroid_mm[1], mp.centroid_mm[2],
+			est.inertia_g_mm2[0][0], est.inertia_g_mm2[1][1], est.inertia_g_mm2[2][2],
+		), false, allocator)
+
+	case "cad_repair":
+		path := get_str_arg(args, "path")
+		out_p := get_str_arg(args, "out")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		m, msg, ok := mesh.stl_load_file(path, context.temp_allocator, true)
+		if !ok { return wrap(msg, true, allocator) }
+		topo := mesh.mesh_analyze_topology(&m)
+		if len(out_p) > 0 {
+			w := mesh.mesh_weld_vertices(&m, 1e-4, context.temp_allocator)
+			_ = mesh.mesh_ensure_outward_winding(&w)
+			bin := mesh.stl_encode_binary(&w, "hw_cad repair", context.temp_allocator)
+			if werr := os.write_entire_file_from_bytes(out_p, bin); werr != nil {
+				return wrap(fmt.tprintf("write failed: %v", werr), true, allocator)
+			}
+		}
+		return wrap(fmt.tprintf(
+			"V=%d E=%d F=%d euler=%d components=%d closed_manifold=%v boundary=%d non_manifold=%d degenerate=%d",
+			topo.vertex_count, topo.unique_edge_count, topo.face_count, topo.euler_chi,
+			topo.components, topo.is_closed_manifold, topo.boundary_edges, topo.non_manifold_edges, topo.degenerate_tris,
+		), false, allocator)
+
+	case "cad_drawing":
+		path := get_str_arg(args, "path")
+		out_p := get_str_arg(args, "out")
+		if len(path) == 0 || len(out_p) == 0 { return wrap("missing required parameter (path, out)", true, allocator) }
+		m, msg, ok := mesh.stl_load_file(path, context.temp_allocator, true)
+		if !ok { return wrap(msg, true, allocator) }
+		b := mesh.bvh_build(&m, context.temp_allocator)
+		opts := render.DEFAULT_DRAWING_OPTIONS
+		opts.title = get_str_arg(args, "title", opts.title)
+		opts.part_number = get_str_arg(args, "part_number", opts.part_number)
+		if !render.write_engineering_drawing_svg(out_p, &m, &b, opts) {
+			return wrap("SVG drawing export failed", true, allocator)
+		}
+		return wrap(fmt.tprintf("wrote SVG drawing %s (%d tris)", out_p, m.tri_count), false, allocator)
+
+	case "cad_gear":
+		teeth := int(get_f64_arg(args, "teeth"))
+		mod_mm := get_f64_arg(args, "module_mm")
+		width_mm := get_f64_arg(args, "width_mm")
+		bore_r := get_f64_arg(args, "bore_radius_mm", 0.0)
+		out_p := get_str_arg(args, "out")
+		if len(out_p) == 0 { return wrap("missing required parameter 'out'", true, allocator) }
+		doc: ir.Document
+		ir.document_init(&doc, "mcp_gear", ir.DEFAULT_TOLERANCE, context.temp_allocator)
+		m, _, gerr := brep.make_involute_spur_gear_mesh(&doc, "spur_gear", teeth, mod_mm, width_mm, 20.0, bore_r, 6, context.temp_allocator)
+		if gerr.kind != .None { return wrap(gerr.message, true, allocator) }
+		bin := mesh.stl_encode_binary(&m, "hw_cad gear", context.temp_allocator)
+		if werr := os.write_entire_file_from_bytes(out_p, bin); werr != nil {
+			return wrap(fmt.tprintf("write failed: %v", werr), true, allocator)
+		}
+		return wrap(fmt.tprintf("wrote gear %s | Z=%d m=%.2f w=%.2f tris=%d wt=%v vol=%.2f mm^3", out_p, teeth, mod_mm, width_mm, m.tri_count, m.watertight, m.volume_mm3), false, allocator)
 	}
 
 	return wrap(fmt.tprintf("unknown tool '%s'", name), true, allocator)

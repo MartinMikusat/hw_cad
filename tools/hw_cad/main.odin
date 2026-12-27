@@ -32,6 +32,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--hwcb out.hwcb] [--step out.step]")
 	fmt.println("  hw_cad export-step <in.stl> <out.step> [--name PART]")
 	fmt.println("  hw_cad export-glb <in.stl|in.obj> <out.glb> [--flat]")
+	fmt.println("  hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]")
 	fmt.println("  hw_cad gear <teeth> <module_mm> <width_mm> <bore_r_mm> <out.stl>")
 	fmt.println("  hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>")
 	fmt.println("  hw_cad repair <in.stl|in.obj> [out.stl]")
@@ -651,6 +652,31 @@ cmd_gear :: proc(args: []string) -> int {
 	return 0
 }
 
+cmd_export_3mf :: proc(args: []string) -> int {
+	if len(args) < 2 { fmt.eprintln("usage: hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]"); return 2 }
+	part_name := "hw_cad_part"
+	for i := 2; i + 1 < len(args); i += 1 {
+		if args[i] == "--name" { part_name = args[i + 1]; i += 1 }
+	}
+	lower := strings.to_lower(args[0], context.temp_allocator)
+	m: mesh.Tri_Mesh
+	msg: string
+	ok: bool
+	if strings.has_suffix(lower, ".obj") {
+		m, msg, ok = mesh.obj_load_file(args[0], context.allocator, false)
+	} else {
+		m, msg, ok = mesh.stl_load_file(args[0], context.allocator, false)
+	}
+	if !ok { fmt.eprintln("error:", msg); return 1 }
+	defer mesh.mesh_destroy(&m)
+	if !mesh.threemf_write_file(args[1], &m, part_name) {
+		fmt.eprintln("error: 3MF export failed")
+		return 1
+	}
+	fmt.printf("Wrote 3MF: %s (%d tris)\n", args[1], m.tri_count)
+	return 0
+}
+
 cmd_export_glb :: proc(args: []string) -> int {
 	if len(args) < 2 { fmt.eprintln("usage: hw_cad export-glb <in.stl|in.obj> <out.glb> [--flat]"); return 2 }
 	smooth := true
@@ -767,6 +793,8 @@ main :: proc() {
 		code = cmd_export_step(os.args[2:])
 	case "export-glb":
 		code = cmd_export_glb(os.args[2:])
+	case "export-3mf":
+		code = cmd_export_3mf(os.args[2:])
 	case "gear":
 		code = cmd_gear(os.args[2:])
 	case "csg":
