@@ -105,13 +105,14 @@ dfm_non_finite :: #force_inline proc(x: f64) -> bool {
 	return math.is_nan(x) || math.is_inf(x, 0)
 }
 
-// Clamps a percentile argument into [0, 1] and rejects NaN so the index cast stays defined.
+// Clamps a percentile argument into [0, 1] and rejects NaN so the index cast stays defined. A
+// non-finite percentile has no meaningful ordering, so it reads as the median rather than as the
+// extreme of a set the caller never asked to see.
 percentile_sorted :: proc(s: []f32, p: f32) -> f32 {
 	n := len(s)
 	if n == 0 { return 0 }
-	pp := p
-	if dfm_non_finite(f64(pp)) { pp = 1.0 }
-	idx := int(math.round(clamp(pp, f32(0), f32(1)) * f32(n - 1)))
+	if dfm_non_finite(f64(p)) { return s[n / 2] }
+	idx := int(math.round(clamp(p, f32(0), f32(1)) * f32(n - 1)))
 	return s[clamp(idx, 0, n - 1)]
 }
 
@@ -124,6 +125,8 @@ dfm_tri_attr_count :: #force_inline proc(m: ^mesh.Tri_Mesh) -> int {
 	n := min(len(m.nx), len(m.ny))
 	n = min(n, min(len(m.nz), len(m.tri_area)))
 	n = min(n, min(len(m.cx), min(len(m.cy), len(m.cz))))
+	// A truncated index buffer cannot describe triangles past its own end either.
+	n = min(n, len(m.idx) / 3)
 	return min(n, m.tri_count)
 }
 
@@ -135,6 +138,11 @@ dfm_tri_finite :: #force_inline proc(m: ^mesh.Tri_Mesh, t: int) -> bool {
 		!dfm_non_finite(f64(m.cx[t])) &&
 		!dfm_non_finite(f64(m.cy[t])) &&
 		!dfm_non_finite(f64(m.cz[t]))
+}
+
+// Finite guard for one triangle's normal/centroid triple, taking already-hoisted values.
+dfm_vec3_finite :: #force_inline proc(v: [3]f32) -> bool {
+	return !dfm_non_finite(f64(v[0])) && !dfm_non_finite(f64(v[1])) && !dfm_non_finite(f64(v[2]))
 }
 
 // True for a triangle that is worth scanning: usable area and finite attributes.
@@ -263,17 +271,26 @@ sample_wall_thickness_range :: proc(
 	if m == nil || b == nil || out == nil || step <= 0 || tri_n <= 0 {
 		return
 	}
+	// Hoist the seven per-triangle slice headers: reloading them once per triangle dominated
+	// this pass.
+	nx, ny, nz := m.nx, m.ny, m.nz
+	cx, cy, cz := m.cx, m.cy, m.cz
+	area := m.tri_area
 	lo := clamp(start_idx, 0, tri_n)
 	hi := clamp(end_idx, 0, tri_n)
 	for idx := lo; idx < hi; idx += 1 {
 		t := idx * step
 		if t >= tri_n { break }
-		if !dfm_tri_usable(m, t) { continue }
-		dir := [3]f32{-m.nx[t], -m.ny[t], -m.nz[t]}
+		// Inlined `dfm_tri_usable` against the hoisted headers.
+		if dfm_non_finite(f64(area[t])) || area[t] < MIN_TRI_AREA_MM2 { continue }
+		n := [3]f32{nx[t], ny[t], nz[t]}
+		c := [3]f32{cx[t], cy[t], cz[t]}
+		if !dfm_vec3_finite(n) || !dfm_vec3_finite(c) { continue }
+		dir := [3]f32{-n[0], -n[1], -n[2]}
 		orig := [3]f32{
-			m.cx[t] + dir[0] * eps,
-			m.cy[t] + dir[1] * eps,
-			m.cz[t] + dir[2] * eps,
+			c[0] + dir[0] * eps,
+			c[1] + dir[1] * eps,
+			c[2] + dir[2] * eps,
 		}
 		hit := mesh.bvh_ray_nearest(b, m, orig, dir, max_dist, u32(t))
 		if !hit.hit { continue }
@@ -283,7 +300,7 @@ sample_wall_thickness_range :: proc(
 		if ht < 0 || ht >= tri_n { continue }
 		// Require hit normal to point back along the inward ray (opposing exit face),
 		// rejecting perpendicular/grazing side-wall hits.
-		dot_n := m.nx[ht] * (-dir[0]) + m.ny[ht] * (-dir[1]) + m.nz[ht] * (-dir[2])
+		dot_n := nx[ht] * (-dir[0]) + ny[ht] * (-dir[1]) + nz[ht] * (-dir[2])
 		if dot_n < -0.1 {
 			append(out, hit.t + eps)
 		}
@@ -304,7 +321,9 @@ sample_wall_thickness_stats :: proc(
 	out := make([dynamic]f32, 0, max(reserve_n, 1), allocator)
 	ext := mesh_extent(m)
 	eps, diag := part_ray_eps(ext)
-	max_dist := diag + 1.0
+	// A zero/NaN-derived diagonal would collapse the ray length to 1 mm and silently hide every
+	// wall: fall back to the unbounded length in that case.
+	max_dist := diag > 0 ? diag + 1.0 : UNBOUNDED_RAY_T
 
 	n_samples := (tri_n + step - 1) / step
 	sample_wall_thickness_range(m, b, 0, n_samples, step, eps, max_dist, tri_n, &out)
@@ -420,7 +439,8 @@ check_with_thickness :: proc(
 	p95_mm := dfm_sane_mm(ts.p95_mm)
 	max_mm := dfm_sane_mm(ts.max_mm)
 	volume := m.volume_mm3
-	if dfm_non_finite(volume) {
+	// A non-finite or negative volume is not a measurement: clamp it instead of leaking it.
+	if dfm_non_finite(volume) || volume < 0 {
 		volume = 0
 	}
 
@@ -452,6 +472,16 @@ check_with_thickness :: proc(
 			severity = .Error,
 			code     = "mesh.no_triangles",
 			message  = "mesh exposes no usable triangles; rebuild derived arrays with mesh_compute_derived",
+		})
+	}
+
+	// Without a usable BVH every thickness/undercut ray returns no hit, so the report would read
+	// as "clean". Refuse instead of reporting a pass the geometry was never sampled for.
+	if b == nil || b.nodes_used == 0 {
+		append(&findings, Finding{
+			severity = .Error,
+			code     = "mesh.no_bvh",
+			message  = "BVH is missing or empty; call mesh.bvh_build before DFM checks, otherwise wall-thickness and undercut rays cannot be sampled",
 		})
 	}
 
@@ -517,15 +547,19 @@ check_with_thickness :: proc(
 		}
 
 	case .Molding:
-		// Hoisted trig threshold: one sin() for the whole scan, clamped to the [0, 90] window.
-		sin_draft := math.sin(c.min_draft_deg * math.PI / 180.0)
-		for t := 0; t < tri_n; t += 1 {
-			if !dfm_tri_usable(m, t) { continue }
-			abs_nz := math.abs(m.nz[t])
-			if abs_nz < ZERO_DRAFT_NZ_EPS {
-				r.zero_draft_tris += 1
-			} else if abs_nz < sin_draft {
-				r.low_draft_tris += 1
+		// min_draft_deg == 0 disables the draft scan outright instead of still flagging faces that
+		// are exactly vertical.
+		if c.min_draft_deg > 0 {
+			// Hoisted trig threshold: one sin() for the whole scan, clamped to the [0, 90] window.
+			sin_draft := math.sin(c.min_draft_deg * math.PI / 180.0)
+			for t := 0; t < tri_n; t += 1 {
+				if !dfm_tri_usable(m, t) { continue }
+				abs_nz := math.abs(m.nz[t])
+				if abs_nz < ZERO_DRAFT_NZ_EPS {
+					r.zero_draft_tris += 1
+				} else if abs_nz < sin_draft {
+					r.low_draft_tris += 1
+				}
 			}
 		}
 		r.undercut_tris = undercut_override if undercut_override >= 0 else count_z_undercuts(m, b, c.max_thickness_rays, ext)

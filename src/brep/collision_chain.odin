@@ -197,6 +197,10 @@ check_kinematic_chain_collisions :: proc(
 		}
 	}
 
+	if len(hits) == 0 {
+		delete(hits)
+		return report, "", true
+	}
 	report.colliding = hits[:]
 	return report, "", true
 }

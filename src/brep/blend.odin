@@ -106,25 +106,30 @@ blend_patch :: proc(
 	}
 
 	nu := 3 if circular else 2
+	// Shared dihedral gate for both branches: it is the circular arc's center
+	// weight, while the chamfer rail offset d/sine diverges like 1/w_dihedral.
+	// Requiring it above MIN_WEIGHT keeps near-180-degree folded dihedrals from
+	// emitting huge out-of-model patches.
+	w_dihedral := math.sqrt(max((1.0 + c) * 0.5, 0.0))
 	p0, p1: [3]f64
-	weight := 1.0
+	weight := w_dihedral
 	if circular {
 		// Intersect the inward offset planes, then project back onto each plane.
 		bisector := a + b
 		den := blend_dot(bisector, bisector)
-		// den = 2*(1 + c) collapses to zero for folded normals; the weight gate
-		// below rejects that case, and the guard keeps the offset finite so no
-		// NaN is formed while evaluating it.
+		// den = 2*(1 + c) collapses to zero for folded normals; the gate below
+		// rejects that case, and the guard keeps the offset finite so no NaN is
+		// formed while evaluating it.
 		center := origin if !(den > 0) else origin - bisector*(2*d1/den)
 		p0, p1 = center + a*d1, center + b*d1
-		weight = 0.5 * math.sqrt(max(den, 0))
 	} else {
+		weight = 1.0
 		// Both endpoint tangents intersect on the original edge, so the
 		// conical section needs its two rail points and unit middle weight.
 		p0, p1 = origin + t1*(d1/sine), origin + t2*(d2/sine)
 	}
-	if !(weight > MIN_WEIGHT) {
-		return {}, {kind = .Param_Out_Of_Range, measured = weight, limit = MIN_WEIGHT,
+	if !(w_dihedral > MIN_WEIGHT) {
+		return {}, {kind = .Param_Out_Of_Range, measured = w_dihedral, limit = MIN_WEIGHT,
 		            message = "Use plane normals that meet at a dihedral angle wide enough to blend"}
 	}
 	// A near-folded dihedral pushes the arc center (and with it both rails) far
@@ -163,6 +168,12 @@ blend_box_valid :: proc(box: Box_Fillet_Solid) -> bool {
 	if !blend_positive(box.radius) {
 		return false
 	}
+	// Largest corner coordinate magnitude. Beyond 1e18 an f32 display mesh
+	// overflows, and a radius below 1e-6 of the box scale collapses its
+	// rounded band to a zero-width sliver in f32.
+	MAX_COORD :: 1.0e18
+	MIN_RADIUS_REL :: 1.0e-6
+	max_coord := f64(1.0)
 	for dim, i in box.size {
 		// 2*radius overflows to +Inf for absurd radii, and Inf < dim is false, so
 		// this single comparison covers both the range and the overflow case.
@@ -173,6 +184,10 @@ blend_box_valid :: proc(box: Box_Fillet_Solid) -> bool {
 		if !blend_positive((box.origin[i] + dim) - box.origin[i]) {
 			return false
 		}
+		max_coord = max(max_coord, math.abs(box.origin[i]) + dim)
+	}
+	if !(max_coord <= MAX_COORD) || box.radius < MIN_RADIUS_REL * max_coord {
+		return false
 	}
 	return true
 }
@@ -434,8 +449,11 @@ box_all_edges_fillet_mesh :: proc(
 		sign := signs[corner]
 		flip := sign[0]*sign[1]*sign[2] < 0
 		for x in 0 ..= n {
+			// Row x starts here; row x + 1 begins n + 1 - x entries later, so
+			// both lattice indices come from arithmetic instead of blend_index.
+			row := corner*stride + x*(2*n + 3 - x)/2
 			for y in 0 ..= n - x {
-				i := blend_index(n, corner, x, y)
+				i := u32(row + y)
 				v := [3]f64{sines[x], sines[y], sines[n - x - y]}
 				// n >= 1 keeps at least one sine positive, so the radicand is
 				// never zero; the guard is a cheap invariant check for the
@@ -449,7 +467,7 @@ box_all_edges_fillet_mesh :: proc(
 				if bevel || x + y >= n {
 					continue
 				}
-				j := blend_index(n, corner, x + 1, y)
+				j := u32(row + y + n + 1 - x)
 				blend_triangle(&m, i, j, i + 1, flip)
 				if x + y + 1 < n {
 					blend_triangle(&m, j, j + 1, i + 1, flip)
@@ -490,7 +508,17 @@ box_all_edges_fillet_mesh :: proc(
 		}
 	}
 	mesh.mesh_compute_derived(&m)
-	if !mesh.mesh_check_watertight(&m) {
+	// Keep the quantized weld keys in i32 range: at least sub-radius resolution,
+	// but never so fine that f64(coord) * quant_inv overflows i32.
+	max_abs := f64(0)
+	for i in 0 ..< 3 {
+		max_abs = max(max_abs, max(math.abs(origin[i]), math.abs(origin[i] + box.size[i])))
+	}
+	quant_inv := min(1.0e9 / max(max_abs, 1e-30), max(1000.0, 8.0 / max(radius, 1e-30)))
+	if !blend_finite(quant_inv) || !(quant_inv > 0) {
+		quant_inv = 1000.0
+	}
+	if !mesh.mesh_check_watertight(&m, quant_inv) || !profile_mesh_valid(&m) {
 		mesh.mesh_destroy(&m)
 		return {}
 	}

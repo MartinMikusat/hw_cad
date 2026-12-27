@@ -180,8 +180,30 @@ dxf_dist2 :: proc(a, b: [2]f64) -> f64 {
 }
 
 @(private = "file")
-dxf_near :: proc(a, b: [2]f64) -> bool {
-	return dxf_dist2(a, b) <= DXF_WELD_SQ_MM2
+dxf_near :: proc(a, b: [2]f64, tol_sq: f64) -> bool {
+	return dxf_dist2(a, b) <= tol_sq
+}
+
+// Weld tolerance squared, expressed in *drawing units*: one drawing unit is `scale` millimeters,
+// so a millimeter tolerance shrinks by `scale^2` (a meter drawing must not weld 1000x too loosely,
+// an inch drawing not 25.4x too tightly). A non-positive or non-finite scale falls back to the
+// millimeter tolerance.
+@(private = "file")
+dxf_weld_tol_sq :: proc(scale: f64) -> f64 {
+	if !dxf_finite(scale) || !(scale > 0) {
+		return DXF_WELD_SQ_MM2
+	}
+	return DXF_WELD_SQ_MM2 / (scale * scale)
+}
+
+// The build's squared weld tolerance in drawing units; a zero (or hostile) field falls back to the
+// millimeter tolerance so a zero-valued build still welds like the default drawing unit.
+@(private = "file")
+dxf_build_weld_sq :: proc(b: ^DXF_Build) -> f64 {
+	if !dxf_finite(b.weld_tol_sq) || !(b.weld_tol_sq > 0) {
+		return DXF_WELD_SQ_MM2
+	}
+	return b.weld_tol_sq
 }
 
 @(private = "file")
@@ -402,6 +424,9 @@ DXF_Build :: struct {
 	allocator:       mem.Allocator,
 	total_points:    int,
 	budget_exceeded: bool,
+	// Squared weld tolerance in drawing units (see dxf_weld_tol_sq), refreshed from `$INSUNITS` as
+	// soon as the HEADER is read so parse-time welding uses the same units as the coordinates.
+	weld_tol_sq:     f64,
 }
 
 // The allocator every buffer in this build was created with; a zero-valued build still frees
@@ -547,6 +572,7 @@ dxf_bulge_arc :: proc(
 	p2: [2]f64,
 	bulge: f64,
 	arc_segs: int,
+	tol_sq: f64,
 	out: ^[dynamic][2]f64,
 ) {
 	if !dxf_pt_ok(p1) || !dxf_pt_ok(p2) || !dxf_finite(bulge) {
@@ -557,7 +583,7 @@ dxf_bulge_arc :: proc(
 	dy := p2[1] - p1[1]
 	chord := math.sqrt(dx * dx + dy * dy)
 	if math.abs(theta) < DXF_BULGE_EPS || !(chord > 0) {
-		dxf_append_unique(out, p2, DXF_WELD_SQ_MM2)
+		dxf_append_unique(out, p2, tol_sq)
 		return
 	}
 	// Unit left normal of the chord direction.
@@ -568,7 +594,7 @@ dxf_bulge_arc :: proc(
 	cy := (p1[1] + p2[1]) * 0.5 + ny * offset
 	radius := chord * (1.0 + bulge * bulge) / (4.0 * math.abs(bulge))
 	if !dxf_finite(cx) || !dxf_finite(cy) || !(radius > 0) || !dxf_finite(radius) {
-		dxf_append_unique(out, p2, DXF_WELD_SQ_MM2)
+		dxf_append_unique(out, p2, tol_sq)
 		return
 	}
 	start := math.atan2(p1[1] - cy, p1[0] - cx)
@@ -578,10 +604,10 @@ dxf_bulge_arc :: proc(
 		dxf_append_unique(
 			out,
 			[2]f64{cx + radius * math.cos(angle), cy + radius * math.sin(angle)},
-			DXF_WELD_SQ_MM2,
+			tol_sq,
 		)
 	}
-	dxf_append_unique(out, p2, DXF_WELD_SQ_MM2)
+	dxf_append_unique(out, p2, tol_sq)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -728,9 +754,11 @@ dxf_emit_circle :: proc(st: ^DXF_Ent_State, b: ^DXF_Build) -> bool {
 }
 
 // Normalizes a raw DXF end-start difference, in degrees, into [0, 360).
+// Angles this large carry no usable fraction of a degree left in an f64 (the ulp is already above
+// 360 degrees), so they are rejected instead of cancelling away every significant bit.
 @(private = "file")
 dxf_norm_sweep_deg :: proc(raw: f64) -> f64 {
-	if !dxf_finite(raw) {
+	if !dxf_finite(raw) || math.abs(raw) > 360.0 * f64(1 << 30) {
 		return 0
 	}
 	sweep := raw - math.floor(raw / 360.0) * 360.0
@@ -795,10 +823,12 @@ dxf_emit_lwpolyline :: proc(st: ^DXF_Ent_State, b: ^DXF_Build) -> bool {
 			break
 		}
 	}
+	// Weld tolerance in drawing units, so an inch or meter drawing welds at the same 0.1 um.
+	tol_sq := dxf_build_weld_sq(b)
 	if !curved {
 		// Straight polyline: copy the vertices once, straight into the final slice.
 		// A closed loop must not repeat its first vertex.
-		if st.closed && count > 2 && dxf_near(st.verts[count - 1].p, st.verts[0].p) {
+		if st.closed && count > 2 && dxf_near(st.verts[count - 1].p, st.verts[0].p, tol_sq) {
 			count -= 1
 		}
 		alloc := dxf_build_allocator(b)
@@ -818,13 +848,13 @@ dxf_emit_lwpolyline :: proc(st: ^DXF_Ent_State, b: ^DXF_Build) -> bool {
 		from := st.verts[i]
 		to := st.verts[(i + 1) % count]
 		if math.abs(from.bulge) > DXF_BULGE_EPS {
-			dxf_bulge_arc(from.p, to.p, from.bulge, st.arc_segs, &b.scratch)
+			dxf_bulge_arc(from.p, to.p, from.bulge, st.arc_segs, tol_sq, &b.scratch)
 		} else {
-			dxf_append_unique(&b.scratch, to.p, DXF_WELD_SQ_MM2)
+			dxf_append_unique(&b.scratch, to.p, tol_sq)
 		}
 	}
 	// A closed loop must not repeat its first vertex: the wrap segment already ends there.
-	if st.closed && len(b.scratch) > 3 && dxf_near(b.scratch[len(b.scratch) - 1], b.scratch[0]) {
+	if st.closed && len(b.scratch) >= 3 && dxf_near(b.scratch[len(b.scratch) - 1], b.scratch[0], tol_sq) {
 		pop(&b.scratch)
 	}
 	return dxf_build_push(b, b.scratch[:], st.closed)
@@ -1079,7 +1109,7 @@ dxf_chain_segments :: proc(b: ^DXF_Build, segs: []DXF_Seg) {
 		}
 
 		closed := false
-		if len(b.scratch) > 2 && dxf_near(b.scratch[0], b.scratch[len(b.scratch) - 1]) {
+		if len(b.scratch) > 2 && dxf_near(b.scratch[0], b.scratch[len(b.scratch) - 1], DXF_WELD_SQ_MM2) {
 			closed = true
 			pop(&b.scratch)
 		}
@@ -1152,9 +1182,13 @@ dxf_parse_bytes :: proc(
 	header_var: []byte
 	insunits := 0
 	counts := DXF_Counts{}
+	// Every `code == 0` record, supported or not, counts against DXF_MAX_ENTITIES: a file stuffed
+	// with a million skipped `TEXT`/`DIMENSION` records is still a hostile file.
+	entity_records := 0
 	over_budget := false
 
 	for {
+		line_start := lexer.pos
 		code_line, code_ok := dxf_lex_next(&lexer)
 		if !code_ok {
 			break
@@ -1164,7 +1198,12 @@ dxf_parse_bytes :: proc(
 		}
 		code, code_parsed := dxf_parse_int(code_line)
 		if !code_parsed {
-			continue
+			// Silently skipping would desynchronize every later (code, value) pair in the file.
+			return {}, fmt.tprintf(
+				"dxf_parse_bytes: non-numeric group code at byte offset %d (found %q); expected a small integer such as 0, 10 or 70, so the file is likely a binary DXB or a truncated ASCII DXF",
+				line_start,
+				string(code_line),
+			), false
 		}
 		value, value_ok := dxf_lex_next(&lexer)
 		if !value_ok {
@@ -1172,6 +1211,7 @@ dxf_parse_bytes :: proc(
 		}
 
 		if code == 0 {
+			entity_records += 1
 			// A `VERTEX` record extends the currently open POLYLINE: it must not emit and reset,
 			// its 10/20/42 groups are just another vertex of the same polyline.
 			if state.kind == .Polyline && dxf_line_eq(value, "VERTEX") {
@@ -1180,7 +1220,7 @@ dxf_parse_bytes :: proc(
 			}
 			// Every other entity ends at the next group code 0, so emit before opening a record.
 			dxf_tally(&counts, dxf_emit_entity(&state, &build, &segs))
-			if build.budget_exceeded || counts.entities > DXF_MAX_ENTITIES {
+			if build.budget_exceeded || entity_records > DXF_MAX_ENTITIES {
 				over_budget = true
 				break
 			}
@@ -1213,6 +1253,8 @@ dxf_parse_bytes :: proc(
 			} else if code == 70 && dxf_line_eq(header_var, "$INSUNITS") {
 				if units, units_ok := dxf_parse_int(value); units_ok {
 					insunits = units
+					// Parse-time welding (bulge arcs, polyline seams) works in drawing units.
+					build.weld_tol_sq = dxf_weld_tol_sq(dxf_insunits_to_mm(units))
 				}
 			}
 			continue
@@ -1372,5 +1414,7 @@ dxf_load_file :: proc(
 	if read_err != nil {
 		return {}, fmt.tprintf("dxf_load_file: cannot read %q: %v", path, read_err), false
 	}
+	// Up to DXF_MAX_FILE_BYTES (256 MiB) would otherwise stay on the temp allocator.
+	defer delete(data, context.temp_allocator)
 	return dxf_parse_bytes(data, arc_segs, allocator)
 }

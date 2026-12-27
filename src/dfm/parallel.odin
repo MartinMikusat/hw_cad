@@ -191,7 +191,7 @@ check_all_fused :: proc(
 ) -> All_Reports {
 	ar := All_Reports{}
 	thick_eps, diag := part_ray_eps(mesh_extent(m))
-	max_dist := diag + 1.0
+	max_dist := diag > 0 ? diag + 1.0 : UNBOUNDED_RAY_T
 	// The undercut pass keeps its own eps/max_dist derivation (raw bounds extent) so the fused wave
 	// reproduces the serial count_z_undercuts numbers exactly, including on poisoned bounds.
 	uc_eps, _ := part_ray_eps(ext)

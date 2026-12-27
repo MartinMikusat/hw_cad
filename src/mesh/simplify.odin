@@ -5,8 +5,10 @@ import "core:math"
 // Role: Deterministic spatial vertex-clustering LOD simplifier for previewing huge assemblies
 //       (e.g. a 1M-triangle STEP tessellation) without mutating the authored geometry.
 // Wiring: Companion to mesh.odin (Tri_Mesh, mesh_from_triangles, mesh_destroy); reuses the
-//         double-precision triangle-area helper from repair.odin. All scratch state lives in
-//         context.temp_allocator; the returned mesh owns storage from the caller's allocator.
+//         double-precision triangle-area helper from repair.odin. Per-probe scratch (cell table,
+//         key map, vertex->cell map, dedup set) is allocated from context.allocator and freed again
+//         inside each probe, so a 12-step budget search releases every transient buffer as it goes;
+//         the returned mesh owns storage from the caller's allocator.
 
 // Outcome of one simplification pass. `mesh` owns its own storage: release it with mesh_destroy.
 Simplify_Result :: struct {
@@ -225,6 +227,22 @@ simplify_vertex_weights :: proc(
 	return w
 }
 
+// Representative cell position as f32. A non-finite f64 (NaN/Inf centroid from a hostile mesh) is
+// mapped to 0 so the cell stays finite instead of poisoning every triangle that touches it, and the
+// magnitude is clamped to SIMPLIFY_CELL_LIMIT so the f64 -> f32 narrowing is always defined.
+simplify_rep_coord :: proc(v: f64) -> f32 {
+	if !simplify_is_finite(v) {
+		return 0.0
+	}
+	if v > SIMPLIFY_CELL_LIMIT {
+		return f32(SIMPLIFY_CELL_LIMIT)
+	}
+	if v < -SIMPLIFY_CELL_LIMIT {
+		return f32(-SIMPLIFY_CELL_LIMIT)
+	}
+	return f32(v)
+}
+
 // Winding-independent key of a cell triangle, so duplicated faces collapse onto one entry.
 simplify_cell_triple_key :: proc(a, b, c: u32) -> [3]u32 {
 	x, y, z := a, b, c
@@ -276,11 +294,16 @@ simplify_cluster_cells :: proc(
 
 	// 1) Bucket every vertex into its cell (map lookup keeps this O(V) and fully deterministic:
 	//    cell indices are handed out in first-encounter order, which follows vertex order).
-	cells = make([dynamic]Simplify_Cell, 0, vn, context.temp_allocator)
-	key_to_cell := make(map[Simplify_Cell_Key]i32, vn, context.temp_allocator)
+	//
+	//    `cells`/`tri_cells` are returned and freed by the caller with `delete`, so they take the
+	//    real `context.allocator`; the three purely local tables are freed by the defers below.
+	//    Using `context.temp_allocator` here would accumulate 12 copies of the whole cell table
+	//    across a 12-step budget search.
+	cells = make([dynamic]Simplify_Cell, 0, vn, context.allocator)
+	key_to_cell := make(map[Simplify_Cell_Key]i32, vn, context.allocator)
 	defer delete(key_to_cell)
-	vcell := make([]i32, vn, context.temp_allocator)
-	defer delete(vcell, context.temp_allocator)
+	vcell := make([]i32, vn, context.allocator)
+	defer delete(vcell, context.allocator)
 	for i := 0; i < vn; i += 1 {
 		vcell[i] = SIMPLIFY_INVALID_CELL
 		key, key_ok := simplify_cell_key(m.vx[i], m.vy[i], m.vz[i], ox, oy, oz, cell)
@@ -327,9 +350,9 @@ simplify_cluster_cells :: proc(
 		} else {
 			continue
 		}
-		c.px = f32(rx)
-		c.py = f32(ry)
-		c.pz = f32(rz)
+		c.px = simplify_rep_coord(rx)
+		c.py = simplify_rep_coord(ry)
+		c.pz = simplify_rep_coord(rz)
 	}
 
 	// 3) Remap triangles onto representatives, dropping collapsed, non-finite, zero-area and
@@ -340,8 +363,8 @@ simplify_cluster_cells :: proc(
 	if stop_above > 0 && stop_above < cap_hint {
 		cap_hint = stop_above + 1
 	}
-	tri_cells = make([dynamic][3]u32, 0, cap_hint, context.temp_allocator)
-	seen := make(map[[3]u32]bool, cap_hint, context.temp_allocator)
+	tri_cells = make([dynamic][3]u32, 0, cap_hint, context.allocator)
+	seen := make(map[[3]u32]bool, cap_hint, context.allocator)
 	defer delete(seen)
 	// A clustered face is collinear when |e1 x e2|^2 falls under a cell-relative epsilon: edges are
 	// O(cell) long, so |cross|^2 is O(cell^4). The per-face `scale2` term below adds the same test
@@ -352,6 +375,11 @@ simplify_cluster_cells :: proc(
 		i0 := m.idx[t * 3 + 0]
 		i1 := m.idx[t * 3 + 1]
 		i2 := m.idx[t * 3 + 2]
+		// `simplify_mesh_valid` already rejects out-of-range indices, but this proc is reachable
+		// directly: keep the read of `vcell` below provably in range.
+		if int(i0) >= vn || int(i1) >= vn || int(i2) >= vn {
+			continue
+		}
 		c0 := vcell[i0]
 		c1 := vcell[i1]
 		c2 := vcell[i2]
@@ -401,8 +429,16 @@ simplify_cluster_cells :: proc(
 		srx := (by - ay) * (cz - az) - (bz - az) * (cy - ay)
 		sry := (bz - az) * (cx - ax) - (bx - ax) * (cz - az)
 		srz := (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
-		if crx * srx + cry * sry + crz * srz < 0.0 {
-			continue
+		src_cross2 := srx * srx + sry * sry + srz * srz
+		// A degenerate authored triangle (exactly zero area, e.g. a duplicate vertex) has no normal
+		// to compare against, so the orientation cannot be judged: keep the face. Otherwise the dot
+		// product is compared against a length-relative epsilon, so the test is scale invariant
+		// instead of hiding in an absolute 0 comparison.
+		if src_cross2 > 0.0 {
+			dot := crx * srx + cry * sry + crz * srz
+			if dot < -1e-12 * math.sqrt(cross2 * src_cross2) {
+				continue
+			}
 		}
 		seen[key] = true
 		append(&tri_cells, [3]u32{u32(c0), u32(c1), u32(c2)})
@@ -459,12 +495,40 @@ mesh_simplify_cluster :: proc(
 	if !simplify_is_finite(cell) || !(cell > 0.0) {
 		return res, false
 	}
-	src_tc := m.tri_count
 
-	// Weights and the cell-triangle list are shared with the count-only budget probe so a target
-	// search pays for no throwaway Tri_Mesh and only one weighting pass.
+	// Weights are shared with the count-only budget probe so the target search pays for exactly one
+	// weighting pass; the winning cell is then clustered with that very same `w`.
 	w := simplify_vertex_weights(m, context.temp_allocator)
 	defer delete(w, context.temp_allocator)
+	return simplify_cluster_with_weights(m, cell_mm, w, allocator)
+}
+
+// Shared body of mesh_simplify_cluster for callers that already hold the per-vertex weights `w`
+// (simplify_vertex_weights): mesh_simplify_target passes the weights it computed for the bisection
+// instead of recomputing every incident-area sum a second time for the winning cell. `w` stays owned
+// by the caller: this proc only reads it, and it must cover every vertex.
+simplify_cluster_with_weights :: proc(
+	m: ^Tri_Mesh,
+	cell_mm: f32,
+	w: []f64,
+	allocator := context.allocator,
+) -> (
+	res: Simplify_Result,
+	ok: bool,
+) {
+	res.cell_mm = cell_mm
+	if !simplify_mesh_valid(m) {
+		return res, false
+	}
+	cell := f64(cell_mm)
+	if !simplify_is_finite(cell) || !(cell > 0.0) {
+		return res, false
+	}
+	if len(w) < len(m.vx) {
+		return res, false
+	}
+	src_tc := m.tri_count
+
 	cells, tri_cells, cells_ok := simplify_cluster_cells(m, cell, w)
 	defer delete(cells)
 	defer delete(tri_cells)
@@ -577,7 +641,6 @@ mesh_simplify_target :: proc(
 	best_tris := 0
 	has_best := false
 	fallback_cell: f32
-	fallback_tris := 0
 	has_fallback := false
 
 	for _ in 0 ..< 12 {
@@ -589,7 +652,15 @@ mesh_simplify_target :: proc(
 		if !cand_ok {
 			return res, false
 		}
-		if cand_tris > 0 && cand_tris <= target_tris {
+		// Total collapse: this cell is far too coarse, not too fine. NARROW THE UPPER BOUND so the
+		// search moves toward finer cells; treating it as "inside budget" (which `0 <= target`
+		// literally is) or as an over-budget fallback would end the search coarser still and return
+		// an empty mesh with ok = true.
+		if cand_tris == 0 {
+			hi = mid
+			continue
+		}
+		if cand_tris <= target_tris {
 			// Inside budget: keep the finest under-budget probe seen so far (most surviving
 			// triangles) and look for an even finer cell.
 			if !has_best || cand_tris >= best_tris {
@@ -601,22 +672,23 @@ mesh_simplify_target :: proc(
 			continue
 		}
 		// Over budget: keep the closest attempt so an unreachable budget still degrades gracefully.
-		// `cand_tris` may be a truncated lower bound here, which is enough to rank the attempts.
-		if cand_tris > 0 && (!has_fallback || cand_tris < fallback_tris) {
+		// Ranked by the COARSEST probe, not by `cand_tris`: with `stop_above = target_tris` every
+		// over-budget probe reports exactly `target_tris + 1`, so the counts are all equal (and
+		// useless for ranking), while the coarsest cell is the one that came closest to fitting.
+		if !has_fallback || cand_cell > fallback_cell {
 			fallback_cell = cand_cell
-			fallback_tris = cand_tris
 			has_fallback = true
 		}
 		lo = mid
 	}
 
 	// Build the winning mesh exactly once: the probe used the very same `cell` value and the very
-	// same weights, so its count is exactly what this call emits.
+	// same weights, so its count is exactly what this call emits (no second weighting pass).
 	if has_best {
-		return mesh_simplify_cluster(m, best_cell, allocator)
+		return simplify_cluster_with_weights(m, best_cell, w, allocator)
 	}
 	if has_fallback {
-		return mesh_simplify_cluster(m, fallback_cell, allocator)
+		return simplify_cluster_with_weights(m, fallback_cell, w, allocator)
 	}
 
 	// Fully degenerate: every cell collapsed every triangle away.

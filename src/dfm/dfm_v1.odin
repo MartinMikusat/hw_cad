@@ -109,6 +109,7 @@ V1_MIN_EXTENT_MM :: 1e-3 // denominator floor for bbox aspect / depth ratios
 V1_MIN_TRI_AREA :: 1e-6 // ignore degenerate triangles during thickness sampling
 V1_MIN_ASPECT_EXTENT_MM :: 1e-2 // below this min extent the bbox aspect ratio is meaningless
 V1_THICKNESS_SELF_HITS :: 4.0 // multiples of eps below which a ray hit counts as self/grazing
+V1_DIR_MIN_LEN :: 1e-12 // |normal| below this is degenerate; the thickness ray is skipped
 
 // Quantization and side-of-plane tolerances are scale-aware (relative to the bbox diagonal), so
 // micro-parts do not collapse their edges onto one grid cell and large fixtures do not lose
@@ -202,6 +203,15 @@ v1_tri_finite :: #force_inline proc(m: ^mesh.Tri_Mesh, t: int) -> bool {
 		!v1_non_finite(f64(m.cz[t]))
 }
 
+// Finite-vertex guard for the half-edge map. v1_quant_axis falls back to 0 for a non-finite
+// coordinate, which would land on the quantization origin and fabricate a shared edge with a
+// legitimate vertex there; skip such triangles instead.
+v1_vertex_finite :: #force_inline proc(m: ^mesh.Tri_Mesh, i: u32) -> bool {
+	return !v1_non_finite(f64(m.vx[i])) &&
+		!v1_non_finite(f64(m.vy[i])) &&
+		!v1_non_finite(f64(m.vz[i]))
+}
+
 v1_sample_less :: proc(a, b: V1_Thickness_Sample) -> bool {
 	return a.thick < b.thick
 }
@@ -280,6 +290,15 @@ v1_sample_sheet_thickness :: proc(
 		nz_t := f64(m.nz[t])
 		if v1_non_finite(nz_t) { continue }
 		dir := [3]f32{-m.nx[t], -m.ny[t], -m.nz[t]}
+		// bvh_ray_nearest reports `t` in units of |dir|, so a hand-built unnormalized normal
+		// would scale the measured wall thickness; normalize (and reject a degenerate normal)
+		// so hit_t is a real distance in mm.
+		dir_len := math.sqrt(f64(dir[0]) * f64(dir[0]) + f64(dir[1]) * f64(dir[1]) + f64(dir[2]) * f64(dir[2]))
+		if v1_non_finite(dir_len) || dir_len <= V1_DIR_MIN_LEN {
+			continue
+		}
+		inv_len := f32(1.0 / dir_len)
+		dir = [3]f32{dir[0] * inv_len, dir[1] * inv_len, dir[2] * inv_len}
 		orig := [3]f32{
 			m.cx[t] + dir[0] * eps,
 			m.cy[t] + dir[1] * eps,
@@ -398,12 +417,53 @@ check_v1_metrics :: proc(
 	// Cap every per-triangle read by the shortest derived SoA slice (mismatch-safe).
 	tri_n := v1_tri_attr_count(m)
 
+	// --- Planar area ratio, bed contact area, overhang area ratio ---
+	// Match dfm.odin / metal_gpu.odin convention: overhang_max_deg measured from vertical.
+	// The angle is validated once here (non-finite / outside [0,90] falls back to the default)
+	// so sin() cannot feed a NaN threshold into the per-triangle comparison.
+	overhang_deg := f64(cfg.overhang_max_deg)
+	if v1_non_finite(overhang_deg) || overhang_deg < 0 || overhang_deg > 90 {
+		overhang_deg = f64(DEFAULT_CONFIG.overhang_max_deg)
+	}
+	overhang_thresh := -math.sin(overhang_deg * math.PI / 180.0)
+	// A poisoned bounds_min.z would make every face "near the bed" or none; only trust a finite
+	// bed plane, otherwise skip the contact band entirely.
+	bed_z := f64(m.bounds_min[2])
+	have_bed_plane := !v1_non_finite(bed_z)
+	bed_z_limit := bed_z + V1_BED_CONTACT_Z_MM
+
+	// One pass feeds the total surface area, the planar/bed/overhang areas and the overhang
+	// triangle count: the sums are independent, so folding them keeps the exact same math while
+	// scanning the per-triangle attributes once instead of twice.
+	aligned_area: f64 = 0
+	overhang_area: f64 = 0
+	overhang_tris := 0
 	total_area: f64 = 0
 	for t := 0; t < tri_n; t += 1 {
 		// A single NaN/Inf triangle area would poison the sum and then the area ratios.
 		a := f64(m.tri_area[t])
 		if v1_non_finite(a) || a <= 0 { continue }
 		total_area += a
+		ax := math.abs(f64(m.nx[t]))
+		ay := math.abs(f64(m.ny[t]))
+		az := math.abs(f64(m.nz[t]))
+		if v1_non_finite(ax) || v1_non_finite(ay) || v1_non_finite(az) { continue }
+		if max(ax, max(ay, az)) >= V1_AXIS_ALIGN_TOL {
+			aligned_area += a
+		}
+		nz := f64(m.nz[t])
+		cz := f64(m.cz[t])
+		if v1_non_finite(nz) || v1_non_finite(cz) { continue }
+		if have_bed_plane && nz < V1_BED_NORMAL_Z_MAX && cz <= bed_z_limit {
+			// The bed carries the projected footprint of a sloped bottom face, not its area
+			// (nz is negative here, so -nz is the cosine of the tilt off vertical).
+			metrics.bed_contact_area_mm2 += a * -nz
+			continue // bed-supported faces are contact, not overhangs
+		}
+		if nz < overhang_thresh {
+			overhang_area += a
+			overhang_tris += 1
+		}
 	}
 	if v1_non_finite(total_area) || total_area <= 0 {
 		total_area = f64(m.surface_area_mm2)
@@ -432,7 +492,9 @@ check_v1_metrics :: proc(
 	}
 	// Every scanned triangle contributes at most 3 distinct edges; pre-size so the map does
 	// not rehash while the half-edge scan runs.
-	edge_map := make(map[V1_Edge]V1_Edge_Ref, max(scan_tris * 3 + 16, 16), allocator)
+	// A closed mesh keeps every edge shared by two triangles, so ~3/2 distinct edges per
+	// triangle is the real occupancy; over-reserving 3x wasted 2x the buckets.
+	edge_map := make(map[V1_Edge]V1_Edge_Ref, max(scan_tris + scan_tris / 2 + 16, 16), allocator)
 	defer delete(edge_map)
 
 	// Trig thresholds hoisted out of the scan: the dihedral angle is compared as a normal dot
@@ -448,6 +510,9 @@ check_v1_metrics :: proc(
 		i1 := m.idx[t * 3 + 1]
 		i2 := m.idx[t * 3 + 2]
 		if int(max(i0, max(i1, i2))) >= vtx_n {
+			continue
+		}
+		if !v1_vertex_finite(m, i0) || !v1_vertex_finite(m, i1) || !v1_vertex_finite(m, i2) {
 			continue
 		}
 		p := [3]V1_QPt{
@@ -539,47 +604,15 @@ check_v1_metrics :: proc(
 		}
 	}
 
-	// --- Planar area ratio, bed contact area, overhang area ratio ---
-	// Match dfm.odin / metal_gpu.odin convention: overhang_max_deg measured from vertical.
-	// The angle is validated once here (non-finite / outside [0,90] falls back to the default)
-	// so sin() cannot feed a NaN threshold into the per-triangle comparison.
-	overhang_deg := f64(cfg.overhang_max_deg)
-	if v1_non_finite(overhang_deg) || overhang_deg < 0 || overhang_deg > 90 {
-		overhang_deg = f64(DEFAULT_CONFIG.overhang_max_deg)
-	}
-	overhang_thresh := -math.sin(overhang_deg * math.PI / 180.0)
-	// A poisoned bounds_min.z would make every face "near the bed" or none; only trust a finite
-	// bed plane, otherwise skip the contact band entirely.
-	bed_z := f64(m.bounds_min[2])
-	have_bed_plane := !v1_non_finite(bed_z)
-	bed_z_limit := bed_z + V1_BED_CONTACT_Z_MM
-	aligned_area: f64 = 0
-	overhang_area: f64 = 0
-	for t := 0; t < tri_n; t += 1 {
-		area := f64(m.tri_area[t])
-		if v1_non_finite(area) || area <= 0 { continue }
-		ax := math.abs(f64(m.nx[t]))
-		ay := math.abs(f64(m.ny[t]))
-		az := math.abs(f64(m.nz[t]))
-		if v1_non_finite(ax) || v1_non_finite(ay) || v1_non_finite(az) { continue }
-		if max(ax, max(ay, az)) >= V1_AXIS_ALIGN_TOL {
-			aligned_area += area
-		}
-		nz := f64(m.nz[t])
-		cz := f64(m.cz[t])
-		if v1_non_finite(nz) || v1_non_finite(cz) { continue }
-		if have_bed_plane && nz < V1_BED_NORMAL_Z_MAX && cz <= bed_z_limit {
-			metrics.bed_contact_area_mm2 += area
-			continue // bed-supported faces are contact, not overhangs
-		}
-		if nz < overhang_thresh {
-			overhang_area += area
-		}
-	}
+	// --- Area ratios and overhang totals from the merged pass above ---
 	if total_area > 0 {
 		metrics.sheet_planar_area_ratio = aligned_area / total_area
 		metrics.overhang_area_ratio = overhang_area / total_area
 	}
+	// Consumers (MCP JSON, report printers) read the overhang totals off the Report, so publish
+	// them here instead of leaving them at 0.
+	report.overhang_area_mm2 = overhang_area
+	report.overhang_tris = overhang_tris
 
 	// --- Findings for the requested process ---
 	// At most three findings are emitted for any process; reserve so the buffer never grows.

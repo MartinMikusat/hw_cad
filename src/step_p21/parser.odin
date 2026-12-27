@@ -1,8 +1,9 @@
 package step_p21
 
 import "core:fmt"
+import "core:math"
+import "core:mem"
 import "core:strconv"
-import "core:strings"
 
 // Role: Streaming zero-copy ISO-10303-21 lexer, HEADER/DATA parser, and lazy argument-list decoder.
 // Wiring: Handles comments, escaped strings, complex entities, AP242 DATA(...) sections, and SwSTEP spacing.
@@ -172,15 +173,48 @@ skip_to_semi :: proc(src: []byte, pos: ^int) -> bool {
 	return false
 }
 
+// Allocation-free ASCII case-insensitive substring test: classifying the schema of every file in
+// a large sweep must not grow `context.temp_allocator` with a full-string uppercase copy.
+@(private = "file")
+p21_contains_fold :: proc(haystack: string, needle: string) -> bool {
+	n := len(needle)
+	if n == 0 {
+		return true
+	}
+	if n > len(haystack) {
+		return false
+	}
+	for i in 0 ..= len(haystack) - n {
+		matched := true
+		for j in 0 ..< n {
+			a := haystack[i + j]
+			b := needle[j]
+			if a >= 'A' && a <= 'Z' {
+				a += 'a' - 'A'
+			}
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if a != b {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
 classify_schema :: proc(raw: string) -> Schema_Kind {
-	u := strings.to_upper(raw, context.temp_allocator)
-	if strings.contains(u, "AP242") || strings.contains(u, "MANAGED_MODEL_BASED_3D_ENGINEERING") {
+	if p21_contains_fold(raw, "AP242") || p21_contains_fold(raw, "MANAGED_MODEL_BASED_3D_ENGINEERING") {
 		return .AP242
 	}
-	if strings.contains(u, "AUTOMOTIVE_DESIGN") || strings.contains(u, "AP214") {
+	if p21_contains_fold(raw, "AUTOMOTIVE_DESIGN") || p21_contains_fold(raw, "AP214") {
 		return .AP214
 	}
-	if strings.contains(u, "CONFIG_CONTROL_DESIGN") || strings.contains(u, "AP203") {
+	if p21_contains_fold(raw, "CONFIG_CONTROL_DESIGN") || p21_contains_fold(raw, "AP203") {
 		return .AP203
 	}
 	return .Unknown
@@ -343,6 +377,11 @@ parse_real_tok :: proc(tok: string) -> (value: f64, ok: bool) {
 		return v, true
 	}
 	if v, good := strconv.parse_f64(tok); good {
+		// Out-of-range exponents (`1E400`) parse "successfully" as +/-Inf. Report them as
+		// unparsable so callers set `bad` instead of leaking non-finite coordinates into geometry.
+		if math.is_nan(v) || math.is_inf(v, 0) {
+			return 0, false
+		}
 		return v, true
 	}
 	if len(tok) < 2 || tok[len(tok) - 1] != '.' {
@@ -418,10 +457,15 @@ parse_complex_parts :: proc(f: ^File, inner: string, base_offset: int, src: []by
 	return Span_U32{offset = start_idx, count = u32(len(f.complex_parts)) - start_idx}, {}
 }
 
+// The dense id table is filled bytewise with 0xFF, which is only the absent sentinel while
+// DENSE_ABSENT is all-ones; fail the build rather than corrupting lookups if it ever changes.
+#assert(DENSE_ABSENT == max(u32))
+
 parse :: proc(src: []byte, out: ^File, allocator := context.allocator, build_id_map := true) -> Parse_Error {
-	// Pre-estimate entity count (~80 bytes/entity) capped hard so a huge or comment-heavy file
-	// cannot force a multi-hundred-megabyte up-front reservation before the first entity is read.
-	est := min(max(16, len(src) / 80), 1 << 16)
+	// Pre-estimate entity count (~80 source bytes/entity, ~56 B per Entity in memory) clamped to
+	// [16, 1 << 22]: a 200 MB file reserves once instead of regrowing and copying the entity
+	// array several times, while a small or comment-heavy file never over-reserves.
+	est := min(max(len(src) / 80, 16), 1 << 22)
 	f := File{
 		source        = src,
 		entities      = make([dynamic]Entity, 0, est, allocator),
@@ -631,10 +675,12 @@ parse :: proc(src: []byte, out: ^File, allocator := context.allocator, build_id_
 	// linear fill. Ids that are too sparse (or too large to materialize) keep the hash fallback.
 	if build_id_map && len(f.entities) > 0 {
 		dense_limit := max(u64(len(f.entities)) * 4, u64(1024))
-		if u64(f.max_id) + 1 <= dense_limit && f.max_id < 4_000_000 {
+		if u64(f.max_id) + 1 <= min(dense_limit, u64(1) << 26) {
 			f.dense_index = make([]u32, int(f.max_id) + 1, allocator)
-			for &v in f.dense_index {
-				v = DENSE_ABSENT
+			// DENSE_ABSENT is all-ones u32 (pinned by the #assert above), so one bytewise fill
+			// replaces the per-element sentinel loop.
+			if len(f.dense_index) > 0 {
+				mem.set(raw_data(f.dense_index), 0xFF, len(f.dense_index) * size_of(u32))
 			}
 			for i in 0 ..< len(f.entities) {
 				eid := f.entities[i].id

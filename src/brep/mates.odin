@@ -242,7 +242,7 @@ mate_write_joint :: proc(b: ^strings.Builder, j: ^Joint_Spec, parent, child: str
 mate_valid_name :: proc(name: string) -> bool {
 	if len(name) == 0 || len(name) > MATE_MAX_NAME_BYTES { return false }
 	for r in name {
-		if r < 32 || r == 0xfffe || r == 0xffff || r == 0xfffd { return false }
+		if r < 32 || (r >= 0x7f && r <= 0x9f) || r == 0xfffe || r == 0xffff || r == 0xfffd { return false }
 	}
 	return true
 }
