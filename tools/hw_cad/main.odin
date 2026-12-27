@@ -34,7 +34,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad pmi <file.step>")
 	fmt.println("  hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--glb out.glb] [--3mf out.3mf] [--step out.step] [--svg out.svg] [--hwcb out.hwcb]")
 	fmt.println("  hw_cad export-step <in.stl> <out.step> [--name PART]")
-	fmt.println("  hw_cad export-brep <box sx sy sz | cylinder r h | sphere r | cone r h | frustum rb rt h | torus R r | box-hole sx sy sz hx hy hr> <out.step> [--name PART]")
+	fmt.println("  hw_cad export-brep <box sx sy sz | cylinder r h | sphere r | cone r h | frustum rb rt h | torus R r | rounded-plate w d h r | box-hole sx sy sz hx hy hr> <out.step> [--name PART]")
 	fmt.println("  hw_cad reverse-brep <in.stl|in.obj|in.3mf> <out.step> [--name PART]")
 	fmt.println("  hw_cad export-glb <in.stl|in.obj> <out.glb> [--flat]")
 	fmt.println("  hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]")
@@ -2927,8 +2927,24 @@ cmd_export_brep :: proc(args: []string) -> int {
 		out_path = clean[2]
 		if !ok1 || !ok2 { fmt.eprintln("error: torus radii must be finite numbers"); return 2 }
 		step_txt, ok = brep.export_analytic_torus_step(part_name, {0, 0, 0}, mr, nr)
+	case "rounded-plate":
+		if len(clean) != 5 {
+			fmt.eprintln("usage: hw_cad export-brep rounded-plate <w> <d> <h> <corner_r> <out.step> [--name PART]")
+			return 2
+		}
+		rw, ok1 := parse_arg(clean[0])
+		rd, ok2 := parse_arg(clean[1])
+		rh, ok3 := parse_arg(clean[2])
+		rr, ok4 := parse_arg(clean[3])
+		out_path = clean[4]
+		if !ok1 || !ok2 || !ok3 || !ok4 { fmt.eprintln("error: rounded-plate dimensions must be finite numbers"); return 2 }
+		rp_solid, rp_ok := brep.tbrep_make_rounded_plate(part_name, {0, 0, 0}, rw, rd, rh, rr, 12)
+		if rp_ok {
+			defer brep.tbrep_destroy(&rp_solid)
+			step_txt, ok = brep.export_tbrep_solid_step(&rp_solid)
+		}
 	case:
-		fmt.eprintln("error: unknown export-brep shape (expected box|cylinder|sphere|cone|frustum|torus|box-hole):", shape)
+		fmt.eprintln("error: unknown export-brep shape (expected box|cylinder|sphere|cone|frustum|torus|rounded-plate|box-hole):", shape)
 		return 2
 	}
 	if !ok {
