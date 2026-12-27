@@ -13,8 +13,9 @@ import p21 "hwcad:step_p21"
 //       (no meshing chord error!), mirroring text-to-cad's exact B-rep checks
 //       (cnc.hole_diameter, cnc.hole_diameter_small, cnc.internal_corner_small,
 //       molding.draft_zero, molding.draft_min, cone semi-angle draft, and NURBS ratio).
-// Wiring: Reuses step_brep.detect_unit_scales, step_brep.extract_analytic_surface, and
-//         step_brep.extract_face_topology over hwcad:step_p21.
+// Wiring: Reuses step_brep.detect_unit_scales and step_brep.extract_analytic_surface over
+//         hwcad:step_p21. Faces are classified by parsing only the ADVANCED_FACE
+//         surface reference and sense flag (no FACE_BOUND/EDGE_LOOP/EDGE_CURVE walk).
 
 BRep_DFM_Finding :: struct {
 	is_error: bool,
@@ -41,7 +42,13 @@ BRep_DFM_Report :: struct {
 	low_draft_planes:   int,
 	min_cone_draft_deg: f64,
 	bspline_ratio:      f64,
-	findings:           []BRep_DFM_Finding,
+	// Swept/offset surface faces (linear extrusion, revolution, offset).
+	faces_swept:            int,
+	// Exact B-rep optimal cardinal pull axis (no tessellation error): the axis
+	// among {1,0,0},{0,1,0},{0,0,1} with the fewest zero-draft planar walls.
+	best_pull_axis:         [3]f64,
+	best_zero_draft_planes: int,
+	findings:               []BRep_DFM_Finding,
 	allocator:          type_of(context.allocator),
 }
 
@@ -96,6 +103,59 @@ bdfm_is_bspline_ent :: proc(ent: ^p21.Entity) -> bool {
 	return false
 }
 
+// A swept or offset surface carries no single analytic frame, so its faces are
+// counted separately instead of being folded into the planar-wall draft checks.
+@(private = "file")
+bdfm_is_swept_ent :: proc(ent: ^p21.Entity) -> bool {
+	if ent == nil {
+		return false
+	}
+	if strings.contains(ent.type_name, "SURFACE_OF_LINEAR_EXTRUSION") ||
+	   strings.contains(ent.type_name, "SURFACE_OF_REVOLUTION") ||
+	   strings.contains(ent.type_name, "OFFSET_SURFACE") {
+		return true
+	}
+	if ent.is_complex {
+		raw := string(ent.args_raw)
+		if strings.contains(raw, "SURFACE_OF_LINEAR_EXTRUSION") ||
+		   strings.contains(raw, "SURFACE_OF_REVOLUTION") ||
+		   strings.contains(raw, "OFFSET_SURFACE") {
+			return true
+		}
+	}
+	return false
+}
+
+// Parse only the ADVANCED_FACE surface reference and sense flag. The full
+// step_brep.extract_face_topology walk over FACE_BOUND/EDGE_LOOP/ORIENTED_EDGE/
+// EDGE_CURVE is pure overhead for a DFM surface classification pass.
+@(private = "file")
+bdfm_face_surface_and_sense :: proc(
+	f: ^p21.File,
+	ent: ^p21.Entity,
+	scratch: mem.Allocator,
+) -> (surf_ent: ^p21.Entity, same_sense: bool, ok: bool) {
+	if f == nil || ent == nil || ent.type_name != "ADVANCED_FACE" {
+		return nil, false, false
+	}
+	pa := p21.parse_args(ent.args_raw, scratch)
+	defer p21.parsed_args_destroy(&pa)
+	// ADVANCED_FACE layout: [0] name, [1] bounds, [2] face_geometry, [3] same_sense.
+	args := step_brep.step_values(&pa, pa.top)
+	if len(args) < 4 || args[2].kind != .Ref {
+		return nil, false, false
+	}
+	sense, valid := step_brep.step_boolean(args[3])
+	if !valid {
+		return nil, false, false
+	}
+	se, found := p21.file_find_entity(f, args[2].ref_id)
+	if !found || se == nil {
+		return nil, false, false
+	}
+	return se, sense, true
+}
+
 analyze_step_brep_dfm :: proc(
 	f: ^p21.File,
 	pull_axis := [3]f64{0, 0, 1},
@@ -125,10 +185,23 @@ analyze_step_brep_dfm :: proc(
 	have_fillet := false
 	have_cone := false
 
-	arena: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&arena)
-	defer mem.dynamic_arena_destroy(&arena)
-	scratch := mem.dynamic_arena_allocator(&arena)
+	// Per-face argument parsing uses the temp allocator, matching
+	// step_brep.extract_face_topology, so no per-face arena storage accumulates.
+	scratch := context.temp_allocator
+
+	// Per-cardinal-axis zero-draft wall counts, in {X, Y, Z} order. Filled in the
+	// single planar-face pass below with the exact same draft rule as the caller
+	// pull axis, so the optimal axis costs no extra traversal or allocation.
+	zero_draft_by_axis := [3]int{0, 0, 0}
+	// Priority ranks: caller pull wins, then Z, Y, X.
+	pull_rank := [3]int{3, 2, 1}
+	for i in 0 ..< 3 {
+		axis := [3]f64{0, 0, 0}
+		axis[i] = 1.0
+		if math.abs(step_brep.vec3_dot(axis, pull)) > 1.0 - 1e-9 {
+			pull_rank[i] = 0
+		}
+	}
 
 	for &ent in f.entities {
 		if ent.type_name != "ADVANCED_FACE" {
@@ -136,13 +209,12 @@ analyze_step_brep_dfm :: proc(
 		}
 		rep.faces_total += 1
 
-		fi, fi_ok := step_brep.extract_face_topology(f, &ent, scratch)
-		if !fi_ok || fi.surface_id == 0 {
+		surf_ent, same_sense, face_ok := bdfm_face_surface_and_sense(f, &ent, scratch)
+		if !face_ok || surf_ent == nil {
 			continue
 		}
-		surf_ent, surf_ok := p21.file_find_entity(f, fi.surface_id)
-		if !surf_ok || surf_ent == nil {
-			continue
+		if bdfm_is_swept_ent(surf_ent) {
+			rep.faces_swept += 1
 		}
 		asum, aok := step_brep.extract_analytic_surface(f, surf_ent, length_scale_mm, angle_scale_rad)
 		if !aok {
@@ -166,10 +238,18 @@ analyze_step_brep_dfm :: proc(
 					rep.low_draft_planes += 1
 				}
 			}
+			// Same rule per cardinal axis, reusing the exact surface normal.
+			for i in 0 ..< 3 {
+				adp := clamp(math.abs(n[i]), 0.0, 1.0)
+				adeg := math.asin(adp) * (180.0 / math.PI)
+				if adeg <= 45.0 && adeg < 0.05 {
+					zero_draft_by_axis[i] += 1
+				}
+			}
 		case .Cylinder:
 			rep.faces_cyl += 1
 			r := math.abs(asum.radius)
-			if !fi.same_sense && step_brep.is_finite(r) && r > 0 {
+			if !same_sense && step_brep.is_finite(r) && r > 0 {
 				diam := 2.0 * r
 				rep.hole_count += 1
 				if !have_hole || diam < rep.min_hole_diam_mm {
@@ -211,6 +291,22 @@ analyze_step_brep_dfm :: proc(
 
 	if rep.faces_total > 0 {
 		rep.bspline_ratio = f64(rep.faces_bspline) / f64(rep.faces_total)
+	}
+
+	// Exact cardinal pull axis: fewest zero-draft planar walls, at zero
+	// tessellation error because it reuses the analytic normals above.
+	{
+		best := 0
+		for i in 1 ..< 3 {
+			if zero_draft_by_axis[i] < zero_draft_by_axis[best] ||
+			   (zero_draft_by_axis[i] == zero_draft_by_axis[best] && pull_rank[i] < pull_rank[best]) {
+				best = i
+			}
+		}
+		axis := [3]f64{0, 0, 0}
+		axis[best] = 1.0
+		rep.best_pull_axis = axis
+		rep.best_zero_draft_planes = zero_draft_by_axis[best]
 	}
 
 	findings := make([dynamic]BRep_DFM_Finding, 0, 8, alloc)

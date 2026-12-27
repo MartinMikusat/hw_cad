@@ -130,6 +130,83 @@ test_bdfm_infeasible_hole_triggers_error :: proc(t: ^testing.T) {
 	testing.expect(t, found && is_err, "cnc.hole_diameter error")
 }
 
+@(private = "file")
+bdfm_same_axis :: proc(a, b: [3]f64) -> bool {
+	return a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+}
+
+@(private = "file")
+bdfm_is_cardinal_unit :: proc(v: [3]f64) -> bool {
+	length := math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+	if math.abs(length - 1.0) > 1e-12 {
+		return false
+	}
+	nonzero := 0
+	for c in v {
+		if math.abs(c) > 1e-12 {
+			nonzero += 1
+			if math.abs(math.abs(c) - 1.0) > 1e-12 {
+				return false
+			}
+		}
+	}
+	return nonzero == 1
+}
+
+@(test)
+test_bdfm_best_pull_axis_and_swept_guard :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	alloc := mem.tracking_allocator(&track)
+	defer {
+		bdfm_check_leaks(t, &track)
+		mem.tracking_allocator_destroy(&track)
+	}
+
+	// A box has 4 zero-draft walls along every cardinal axis, so the caller's
+	// pull axis wins the tie-break and the optimal count matches the report.
+	box, bok := tbrep_make_box("bdfm_axis_box", {0, 0, 0}, {40, 30, 10}, alloc)
+	testing.expect(t, bok, "axis box")
+	if bok {
+		defer tbrep_destroy(&box)
+		rep := bdfm_analyze_solid(t, &box, {0, 0, 1}, alloc)
+		testing.expect_value(t, rep.zero_draft_planes, 4)
+		testing.expect_value(t, rep.best_zero_draft_planes, 4)
+		testing.expect(t, bdfm_is_cardinal_unit(rep.best_pull_axis), "box best pull axis is a unit cardinal")
+		testing.expect(t, bdfm_same_axis(rep.best_pull_axis, {0, 0, 1}), "box tie-break keeps caller pull axis +Z")
+		testing.expect(t, rep.faces_swept >= 0, "box swept-face counter is non-negative")
+		brep_dfm_report_destroy(&rep)
+
+		// Same solid, caller pull along +X: the tie-break must follow the caller.
+		rep_x := bdfm_analyze_solid(t, &box, {1, 0, 0}, alloc)
+		testing.expect_value(t, rep_x.zero_draft_planes, 4)
+		testing.expect_value(t, rep_x.best_zero_draft_planes, 4)
+		testing.expect(t, bdfm_same_axis(rep_x.best_pull_axis, {1, 0, 0}), "box tie-break keeps caller pull axis +X")
+		brep_dfm_report_destroy(&rep_x)
+	}
+
+	// A hex prism has 6 zero-draft walls along Z (plus 2 ignored caps) but fewer
+	// along an in-plane cardinal axis, so the optimal axis must beat the default.
+	hx, hok := tbrep_make_hex_standoff("bdfm_axis_hx", {0, 0}, 0, 10, 2.5, 15, 32, alloc)
+	testing.expect(t, hok, "axis hex standoff")
+	if hok {
+		defer tbrep_destroy(&hx)
+		rep := bdfm_analyze_solid(t, &hx, {0, 0, 1}, alloc)
+		defer brep_dfm_report_destroy(&rep)
+		testing.expect_value(t, rep.faces_plane, 8)
+		testing.expect_value(t, rep.zero_draft_planes, 6)
+		testing.expect(t, bdfm_is_cardinal_unit(rep.best_pull_axis), "hex best pull axis is a unit cardinal")
+		testing.expectf(t, rep.best_zero_draft_planes <= rep.zero_draft_planes,
+			"best %d must not exceed caller-axis %d", rep.best_zero_draft_planes, rep.zero_draft_planes)
+		testing.expectf(t, rep.best_zero_draft_planes <= 4,
+			"hex standoff optimal pull leaves <= 4 zero-draft walls, got %d", rep.best_zero_draft_planes)
+		axis := rep.best_pull_axis
+		testing.expect(t, bdfm_same_axis(axis, {1, 0, 0}) || bdfm_same_axis(axis, {0, 1, 0}),
+			"hex optimal pull axis is an in-plane cardinal")
+		testing.expect(t, rep.faces_swept >= 0, "hex swept-face counter is non-negative")
+	}
+}
+
 @(test)
 test_bdfm_cone_draft_and_nil_guards :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator

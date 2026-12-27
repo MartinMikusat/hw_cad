@@ -2512,3 +2512,47 @@ test_mcp_sketch_dxf_and_dxf_gcode_roundtrip :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(string(raw), "M30"), "program end")
 }
 
+// Wave 44: the hollow-sphere and multi-slot-plate primitives must reach MCP end to end. The hollow
+// sphere exports as a 2-face AP242 shell and round-trips through cad_brep_dfm as two
+// SPHERICAL_SURFACE faces; the 3-slot plate must bridge to a genus-3 half-edge mesh
+// (Euler characteristic 2 - 2*3 = -4).
+@(test)
+test_mcp_hollow_sphere_and_multi_slot_roundtrip :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	sphere_step := fmt.tprintf("/tmp/hwcad_mcp_hollow_sphere_%d.step", os.get_pid())
+	defer os.remove(sphere_step)
+
+	sphere_req := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":440,"method":"tools/call","params":{{"name":"cad_export_mech_step","arguments":{{"shape":"hollow-sphere","outer_r":15,"inner_r":10,"out_step":"%s"}}}}}}`,
+		sphere_step,
+	)
+	sphere_reply := handle_request(sphere_req)
+	testing.expect(t, strings.contains(sphere_reply, `"id":440`), "hollow-sphere export must preserve the id")
+	testing.expect(t, strings.contains(sphere_reply, `"isError":false`), sphere_reply)
+	sphere_payload := tool_text_json(t, sphere_reply)
+	testing.expect_value(t, int(tool_num(sphere_payload, "advanced_face_count")), 2)
+	testing.expect(t, os.exists(sphere_step), "hollow-sphere STEP must be written")
+
+	roundtrip_req := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":441,"method":"tools/call","params":{{"name":"cad_brep_dfm","arguments":{{"path":"%s"}}}}}}`,
+		sphere_step,
+	)
+	roundtrip_reply := handle_request(roundtrip_req)
+	testing.expect(t, strings.contains(roundtrip_reply, `"isError":false`), roundtrip_reply)
+	roundtrip_payload := tool_text_json(t, roundtrip_reply)
+	testing.expect(t, tool_bool(roundtrip_payload, "ok"), "the hollow-sphere brep DFM report must be ok")
+	testing.expect_value(t, int(tool_num(roundtrip_payload, "faces_sphere")), 2)
+
+	plate_reply := handle_request(`{"jsonrpc":"2.0","id":442,"method":"tools/call","params":{"name":"cad_tbrep_euler_check","arguments":{"shape":"multi-slot-plate","sx":100,"sy":40,"sz":8,"slot_count":3,"slot_w":16,"slot_d":20}}}`)
+	testing.expect(t, strings.contains(plate_reply, `"id":442`), "multi-slot-plate check must preserve the id")
+	testing.expect(t, strings.contains(plate_reply, `"isError":false`), plate_reply)
+	plate_payload := tool_text_json(t, plate_reply)
+	testing.expect(t, tool_bool(plate_payload, "valid"), "the 3-slot plate half-edge mesh must be valid")
+	testing.expect_value(t, int(tool_num(plate_payload, "euler_chi")), -4)
+	testing.expect_value(t, int(tool_num(plate_payload, "genus")), 3)
+
+	bad_count := handle_request(`{"jsonrpc":"2.0","id":443,"method":"tools/call","params":{"name":"cad_export_mech_step","arguments":{"shape":"multi-slot-plate","sx":100,"sy":40,"sz":8,"slot_count":17,"slot_w":16,"slot_d":20}}}`)
+	testing.expect(t, strings.contains(bad_count, `"isError":true`), "a slot_count above 16 must be rejected")
+}
+

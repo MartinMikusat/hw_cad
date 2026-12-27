@@ -1301,14 +1301,15 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"required":["path"]}}`,
 		`,`,
 		`{"name":"cad_export_mech_step",`,
-		`"description":"Export a lossless ISO 10303-21 AP242 ADVANCED_FACE STEP solid for a mechanical analytic part (tube, flange-bushing, l-bracket, u-channel, pocket-plate, counterbore-plate, tslot-plate, stair-block, dovetail-plate, rib-plate, rect-tube, hex-prism, hex-standoff, stepped-shaft, slotted-plate, c-channel, or angle-gusset), optionally writing it to disk.",`,
+		`"description":"Export a lossless ISO 10303-21 AP242 ADVANCED_FACE STEP solid for a mechanical analytic part (tube, flange-bushing, l-bracket, u-channel, pocket-plate, counterbore-plate, tslot-plate, stair-block, dovetail-plate, rib-plate, rect-tube, hex-prism, hex-standoff, stepped-shaft, slotted-plate, c-channel, angle-gusset, hollow-sphere, or multi-slot-plate), optionally writing it to disk.",`,
 		`"inputSchema":{"type":"object","properties":{`,
-		`"shape":{"type":"string","enum":["tube","flange-bushing","l-bracket","u-channel","pocket-plate","counterbore-plate","tslot-plate","stair-block","dovetail-plate","rib-plate","rect-tube","hex-prism","hex-standoff","stepped-shaft","slotted-plate","c-channel","angle-gusset"],"description":"Mechanical solid kind"},`,
+		`"shape":{"type":"string","enum":["tube","flange-bushing","l-bracket","u-channel","pocket-plate","counterbore-plate","tslot-plate","stair-block","dovetail-plate","rib-plate","rect-tube","hex-prism","hex-standoff","stepped-shaft","slotted-plate","c-channel","angle-gusset","hollow-sphere","multi-slot-plate"],"description":"Mechanical solid kind"},`,
 		`"name":{"type":"string","description":"STEP part name (default hw_cad_mech)"},`,
 		`"out_step":{"type":"string","description":"Optional output .step file path"},`,
-		`"outer_r":{"type":"number","description":"Tube outer radius in mm"},`,
-		`"inner_r":{"type":"number","description":"Tube inner radius in mm"},`,
+		`"outer_r":{"type":"number","description":"Tube or hollow-sphere outer radius in mm"},`,
+		`"inner_r":{"type":"number","description":"Tube or hollow-sphere inner radius in mm"},`,
 		`"h":{"type":"number","description":"Tube, hex-prism, or hex-standoff height in mm"},`,
+		`"slot_count":{"type":"integer","description":"Multi-slot plate slot count (0..16)"},`,
 		`"wall":{"type":"number","description":"Rect-tube wall thickness in mm"},`,
 		`"across_flats":{"type":"number","description":"Hex-prism or hex-standoff across-flats width in mm"},`,
 		`"flange_r":{"type":"number","description":"Flange-bushing flange radius in mm"},`,
@@ -1374,7 +1375,7 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`{"name":"cad_tbrep_euler_check",`,
 		`"description":"Bridge a trimmed analytic B-Rep solid to the oriented half-edge mesh and report its Euler characteristic, genus (for closed connected manifolds), vertex/edge/face counts, and validity, returning JSON.",`,
 		`"inputSchema":{"type":"object","properties":{`,
-		`"shape":{"type":"string","enum":["box","cylinder","tube","flange-bushing","l-bracket","u-channel","pocket-plate","chamfered-plate","rounded-plate","tslot-plate","stair-block","dovetail-plate","rib-plate","rect-tube","hex-prism","hex-standoff","stepped-shaft","slotted-plate","c-channel","angle-gusset"],"description":"Solid kind to build and check (including stepped-shaft, slotted-plate, c-channel, and angle-gusset)"},`,
+		`"shape":{"type":"string","enum":["box","cylinder","tube","flange-bushing","l-bracket","u-channel","pocket-plate","chamfered-plate","rounded-plate","tslot-plate","stair-block","dovetail-plate","rib-plate","rect-tube","hex-prism","hex-standoff","stepped-shaft","slotted-plate","c-channel","angle-gusset","hollow-sphere","multi-slot-plate"],"description":"Solid kind to build and check (including stepped-shaft, slotted-plate, c-channel, angle-gusset, hollow-sphere, and multi-slot-plate)"},`,
 		`"name":{"type":"string","description":"Solid name (default hw_cad_euler)"},`,
 		`"grid_res":{"type":"integer","description":"Tessellation grid resolution for the half-edge bridge (default 32)"},`,
 		`"sx":{"type":"number","description":"Box, plate, slotted-plate, or rect-tube X size in mm"},`,
@@ -1384,8 +1385,9 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"across_flats":{"type":"number","description":"Hex-prism or hex-standoff across-flats width in mm"},`,
 		`"r":{"type":"number","description":"Cylinder radius in mm"},`,
 		`"h":{"type":"number","description":"Cylinder, tube, hex-prism, or hex-standoff height in mm"},`,
-		`"outer_r":{"type":"number","description":"Tube outer radius in mm"},`,
-		`"inner_r":{"type":"number","description":"Tube inner radius in mm"},`,
+		`"outer_r":{"type":"number","description":"Tube or hollow-sphere outer radius in mm"},`,
+		`"inner_r":{"type":"number","description":"Tube or hollow-sphere inner radius in mm"},`,
+		`"slot_count":{"type":"integer","description":"Multi-slot plate slot count (0..16)"},`,
 		`"flange_r":{"type":"number","description":"Flange-bushing flange radius in mm"},`,
 		`"boss_r":{"type":"number","description":"Flange-bushing boss radius in mm"},`,
 		`"bore_r":{"type":"number","description":"Flange-bushing or hex-standoff bore radius in mm"},`,
@@ -6142,8 +6144,53 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 				get_f64_arg(args, "leg_x", 0),
 				get_f64_arg(args, "leg_z", 0),
 				allocator)
+		case "hollow-sphere":
+			solid, ok = brep.tbrep_make_hollow_sphere(part_name, {0, 0, 0},
+				get_f64_arg(args, "outer_r", 0),
+				get_f64_arg(args, "inner_r", 0),
+				allocator)
+		case "multi-slot-plate": {
+			count_req := get_f64_arg(args, "slot_count", 0)
+			if !f64_is_finite(count_req) || count_req != math.floor(count_req) || count_req < 0 || count_req > 16 {
+				return wrap(fmt.tprintf("invalid slot_count %g (must be a finite integer in 0..16)", count_req), true, allocator)
+			}
+			n := int(count_req)
+			sx := get_f64_arg(args, "sx", 0)
+			sy := get_f64_arg(args, "sy", 0)
+			sz := get_f64_arg(args, "sz", 0)
+			slot_w := get_f64_arg(args, "slot_w", 0)
+			slot_d := get_f64_arg(args, "slot_d", 0)
+			if !f64_is_finite(sx) || !f64_is_finite(sy) || !f64_is_finite(sz) || !f64_is_finite(slot_w) || !f64_is_finite(slot_d) {
+				return wrap(fmt.tprintf(
+					"invalid multi-slot-plate sizes (sx=%g, sy=%g, sz=%g, slot_w=%g, slot_d=%g must all be finite)",
+					sx, sy, sz, slot_w, slot_d), true, allocator)
+			}
+			if n > 0 && !(sx > 0 && sy > 0 && sz > 0 && slot_w > 0 && slot_d > 0 && slot_d < sy) {
+				return wrap(fmt.tprintf(
+					"invalid multi-slot-plate sizes (sx=%g, sy=%g, sz=%g, slot_w=%g, slot_d=%g must be positive with slot_d < sy)",
+					sx, sy, sz, slot_w, slot_d), true, allocator)
+			}
+			slots := make([]brep.TBRep_Slot, n, context.temp_allocator)
+			if n > 0 {
+				margin := (sx - f64(n) * slot_w) / f64(n + 1)
+				slot_y := (sy - slot_d) * 0.5
+				for i in 0 ..< n {
+					slots[i] = brep.TBRep_Slot{
+						x = margin + f64(i) * (slot_w + margin),
+						y = slot_y,
+						w = slot_w,
+						d = slot_d,
+					}
+				}
+			}
+			make_err := ""
+			solid, make_err, ok = brep.tbrep_make_multi_slot_plate(part_name, {0, 0, 0}, sx, sy, sz, slots, allocator)
+			if !ok && len(make_err) > 0 {
+				return wrap(fmt.tprintf("%s: %s", shape, make_err), true, allocator)
+			}
+		}
 		case:
-			return wrap(fmt.tprintf("unknown mechanical shape '%s' (expected tube|flange-bushing|l-bracket|u-channel|pocket-plate|counterbore-plate|tslot-plate|stair-block|dovetail-plate|rib-plate|rect-tube|hex-prism|hex-standoff|stepped-shaft|slotted-plate|c-channel|angle-gusset)", shape), true, allocator)
+			return wrap(fmt.tprintf("unknown mechanical shape '%s' (expected tube|flange-bushing|l-bracket|u-channel|pocket-plate|counterbore-plate|tslot-plate|stair-block|dovetail-plate|rib-plate|rect-tube|hex-prism|hex-standoff|stepped-shaft|slotted-plate|c-channel|angle-gusset|hollow-sphere|multi-slot-plate)", shape), true, allocator)
 		}
 		if !ok {
 			return wrap(fmt.tprintf("invalid geometry parameters for mechanical shape '%s'", shape), true, allocator)
@@ -6331,8 +6378,52 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 				get_f64_arg(args, "leg_x", 0),
 				get_f64_arg(args, "leg_z", 0),
 				allocator)
+		case "hollow-sphere":
+			solid, ok = brep.tbrep_make_hollow_sphere(part_name, {0, 0, 0},
+				get_f64_arg(args, "outer_r", 0),
+				get_f64_arg(args, "inner_r", 0),
+				allocator)
+		case "multi-slot-plate": {
+			count_req := get_f64_arg(args, "slot_count", 0)
+			if !f64_is_finite(count_req) || count_req != math.floor(count_req) || count_req < 0 || count_req > 16 {
+				return wrap(fmt.tprintf("invalid slot_count %g (must be a finite integer in 0..16)", count_req), true, allocator)
+			}
+			n := int(count_req)
+			sx := get_f64_arg(args, "sx", 0)
+			sy := get_f64_arg(args, "sy", 0)
+			sz := get_f64_arg(args, "sz", 0)
+			slot_w := get_f64_arg(args, "slot_w", 0)
+			slot_d := get_f64_arg(args, "slot_d", 0)
+			if !f64_is_finite(sx) || !f64_is_finite(sy) || !f64_is_finite(sz) || !f64_is_finite(slot_w) || !f64_is_finite(slot_d) {
+				return wrap(fmt.tprintf(
+					"invalid multi-slot-plate sizes (sx=%g, sy=%g, sz=%g, slot_w=%g, slot_d=%g must all be finite)",
+					sx, sy, sz, slot_w, slot_d), true, allocator)
+			}
+			if n > 0 && !(sx > 0 && sy > 0 && sz > 0 && slot_w > 0 && slot_d > 0 && slot_d < sy) {
+				return wrap(fmt.tprintf(
+					"invalid multi-slot-plate sizes (sx=%g, sy=%g, sz=%g, slot_w=%g, slot_d=%g must be positive with slot_d < sy)",
+					sx, sy, sz, slot_w, slot_d), true, allocator)
+			}
+			slots := make([]brep.TBRep_Slot, n, context.temp_allocator)
+			if n > 0 {
+				margin := (sx - f64(n) * slot_w) / f64(n + 1)
+				slot_y := (sy - slot_d) * 0.5
+				for i in 0 ..< n {
+					slots[i] = brep.TBRep_Slot{
+						x = margin + f64(i) * (slot_w + margin),
+						y = slot_y,
+						w = slot_w,
+						d = slot_d,
+					}
+				}
+			}
+			solid, make_err, ok = brep.tbrep_make_multi_slot_plate(part_name, {0, 0, 0}, sx, sy, sz, slots, allocator)
+			if !ok && len(make_err) > 0 {
+				return wrap(fmt.tprintf("%s: %s", shape, make_err), true, allocator)
+			}
+		}
 		case:
-			return wrap(fmt.tprintf("unknown shape '%s' (expected box|cylinder|tube|flange-bushing|l-bracket|u-channel|pocket-plate|chamfered-plate|rounded-plate|tslot-plate|stair-block|dovetail-plate|rib-plate|rect-tube|hex-prism|hex-standoff|stepped-shaft|slotted-plate|c-channel|angle-gusset)", shape), true, allocator)
+			return wrap(fmt.tprintf("unknown shape '%s' (expected box|cylinder|tube|flange-bushing|l-bracket|u-channel|pocket-plate|chamfered-plate|rounded-plate|tslot-plate|stair-block|dovetail-plate|rib-plate|rect-tube|hex-prism|hex-standoff|stepped-shaft|slotted-plate|c-channel|angle-gusset|hollow-sphere|multi-slot-plate)", shape), true, allocator)
 		}
 		if !ok {
 			if len(make_err) > 0 {
