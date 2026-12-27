@@ -67,6 +67,27 @@ THREAD_DEFAULT_SEGS_PER_TURN :: 32
 // Axial row budget keeps a pathological length/pitch ratio from allocating a huge mesh.
 THREAD_MAX_ROWS              :: 20000
 
+// Gyroid lattice sampling bounds. The resolution is clamped in f64 space BEFORE narrowing to int,
+// because the tet mesher allocates (res+1)^3 samples: a hostile res would otherwise exhaust memory.
+GYROID_DEFAULT_RES :: 32
+GYROID_MIN_RES     :: 8
+GYROID_MAX_RES     :: 72
+
+// Spring tessellation caps. The kernel enforces its own floors (12 / 8); these bound the ceiling
+// so a mistyped segment count cannot ask for an unbounded station or profile table.
+SPRING_MAX_SEGS_PER_TURN :: 256
+SPRING_MAX_WIRE_SEGS     :: 128
+
+// FDM overhang window for cad_orient: the scorer's cosine threshold is undefined outside (0, 90).
+ORIENT_DEFAULT_OVERHANG_DEG :: 45.0
+ORIENT_MIN_OVERHANG_DEG     :: 5.0
+ORIENT_MAX_OVERHANG_DEG     :: 85.0
+
+// Per-direction Hausdorff sample budget; bounds the dual-BVH query count for both directions.
+DEVIATION_DEFAULT_SAMPLES :: 2048
+DEVIATION_MIN_SAMPLES     :: 16
+DEVIATION_MAX_SAMPLES     :: 16384
+
 Tool_Def :: struct {
 	name:        string `json:"name"`,
 	description: string `json:"description"`,
@@ -267,6 +288,21 @@ load_mesh_any :: proc(
 	return {}, fmt.tprintf("unsupported mesh extension for '%s' (expected .stl, .obj, or .3mf)", path), false
 }
 
+// SDF payload for cad_gyroid: a gyroid shell intersected with the centering box so the lattice is
+// clipped to a bounded cube. Passing the payload by pointer keeps the sampler allocation-free.
+Gyroid_SDF_Params :: struct {
+	half_mm: f64,
+	cell_mm: f64,
+	wall_mm: f64,
+}
+
+gyroid_box_shell_sdf :: proc(p: [3]f64, user: rawptr) -> f64 {
+	params := (^Gyroid_SDF_Params)(user)
+	half := [3]f64{params.half_mm, params.half_mm, params.half_mm}
+	center := [3]f64{0, 0, 0}
+	return max(mesh.sdf_gyroid_shell(p, params.cell_mm, params.wall_mm), mesh.sdf_box(p, center, half))
+}
+
 // Maps a DFM severity to its wire name; ranks compare severities monotonically.
 dfm_sev_rank :: proc(s: dfm.Severity) -> int {
 	switch s {
@@ -397,7 +433,12 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`{"name":"cad_fillet_boss","description":"Generate a watertight revolved boss whose base carries a concave cylinder-plane fillet rail as binary STL, reporting the mesh and the exact analytic fillet volume.","inputSchema":{"type":"object","properties":{"r_cyl":{"type":"number","description":"Cylinder radius in mm (> 0)"},"h_cyl":{"type":"number","description":"Boss height in mm (> 0 and greater than r_blend)"},"r_blend":{"type":"number","description":"Base fillet radius in mm (> 0 and < h_cyl)"},"out_path":{"type":"string","description":"Output binary STL path"}},"required":["r_cyl","h_cyl","r_blend","out_path"]}},` +
 		`{"name":"cad_convert_mesh","description":"Load a mesh from STL, OBJ, or 3MF and re-export it as STL, OBJ, GLB, 3MF, or ISO 10303-21 STEP AP242 faceted B-rep.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},"out_path":{"type":"string","description":"Output .stl, .obj, .glb, .3mf, .step, or .stp path"},"name":{"type":"string","description":"Optional part name for formats that carry one (default hw_cad_part)"}},"required":["path","out_path"]}},` +
 		`{"name":"cad_bom","description":"Parse a STEP assembly and aggregate its NEXT_ASSEMBLY_USAGE_OCCURRENCE links into a deterministic part-to-quantity Bill of Materials, returned as a Markdown or RFC-4180 CSV table.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP (.step/.stp) file"},"format":{"type":"string","description":"md | csv (default md)"}},"required":["path"]}},` +
-		`{"name":"cad_dfm_gpu","description":"Classify mesh triangle normals on the Metal GPU and report overhang, zero-draft, and bed-contact triangle counts plus their areas and the GPU kernel time.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"}},"required":["path"]}}` +
+		`{"name":"cad_dfm_gpu","description":"Classify mesh triangle normals on the Metal GPU and report overhang, zero-draft, and bed-contact triangle counts plus their areas and the GPU kernel time.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"}},"required":["path"]}},` +
+		`{"name":"cad_gyroid","description":"Generate a box-clipped TPMS gyroid shell lattice as watertight binary STL through marching tetrahedra and report triangle count and volume.","inputSchema":{"type":"object","properties":{"size_mm":{"type":"number","description":"Cube edge length in mm (> 0)"},"cell_mm":{"type":"number","description":"Gyroid unit cell length in mm (> 0)"},"wall_mm":{"type":"number","description":"Shell wall thickness in mm (> 0)"},"res":{"type":"integer","description":"Samples per axis, clamped to 8..72 (default 32)"},"out_path":{"type":"string","description":"Output binary STL path"}},"required":["size_mm","cell_mm","wall_mm","out_path"]}},` +
+		`{"name":"cad_spring","description":"Generate a watertight helical compression spring as binary STL (circular wire swept along the exact helix with flat end caps) and report triangle count and volume.","inputSchema":{"type":"object","properties":{"mean_r":{"type":"number","description":"Coil mean-line radius in mm (> wire_r)"},"wire_r":{"type":"number","description":"Wire cross-section radius in mm (> 0)"},"pitch":{"type":"number","description":"Axial pitch in mm (> 2 * wire_r)"},"turns":{"type":"number","description":"Active coil count (> 0)"},"segs":{"type":"integer","description":"Helix segments per turn, clamped to 12..256 (default 32)"},"wire_segs":{"type":"integer","description":"Wire cross-section segments, clamped to 8..128 (default 16)"},"out_path":{"type":"string","description":"Output binary STL path"}},"required":["mean_r","wire_r","pitch","turns","out_path"]}},` +
+		`{"name":"cad_fastener","description":"Generate a watertight ISO 4032 hex nut, ISO 7089 flat washer, or ISO 4017 hex head prism as binary STL and report triangle count and volume.","inputSchema":{"type":"object","properties":{"size":{"type":"string","description":"ISO metric size: M3, M4, M5, M6, M8, M10, M12, or M16"},"kind":{"type":"string","description":"nut | washer | head"},"out_path":{"type":"string","description":"Output binary STL path"}},"required":["size","kind","out_path"]}},` +
+		`{"name":"cad_orient","description":"Compute the PCA oriented bounding box of an STL, OBJ, or 3MF mesh and score its six canonical FDM build orientations, reporting bed contact area, overhang area, support height, score, and the best up axis.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},"overhang_deg":{"type":"number","description":"Overhang threshold in degrees off vertical, clamped to 5..85 (default 45)"}},"required":["path"]}},` +
+		`{"name":"cad_deviation","description":"Measure the sampled symmetric Hausdorff deviation between two meshes through dual-BVH nearest-point queries and report max, per-direction max, RMS, and mean distance in mm.","inputSchema":{"type":"object","properties":{"path_a":{"type":"string","description":"First .stl, .obj, or .3mf path"},"path_b":{"type":"string","description":"Second .stl, .obj, or .3mf path"},"samples":{"type":"integer","description":"Samples per direction, clamped to 16..16384 (default 2048)"}},"required":["path_a","path_b"]}}` +
 	`]}`
 }
 
@@ -1452,6 +1493,231 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		strings.write_string(&sb, `,"table":`)
 		strings.write_string(&sb, json_quote(table, allocator))
 		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_gyroid":
+		out_p := get_str_arg(args, "out_path")
+		if len(out_p) == 0 { return wrap("missing required parameter 'out_path'", true, allocator) }
+		// Every dimension is checked for finiteness and sign before the tet mesher allocates its grid.
+		size_req := get_f64_arg(args, "size_mm", 0.0)
+		if !f64_is_finite(size_req) || !(size_req > 0) {
+			return wrap(fmt.tprintf("invalid size_mm %g (must be finite and > 0 mm)", size_req), true, allocator)
+		}
+		cell_req := get_f64_arg(args, "cell_mm", 0.0)
+		if !f64_is_finite(cell_req) || !(cell_req > 0) {
+			return wrap(fmt.tprintf("invalid cell_mm %g (must be finite and > 0 mm)", cell_req), true, allocator)
+		}
+		wall_req := get_f64_arg(args, "wall_mm", 0.0)
+		if !f64_is_finite(wall_req) || !(wall_req > 0) {
+			return wrap(fmt.tprintf("invalid wall_mm %g (must be finite and > 0 mm)", wall_req), true, allocator)
+		}
+		res_req := get_f64_arg(args, "res", f64(GYROID_DEFAULT_RES))
+		if !f64_is_finite(res_req) { res_req = f64(GYROID_DEFAULT_RES) }
+		res := int(clamp(res_req, f64(GYROID_MIN_RES), f64(GYROID_MAX_RES)))
+		size_mm := clamp(size_req, f64(PRIMITIVE_MIN_MM), f64(PRIMITIVE_MAX_MM))
+		cell_mm := clamp(cell_req, f64(PRIMITIVE_MIN_MM), f64(PRIMITIVE_MAX_MM))
+		wall_mm := clamp(wall_req, f64(PRIMITIVE_MIN_MM), f64(PRIMITIVE_MAX_MM))
+		// Pad the sampling box by one sample step so the clipped lattice closes on all six sides.
+		pad := size_mm * 0.5 + size_mm / f64(res)
+		params := Gyroid_SDF_Params{half_mm = size_mm * 0.5, cell_mm = cell_mm, wall_mm = wall_mm}
+		m, gok := mesh.marching_tet_isosurface(gyroid_box_shell_sdf, &params, {-pad, -pad, -pad}, {pad, pad, pad}, res, res, res, 0.0, context.temp_allocator)
+		if !gok || m.tri_count <= 0 {
+			mesh.mesh_destroy(&m)
+			return wrap(fmt.tprintf(
+				"gyroid isosurface extraction failed (size=%g mm, cell=%g mm, wall=%g mm, res=%d); raise res or thicken wall_mm",
+				size_mm, cell_mm, wall_mm, res), true, allocator)
+		}
+		defer mesh.mesh_destroy(&m)
+		bin := mesh.stl_encode_binary(&m, "hw_cad gyroid", context.temp_allocator)
+		defer delete(bin, context.temp_allocator)
+		if werr := os.write_entire_file_from_bytes(out_p, bin); werr != nil {
+			return wrap(fmt.tprintf("write failed for '%s': %v", out_p, werr), true, allocator)
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{`)
+		fmt.sbprintf(&sb, `"tris":%d,"watertight":%v,"volume_mm3":`, m.tri_count, m.watertight)
+		strings.write_string(&sb, json_f64_3(f64(m.volume_mm3), allocator))
+		strings.write_string(&sb, `,"out_path":`)
+		strings.write_string(&sb, json_quote(out_p, allocator))
+		strings.write_string(&sb, "}")
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_spring":
+		out_p := get_str_arg(args, "out_path")
+		if len(out_p) == 0 { return wrap("missing required parameter 'out_path'", true, allocator) }
+		mean_r := get_f64_arg(args, "mean_r", 0.0)
+		wire_r := get_f64_arg(args, "wire_r", 0.0)
+		pitch := get_f64_arg(args, "pitch", 0.0)
+		turns := get_f64_arg(args, "turns", 0.0)
+		if !f64_is_finite(mean_r) || !(mean_r > 0) {
+			return wrap(fmt.tprintf("invalid mean_r %g (must be finite and > 0 mm)", mean_r), true, allocator)
+		}
+		if !f64_is_finite(wire_r) || !(wire_r > 0) {
+			return wrap(fmt.tprintf("invalid wire_r %g (must be finite and > 0 mm)", wire_r), true, allocator)
+		}
+		if !f64_is_finite(pitch) || !(pitch > 0) {
+			return wrap(fmt.tprintf("invalid pitch %g (must be finite and > 0 mm)", pitch), true, allocator)
+		}
+		if !f64_is_finite(turns) || !(turns > 0) {
+			return wrap(fmt.tprintf("invalid turns %g (must be finite and > 0)", turns), true, allocator)
+		}
+		spec := brep.spring_spec_default(mean_r, wire_r, pitch, turns)
+		if _, has_segs := args["segs"]; has_segs {
+			segs_req := get_f64_arg(args, "segs", f64(brep.SPRING_DEFAULT_SEGS_PER_TURN))
+			if !f64_is_finite(segs_req) { segs_req = f64(brep.SPRING_DEFAULT_SEGS_PER_TURN) }
+			spec.segs_per_turn = int(clamp(segs_req, f64(brep.SPRING_MIN_SEGS_PER_TURN), f64(SPRING_MAX_SEGS_PER_TURN)))
+		}
+		if _, has_wire := args["wire_segs"]; has_wire {
+			wire_req := get_f64_arg(args, "wire_segs", f64(brep.SPRING_DEFAULT_WIRE_SEGS))
+			if !f64_is_finite(wire_req) { wire_req = f64(brep.SPRING_DEFAULT_WIRE_SEGS) }
+			spec.wire_segs = int(clamp(wire_req, f64(brep.SPRING_MIN_WIRE_SEGS), f64(SPRING_MAX_WIRE_SEGS)))
+		}
+		doc: ir.Document
+		ir.document_init(&doc, "mcp_spring", ir.DEFAULT_TOLERANCE, context.temp_allocator)
+		defer ir.document_destroy(&doc)
+		sm, _, sm_err := brep.make_helical_spring_mesh(&doc, "spring", spec, allocator = context.temp_allocator)
+		if sm_err.kind != .None { return wrap(sm_err.message, true, allocator) }
+		defer mesh.mesh_destroy(&sm)
+		bin := mesh.stl_encode_binary(&sm, "hw_cad spring", context.temp_allocator)
+		defer delete(bin, context.temp_allocator)
+		if werr := os.write_entire_file_from_bytes(out_p, bin); werr != nil {
+			return wrap(fmt.tprintf("write failed for '%s': %v", out_p, werr), true, allocator)
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{`)
+		fmt.sbprintf(&sb, `"tris":%d,"watertight":%v,"volume_mm3":`, sm.tri_count, sm.watertight)
+		strings.write_string(&sb, json_f64_3(f64(sm.volume_mm3), allocator))
+		strings.write_string(&sb, `,"out_path":`)
+		strings.write_string(&sb, json_quote(out_p, allocator))
+		strings.write_string(&sb, "}")
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_fastener":
+		size_name := get_str_arg(args, "size")
+		kind := get_str_arg(args, "kind")
+		out_p := get_str_arg(args, "out_path")
+		if len(size_name) == 0 || len(kind) == 0 || len(out_p) == 0 {
+			return wrap("missing required parameter (size, kind, out_path)", true, allocator)
+		}
+		if kind != "nut" && kind != "washer" && kind != "head" {
+			return wrap(fmt.tprintf("unknown kind '%s' (expected nut|washer|head)", kind), true, allocator)
+		}
+		spec, found := brep.find_iso_fastener(size_name)
+		if !found {
+			return wrap(fmt.tprintf(
+				"unknown ISO metric size '%s' (expected M3, M4, M5, M6, M8, M10, M12, or M16)", size_name), true, allocator)
+		}
+		doc: ir.Document
+		ir.document_init(&doc, "mcp_fastener", ir.DEFAULT_TOLERANCE, context.temp_allocator)
+		defer ir.document_destroy(&doc)
+		fm: mesh.Tri_Mesh
+		f_err: ir.Eval_Error
+		switch kind {
+		case "nut":
+			fm, _, f_err = brep.make_hex_nut_mesh(&doc, spec.name, spec, allocator = context.temp_allocator)
+		case "washer":
+			fm, _, f_err = brep.make_washer_mesh(&doc, spec.name, spec, allocator = context.temp_allocator)
+		case "head":
+			fm, _, f_err = brep.make_hex_head_prism_mesh(&doc, spec.name, spec.across_flats_mm, spec.head_h_mm, allocator = context.temp_allocator)
+		}
+		if f_err.kind != .None { return wrap(f_err.message, true, allocator) }
+		defer mesh.mesh_destroy(&fm)
+		bin := mesh.stl_encode_binary(&fm, "hw_cad fastener", context.temp_allocator)
+		defer delete(bin, context.temp_allocator)
+		if werr := os.write_entire_file_from_bytes(out_p, bin); werr != nil {
+			return wrap(fmt.tprintf("write failed for '%s': %v", out_p, werr), true, allocator)
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"size":`)
+		strings.write_string(&sb, json_quote(spec.name, allocator))
+		strings.write_string(&sb, `,"kind":`)
+		strings.write_string(&sb, json_quote(kind, allocator))
+		fmt.sbprintf(&sb, `,"tris":%d,"watertight":%v,"volume_mm3":`, fm.tri_count, fm.watertight)
+		strings.write_string(&sb, json_f64_3(f64(fm.volume_mm3), allocator))
+		strings.write_string(&sb, `,"out_path":`)
+		strings.write_string(&sb, json_quote(out_p, allocator))
+		strings.write_string(&sb, "}")
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_orient":
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		if guard := tool_file_check(path); len(guard) > 0 { return wrap(guard, true, allocator) }
+		oh_req := get_f64_arg(args, "overhang_deg", ORIENT_DEFAULT_OVERHANG_DEG)
+		if !f64_is_finite(oh_req) {
+			return wrap(fmt.tprintf("invalid overhang_deg %g (must be a finite angle in degrees)", oh_req), true, allocator)
+		}
+		oh_deg := clamp(oh_req, ORIENT_MIN_OVERHANG_DEG, ORIENT_MAX_OVERHANG_DEG)
+		m, load_msg, ok := load_mesh_any(path, context.temp_allocator, false)
+		if !ok { return wrap(load_msg, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		obb, obb_ok := mesh.mesh_compute_obb(&m)
+		if !obb_ok {
+			return wrap(fmt.tprintf("oriented bounding box needs a non-empty mesh; '%s' has %d triangles", path, m.tri_count), true, allocator)
+		}
+		rep, rep_ok := mesh.mesh_suggest_fdm_orientation(&m, oh_deg)
+		if !rep_ok {
+			return wrap(fmt.tprintf("FDM orientation scoring failed for '%s' (%d triangles)", path, m.tri_count), true, allocator)
+		}
+		best := rep.candidates[rep.best_idx]
+		dims := [3]f64{2.0 * obb.half_ext[0], 2.0 * obb.half_ext[1], 2.0 * obb.half_ext[2]}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"obb_dims_mm":[`)
+		fmt.sbprintf(&sb, `%s,%s,%s]`, json_f64_3(dims[0], allocator), json_f64_3(dims[1], allocator), json_f64_3(dims[2], allocator))
+		strings.write_string(&sb, `,"obb_vol_mm3":`)
+		strings.write_string(&sb, json_f64_3(obb.volume, allocator))
+		strings.write_string(&sb, `,"best_up":`)
+		strings.write_string(&sb, json_quote(best.name, allocator))
+		strings.write_string(&sb, `,"bed_contact_area_mm2":`)
+		strings.write_string(&sb, json_f64_3(best.bed_contact_area, allocator))
+		strings.write_string(&sb, `,"overhang_area_mm2":`)
+		strings.write_string(&sb, json_f64_3(best.overhang_area, allocator))
+		strings.write_string(&sb, `,"support_height_mm":`)
+		strings.write_string(&sb, json_f64_3(best.support_height, allocator))
+		strings.write_string(&sb, `,"score":`)
+		strings.write_string(&sb, json_f64_3(best.score, allocator))
+		strings.write_string(&sb, `,"overhang_deg":`)
+		strings.write_string(&sb, json_f64_3(oh_deg, allocator))
+		strings.write_string(&sb, "}")
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_deviation":
+		pa := get_str_arg(args, "path_a")
+		pb := get_str_arg(args, "path_b")
+		if len(pa) == 0 || len(pb) == 0 { return wrap("missing path_a or path_b", true, allocator) }
+		if guard := tool_file_check(pa); len(guard) > 0 { return wrap(guard, true, allocator) }
+		if guard := tool_file_check(pb); len(guard) > 0 { return wrap(guard, true, allocator) }
+		samp_req := get_f64_arg(args, "samples", f64(DEVIATION_DEFAULT_SAMPLES))
+		if !f64_is_finite(samp_req) { samp_req = f64(DEVIATION_DEFAULT_SAMPLES) }
+		samples := int(clamp(samp_req, f64(DEVIATION_MIN_SAMPLES), f64(DEVIATION_MAX_SAMPLES)))
+		ma, ma_msg, oka := load_mesh_any(pa, context.temp_allocator, false)
+		if !oka { return wrap(ma_msg, true, allocator) }
+		defer mesh.mesh_destroy(&ma)
+		mb, mb_msg, okb := load_mesh_any(pb, context.temp_allocator, false)
+		if !okb { return wrap(mb_msg, true, allocator) }
+		defer mesh.mesh_destroy(&mb)
+		ba := mesh.bvh_build(&ma, context.temp_allocator)
+		defer mesh.bvh_destroy(&ba)
+		bb := mesh.bvh_build(&mb, context.temp_allocator)
+		defer mesh.bvh_destroy(&bb)
+		dev, dev_ok := mesh.mesh_hausdorff_deviation(&ma, &ba, &mb, &bb, samples)
+		if !dev_ok {
+			return wrap(fmt.tprintf(
+				"deviation measurement failed for '%s' vs '%s' (%d / %d triangles, samples=%d)",
+				pa, pb, ma.tri_count, mb.tri_count, samples), true, allocator)
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"max_dist_mm":`)
+		strings.write_string(&sb, json_f64_3(dev.max_dist_mm, allocator))
+		strings.write_string(&sb, `,"a_to_b_max":`)
+		strings.write_string(&sb, json_f64_3(dev.a_to_b_max, allocator))
+		strings.write_string(&sb, `,"b_to_a_max":`)
+		strings.write_string(&sb, json_f64_3(dev.b_to_a_max, allocator))
+		strings.write_string(&sb, `,"rms_dist_mm":`)
+		strings.write_string(&sb, json_f64_3(dev.rms_dist_mm, allocator))
+		strings.write_string(&sb, `,"mean_dist_mm":`)
+		strings.write_string(&sb, json_f64_3(dev.mean_dist_mm, allocator))
+		fmt.sbprintf(&sb, `,"samples":%d}`, dev.samples)
 		return wrap(strings.to_string(sb), false, allocator)
 
 	case "cad_dfm_gpu":

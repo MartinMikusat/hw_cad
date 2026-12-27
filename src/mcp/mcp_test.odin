@@ -122,7 +122,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [29]string{
+	names := [34]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -152,6 +152,11 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_convert_mesh",
 		"cad_bom",
 		"cad_dfm_gpu",
+		"cad_gyroid",
+		"cad_spring",
+		"cad_fastener",
+		"cad_orient",
+		"cad_deviation",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -850,4 +855,271 @@ test_mcp_dfm_gpu_tool :: proc(t: ^testing.T) {
 	}, context.temp_allocator))
 	testing.expect(t, strings.contains(miss, `"id":143`), "a missing mesh must preserve the id")
 	testing.expect(t, strings.contains(miss, `"isError":true`), "a missing mesh must produce a tool error")
+}
+
+// cad_gyroid must extract a box-clipped TPMS lattice into a watertight STL of bounded volume and
+// must reject non-positive dimensions and a missing output path.
+@(test)
+test_mcp_gyroid_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	gyroid_stl := "mcp_gyroid_tmp.stl"
+	defer os.remove(gyroid_stl)
+
+	reply := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":151,"method":"tools/call","params":{"name":"cad_gyroid","arguments":{"size_mm":12,"cell_mm":6,"wall_mm":0.8,"res":20,"out_path":"`,
+		gyroid_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(reply, `"id":151`), "cad_gyroid must preserve the id")
+	testing.expect(t, strings.contains(reply, `"isError":false`), reply)
+
+	payload := tool_text_json(t, reply)
+	tris := tool_num(payload, "tris")
+	testing.expectf(t, tris > 0, "cad_gyroid must report a triangle count (got %g)", tris)
+	testing.expect(t, strings.contains(reply, `watertight`), "cad_gyroid must report watertightness")
+	vol := tool_num(payload, "volume_mm3")
+	testing.expectf(t, vol > 0 && vol < 12.0 * 12.0 * 12.0,
+		"gyroid volume %.3f mm^3 must be positive and inside the 12 mm box", vol)
+	testing.expect(t, tool_str(payload, "out_path") == gyroid_stl, "cad_gyroid must echo out_path")
+	testing.expect(t, os.exists(gyroid_stl), "cad_gyroid must write out_path")
+
+	bad_wall := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":152,"method":"tools/call","params":{"name":"cad_gyroid","arguments":{"size_mm":12,"cell_mm":6,"wall_mm":0,"out_path":"`,
+		gyroid_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(bad_wall, `"id":152`), "a bad wall must preserve the id")
+	testing.expect(t, strings.contains(bad_wall, `"isError":true`), "a non-positive wall_mm must be rejected")
+
+	miss_out := handle_request(`{"jsonrpc":"2.0","id":153,"method":"tools/call","params":{"name":"cad_gyroid","arguments":{"size_mm":12,"cell_mm":6,"wall_mm":0.8}}}`)
+	testing.expect(t, strings.contains(miss_out, `"id":153`), "a missing out_path must preserve the id")
+	testing.expect(t, strings.contains(miss_out, `"isError":true`), "cad_gyroid must require out_path")
+}
+
+// cad_spring must sweep a watertight helical tube whose volume matches the Pappus-Guldinus value,
+// and cad_fastener must build every ISO kind while rejecting unknown sizes and kinds.
+@(test)
+test_mcp_spring_and_fastener_tools :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	spring_stl := "mcp_spring_tmp.stl"
+	nut_stl := "mcp_fastener_tmp_nut.stl"
+	washer_stl := "mcp_fastener_tmp_washer.stl"
+	head_stl := "mcp_fastener_tmp_head.stl"
+	defer os.remove(spring_stl)
+	defer os.remove(nut_stl)
+	defer os.remove(washer_stl)
+	defer os.remove(head_stl)
+
+	spring := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":161,"method":"tools/call","params":{"name":"cad_spring","arguments":{"mean_r":8,"wire_r":1,"pitch":4,"turns":4,"out_path":"`,
+		spring_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(spring, `"id":161`), "cad_spring must preserve the id")
+	testing.expect(t, strings.contains(spring, `"isError":false`), spring)
+
+	spring_payload := tool_text_json(t, spring)
+	testing.expect(t, tool_bool(spring_payload, "watertight"), "the helical spring must be watertight")
+	spring_tris := tool_num(spring_payload, "tris")
+	testing.expectf(t, spring_tris > 0, "cad_spring must report a triangle count (got %g)", spring_tris)
+	// Pappus-Guldinus: the swept wire disk volume is pi * r^2 * helix length, and a 16-gon wire
+	// profile inscribes the circle, so the mesh volume lands a couple of percent below it.
+	circumference := 2.0 * math.PI * 8.0
+	helix_len := 4.0 * math.sqrt(circumference * circumference + 4.0 * 4.0)
+	analytic_vol := math.PI * 1.0 * helix_len
+	spring_vol := tool_num(spring_payload, "volume_mm3")
+	testing.expectf(t, spring_vol > 0.9 * analytic_vol && spring_vol <= 1.01 * analytic_vol,
+		"spring volume %.3f mm^3 must match the swept-wire value %.3f mm^3", spring_vol, analytic_vol)
+	testing.expect(t, tool_str(spring_payload, "out_path") == spring_stl, "cad_spring must echo out_path")
+	testing.expect(t, os.exists(spring_stl), "cad_spring must write out_path")
+
+	bad_pitch := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":162,"method":"tools/call","params":{"name":"cad_spring","arguments":{"mean_r":8,"wire_r":1,"pitch":1,"turns":4,"out_path":"`,
+		spring_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(bad_pitch, `"id":162`), "a bad pitch must preserve the id")
+	testing.expect(t, strings.contains(bad_pitch, `"isError":true`), "a pitch below the wire diameter must be rejected")
+
+	bad_turns := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":163,"method":"tools/call","params":{"name":"cad_spring","arguments":{"mean_r":8,"wire_r":1,"pitch":4,"turns":0,"out_path":"`,
+		spring_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(bad_turns, `"id":163`), "bad turns must preserve the id")
+	testing.expect(t, strings.contains(bad_turns, `"isError":true`), "a non-positive turns count must be rejected")
+
+	// M8 nut: the tap bore removes material from the ISO 4032 hex prism.
+	nut := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":164,"method":"tools/call","params":{"name":"cad_fastener","arguments":{"size":"M8","kind":"nut","out_path":"`,
+		nut_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(nut, `"id":164`), "cad_fastener must preserve the id")
+	testing.expect(t, strings.contains(nut, `"isError":false`), nut)
+
+	nut_payload := tool_text_json(t, nut)
+	testing.expect_value(t, tool_str(nut_payload, "size"), "M8")
+	testing.expect_value(t, tool_str(nut_payload, "kind"), "nut")
+	testing.expect(t, tool_bool(nut_payload, "watertight"), "the hex nut must be watertight")
+	testing.expect(t, tool_num(nut_payload, "tris") > 0, "cad_fastener must report a triangle count")
+	hex_prism_vol := 0.5 * math.sqrt(3.0) * 13.0 * 13.0 * 6.8
+	nut_vol := tool_num(nut_payload, "volume_mm3")
+	testing.expectf(t, nut_vol > 0 && nut_vol < hex_prism_vol,
+		"the M8 nut volume %.3f mm^3 must be positive and below the solid hex prism %.3f mm^3", nut_vol, hex_prism_vol)
+	testing.expect(t, tool_str(nut_payload, "out_path") == nut_stl, "cad_fastener must echo out_path")
+	testing.expect(t, os.exists(nut_stl), "cad_fastener must write out_path")
+
+	washer := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":165,"method":"tools/call","params":{"name":"cad_fastener","arguments":{"size":"m8","kind":"washer","out_path":"`,
+		washer_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(washer, `"id":165`), "a lower-case size must preserve the id")
+	testing.expect(t, strings.contains(washer, `"isError":false`), washer)
+	washer_payload := tool_text_json(t, washer)
+	testing.expect_value(t, tool_str(washer_payload, "size"), "M8")
+	testing.expect(t, tool_bool(washer_payload, "watertight"), "the flat washer must be watertight")
+	washer_analytic := math.PI * 0.25 * (16.0 * 16.0 - 8.4 * 8.4) * 1.6
+	washer_vol := tool_num(washer_payload, "volume_mm3")
+	testing.expectf(t, math.abs(washer_vol - washer_analytic) < 0.02 * washer_analytic,
+		"washer volume %.3f mm^3 must match the annulus value %.3f mm^3", washer_vol, washer_analytic)
+	testing.expect(t, os.exists(washer_stl), "cad_fastener must write the washer STL")
+
+	head := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":166,"method":"tools/call","params":{"name":"cad_fastener","arguments":{"size":"M6","kind":"head","out_path":"`,
+		head_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(head, `"isError":false`), head)
+	head_payload := tool_text_json(t, head)
+	testing.expect_value(t, tool_str(head_payload, "kind"), "head")
+	testing.expect(t, tool_bool(head_payload, "watertight"), "the hex head prism must be watertight")
+	head_analytic := 0.5 * math.sqrt(3.0) * 10.0 * 10.0 * 4.0
+	head_vol := tool_num(head_payload, "volume_mm3")
+	testing.expectf(t, math.abs(head_vol - head_analytic) < 0.02 * head_analytic,
+		"hex head volume %.3f mm^3 must match the prism value %.3f mm^3", head_vol, head_analytic)
+	testing.expect(t, os.exists(head_stl), "cad_fastener must write the head STL")
+
+	bad_size := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":167,"method":"tools/call","params":{"name":"cad_fastener","arguments":{"size":"M7","kind":"nut","out_path":"`,
+		nut_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(bad_size, `"id":167`), "an unknown size must preserve the id")
+	testing.expect(t, strings.contains(bad_size, `"isError":true`), "an unknown ISO size must be rejected")
+
+	bad_kind := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":168,"method":"tools/call","params":{"name":"cad_fastener","arguments":{"size":"M8","kind":"screw","out_path":"`,
+		nut_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(bad_kind, `"id":168`), "an unknown kind must preserve the id")
+	testing.expect(t, strings.contains(bad_kind, `"isError":true`), "an unknown fastener kind must be rejected")
+}
+
+// cad_orient must recover the oriented bounding box and best FDM build axis of a box, while
+// cad_deviation must measure the symmetric Hausdorff distance between two meshes.
+@(test)
+test_mcp_orient_and_deviation_tools :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	box_a := "mcp_orient_tmp_a.stl"
+	box_b := "mcp_orient_tmp_b.stl"
+	defer os.remove(box_a)
+	defer os.remove(box_b)
+
+	// Both inputs come from cad_primitive so the test needs no binary fixture checked in.
+	prim_a := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":171,"method":"tools/call","params":{"name":"cad_primitive","arguments":{"kind":"box","out":"`,
+		box_a,
+		`","a":20,"b":10,"c":5}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(prim_a, `"isError":false`), prim_a)
+	prim_b := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":172,"method":"tools/call","params":{"name":"cad_primitive","arguments":{"kind":"box","out":"`,
+		box_b,
+		`","a":22,"b":12,"c":6}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(prim_b, `"isError":false`), prim_b)
+	if !os.exists(box_a) || !os.exists(box_b) {
+		testing.expect(t, false, "cad_primitive must write both orient test STLs")
+		return
+	}
+
+	orient := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":173,"method":"tools/call","params":{"name":"cad_orient","arguments":{"path":"`,
+		box_a,
+		`","overhang_deg":50}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(orient, `"id":173`), "cad_orient must preserve the id")
+	testing.expect(t, strings.contains(orient, `"isError":false`), orient)
+
+	orient_payload := tool_text_json(t, orient)
+	orient_vol := tool_num(orient_payload, "obb_vol_mm3")
+	testing.expectf(t, math.abs(orient_vol - 1000.0) < 0.5, "the 20x10x5 box OBB volume must be 1000 mm^3 (got %.3f)", orient_vol)
+	best_up := tool_str(orient_payload, "best_up")
+	testing.expectf(t, strings.contains(best_up, "Z"), "the largest face of a flat box must suggest a Z build axis (got %q)", best_up)
+	testing.expect(t, tool_num(orient_payload, "bed_contact_area_mm2") > 0,
+		"the selected orientation must rest on a positive bed contact area")
+	testing.expect(t, math.abs(tool_num(orient_payload, "support_height_mm") - 5.0) < 0.01,
+		"the selected Z build must be 5 mm tall")
+	testing.expect(t, strings.contains(orient, `obb_dims_mm`), "cad_orient must report the OBB dimensions")
+	testing.expect(t, strings.contains(orient, `overhang_area_mm2`), "cad_orient must report the overhang area")
+	testing.expect(t, strings.contains(orient, `score`), "cad_orient must report the orientation score")
+
+	miss_orient := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":174,"method":"tools/call","params":{"name":"cad_orient","arguments":{"path":"`,
+		MISSING_STL,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(miss_orient, `"id":174`), "a missing mesh must preserve the id")
+	testing.expect(t, strings.contains(miss_orient, `"isError":true`), "a missing mesh must produce a tool error")
+
+	dev := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":175,"method":"tools/call","params":{"name":"cad_deviation","arguments":{"path_a":"`,
+		box_a,
+		`","path_b":"`,
+		box_b,
+		`","samples":512}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(dev, `"id":175`), "cad_deviation must preserve the id")
+	testing.expect(t, strings.contains(dev, `"isError":false`), dev)
+
+	dev_payload := tool_text_json(t, dev)
+	// Both boxes share the origin corner, so B's far corner (22,12,6) sits sqrt(2^2+2^2+1^2) = 3 mm
+	// from A's far corner (20,10,5), while A's x=20 / y=10 faces sit 2 mm inside B's x=22 / y=12 faces.
+	testing.expectf(t, math.abs(tool_num(dev_payload, "max_dist_mm") - 3.0) < 0.01,
+		"the 20x10x5 vs 22x12x6 boxes must deviate by 3 mm (got %.4f)", tool_num(dev_payload, "max_dist_mm"))
+	testing.expectf(t, math.abs(tool_num(dev_payload, "b_to_a_max") - 3.0) < 0.01,
+		"cad_deviation must report the B->A max distance (got %.4f)", tool_num(dev_payload, "b_to_a_max"))
+	testing.expectf(t, math.abs(tool_num(dev_payload, "a_to_b_max") - 2.0) < 0.01,
+		"cad_deviation must report the A->B max distance (got %.4f)", tool_num(dev_payload, "a_to_b_max"))
+	testing.expect(t, tool_num(dev_payload, "rms_dist_mm") > 0, "cad_deviation must report an RMS distance")
+	testing.expect(t, tool_num(dev_payload, "mean_dist_mm") > 0, "cad_deviation must report a mean distance")
+	testing.expect(t, tool_num(dev_payload, "samples") > 0, "cad_deviation must report its sample count")
+
+	self := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":176,"method":"tools/call","params":{"name":"cad_deviation","arguments":{"path_a":"`,
+		box_a,
+		`","path_b":"`,
+		box_a,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(self, `"isError":false`), self)
+	self_payload := tool_text_json(t, self)
+	testing.expect_value(t, tool_num(self_payload, "max_dist_mm"), 0.0)
+	testing.expect(t, tool_num(self_payload, "samples") > 0, "a self-comparison must still sample the mesh")
+
+	miss_dev := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":177,"method":"tools/call","params":{"name":"cad_deviation","arguments":{"path_a":"`,
+		MISSING_STL,
+		`","path_b":"`,
+		box_a,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(miss_dev, `"id":177`), "a missing mesh must preserve the id")
+	testing.expect(t, strings.contains(miss_dev, `"isError":true`), "a missing mesh must produce a tool error")
 }

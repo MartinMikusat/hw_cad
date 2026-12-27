@@ -106,5 +106,8 @@
 - [x] Add Gottschalk exact continuous-surface PCA OBB & 6-axis FDM auto-orientation optimizer (`src/mesh/orient.odin`) + `hw_cad orient` CLI.
 - [x] Continue `references/usd-brep` port: Piegl & Tiller A10.1 NURBS surface skinning / lofting (`src/nurbs/skin.odin` — degree elevation, knot harmonization, rational V-interpolation).
 - [x] Add ISO 4017/4032/7089 metric fastener builders (`M3`–`M16` hex nut, flat washer, hex head, `src/brep/fasteners.odin`) + `hw_cad fastener` CLI.
+- [x] Add sheet-metal K-factor bend calculator, flat-pattern unfolder, L-bracket & U-channel builders, and `CUT`/`BEND` DXF export (`src/brep/sheet_metal.odin`).
+- [x] Expand stdio MCP server (`src/mcp/`) to **34 JSON-validated native tools** (added `cad_gyroid`, `cad_spring`, `cad_fastener`, `cad_orient`, `cad_deviation`).
+- [x] Re-swept 609 real STEP files after Wave 12 (`348d345`): **606/609 OK (0 err)**, **261,818/261,838 faces (99.99%, only 20 skipped — down from 295, -93%!)**, **15.97M tris** (worst file: 5 skips in `dirigera_holder.step`).
 - [ ] Continue `references/usd-brep` port: general trimmed NURBS surface-surface intersection & B-rep boolean parity against `acid-1` to `acid-10` / `arris` blend operand pairs.
 - [ ] Close remaining 244/261,838 (0.09%) STEP tessellation skips (starting with `hd17-output-preloader.step` 30 cylinder faces) and add true curved-face boundary loop clipping for zero-gap rendering.
