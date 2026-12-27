@@ -53,6 +53,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad grid-plate <w> <h> <t> <cols> <rows> <pitch_x> <pitch_y> <hole_r> <out.stl> [--corner R] [--segs N]")
 	fmt.println("  hw_cad enclosure <w> <d> <h> <wall> <floor> <out.stl> [--corner R] [--standoff-r R] [--standoff-h H] [--bore-r R] [--inset M] [--segs N]")
 	fmt.println("  hw_cad gt2-pulley <teeth> <belt_w> <bore_r> <out.stl> [--pitch P] [--flange-t T] [--flange-add A]")
+	fmt.println("  hw_cad heal <in.stl|in.obj|in.3mf> [out.stl] [--tol MM]")
 	fmt.println("  hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>")
 	fmt.println("  hw_cad repair <in.stl|in.obj> [out.stl]")
 	fmt.println("  hw_cad mass <in.stl|in.obj> [--material pla|petg|abs|pa12|al6061|steel|brass|ti]")
@@ -578,6 +579,56 @@ cmd_gt2_pulley :: proc(args: []string) -> int {
 	}
 	fmt.printf("gt2-pulley: %s | %dT pitch=%.2f w=%.2f bore_r=%.2f flange_t=%.2f -> tris=%d wt=%v vol=%.2f mm^3\n",
 		out_path, spec.teeth, spec.pitch_mm, spec.belt_width_mm, spec.bore_r_mm, spec.flange_t_mm, m.tri_count, m.watertight, m.volume_mm3)
+	return 0
+}
+
+cmd_heal :: proc(args: []string) -> int {
+	if len(args) < 1 {
+		fmt.eprintln("usage: hw_cad heal <in.stl|in.obj|in.3mf> [out.stl] [--tol MM]")
+		return 2
+	}
+	in_path := args[0]
+	out_path := ""
+	tol_mm := 0.05
+	for i := 1; i < len(args); i += 1 {
+		if args[i] == "--tol" && i + 1 < len(args) {
+			i += 1
+			if !plate_set_f64(args[i], "--tol", &tol_mm) { return 2 }
+		} else if out_path == "" {
+			out_path = args[i]
+		} else {
+			fmt.eprintln("error: unknown option:", args[i])
+			return 2
+		}
+	}
+	lower := strings.to_lower(in_path, context.temp_allocator)
+	m: mesh.Tri_Mesh
+	msg: string
+	ok: bool
+	if strings.has_suffix(lower, ".obj") {
+		m, msg, ok = mesh.obj_load_file(in_path, context.allocator, true)
+	} else if strings.has_suffix(lower, ".3mf") {
+		m, msg, ok = mesh.threemf_load_file(in_path, context.allocator, true)
+	} else {
+		m, msg, ok = mesh.stl_load_file(in_path, context.allocator, true)
+	}
+	if !ok { fmt.eprintln("error:", msg); return 1 }
+	defer mesh.mesh_destroy(&m)
+	res, err_msg, hok := brep.heal_mesh_gaps(&m, tol_mm)
+	if !hok { fmt.eprintln("error:", err_msg); return 1 }
+	defer mesh.mesh_destroy(&res.mesh_data)
+	fmt.printf("heal: %s (tol=%.4f mm) | open %d->%d | wt %v->%v | merged=%d slivers=%d | max_gap=%.4f mm | healed=%v\n",
+		in_path, tol_mm, res.before.open_edges, res.after.open_edges,
+		res.before.watertight, res.after.watertight, res.vertices_merged, res.dropped_slivers,
+		res.before.max_gap_mm, res.healed)
+	if out_path != "" {
+		buf := mesh.stl_encode_binary(&res.mesh_data, "hw_cad_healed", context.temp_allocator)
+		if os.write_entire_file_from_bytes(out_path, buf) != nil {
+			fmt.eprintln("error: failed to write STL:", out_path)
+			return 1
+		}
+		fmt.printf("  wrote STL: %s (%d tris)\n", out_path, res.mesh_data.tri_count)
+	}
 	return 0
 }
 
@@ -1640,6 +1691,8 @@ main :: proc() {
 		code = cmd_enclosure(os.args[2:])
 	case "gt2-pulley":
 		code = cmd_gt2_pulley(os.args[2:])
+	case "heal":
+		code = cmd_heal(os.args[2:])
 	case "csg":
 		code = cmd_csg(os.args[2:])
 	case "repair":
