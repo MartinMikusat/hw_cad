@@ -1026,7 +1026,16 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"cone_apex":{"type":"array","description":"Cone apex [x, y, z] in mm"},`,
 		`"cone_axis":{"type":"array","description":"Cone axis [x, y, z]"},`,
 		`"cone_half_angle_deg":{"type":"number","description":"Cone half angle in degrees, strictly between 0 and 90"}},`,
-		`"required":["kind"]}}`,
+		`"required":["kind"]}},`,
+		`{"name":"cad_bvh_csg",`,
+		`"description":"Run the scalable dual-BVH split-and-classify CSG boolean (union, subtract, intersect) on two STL, OBJ, or 3MF meshes with zero BSP depth ceiling (handles 1000+ triangle spheres/gears/gyroids), optionally writing the output as binary STL.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"op":{"type":"string","description":"union | subtract | intersect"},`,
+		`"path_a":{"type":"string","description":"First .stl, .obj, or .3mf path"},`,
+		`"path_b":{"type":"string","description":"Second .stl, .obj, or .3mf path"},`,
+		`"out_stl":{"type":"string","description":"Optional output binary STL path (must end in .stl)"},`,
+		`"eps":{"type":"number","description":"Plane classification epsilon (default 1e-7, must be finite and > 0)"}},`,
+		`"required":["op","path_a","path_b"]}}`,
 		`]}`,
 	}
 	return strings.concatenate(parts[:], allocator)
@@ -3853,6 +3862,67 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		case:
 			return wrap(fmt.tprintf("unknown kind '%s' (expected sphere_sphere|plane_cone)", kind_name), true, allocator)
 		}
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_bvh_csg":
+		op_name := get_str_arg(args, "op")
+		op: brep.CSG_Op
+		switch op_name {
+		case "union":     op = .Union
+		case "subtract":  op = .Subtract
+		case "intersect": op = .Intersect
+		case: return wrap(fmt.tprintf("invalid op '%s' (expected union|subtract|intersect)", op_name), true, allocator)
+		}
+		path_a := get_str_arg(args, "path_a")
+		path_b := get_str_arg(args, "path_b")
+		if len(path_a) == 0 { return wrap("missing required parameter 'path_a'", true, allocator) }
+		if len(path_b) == 0 { return wrap("missing required parameter 'path_b'", true, allocator) }
+		out_stl := get_str_arg(args, "out_stl")
+		if len(out_stl) > 0 {
+			if !strings.has_suffix(strings.to_lower(out_stl, context.temp_allocator), ".stl") {
+				return wrap(fmt.tprintf("out_stl must end in .stl, got '%s'", out_stl), true, allocator)
+			}
+			if tool_same_path(path_a, out_stl) {
+				return wrap(tool_overwrite_msg("path_a", path_a, "out_stl", allocator), true, allocator)
+			}
+			if tool_same_path(path_b, out_stl) {
+				return wrap(tool_overwrite_msg("path_b", path_b, "out_stl", allocator), true, allocator)
+			}
+		}
+		eps := get_f64_arg(args, "eps", 1e-7)
+		if !f64_is_finite(eps) || !(eps > 0) {
+			return wrap(fmt.tprintf("invalid eps %g (must be finite and > 0)", eps), true, allocator)
+		}
+		ma, msga, oka := load_mesh_any(path_a, context.allocator, false)
+		if !oka { return wrap(msga, true, allocator) }
+		defer mesh.mesh_destroy(&ma)
+		mb, msgb, okb := load_mesh_any(path_b, context.allocator, false)
+		if !okb { return wrap(msgb, true, allocator) }
+		defer mesh.mesh_destroy(&mb)
+
+		res, bvh_ok := brep.bvh_csg_boolean(&ma, &mb, op, eps, context.allocator)
+		defer mesh.mesh_destroy(&res)
+		if !bvh_ok {
+			return wrap(fmt.tprintf("bvh_csg_boolean %s returned empty mesh", op_name), true, allocator)
+		}
+		if len(out_stl) > 0 {
+			bin := mesh.stl_encode_binary(&res, "hw_cad bvh_csg", context.temp_allocator)
+			defer delete(bin, context.temp_allocator)
+			if werr := os.write_entire_file_from_bytes(out_stl, bin); werr != nil {
+				return wrap(fmt.tprintf("write failed for '%s': %v", out_stl, werr), true, allocator)
+			}
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_byte(&sb, '{')
+		strings.write_string(&sb, `"op":`)
+		strings.write_string(&sb, json_quote(op_name, allocator))
+		fmt.sbprintf(&sb, `,"tri_count":%d,"watertight":%v,"volume_mm3":`, res.tri_count, res.watertight)
+		strings.write_string(&sb, json_f64_6(res.volume_mm3, allocator))
+		strings.write_string(&sb, `,"surface_area_mm2":`)
+		strings.write_string(&sb, json_f64_6(res.surface_area_mm2, allocator))
+		strings.write_string(&sb, `,"out_stl":`)
+		strings.write_string(&sb, json_quote(out_stl, allocator))
+		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
 	}
 

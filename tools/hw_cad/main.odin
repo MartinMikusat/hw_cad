@@ -933,13 +933,34 @@ cmd_repair :: proc(args: []string) -> int {
 }
 
 cmd_csg :: proc(args: []string) -> int {
-	if len(args) < 4 { fmt.eprintln("usage: hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>"); return 2 }
+	if len(args) < 4 {
+		fmt.eprintln("usage: hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl> [--bvh] [--eps E]")
+		return 2
+	}
 	op: brep.CSG_Op
 	switch args[0] {
 	case "union":     op = .Union
 	case "subtract":  op = .Subtract
 	case "intersect": op = .Intersect
 	case: fmt.eprintln("error: unknown csg op:", args[0]); return 2
+	}
+	use_bvh := false
+	eps := 1e-7
+	for i := 4; i < len(args); i += 1 {
+		switch args[i] {
+		case "--bvh":
+			use_bvh = true
+		case "--eps":
+			if i + 1 < len(args) {
+				v, ok := strconv.parse_f64(args[i + 1])
+				if !ok || !(v > 0) {
+					fmt.eprintln("error: --eps must be a positive number")
+					return 2
+				}
+				eps = v
+				i += 1
+			}
+		}
 	}
 	t0 := time.now()
 	ma, msga, oka := mesh.stl_load_file(args[1], context.allocator, false)
@@ -949,8 +970,20 @@ cmd_csg :: proc(args: []string) -> int {
 	if !okb { fmt.eprintln("error:", msgb); return 1 }
 	defer mesh.mesh_destroy(&mb)
 
-	res, err := brep.csg_boolean_mesh(&ma, &mb, op)
-	if err.kind != .None { fmt.eprintln("error:", err.message); return 1 }
+	res: mesh.Tri_Mesh
+	if use_bvh {
+		bvh_ok: bool
+		res, bvh_ok = brep.bvh_csg_boolean(&ma, &mb, op, eps)
+		if !bvh_ok {
+			fmt.eprintln("error: bvh_csg_boolean returned empty mesh")
+			mesh.mesh_destroy(&res)
+			return 1
+		}
+	} else {
+		err: ir.Eval_Error
+		res, err = brep.csg_boolean_mesh(&ma, &mb, op)
+		if err.kind != .None { fmt.eprintln("error:", err.message); return 1 }
+	}
 	defer mesh.mesh_destroy(&res)
 	bin := mesh.stl_encode_binary(&res)
 	defer delete(bin)
@@ -959,8 +992,9 @@ cmd_csg :: proc(args: []string) -> int {
 		return 1
 	}
 	ms := time.duration_milliseconds(time.since(t0))
-	fmt.printf("csg %s -> %s: tris=%d wt=%v vol=%.3f mm^3 (%.1f ms)\n",
-		args[0], args[3], res.tri_count, res.watertight, res.volume_mm3, ms)
+	engine := "bvh" if use_bvh else "bsp"
+	fmt.printf("csg[%s] %s -> %s: tris=%d wt=%v vol=%.3f mm^3 (%.1f ms)\n",
+		engine, args[0], args[3], res.tri_count, res.watertight, res.volume_mm3, ms)
 	return 0
 }
 

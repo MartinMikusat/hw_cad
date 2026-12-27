@@ -1,10 +1,14 @@
 package mcp
 
 import "core:encoding/json"
+import "core:fmt"
 import "core:math"
 import "core:os"
 import "core:strings"
 import "core:testing"
+import "hwcad:brep"
+import "hwcad:ir"
+import "hwcad:mesh"
 
 // Role: Behavioural tests for the native stdio MCP server: handshake, tool inventory, and tool-call error paths.
 // Wiring: Drives handle_request end-to-end with raw JSON-RPC lines; no subprocess or stdio needed.
@@ -133,7 +137,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [52]string{
+	names := [53]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -186,6 +190,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_heal_mesh",
 		"cad_recognize_features",
 		"cad_ssi_exact",
+		"cad_bvh_csg",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -2104,5 +2109,60 @@ test_mcp_ssi_exact_tool :: proc(t: ^testing.T) {
 	unknown := handle_request(`{"jsonrpc":"2.0","id":265,"method":"tools/call","params":{"name":"cad_ssi_exact","arguments":{"kind":"torus_torus"}}}`)
 	testing.expect(t, strings.contains(unknown, `"id":265`), "an unknown kind must preserve the id")
 	testing.expect(t, strings.contains(unknown, `"isError":true`), "an unknown kind must be refused")
+}
+
+@(test)
+test_mcp_bvh_csg_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	dir := fmt.tprintf("/tmp/hwcad_mcp_bvhcsg_%d", os.get_pid())
+	_ = os.make_directory(dir)
+	defer _ = os.remove_all(dir)
+	path_a := fmt.tprintf("%s/a.stl", dir)
+	path_b := fmt.tprintf("%s/b.stl", dir)
+	out_stl := fmt.tprintf("%s/out.stl", dir)
+
+	// Corner triad boxes: [-1,1]^3 minus [0,2]^3 -> volume 7.0 mm^3, watertight.
+	doc: ir.Document
+	ir.document_init(&doc, "bvh_csg_test")
+	defer ir.document_destroy(&doc)
+	sa, erra := brep.make_box(&doc, "a", 2, 2, 2, {-1, -1, -1})
+	testing.expectf(t, erra.kind == .None, "make_box a failed: %s", erra.message)
+	defer brep.solid_destroy(&sa)
+	sb, errb := brep.make_box(&doc, "b", 2, 2, 2, {0, 0, 0})
+	testing.expectf(t, errb.kind == .None, "make_box b failed: %s", errb.message)
+	defer brep.solid_destroy(&sb)
+	ma := brep.solid_tessellate(&sa, 0.1)
+	defer mesh.mesh_destroy(&ma)
+	mb := brep.solid_tessellate(&sb, 0.1)
+	defer mesh.mesh_destroy(&mb)
+	ba := mesh.stl_encode_binary(&ma, "a", context.temp_allocator)
+	bb := mesh.stl_encode_binary(&mb, "b", context.temp_allocator)
+	testing.expect(t, os.write_entire_file_from_bytes(path_a, ba) == nil, "write a.stl")
+	testing.expect(t, os.write_entire_file_from_bytes(path_b, bb) == nil, "write b.stl")
+
+	req := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":266,"method":"tools/call","params":{{"name":"cad_bvh_csg","arguments":{{"op":"subtract","path_a":"%s","path_b":"%s","out_stl":"%s"}}}}}}`,
+		path_a, path_b, out_stl,
+	)
+	resp := handle_request(req)
+	testing.expect(t, strings.contains(resp, `"id":266`), "cad_bvh_csg must preserve id")
+	testing.expect(t, strings.contains(resp, `"isError":false`), resp)
+	obj := tool_text_json(t, resp)
+	testing.expect_value(t, tool_str(obj, "op"), "subtract")
+	vol := math.abs(tool_num(obj, "volume_mm3"))
+	testing.expectf(t, math.abs(vol - 7.0) < 0.05, "expected ~7.0 mm^3, got %g", vol)
+	testing.expect(t, os.exists(out_stl), "out_stl must exist")
+
+	bad_op := handle_request(fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":267,"method":"tools/call","params":{{"name":"cad_bvh_csg","arguments":{{"op":"xor","path_a":"%s","path_b":"%s"}}}}}}`,
+		path_a, path_b,
+	))
+	testing.expect(t, strings.contains(bad_op, `"isError":true`), "bad op must fail")
+	same := handle_request(fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":268,"method":"tools/call","params":{{"name":"cad_bvh_csg","arguments":{{"op":"union","path_a":"%s","path_b":"%s","out_stl":"%s"}}}}}}`,
+		path_a, path_b, path_a,
+	))
+	testing.expect(t, strings.contains(same, `"isError":true`), "in-place overwrite must fail")
 }
 
