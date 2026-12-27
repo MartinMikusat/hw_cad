@@ -100,6 +100,9 @@ pattern_instances :: proc(
 }
 
 transform_mesh :: proc(src: ^mesh.Tri_Mesh, xf: Mat4_F64, allocator := context.allocator) -> mesh.Tri_Mesh {
+	if src == nil || src.tri_count <= 0 {
+		return {}
+	}
 	instances := [1]Mat4_F64{xf}
 	return pattern_instances(src, instances[:], allocator)
 }
@@ -174,7 +177,7 @@ circular_pattern_mesh :: proc(
 		return {}, 0, ir.Eval_Error{kind = .Param_Out_Of_Range, message = "use a nonzero rotation axis and finite origin and angle"}
 	}
 	divisor := count
-	if total_angle_deg < 360 && count > 1 {
+	if math.abs(total_angle_deg) < 360.0 - 1e-9 && count > 1 {
 		divisor -= 1
 	}
 	step := total_angle_deg * (math.PI / 180.0) / f64(divisor)

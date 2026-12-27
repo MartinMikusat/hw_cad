@@ -136,3 +136,40 @@ test_step_corpus_curves_faces_and_occurrences :: proc(t: ^testing.T) {
 		free_all(context.temp_allocator)
 	}
 }
+
+@(test)
+test_step_pcurve_control_points_stay_in_unit_uv_space :: proc(t: ^testing.T) {
+	src := `ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+#1=CARTESIAN_POINT('',(0.,0.));
+#2=CARTESIAN_POINT('',(0.5,0.25));
+#3=B_SPLINE_CURVE_WITH_KNOTS('',1,(#1,#2),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+ENDSEC;
+END-ISO-10303-21;
+`
+	f: p21.File
+	parse_err := p21.parse(transmute([]byte)src, &f)
+	defer p21.file_destroy(&f)
+	testing.expect_value(t, parse_err.message, "")
+	ent, found := p21.file_find_entity(&f, 3)
+	testing.expect(t, found, "missing pcurve spline")
+	if !found {
+		return
+	}
+	// A 25.4 mm (inch) file must not rescale UV pcurve control points.
+	crv, err, ok := extract_bspline_curve(&f, ent, 25.4, context.allocator, true)
+	if !ok {
+		testing.expect(t, ok, err)
+		return
+	}
+	defer nurbs.curve_destroy(&crv)
+	testing.expect_value(t, crv.ctrl[0], [3]f64{0.0, 0.0, 0.0})
+	testing.expect_value(t, crv.ctrl[1], [3]f64{0.5, 0.25, 0.0})
+
+	// A nonpositive length scale is rejected instead of silently corrupting.
+	_, zero_err, zero_ok := extract_bspline_curve(&f, ent, 0.0)
+	testing.expect(t, !zero_ok && zero_err != "", "expected a clean error for a zero length scale")
+}

@@ -3,6 +3,7 @@ package mesh
 import "core:fmt"
 import "core:math"
 import "core:mem"
+import "core:strings"
 import "core:testing"
 
 // Role: Verifies the Wavefront ASCII OBJ importer round-trips obj_encode output and rejects
@@ -230,5 +231,137 @@ test_obj_import_no_leaks :: proc(t: ^testing.T) {
 	mesh_destroy(&m)
 
 	testing.expect_value(t, len(tracker.allocation_map), 0)
+	testing.expect_value(t, len(tracker.bad_free_array), 0)
+}
+
+@(test)
+test_obj_import_rejects_non_finite_coordinates :: proc(t: ^testing.T) {
+	// `nan`, `inf` and `-inf` all parse as f32 but would poison bounds/volume/repair downstream,
+	// so each must be rejected with a line-numbered error naming the offending token.
+	nan_x := "v nan 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
+	m1, err1, ok1 := obj_load_bytes(transmute([]byte)nan_x, context.allocator, false)
+	defer mesh_destroy(&m1)
+	testing.expect(t, !ok1, "`v nan` must be rejected")
+	testing.expect(t, len(err1) > 0, "NaN rejection must carry a descriptive err_msg")
+	testing.expect(
+		t,
+		strings.contains(err1, "line 1"),
+		fmt.tprintf("NaN rejection must name the offending line, got %q", err1),
+	)
+
+	inf_y := "v 0 0 0\nv 1 inf 0\nv 0 1 0\nf 1 2 3\n"
+	m2, err2, ok2 := obj_load_bytes(transmute([]byte)inf_y, context.allocator, false)
+	defer mesh_destroy(&m2)
+	testing.expect(t, !ok2, "`v inf` must be rejected")
+	testing.expect(t, len(err2) > 0, "Inf rejection must carry a descriptive err_msg")
+
+	neg_inf_z := "v 0 0 0\nv 1 0 0\nv 0 1 -inf\nf 1 2 3\n"
+	m3, err3, ok3 := obj_load_bytes(transmute([]byte)neg_inf_z, context.allocator, false)
+	defer mesh_destroy(&m3)
+	testing.expect(t, !ok3, "`v -inf` must be rejected")
+	testing.expect(t, len(err3) > 0, "negative Inf rejection must carry a descriptive err_msg")
+
+	// Finite extremes must still load: the guard rejects only non-finite values.
+	finite := "v -1e30 0 0\nv 1e30 0 0\nv 0 1 0\nf 1 2 3\n"
+	m4, err4, ok4 := obj_load_bytes(transmute([]byte)finite, context.allocator, false)
+	defer mesh_destroy(&m4)
+	testing.expect(t, ok4, fmt.tprintf("finite extreme coordinates must load: %s", err4))
+	if ok4 {
+		testing.expect_value(t, m4.tri_count, 1)
+	}
+}
+
+@(test)
+test_obj_import_inline_face_comment :: proc(t: ^testing.T) {
+	// A trailing `# comment` on an `f` line must terminate the corner list, not be parsed as an
+	// index (which used to fail the whole import).
+	txt := "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3 # up facing triangle\n"
+	m, err_msg, ok := obj_load_bytes(transmute([]byte)txt, context.allocator, false)
+	defer mesh_destroy(&m)
+	testing.expect(t, ok, fmt.tprintf("inline `#` comment on `f` failed: %s", err_msg))
+	if !ok {
+		return
+	}
+	testing.expect_value(t, m.tri_count, 1)
+	testing.expect_value(t, len(m.vx), 3)
+
+	// The comment must also truncate after an n-gon, keeping the full fan below it.
+	quad := "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4 #quad steel\n"
+	mq, err_q, ok_q := obj_load_bytes(transmute([]byte)quad, context.allocator, false)
+	defer mesh_destroy(&mq)
+	testing.expect(t, ok_q, fmt.tprintf("inline `#` comment on quad `f` failed: %s", err_q))
+	if ok_q {
+		testing.expect_value(t, mq.tri_count, 2)
+	}
+}
+
+@(test)
+test_obj_import_skips_degenerate_face_corners :: proc(t: ^testing.T) {
+	// Repeated indices produce zero-area slivers that break winding/repair; they must be skipped
+	// while the non-degenerate fan triangles of the same face are still emitted.
+	txt := "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 2 3\n"
+	m, err_msg, ok := obj_load_bytes(transmute([]byte)txt, context.allocator, false)
+	defer mesh_destroy(&m)
+	testing.expect(t, ok, fmt.tprintf("duplicate-corner quad import failed: %s", err_msg))
+	if !ok {
+		return
+	}
+	testing.expect_value(t, m.tri_count, 1)
+
+	// A leading duplicate (`f 1 1 2 3`) is equally degenerate for the first fan triangle.
+	lead := "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 1 2 3\n"
+	ml, err_l, ok_l := obj_load_bytes(transmute([]byte)lead, context.allocator, false)
+	defer mesh_destroy(&ml)
+	testing.expect(t, ok_l, fmt.tprintf("leading duplicate quad import failed: %s", err_l))
+	if ok_l {
+		testing.expect_value(t, ml.tri_count, 1)
+	}
+
+	// A face that is entirely degenerate carries no geometry and must be reported, not emitted.
+	all_dup := "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 2\n"
+	md, err_d, ok_d := obj_load_bytes(transmute([]byte)all_dup, context.allocator, false)
+	defer mesh_destroy(&md)
+	testing.expect(t, !ok_d, "an all-degenerate face must not produce an empty-but-ok mesh")
+	testing.expect(t, len(err_d) > 0, "all-degenerate rejection must carry an err_msg")
+
+	// Sanity: a clean quad still fans into exactly two triangles.
+	clean := "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n"
+	mc, err_c, ok_c := obj_load_bytes(transmute([]byte)clean, context.allocator, false)
+	defer mesh_destroy(&mc)
+	testing.expect(t, ok_c, fmt.tprintf("clean quad import failed: %s", err_c))
+	if ok_c {
+		testing.expect_value(t, mc.tri_count, 2)
+	}
+}
+
+@(test)
+test_obj_import_loop_no_growth :: proc(t: ^testing.T) {
+	// Scratch buffers must come from `context.allocator` (freed by `defer delete`) rather than the
+	// temp allocator, so loading many OBJ files in one loop cannot grow memory without bound.
+	src := make_box_mesh(f32(6), f32(5), f32(4))
+	defer mesh_destroy(&src)
+
+	txt := obj_encode(&src, true)
+	defer delete(txt)
+
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	defer mem.tracking_allocator_destroy(&tracker)
+
+	prev_allocator := context.allocator
+	context.allocator = mem.tracking_allocator(&tracker)
+	defer context.allocator = prev_allocator
+
+	for i := 0; i < 32; i += 1 {
+		m, err_msg, ok := obj_load_bytes(transmute([]byte)txt, context.allocator, true)
+		testing.expect(t, ok, fmt.tprintf("loop import %d failed: %s", i, err_msg))
+		if ok {
+			testing.expect_value(t, m.tri_count, src.tri_count)
+			mesh_destroy(&m)
+		}
+		// Nothing may stay live between iterations: every scratch buffer is released per call.
+		testing.expect_value(t, len(tracker.allocation_map), 0)
+	}
+
 	testing.expect_value(t, len(tracker.bad_free_array), 0)
 }

@@ -104,6 +104,174 @@ test_discretize_arc_chordal_bound :: proc(t: ^testing.T) {
 	testing.expect(t, math.abs(pts[len(pts) - 1][0] + 10.0) < 1e-9, "arc end point is wrong")
 }
 
+// Runtime NaN/Inf so the tests never depend on compile-time folding of 0/0.
+@(private = "file")
+test_nan :: proc() -> f64 {
+	zero := f64(0)
+	return zero / zero
+}
+
+@(private = "file")
+test_inf :: proc() -> f64 {
+	zero := f64(0)
+	return 1.0 / zero
+}
+
+@(private = "file")
+test_count_occurrences :: proc(haystack, needle: string) -> int {
+	if len(needle) == 0 {
+		return 0
+	}
+	found := 0
+	rest := haystack
+	for {
+		idx := strings.index(rest, needle)
+		if idx < 0 {
+			break
+		}
+		found += 1
+		rest = rest[idx + len(needle):]
+	}
+	return found
+}
+
+// A 1 m-radius arc with a 0.05 mm chordal tolerance needs ~790 chords; the old 256-segment clamp
+// silently produced ~0.48 mm of sagitta. Regression: the clamp must not bind before the tolerance.
+@(test)
+test_discretize_large_radius_arc_chordal :: proc(t: ^testing.T) {
+	radius := 1.0e6
+	chordal := 0.05
+	sweep := 0.5
+
+	pts: [dynamic][2]f64
+	defer delete(pts)
+	discretize_arc({0, 0}, radius, 0, sweep, chordal, &pts)
+
+	testing.expect(t, len(pts) > 256, "large-radius arc was clamped before meeting chordal_mm")
+	testing.expect(t, len(pts) <= ARC_MAX_SEGMENTS + 1, "arc segment count exceeded the clamp")
+
+	n := len(pts) - 1
+	if n <= 0 {
+		return
+	}
+	// Analytic deflection bound: dtheta <= 2*acos(1 - chordal/r).
+	limit := 2.0 * math.acos(1.0 - chordal / radius)
+	testing.expectf(
+		t,
+		sweep / f64(n) <= limit * (1.0 + 1e-9),
+		"angular step %.12e exceeds the deflection limit %.12e",
+		sweep / f64(n),
+		limit,
+	)
+
+	worst := 0.0
+	for i in 1 ..< len(pts) {
+		mid := [2]f64{(pts[i][0] + pts[i - 1][0]) * 0.5, (pts[i][1] + pts[i - 1][1]) * 0.5}
+		sagitta := radius - math.sqrt(mid[0] * mid[0] + mid[1] * mid[1])
+		worst = max(worst, sagitta)
+	}
+	// 1e-3 slack covers the ~1e-4 absolute precision of the 1e6-scale distance.
+	testing.expectf(t, worst <= chordal + 1e-3, "worst sagitta %.9f exceeds chordal tolerance", worst)
+}
+
+@(test)
+test_discretize_arc_rejects_invalid_inputs :: proc(t: ^testing.T) {
+	nan := test_nan()
+	inf := test_inf()
+
+	pts: [dynamic][2]f64
+	defer delete(pts)
+
+	discretize_arc({0, 0}, nan, 0, math.PI, 0.05, &pts)
+	discretize_arc({0, 0}, inf, 0, math.PI, 0.05, &pts)
+	discretize_arc({nan, 0}, 10, 0, math.PI, 0.05, &pts)
+	discretize_arc({0, inf}, 10, 0, math.PI, 0.05, &pts)
+	discretize_arc({0, 0}, 10, nan, math.PI, 0.05, &pts)
+	discretize_arc({0, 0}, 10, 0, inf, 0.05, &pts)
+	discretize_arc({0, 0}, 10, 0, math.PI, nan, &pts)
+	testing.expect_value(t, len(pts), 0)
+
+	// Negative and zero radius must be rejected, never mirrored through the center.
+	discretize_arc({0, 0}, -10, 0, math.PI, 0.05, &pts)
+	discretize_arc({0, 0}, 0, 0, math.PI, 0.05, &pts)
+	testing.expect_value(t, len(pts), 0)
+
+	// The segment-count helper degenerates to a single chord for non-finite input.
+	testing.expect_value(t, arc_segment_count(nan, math.PI, 0.05), 1)
+	testing.expect_value(t, arc_segment_count(inf, math.PI, 0.05), 1)
+	testing.expect_value(t, arc_segment_count(10, inf, 0.05), 1)
+
+	// A valid arc still samples normally after the rejections.
+	discretize_arc({0, 0}, 10, 0, math.PI, 0.05, &pts)
+	testing.expect(t, len(pts) >= 4, "valid arc stopped sampling")
+}
+
+@(test)
+test_discretize_spline_rejects_non_finite :: proc(t: ^testing.T) {
+	nan := test_nan()
+	pts: [dynamic][2]f64
+	defer delete(pts)
+
+	discretize_spline([][2]f64{{0, 0}, {nan, 1}, {2, 2}}, SPLINE_SEGS_PER_SPAN, &pts)
+	testing.expect_value(t, len(pts), 0)
+
+	// The stack-buffer path (quadratic, degree 2 <= 15) still yields span*degree + 1 samples.
+	discretize_spline([][2]f64{{0, 0}, {1, 1}, {2, 0}}, SPLINE_SEGS_PER_SPAN, &pts)
+	testing.expect_value(t, len(pts), SPLINE_SEGS_PER_SPAN * 2 + 1)
+}
+
+@(test)
+test_discretize_closed_two_point_sketch_rejected :: proc(t: ^testing.T) {
+	doc: ir.Document
+	ir.document_init(&doc, "degenerate_closed")
+	defer ir.document_destroy(&doc)
+
+	line := ir.document_add_pts_2d(&doc, {{0, 0}, {10, 0}})
+	segs := []ir.Sketch_Seg{{kind = .Line, pts = line}}
+
+	closed_id := ir.document_add_sketch(&doc, "sliver", ir.PLANE_XY, true, segs)
+	closed_loop, closed_ok := discretize_sketch(&doc, closed_id)
+	defer delete(closed_loop, context.allocator)
+	testing.expect(t, !closed_ok, "2-point closed sketch must be rejected")
+	testing.expect_value(t, len(closed_loop), 0)
+
+	// The same segment is a legitimate open polyline.
+	open_id := ir.document_add_sketch(&doc, "open", ir.PLANE_XY, false, segs)
+	open_loop, open_ok := discretize_sketch(&doc, open_id)
+	defer delete(open_loop, context.allocator)
+	testing.expect(t, open_ok, "2-point open sketch must still discretize")
+	testing.expect_value(t, len(open_loop), 2)
+}
+
+@(test)
+test_export_dxf_ascii_sanitizes_layer :: proc(t: ^testing.T) {
+	loops := [][][2]f64{
+		{{0, 0}, {10, 0}, {10, 10}},
+	}
+	dxf := export_dxf_ascii(loops, "PROFILE\n0\nLINE\n8\nEVIL\rX", true)
+	defer delete(dxf, context.allocator)
+
+	// Line breaks fold to `_`, so no injected group code survives.
+	testing.expect(
+		t,
+		strings.contains(dxf, "8\nPROFILE_0_LINE_8_EVIL_X\n90\n3\n"),
+		"layer name was not sanitized before being written",
+	)
+	testing.expect_value(t, test_count_occurrences(dxf, "LWPOLYLINE"), 1)
+	testing.expect(t, !strings.contains(dxf, "\nLINE\n"), "layer newline injected a DXF group code")
+
+	// Non-finite loops are skipped instead of corrupting the entity stream.
+	nan := test_nan()
+	poisoned := [][][2]f64{
+		{{0, 0}, {nan, 0}, {10, 10}},
+		{{1, 1}, {5, 1}, {5, 5}},
+	}
+	dxf_nan := export_dxf_ascii(poisoned, "0", true)
+	defer delete(dxf_nan, context.allocator)
+	testing.expect_value(t, test_count_occurrences(dxf_nan, "LWPOLYLINE"), 1)
+	testing.expect(t, !strings.contains(dxf_nan, "nan"), "non-finite vertex was written to DXF")
+}
+
 @(test)
 test_discretize_cubic_bezier :: proc(t: ^testing.T) {
 	doc: ir.Document

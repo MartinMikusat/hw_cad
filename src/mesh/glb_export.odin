@@ -26,6 +26,33 @@ GLB_TARGET_ELEMENT_ARRAY_BUFFER :: 34963
 GLB_MODE_TRIANGLES :: 4
 GLB_PAD_JSON :: byte(0x20) // space
 
+// Fallback material colour, also used per-component when input is NaN/Inf.
+GLB_DEFAULT_BASE_COLOR :: [4]f32{0.72, 0.71, 0.68, 1.0}
+
+// Lower-case hex digit for a nibble (0..15), used by the JSON control-char escaper.
+@(private = "file")
+glb_hex_digit :: proc(v: u8) -> u8 {
+	if v < 10 {
+		return u8('0') + v
+	}
+	return u8('a') + (v - 10)
+}
+
+// True when v is neither NaN nor +-Inf (guards every float that reaches JSON or BIN).
+@(private = "file")
+glb_is_finite :: proc(v: f32) -> bool {
+	return !math.is_nan(f64(v)) && !math.is_inf(f64(v), 0)
+}
+
+// Pass through a finite normal, else fall back to +Z so the BIN stream never carries NaN.
+@(private = "file")
+glb_safe_normal :: proc(x, y, z: f32) -> [3]f32 {
+	if !glb_is_finite(x) || !glb_is_finite(y) || !glb_is_finite(z) {
+		return {0, 0, 1}
+	}
+	return {x, y, z}
+}
+
 // Write a u32 as four little-endian bytes (explicit, endian-agnostic).
 @(private = "file")
 glb_put_u32 :: proc(dst: []byte, off: int, v: u32) {
@@ -65,18 +92,20 @@ glb_json_escape :: proc(sb: ^strings.Builder, s: string) {
 		ch := s[i]
 		switch ch {
 		case '"':
-			fmt.sbprintf(sb, "\\\"")
+			strings.write_string(sb, "\\\"")
 		case '\\':
-			fmt.sbprintf(sb, "\\\\")
+			strings.write_string(sb, "\\\\")
 		case '\n':
-			fmt.sbprintf(sb, "\\n")
+			strings.write_string(sb, "\\n")
 		case '\r':
-			fmt.sbprintf(sb, "\\r")
+			strings.write_string(sb, "\\r")
 		case '\t':
-			fmt.sbprintf(sb, "\\t")
+			strings.write_string(sb, "\\t")
 		case:
 			if ch < 0x20 {
-				fmt.sbprintf(sb, "\\u%04x", u32(ch))
+				// Stack-only \u00XX escape: no allocation, no format machinery.
+				hex := [6]u8{'\\', 'u', '0', '0', glb_hex_digit(u8(ch >> 4) & 0xF), glb_hex_digit(ch & 0xF)}
+				strings.write_string(sb, string(hex[:]))
 			} else {
 				strings.write_byte(sb, ch)
 			}
@@ -113,10 +142,27 @@ glb_encode :: proc(
 	if corners <= 0 || len(m.vx) == 0 || len(m.idx) < corners {
 		return nil
 	}
+	// u32 container guard: chunk lengths and bufferView offsets are 32-bit on disk, so bail
+	// out before allocating anything rather than truncating a huge mesh silently.
+	if i64(corners) > i64(max(u32)) / 12 {
+		return nil
+	}
 	// Reject out-of-range indices up front: the binary writer must never bounds-panic.
 	for c := 0; c < corners; c += 1 {
 		if int(m.idx[c]) >= len(m.vx) {
 			return nil
+		}
+	}
+
+	// baseColorFactor must stay a finite [0, 1] quadruple: NaN/Inf would emit an invalid
+	// JSON literal, so fall back to the exporter default per offending component.
+	color := base_color
+	defaults := GLB_DEFAULT_BASE_COLOR
+	for &comp, i in color {
+		if !glb_is_finite(comp) {
+			comp = defaults[i]
+		} else {
+			comp = clamp(comp, 0.0, 1.0)
 		}
 	}
 
@@ -136,6 +182,10 @@ glb_encode :: proc(
 		x := m.vx[vi]
 		y := m.vy[vi]
 		z := m.vz[vi]
+		// Non-finite positions would poison accessor min/max JSON and the BIN payload.
+		if !glb_is_finite(x) || !glb_is_finite(y) || !glb_is_finite(z) {
+			return nil
+		}
 		off := c * 12
 		glb_put_f32(bin, off + 0, x)
 		glb_put_f32(bin, off + 4, y)
@@ -158,9 +208,10 @@ glb_encode :: proc(
 		if len(vnx) >= corners && len(vny) >= corners && len(vnz) >= corners {
 			for c := 0; c < corners; c += 1 {
 				off := pos_len + c * 12
-				glb_put_f32(bin, off + 0, vnx[c])
-				glb_put_f32(bin, off + 4, vny[c])
-				glb_put_f32(bin, off + 8, vnz[c])
+				n := glb_safe_normal(vnx[c], vny[c], vnz[c])
+				glb_put_f32(bin, off + 0, n[0])
+				glb_put_f32(bin, off + 4, n[1])
+				glb_put_f32(bin, off + 8, n[2])
 			}
 			wrote_normals = true
 		}
@@ -171,6 +222,7 @@ glb_encode :: proc(
 			b := [3]f32{m.vx[int(m.idx[t * 3 + 1])], m.vy[int(m.idx[t * 3 + 1])], m.vz[int(m.idx[t * 3 + 1])]}
 			c := [3]f32{m.vx[int(m.idx[t * 3 + 2])], m.vy[int(m.idx[t * 3 + 2])], m.vz[int(m.idx[t * 3 + 2])]}
 			n := glb_face_normal(a, b, c)
+			n = glb_safe_normal(n[0], n[1], n[2])
 			for k := 0; k < 3; k += 1 {
 				off := pos_len + (t * 3 + k) * 12
 				glb_put_f32(bin, off + 0, n[0])
@@ -200,10 +252,10 @@ glb_encode :: proc(
 		`,"materials":[{{"name":"hw_cad_material","doubleSided":true,` +
 		`"pbrMetallicRoughness":{{"baseColorFactor":[%.9g,%.9g,%.9g,%.9g],` +
 		`"metallicFactor":0.1,"roughnessFactor":0.55}}}}]`,
-		base_color[0],
-		base_color[1],
-		base_color[2],
-		base_color[3],
+		color[0],
+		color[1],
+		color[2],
+		color[3],
 	)
 	strings.write_string(&sb, `,"meshes":[{"name":"`)
 	glb_json_escape(&sb, name)
@@ -256,6 +308,10 @@ glb_encode :: proc(
 	bin_total := bin_len + bin_pad
 
 	total := GLB_HEADER_BYTES + GLB_CHUNK_HEADER_BYTES + json_total + GLB_CHUNK_HEADER_BYTES + bin_total
+	// The header stores the file length as u32; refuse anything that would wrap.
+	if total <= 0 || i64(total) > i64(max(u32)) {
+		return nil
+	}
 	out := make([]byte, total, allocator)
 
 	glb_put_u32(out, 0, GLB_MAGIC)
@@ -265,20 +321,16 @@ glb_encode :: proc(
 	glb_put_u32(out, 12, u32(json_total))
 	glb_put_u32(out, 16, GLB_CHUNK_JSON)
 	json_base := 20
-	for i := 0; i < json_len; i += 1 {
-		out[json_base + i] = json_str[i]
-	}
-	for i := 0; i < json_pad; i += 1 {
-		out[json_base + json_len + i] = GLB_PAD_JSON
+	copy(out[json_base:], json_str)
+	for &b in out[json_base + json_len:json_base + json_total] {
+		b = GLB_PAD_JSON
 	}
 
 	bin_hdr := json_base + json_total
 	glb_put_u32(out, bin_hdr, u32(bin_total))
 	glb_put_u32(out, bin_hdr + 4, GLB_CHUNK_BIN)
 	bin_base := bin_hdr + GLB_CHUNK_HEADER_BYTES
-	for i := 0; i < bin_len; i += 1 {
-		out[bin_base + i] = bin[i]
-	}
+	copy(out[bin_base:], bin)
 	// Remaining bin_pad bytes stay zero (already so from make).
 
 	return out

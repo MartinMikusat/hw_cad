@@ -19,7 +19,12 @@ make_box_shell_mesh :: proc(
 ) -> (m: mesh.Tri_Mesh, fid: ir.Feature_Id, err: ir.Eval_Error) {
 	min_xy := min(sx, sy)
 	min_z := sz if open_top else sz * 0.5
-	if !(sx > 0 && sy > 0 && sz > 0 && wall_mm > 0 && 2.0 * wall_mm < min_xy && wall_mm < min_z) {
+	finite_dims :=
+		!math.is_inf(sx, 0) && !math.is_inf(sy, 0) && !math.is_inf(sz, 0) && !math.is_inf(wall_mm, 0) &&
+		!math.is_nan(origin[0]) && !math.is_inf(origin[0], 0) &&
+		!math.is_nan(origin[1]) && !math.is_inf(origin[1], 0) &&
+		!math.is_nan(origin[2]) && !math.is_inf(origin[2], 0)
+	if !finite_dims || !(sx > 0 && sy > 0 && sz > 0 && wall_mm > 0 && 2.0 * wall_mm < min_xy && wall_mm < min_z) {
 		return {}, 0, ir.Eval_Error{
 			kind    = .Param_Out_Of_Range,
 			message = "shell wall thickness must be > 0 and leave a positive interior cavity",
@@ -90,7 +95,8 @@ make_half_torus_shell_mesh :: proc(
 	allocator := context.allocator,
 ) -> (m: mesh.Tri_Mesh, fid: ir.Feature_Id, err: ir.Eval_Error) {
 	inner_r := minor_r - wall_mm
-	if !(major_r > minor_r && inner_r > 0 && wall_mm > 0 && u_segs >= 12 && v_segs >= 6) {
+	finite_dims := !math.is_inf(major_r, 0) && !math.is_inf(minor_r, 0) && !math.is_inf(wall_mm, 0)
+	if !finite_dims || !(major_r > minor_r && inner_r > 0 && wall_mm > 0 && u_segs >= 12 && v_segs >= 6) {
 		return {}, 0, ir.Eval_Error{
 			kind    = .Param_Out_Of_Range,
 			message = "half-torus shell requires major_r > minor_r > wall_mm > 0",

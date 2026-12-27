@@ -12,12 +12,21 @@ step_values :: proc(pa: ^p21.Parsed_Args, span: p21.Span_U32) -> []p21.Value {
 	return pa.values[span.offset:span.offset + span.count]
 }
 
+// `is_pcurve` marks a curve that lives in the parametric (u,v) space of a
+// surrounding surface. Such control points are UV coordinates, not lengths, so
+// they must never receive the file's `length_scale_mm` factor. Passing this flag
+// also resolves them at unit scale so no multiply-then-divide rounding is applied.
 extract_bspline_curve :: proc(
 	f: ^p21.File,
 	ent: ^p21.Entity,
 	scale_mm := 1.0,
 	allocator := context.allocator,
+	is_pcurve := false,
 ) -> (crv: nurbs.Curve, err: string, ok: bool) {
+	// Reject a bad unit scale before it can reach any control point.
+	if !is_pcurve && (!(scale_mm > 0) || math.is_nan(scale_mm) || math.is_inf(scale_mm, 0)) {
+		return {}, fmt.tprintf("B-spline curve requires a positive finite length scale, got %v", scale_mm), false
+	}
 	base_pa, knot_pa, weights_pa: p21.Parsed_Args
 	base, knot_args, weights: []p21.Value
 	if ent.is_complex {
@@ -53,6 +62,11 @@ extract_bspline_curve :: proc(
 		base = args[1:6]
 		knot_pa = base_pa
 		knot_args = args[6:]
+	}
+	// A complex entity that carries neither B_SPLINE_CURVE nor
+	// B_SPLINE_CURVE_WITH_KNOTS leaves both parsed arg sets empty.
+	if base_pa.top.count == 0 || knot_pa.top.count == 0 {
+		return {}, "missing B_SPLINE_CURVE or B_SPLINE_CURVE_WITH_KNOTS arguments", false
 	}
 	if len(base) < 5 || len(knot_args) < 3 {
 		return {}, "missing B_SPLINE_CURVE or B_SPLINE_CURVE_WITH_KNOTS arguments", false
@@ -108,17 +122,20 @@ extract_bspline_curve :: proc(
 		return {}, "empty B-spline parameter domain", false
 	}
 	result.ctrl = make([][3]f64, len(points), allocator)
+	// pcurve control points are UV values: resolve them at unit scale so the
+	// point never picks up (and then has to divide out) the file's length unit.
+	point_scale := 1.0 if is_pcurve else scale_mm
 	for &ref, i in points {
 		if ref.kind != .Ref {
 			return {}, fmt.tprintf("expected CARTESIAN_POINT reference at index %d", i), false
 		}
-		pt, is_2d, resolved := resolve_cartesian_point_any(f, ref.ref_id, scale_mm)
+		pt, is_2d, resolved := resolve_cartesian_point_any(f, ref.ref_id, point_scale)
 		if !resolved {
 			return {}, fmt.tprintf("unresolved CARTESIAN_POINT #%d", ref.ref_id), false
 		}
 		// Keep 2D UV pcurve control points in their unscaled parametric space.
 		if is_2d {
-			inv_s := 1.0 / scale_mm if scale_mm != 0 else 1.0
+			inv_s := 1.0 if is_pcurve else (1.0 / scale_mm if scale_mm != 0 else 1.0)
 			result.ctrl[i] = {pt[0] * inv_s, pt[1] * inv_s, 0.0}
 		} else {
 			result.ctrl[i] = pt

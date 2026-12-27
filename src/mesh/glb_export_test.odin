@@ -263,6 +263,85 @@ test_glb_encode_empty_mesh_is_safe :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_glb_encode_rejects_non_finite_and_escapes_name :: proc(t: ^testing.T) {
+	// Hand-built IEEE-754 payloads keep the test independent of math constant naming.
+	nan := transmute(f32)(u32(0x7FC00000))
+	pos_inf := transmute(f32)(u32(0x7F800000))
+
+	// 1. Non-finite vertex coordinates must be rejected up front: nil, never a bad container.
+	for bad in ([2]f32{nan, pos_inf}) {
+		m := make_box_mesh(f32(10), f32(20), f32(30))
+		m.vx[0] = bad
+		buf := glb_encode(&m)
+		testing.expect(t, buf == nil, "non-finite vertex coordinate must yield a nil buffer")
+		testing.expect_value(t, len(buf), 0)
+		mesh_destroy(&m)
+	}
+
+	m := make_box_mesh(f32(10), f32(20), f32(30))
+	defer mesh_destroy(&m)
+
+	// 2. Non-finite baseColorFactor components fall back to the finite default: the emitted
+	//    JSON must stay strict-JSON parseable (no bare NaN/Inf literals).
+	cbuf := glb_encode(&m, "hw_cad_color", {nan, pos_inf, 0.5, 1.0})
+	defer delete(cbuf)
+	if !testing.expect(t, len(cbuf) > 0, "non-finite base_color must still export") {
+		return
+	}
+	cjson_len := int(le_u32(cbuf, 12))
+	cbody := strings.trim_space(string(cbuf[20:20 + cjson_len]))
+	for needle in ([2]string{"NaN", "Inf"}) {
+		if strings.contains(cbody, needle) {
+			testing.expect(t, false, "glTF JSON must never contain NaN/Inf literals")
+			return
+		}
+	}
+	if _, cerr := json.parse_string(cbody, .JSON, true, context.temp_allocator); !testing.expect(t, cerr == .None, cbody) {
+		return
+	}
+
+	// 3. JSON special characters in the name must be escaped so the document stays valid and
+	//    the name round-trips byte-for-byte.
+	tricky := "a\"b\\c\nd\te\x01f"
+	ebuf := glb_encode(&m, tricky, {0.5, 0.5, 0.5, 1.0}, false)
+	defer delete(ebuf)
+	if !testing.expect(t, len(ebuf) > 0, "special-character name must encode") {
+		return
+	}
+	ejson_len := int(le_u32(ebuf, 12))
+	ebody := strings.trim_space(string(ebuf[20:20 + ejson_len]))
+	for needle in ([4]string{"\\\"", "\\\\", "\\n", "\\u0001"}) {
+		if !testing.expect(t, strings.contains(ebody, needle), "name must escape JSON special characters") {
+			return
+		}
+	}
+	val, perr := json.parse_string(ebody, .JSON, true, context.temp_allocator)
+	if !testing.expect(t, perr == .None, ebody) {
+		return
+	}
+	root, root_ok := val.(json.Object)
+	if !testing.expect(t, root_ok, "escaped glTF document must be a JSON object") {
+		return
+	}
+	nodes_v, has_nodes := root["nodes"]
+	nodes, nodes_ok := nodes_v.(json.Array)
+	if !testing.expect(t, has_nodes && nodes_ok && len(nodes) == 1, "document must declare one node") {
+		return
+	}
+	node_v := nodes[0]
+	node, node_ok := node_v.(json.Object)
+	if !testing.expect(t, node_ok, "node must be an object") {
+		return
+	}
+	name_v, has_name := node["name"]
+	name_str, name_ok := name_v.(json.String)
+	if !testing.expect(t, has_name && name_ok, "node must carry a string name") {
+		return
+	}
+	testing.expect_value(t, string(name_str), tricky)
+}
+
+@(test)
 test_glb_encode_no_leaks :: proc(t: ^testing.T) {
 	src := make_box_mesh(f32(10), f32(20), f32(30))
 	defer mesh_destroy(&src)

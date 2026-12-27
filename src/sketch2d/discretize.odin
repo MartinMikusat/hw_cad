@@ -16,12 +16,29 @@ SPLINE_SEGS_PER_SPAN :: 16
 
 // Arc segment-count clamp: enough curvature resolution, bounded tessellation cost.
 ARC_MIN_SEGMENTS :: 4
-ARC_MAX_SEGMENTS :: 256
+// Clamp is deliberately high: a large-radius arc (e.g. r = 1e6 mm) needs thousands of chords to
+// honor a fine `chordal_mm`, and clamping early would silently break the deflection contract.
+ARC_MAX_SEGMENTS :: 2048
+
+// False for NaN, +Inf and -Inf so geometry rejection is a single explicit test.
+@(private = "file")
+finite_f64 :: proc(x: f64) -> bool {
+	return !(math.is_nan(x) || math.is_inf(x, 0))
+}
+
+@(private = "file")
+finite_pt :: proc(p: [2]f64) -> bool {
+	return finite_f64(p[0]) && finite_f64(p[1])
+}
 
 // Chordal-deflection segment count for a circular arc.
 // Inscribed-polygon sagitta is `r * (1 - cos(dtheta / 2))`, so requiring it to stay within
 // `chordal_mm` bounds each angular step: `dtheta <= 2 * acos(1 - chordal_mm / r)`.
+// Non-finite inputs cannot bound a deflection, so they degenerate to a single chord.
 arc_segment_count :: proc(radius: f64, sweep_rad: f64, chordal_mm: f64) -> int {
+	if !finite_f64(radius) || !finite_f64(sweep_rad) || !finite_f64(chordal_mm) {
+		return 1
+	}
 	r := math.abs(radius)
 	sweep := math.abs(sweep_rad)
 	if r <= 0 || sweep <= 1e-12 {
@@ -53,6 +70,18 @@ discretize_arc :: proc(
 	if out == nil {
 		return
 	}
+	// Reject non-finite geometry and non-positive radius instead of silently mirroring the arc
+	// through the center: `radius < 0` would flip the sweep by 180 degrees.
+	if !finite_pt(center) ||
+	   !finite_f64(radius) ||
+	   !finite_f64(start_rad) ||
+	   !finite_f64(sweep_rad) ||
+	   !finite_f64(chordal_mm) {
+		return
+	}
+	if !(radius > 0) {
+		return
+	}
 	n := arc_segment_count(radius, sweep_rad, chordal_mm)
 	if n <= 1 {
 		append(out, [2]f64{
@@ -78,6 +107,13 @@ discretize_spline :: proc(ctrl: [][2]f64, segs_per_span: int, out: ^[dynamic][2]
 	if out == nil || len(ctrl) == 0 {
 		return
 	}
+	// A single non-finite control point poisons the whole span; reject the segment instead of
+	// emitting NaN vertices downstream.
+	for p in ctrl {
+		if !finite_pt(p) {
+			return
+		}
+	}
 	if len(ctrl) == 1 {
 		append(out, ctrl[0])
 		return
@@ -89,8 +125,15 @@ discretize_spline :: proc(ctrl: [][2]f64, segs_per_span: int, out: ^[dynamic][2]
 	per_span := max(segs_per_span, 1)
 	degree := len(ctrl) - 1
 	samples := per_span * degree
-	scratch := make([][2]f64, degree + 1, out.allocator)
-	defer delete(scratch, out.allocator)
+	// Every quadratic/cubic/quartic Bezier span fits the stack buffer, so the common case costs
+	// zero heap allocations; only pathological high-degree nets fall back to temporaries.
+	stack_buf: [16][2]f64
+	use_stack := degree + 1 <= len(stack_buf)
+	heap_scratch: [][2]f64
+	if !use_stack {
+		heap_scratch = make([][2]f64, degree + 1, context.temp_allocator)
+	}
+	scratch: [][2]f64 = stack_buf[:degree + 1] if use_stack else heap_scratch
 	for i in 0 ..= samples {
 		t := f64(i) / f64(samples)
 		u := 1.0 - t
@@ -105,6 +148,9 @@ discretize_spline :: proc(ctrl: [][2]f64, segs_per_span: int, out: ^[dynamic][2]
 			}
 		}
 		append(out, scratch[0])
+	}
+	if !use_stack {
+		delete(heap_scratch, context.temp_allocator)
 	}
 }
 
@@ -204,6 +250,13 @@ discretize_sketch :: proc(
 		delete(pts)
 		return nil, false
 	}
+	// A closed loop must bound area: after dropping the duplicated closing vertex a 2-point result
+	// is a degenerate sliver, never a valid profile.
+	min_pts := 3 if sk.closed else 2
+	if len(pts) < min_pts {
+		delete(pts)
+		return nil, false
+	}
 	return pts[:], true
 }
 
@@ -216,6 +269,11 @@ triangulate_loops_mm :: proc(
 	allocator := context.allocator,
 ) -> (tris: [][3][2]f64, ok: bool) {
 	if len(loops_mm) == 0 {
+		return nil, false
+	}
+	// A non-positive grid scale cannot map mm to exact integer units; snapping through it would
+	// divide by zero and produce garbage topology.
+	if tol.polygon_scale_inv <= 0 {
 		return nil, false
 	}
 	paths := make(poly.Paths64, len(loops_mm), context.temp_allocator)
@@ -250,7 +308,8 @@ triangulate_loops_mm :: proc(
 
 // Minimal AutoCAD R12/2000 ASCII DXF (millimeters via `$INSUNITS = 4`) with one `LWPOLYLINE`
 // entity per loop. Pure Odin string building; the returned string is caller-owned:
-// `delete(s, allocator)`.
+// `delete(s, allocator)`. The builder's buffer is handed over directly (no copy); `layer` is
+// sanitized so a newline cannot inject a DXF group code, and non-finite loops are skipped.
 export_dxf_ascii :: proc(
 	loops_mm: [][][2]f64,
 	layer := "0",
@@ -258,7 +317,6 @@ export_dxf_ascii :: proc(
 	allocator := context.allocator,
 ) -> string {
 	b := strings.builder_make(allocator)
-	defer strings.builder_destroy(&b)
 
 	strings.write_string(&b, "0\nSECTION\n2\nHEADER\n")
 	strings.write_string(&b, "9\n$ACADVER\n1\nAC1015\n")
@@ -271,12 +329,34 @@ export_dxf_ascii :: proc(
 		if len(loop) < 2 {
 			continue
 		}
-		fmt.sbprintf(&b, "0\nLWPOLYLINE\n8\n%s\n90\n%d\n70\n%d\n", layer, len(loop), flag)
+		finite := true
+		for p in loop {
+			if !finite_pt(p) {
+				finite = false
+				break
+			}
+		}
+		if !finite {
+			continue
+		}
+		strings.write_string(&b, "0\nLWPOLYLINE\n8\n")
+		// Write the layer byte-by-byte with line breaks folded to `_`: group codes are
+		// newline-delimited, so an unsanitized layer name would corrupt the entity stream.
+		for i in 0 ..< len(layer) {
+			c := layer[i]
+			if c == '\r' || c == '\n' {
+				strings.write_byte(&b, '_')
+			} else {
+				strings.write_byte(&b, c)
+			}
+		}
+		fmt.sbprintf(&b, "\n90\n%d\n70\n%d\n", len(loop), flag)
 		for p in loop {
 			fmt.sbprintf(&b, "10\n%.6f\n20\n%.6f\n", p[0], p[1])
 		}
 	}
 
 	strings.write_string(&b, "0\nENDSEC\n0\nEOF\n")
-	return strings.clone(strings.to_string(b), allocator)
+	// Ownership of the builder buffer transfers to the caller: no clone, no destroy.
+	return strings.to_string(b)
 }

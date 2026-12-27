@@ -71,6 +71,116 @@ test_mass_props_box_far_from_origin :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_mass_props_stale_and_nonfinite_bounds_are_ignored :: proc(t: ^testing.T) {
+	// The caller never computed bounds: `bounds_min` stays {0,0,0} (and may even be NaN/Inf) while the
+	// geometry sits 10 m away. The integration must pick its own apex from a real triangle vertex.
+	m := make_box_mesh(10, 20, 30)
+	defer mesh_destroy(&m)
+
+	off: f32 = 10000.0
+	for i in 0 ..< len(m.vx) {
+		m.vx[i] += off
+		m.vy[i] += off
+		m.vz[i] += off
+	}
+	m.bounds_min = [3]f32{0, 0, 0}
+	m.bounds_max = [3]f32{0, 0, 0}
+
+	mp := compute_mass_properties(&m)
+	testing.expect(t, mp.valid, "stale zero bounds must not invalidate the integration")
+	testing.expectf(t, mp_rel_err(mp.volume_mm3, 6000.0) < 1e-4, "stale-bounds volume: got %v want 6000", mp.volume_mm3)
+	testing.expectf(t, mp_rel_err(mp.centroid_mm[0], 10005.0) < 1e-4, "stale-bounds cx: got %v", mp.centroid_mm[0])
+	testing.expectf(t, mp_rel_err(mp.centroid_mm[2], 10015.0) < 1e-4, "stale-bounds cz: got %v", mp.centroid_mm[2])
+
+	// Non-finite bounds are equally untrusted.
+	z: f32 = 0
+	inf := 1 / z
+	m.bounds_min = [3]f32{inf, -inf, inf}
+	m.bounds_max = [3]f32{inf, inf, inf}
+
+	mp2 := compute_mass_properties(&m)
+	testing.expect(t, mp2.valid, "non-finite bounds must not invalidate the integration")
+	testing.expectf(t, mp_rel_err(mp2.volume_mm3, 6000.0) < 1e-4, "inf-bounds volume: got %v want 6000", mp2.volume_mm3)
+	testing.expectf(t, mp_rel_err(mp2.centroid_mm[1], 10010.0) < 1e-4, "inf-bounds cy: got %v", mp2.centroid_mm[1])
+	testing.expect(t, mp_finite(mp2.inertia_com[0][0], mp2.inertia_com[1][1], mp2.inertia_com[2][2]), "inf-bounds inertia must stay finite")
+}
+
+@(test)
+test_mass_props_nonfinite_vertices_are_rejected :: proc(t: ^testing.T) {
+	z: f32 = 0
+	inf := 1 / z
+	nan := inf - inf
+
+	m := make_box_mesh(10, 20, 30)
+	defer mesh_destroy(&m)
+
+	// One corner becomes NaN: every triangle touching it must be dropped, and no NaN may leak into the
+	// volume, centroid or inertia of the surviving shell.
+	m.vx[0] = nan
+	mp := compute_mass_properties(&m)
+	testing.expect(t, mp.valid, "partially non-finite mesh must still integrate its finite triangles")
+	testing.expect(t, mp_finite(mp.volume_mm3, mp.surface_area_mm2, mp.centroid_mm[0]), "volume/area/cx must be finite")
+	testing.expect(t, mp_finite(mp.centroid_mm[1], mp.centroid_mm[2], mp.inertia_com[0][0]), "cy/cz/Ixx must be finite")
+	// Dropping one bottom-face triangle leaves surface area strictly below 2200 mm^2 and finite volume.
+	testing.expectf(t, mp.surface_area_mm2 > 0 && mp.surface_area_mm2 < 2200.0, "poisoned triangle must drop surface area, got %v", mp.surface_area_mm2)
+	testing.expectf(t, mp.volume_mm3 > 0 && mp.volume_mm3 <= 6000.0, "degenerate triangles must not increase volume, got %v", mp.volume_mm3)
+
+	// An Inf corner is rejected the same way.
+	fresh := make_box_mesh(10, 20, 30)
+	defer mesh_destroy(&fresh)
+	fresh.vy[0] = inf
+	mp_inf := compute_mass_properties(&fresh)
+	testing.expect(t, mp_inf.valid, "Inf corner must not invalidate the whole part")
+	testing.expect(t, mp_finite(mp_inf.volume_mm3, mp_inf.centroid_mm[1], mp_inf.inertia_com[1][1]), "Inf corner must not emit non-finite moments")
+
+	// When nothing is finite there is no solid to report.
+	nan_tris := [2][3][3]f32{
+		{{0, 0, 0}, {1, 0, 0}, {1, 1, 0}},
+		{{0, 0, 0}, {1, 1, 0}, {0, 1, 0}},
+	}
+	dead := mesh_from_triangles(nan_tris[:], context.allocator, false)
+	defer mesh_destroy(&dead)
+	for i in 0 ..< len(dead.vx) {
+		dead.vx[i] = nan
+		dead.vy[i] = nan
+		dead.vz[i] = nan
+	}
+	mp_dead := compute_mass_properties(&dead)
+	testing.expect(t, !mp_dead.valid, "all-NaN mesh must be invalid")
+	testing.expect(t, mp_dead.volume_mm3 == 0, "all-NaN mesh must report zero volume")
+}
+
+@(test)
+test_mass_props_micro_part_volume :: proc(t: ^testing.T) {
+	// 1e-3 mm cube = 1e-9 mm^3: a real (if tiny) solid that the old absolute volume floor rejected.
+	m := make_box_mesh(0.001, 0.001, 0.001)
+	defer mesh_destroy(&m)
+
+	mp := compute_mass_properties(&m)
+	testing.expect(t, mp.valid, "micro-part must be reported as valid")
+	testing.expectf(t, mp_rel_err(mp.volume_mm3, 1e-9) < 1e-4, "micro volume: got %v want 1e-9", mp.volume_mm3)
+	testing.expectf(t, mp_rel_err(mp.surface_area_mm2, 6e-6) < 1e-4, "micro area: got %v want 6e-6", mp.surface_area_mm2)
+	testing.expectf(t, mp_rel_err(mp.centroid_mm[0], 5e-4) < 1e-4, "micro cx: got %v", mp.centroid_mm[0])
+	// Ixx = V*(b^2 + c^2)/12 = 1e-9 * 2e-6 / 12.
+	testing.expectf(t, mp_rel_err(mp.inertia_com[0][0], 1e-9 * 2e-6 / 12.0) < 1e-3, "micro Ixx: got %v", mp.inertia_com[0][0])
+}
+
+@(test)
+test_mass_props_flat_sheet_has_no_volume :: proc(t: ^testing.T) {
+	// Two coplanar triangles: surface area exists, signed volume cancels to zero.
+	tris := [2][3][3]f32{
+		{{0, 0, 0}, {1, 0, 0}, {1, 1, 0}},
+		{{0, 0, 0}, {1, 1, 0}, {0, 1, 0}},
+	}
+	m := mesh_from_triangles(tris[:], context.allocator, false)
+	defer mesh_destroy(&m)
+
+	mp := compute_mass_properties(&m)
+	testing.expect(t, !mp.valid, "flat sheet must not report a volume")
+	testing.expectf(t, mp.volume_mm3 == 0, "flat sheet volume must be 0, got %v", mp.volume_mm3)
+}
+
+@(test)
 test_material_estimate_al6061_box :: proc(t: ^testing.T) {
 	m := make_box_mesh(10, 20, 30)
 	defer mesh_destroy(&m)

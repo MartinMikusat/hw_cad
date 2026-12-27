@@ -9,6 +9,48 @@ import la "core:math/linalg"
 // Role: Differential geometry, arc length and signed offsets.
 // Wiring: Uses eval.odin and basis.odin. Only the planar sample slice allocates.
 
+@(private = "file")
+offset_is_finite :: proc(x: f64) -> bool {
+	return !math.is_nan(x) && !math.is_inf(x, 0)
+}
+
+// Knots must be finite and non-decreasing; a NaN knot would silently stall the
+// span walk in `curve_arc_length`.
+@(private = "file")
+offset_knots_valid :: proc(knots: []f64) -> bool {
+	for k, i in knots {
+		if !offset_is_finite(k) {
+			return false
+		}
+		if i > 0 && k < knots[i - 1] {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+offset_ctrl_valid :: proc(ctrl: [][3]f64) -> bool {
+	for p in ctrl {
+		if !offset_is_finite(p[0]) || !offset_is_finite(p[1]) || !offset_is_finite(p[2]) {
+			return false
+		}
+	}
+	return true
+}
+
+// Rational weights must be finite and strictly positive: w <= 0 either flips the
+// denominator sign or makes A4.4 homogeneous division singular.
+@(private = "file")
+offset_weights_valid :: proc(weights: []f64) -> bool {
+	for w in weights {
+		if !offset_is_finite(w) || !(w > 0) {
+			return false
+		}
+	}
+	return true
+}
+
 Surface_Curvature :: struct {
 	E, F, G:   f64, // First fundamental form
 	L, M, N:   f64, // Second fundamental form with normal du x dv
@@ -27,6 +69,12 @@ offset_curve_domain :: proc(c: ^Curve) -> (lo, hi: f64, err: Basis_Error) {
 	if n <= c.degree || len(c.knots) != n + c.degree + 1 ||
 	   (len(c.weights) != 0 && len(c.weights) != n) {
 		return 0, 0, .Invalid_Knots
+	}
+	if !offset_knots_valid(c.knots) || !offset_weights_valid(c.weights) {
+		return 0, 0, .Invalid_Knots
+	}
+	if !offset_ctrl_valid(c.ctrl) {
+		return 0, 0, .Degenerate_Span
 	}
 	lo, hi = c.knots[c.degree], c.knots[n]
 	if !(lo < hi) {
@@ -58,6 +106,10 @@ curve_arc_length :: proc(c: ^Curve, u0, u1: f64, panels := 32) -> (length: f64, 
 				k += 1
 			}
 			b := min(end, c.knots[k])
+			// A NaN/duplicate knot would leave `b <= a` and spin forever here.
+			if !(b > a) || !offset_is_finite(b) {
+				break
+			}
 			half := (b - a) * 0.5
 			sum := 0.0
 			for node, j in nodes {
@@ -93,15 +145,21 @@ curve_param_at_length :: proc(c: ^Curve, target_len: f64, tol := 1e-8) -> (u: f6
 	if target_len >= total {
 		return finish, .None
 	}
+	if !(total > 0) || !offset_is_finite(total) {
+		return start, .Degenerate_Span
+	}
+	// Absolute tolerances below the integration noise floor never converge.
+	eff_tol := max(tol, total * 1e-12)
+	span_len := finish - start
 	lo, hi := start, finish
 	u = lo + (hi - lo) * (target_len / total)
+	travel, travel_err := curve_arc_length(c, start, u)
+	if travel_err != .None {
+		return 0, travel_err
+	}
 	for _ in 0..<64 {
-		travel, travel_err := curve_arc_length(c, start, u)
-		if travel_err != .None {
-			return 0, travel_err
-		}
 		residual := travel - target_len
-		if math.abs(residual) <= tol {
+		if math.abs(residual) <= eff_tol {
 			return u, .None
 		}
 		if residual > 0 {
@@ -114,12 +172,29 @@ curve_param_at_length :: proc(c: ^Curve, target_len: f64, tol := 1e-8) -> (u: f6
 			return 0, eval_err
 		}
 		speed := la.length(d1)
+		prev := u
 		next := lo + (hi - lo) * 0.5
-		if speed > 0 {
+		if speed > 0 && offset_is_finite(speed) {
 			candidate := u - residual / speed
 			if lo < candidate && candidate < hi {
 				next = candidate
 			}
+		}
+		// Re-integrate only the (short) step, not [start, next]: a full 32-panel
+		// rule per Newton iteration dominated this loop.
+		step := math.abs(next - prev)
+		step_panels := 1
+		if span_len > 0 {
+			step_panels = max(1, int(math.ceil(32.0 * step / span_len)))
+		}
+		delta, delta_err := curve_arc_length(c, min(prev, next), max(prev, next), step_panels)
+		if delta_err != .None {
+			return 0, delta_err
+		}
+		if next >= prev {
+			travel += delta
+		} else {
+			travel -= delta
 		}
 		u = next
 	}
@@ -127,12 +202,15 @@ curve_param_at_length :: proc(c: ^Curve, target_len: f64, tol := 1e-8) -> (u: f6
 }
 
 curve_curvature :: proc(c: ^Curve, u: f64) -> (kappa: f64, k_vec: [3]f64, err: Basis_Error) {
+	if !offset_is_finite(u) {
+		return 0, {}, .Degenerate_Span
+	}
 	_, d1, d2, eval_err := curve_eval_derivs(c, u)
 	if eval_err != .None {
 		return 0, {}, eval_err
 	}
 	speed_sq := la.dot(d1, d1)
-	if speed_sq <= 0 {
+	if !(speed_sq > 0) || !offset_is_finite(speed_sq) {
 		return 0, {}, .Degenerate_Span
 	}
 	k_vec = (d2 - d1 * (la.dot(d1, d2) / speed_sq)) / speed_sq
@@ -152,7 +230,9 @@ curve_offset_planar :: proc(
 	if domain_err != .None {
 		return nil, domain_err
 	}
-	if samples < 2 || !(la.dot(plane_normal, plane_normal) > 0) {
+	if samples < 2 || !(la.dot(plane_normal, plane_normal) > 0) || !offset_is_finite(distance) ||
+	   !offset_is_finite(plane_normal[0]) || !offset_is_finite(plane_normal[1]) ||
+	   !offset_is_finite(plane_normal[2]) {
 		return nil, .Degenerate_Span
 	}
 	pts = make([][3]f64, samples, allocator)
@@ -187,6 +267,13 @@ surface_eval_second_derivs :: proc(
 	   len(s.knots_u) != s.nu + s.deg_u + 1 || len(s.knots_v) != s.nv + s.deg_v + 1 ||
 	   (len(s.weights) != 0 && len(s.weights) != len(s.ctrl)) {
 		return {}, {}, {}, {}, {}, {}, .Invalid_Knots
+	}
+	if !offset_knots_valid(s.knots_u) || !offset_knots_valid(s.knots_v) ||
+	   !offset_weights_valid(s.weights) {
+		return {}, {}, {}, {}, {}, {}, .Invalid_Knots
+	}
+	if !offset_ctrl_valid(s.ctrl) {
+		return {}, {}, {}, {}, {}, {}, .Degenerate_Span
 	}
 	bu, bv: [MAX_DERIV + 1][MAX_DEGREE + 1]f64
 	su, eu := basis_derivs(s.knots_u, s.deg_u, u, 2, &bu)
@@ -239,7 +326,9 @@ offset_forms :: proc(du, dv, duu, duv, dvv: [3]f64) -> (sc: Surface_Curvature, n
 	}
 	normal = cross / size
 	det := sc.E * sc.G - sc.F * sc.F
-	if det <= 1e-24 {
+	// det > 1e-24 alone does not imply E > 1e-24 (G can be huge); dividing L / E
+	// below would then overflow into the principal curvatures.
+	if det <= 1e-24 || !(sc.E > 1e-24) {
 		return sc, normal
 	}
 	sc.L = la.dot(normal, duu)
@@ -271,6 +360,9 @@ surface_offset_sample :: proc(
 	s: ^Surface,
 	u, v, distance: f64,
 ) -> (pos, normal: [3]f64, has_norm: bool, err: Basis_Error) {
+	if !offset_is_finite(distance) {
+		return {}, {}, false, .Degenerate_Span
+	}
 	p, du, dv, duu, duv, dvv, eval_err := surface_eval_second_derivs(s, u, v)
 	if eval_err != .None {
 		return {}, {}, false, eval_err

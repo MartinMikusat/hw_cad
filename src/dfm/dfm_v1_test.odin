@@ -88,6 +88,39 @@ test_v1_l_bracket_sharp_concave_corner :: proc(t: ^testing.T) {
 	defer destroy_v1_report(&rep)
 	testing.expect(t, metrics.sharp_concave_edges >= 1, "L-bracket inner corner must report sharp concave edge(s)")
 	testing.expect(t, len(rep.findings) >= 1, "CNC report should warn on sharp concave internal corner")
+
+	// Sheet metal: the concave inner corner AND the convex outer corners are real bends, so
+	// the bend count must not filter on concavity.
+	sheet_rep, sheet_metrics := check_v1_metrics(&m, &b, .Sheet)
+	defer destroy_v1_report(&sheet_rep)
+	testing.expect(t, sheet_metrics.bend_edge_count > 0, "L-bracket folds must count as sheet bends")
+}
+
+// v1_box_metrics builds an axis-aligned box from the origin, runs the v1 checks and returns the
+// metrics (the temp-allocated triangle scratch and both report/mesh/BVH owners are released here).
+v1_box_metrics :: proc(x1, y1, z1: f32, process: Process) -> V1_Metrics {
+	tris := make([dynamic][3][3]f32, 0, 12, context.temp_allocator)
+	v1_make_box_tris(0, 0, 0, x1, y1, z1, &tris)
+	m := mesh.mesh_from_triangles(tris[:], context.allocator, true)
+	defer mesh.mesh_destroy(&m)
+	b := mesh.bvh_build(&m, context.allocator)
+	defer mesh.bvh_destroy(&b)
+	rep, metrics := check_v1_metrics(&m, &b, process)
+	destroy_v1_report(&rep)
+	return metrics
+}
+
+@(test)
+test_v1_edge_classification_scale_invariant :: proc(t: ^testing.T) {
+	// The same 20:10:1 box at 1x and at 1/1000x (40x20x2 mm vs 0.04x0.02x0.002 mm). The
+	// quantized shared-edge grid and the concavity epsilon are derived from the bbox diagonal,
+	// so a micro-part must classify exactly like the macro part instead of degenerating.
+	big := v1_box_metrics(40, 20, 2, .Sheet)
+	small := v1_box_metrics(0.04, 0.02, 0.002, .Sheet)
+	testing.expect_value(t, big.sharp_concave_edges, 0)
+	testing.expect_value(t, small.sharp_concave_edges, 0)
+	testing.expect(t, big.bend_edge_count > 0, "box corners are convex bends and must be counted")
+	testing.expect_value(t, small.bend_edge_count, big.bend_edge_count)
 }
 
 @(test)

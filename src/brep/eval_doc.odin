@@ -87,10 +87,21 @@ evaluate_document :: proc(
 			append(&bodies, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m})
 
 		case .Fillet:
-			if !(p[0] > 0 && p[1] > 0 && p[2] > 0 && p[3] > 0 && 2.0 * p[3] < min(p[0], min(p[1], p[2]))) {
-				return {}, ir.Eval_Error{kind = .Param_Out_Of_Range, feature_id = feat.id, message = "fillet radius must be > 0 and < half of min box dimension"}
+			finite_p := true
+			for pv in p {
+				if pv != pv || pv > 1e15 || pv < -1e15 {
+					finite_p = false
+					break
+				}
+			}
+			if !finite_p || !(p[0] > 0 && p[1] > 0 && p[2] > 0 && p[3] > 0 && 2.0 * p[3] < min(p[0], min(p[1], p[2]))) {
+				return {}, ir.Eval_Error{kind = .Param_Out_Of_Range, feature_id = feat.id, message = "fillet radius must be finite, > 0, and < half of min box dimension"}
 			}
 			m_f := box_all_edges_fillet_mesh(p[0], p[1], p[2], p[3], {p[4], p[5], 0}, 12, allocator)
+			if !m_f.watertight || !(m_f.volume_mm3 > 0) {
+				mesh.mesh_destroy(&m_f)
+				return {}, ir.Eval_Error{kind = .Topology_Invalid, feature_id = feat.id, message = "fillet mesh failed watertightness or volume check"}
+			}
 			append(&bodies, Eval_Body{feature_id = feat.id, label = feat.label, mesh_data = m_f})
 
 		case .Chamfer:

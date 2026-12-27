@@ -58,9 +58,9 @@ V1_Metrics :: struct {
 }
 
 // Scan / classification constants (named so the scan contains no magic numbers).
+// The half-edge scan is a contiguous prefix scan (`t += 1`): striding would skip the partner
+// triangle of a shared edge and silently lose concave/bend edges on dense meshes.
 V1_MAX_EDGE_TRIS :: 100_000 // cap on triangles fed into the half-edge map
-V1_QUANT_INV :: 1000.0 // vertex quantization scale for shared-edge keys
-V1_CONCAVE_EPS :: 1e-4 // side-of-plane epsilon for concave/convex classification
 V1_FLAT_DIHEDRAL_DEG :: 165.0 // upper bound for counting an interior edge as a sheet bend
 V1_AXIS_ALIGN_TOL :: 0.9 // |normal component| treated as axis-aligned planar area
 V1_BED_CONTACT_Z_MM :: 0.25 // centroid z tolerance above bounds_min.z for bed contact
@@ -72,8 +72,23 @@ V1_MIN_TRI_AREA :: 1e-6 // ignore degenerate triangles during thickness sampling
 V1_MIN_ASPECT_EXTENT_MM :: 1e-2 // below this min extent the bbox aspect ratio is meaningless
 V1_THICKNESS_SELF_HITS :: 4.0 // multiples of eps below which a ray hit counts as self/grazing
 
+// Quantization and side-of-plane tolerances are scale-aware (relative to the bbox diagonal), so
+// micro-parts do not collapse their edges onto one grid cell and large fixtures do not lose
+// every concave edge to an absolute micron epsilon. The *_FALLBACK values apply only when the
+// bbox diagonal is non-finite or degenerate.
+V1_QUANT_REL_EPS :: 1e-6 // quantization grid spacing = bbox diagonal * this
+V1_QUANT_INV_MIN :: 1.0 // lowest quantization scale (parts with a kilometre-scale diagonal)
+V1_QUANT_INV_MAX :: 1e6 // highest quantization scale (sub-micron parts)
+V1_QUANT_INV_FALLBACK :: 1000.0 // quantization scale when the bbox diagonal is unusable
+V1_CONCAVE_REL_EPS :: 1e-6 // concave/convex side epsilon = bbox diagonal * this
+V1_CONCAVE_EPS_FALLBACK :: 1e-4 // side epsilon when the bbox diagonal is unusable
+V1_QPT_SAT :: 4_600_000_000_000_000_000 // saturation guard for |coord| * quant_inv -> i64
+
+// Quantized vertex key. i64 fields: with a bbox-relative quantization scale up to 1e6/mm the
+// scaled coordinate can exceed the i32 range on large parts, which would alias distinct
+// vertices onto one key and fabricate shared edges.
 V1_QPt :: struct {
-	x, y, z: i32,
+	x, y, z: i64,
 }
 
 V1_Edge :: struct {
@@ -96,12 +111,57 @@ v1_qpt_less :: proc(a, b: V1_QPt) -> bool {
 	return a.z < b.z
 }
 
+// Quantize one coordinate onto the shared-edge grid. Non-finite inputs and scaled values that
+// would overflow i64 saturate instead of wrapping, so a poisoned vertex can never produce a
+// key that collides with a legitimate neighbour.
+v1_quant_axis :: #force_inline proc(v: f64, s: f64) -> i64 {
+	if v1_non_finite(v) || v1_non_finite(s) {
+		return 0
+	}
+	scaled := v * s
+	if v1_non_finite(scaled) {
+		return 0
+	}
+	if scaled >= f64(V1_QPT_SAT) {
+		return V1_QPT_SAT
+	}
+	if scaled <= -f64(V1_QPT_SAT) {
+		return -V1_QPT_SAT
+	}
+	return i64(math.round(scaled))
+}
+
 v1_quantize :: proc(x, y, z: f32, s: f64) -> V1_QPt {
 	return V1_QPt{
-		x = i32(math.round(f64(x) * s)),
-		y = i32(math.round(f64(y) * s)),
-		z = i32(math.round(f64(z) * s)),
+		x = v1_quant_axis(f64(x), s),
+		y = v1_quant_axis(f64(y), s),
+		z = v1_quant_axis(f64(z), s),
 	}
+}
+
+// Per-triangle attribute slices must cover every triangle read by a scan; a mesh whose derived
+// arrays were not rebuilt would otherwise be read out of bounds.
+v1_tri_attr_count :: #force_inline proc(m: ^mesh.Tri_Mesh) -> int {
+	if m.tri_count <= 0 {
+		return 0
+	}
+	n := min(len(m.nx), len(m.ny))
+	n = min(n, min(len(m.nz), len(m.tri_area)))
+	n = min(n, min(len(m.cx), min(len(m.cy), len(m.cz))))
+	return min(n, m.tri_count)
+}
+
+// Finite-attribute guard for triangles feeding the concavity math.
+v1_tri_finite :: #force_inline proc(m: ^mesh.Tri_Mesh, t: int) -> bool {
+	if t < 0 || t >= m.tri_count {
+		return false
+	}
+	return !v1_non_finite(f64(m.nx[t])) &&
+		!v1_non_finite(f64(m.ny[t])) &&
+		!v1_non_finite(f64(m.nz[t])) &&
+		!v1_non_finite(f64(m.cx[t])) &&
+		!v1_non_finite(f64(m.cy[t])) &&
+		!v1_non_finite(f64(m.cz[t]))
 }
 
 v1_sample_less :: proc(a, b: V1_Thickness_Sample) -> bool {
@@ -153,6 +213,11 @@ v1_sample_sheet_thickness :: proc(
 	out: ^[dynamic]V1_Thickness_Sample,
 ) -> (nominal: f64, min_mm: f64, max_mm: f64, p95_mm: f64) {
 	if b == nil || m.tri_count == 0 {
+		return 0, 0, 0, 0
+	}
+	// Every sample reads tri_area/nx/ny/nz/cx/cy/cz[t]; bail out instead of reading past a
+	// derived array that does not cover tri_count.
+	if v1_tri_attr_count(m) < m.tri_count {
 		return 0, 0, 0, 0
 	}
 	step := 1
@@ -260,9 +325,23 @@ check_v1_metrics :: proc(
 		m.bounds_max[1] - m.bounds_min[1],
 		m.bounds_max[2] - m.bounds_min[2],
 	}
+	diag := math.sqrt(f64(ext[0]) * f64(ext[0]) + f64(ext[1]) * f64(ext[1]) + f64(ext[2]) * f64(ext[2]))
+
+	// Scale-aware tolerances derived from the bbox diagonal, with documented fallbacks for a
+	// non-finite/degenerate bbox. Fixed values misclassify micro-parts (quantized keys collide)
+	// and large fixtures (the side epsilon vanishes next to the part size).
+	quant_inv := V1_QUANT_INV_FALLBACK
+	concave_eps := V1_CONCAVE_EPS_FALLBACK
+	if !v1_non_finite(diag) && diag > 0 {
+		quant_inv = clamp(1.0 / max(diag * V1_QUANT_REL_EPS, V1_QUANT_REL_EPS), V1_QUANT_INV_MIN, V1_QUANT_INV_MAX)
+		concave_eps = max(diag * V1_CONCAVE_REL_EPS, V1_CONCAVE_REL_EPS)
+	}
+
+	// Cap every per-triangle read by the shortest derived SoA slice (mismatch-safe).
+	tri_n := v1_tri_attr_count(m)
 
 	total_area: f64 = 0
-	for t := 0; t < m.tri_count; t += 1 {
+	for t := 0; t < tri_n; t += 1 {
 		total_area += f64(m.tri_area[t])
 	}
 	if total_area <= 0 {
@@ -277,25 +356,29 @@ check_v1_metrics :: proc(
 	depth_to_width := f64(ext[2]) / max(min_xy, V1_MIN_EXTENT_MM)
 
 	// --- Half-edge scan: sharp concave edges (CNC) and bend edges (Sheet) ---
-	edge_step := 1
-	if m.tri_count > V1_MAX_EDGE_TRIS {
-		edge_step = (m.tri_count + V1_MAX_EDGE_TRIS - 1) / V1_MAX_EDGE_TRIS
-	}
-	scan_tris := min(m.tri_count, V1_MAX_EDGE_TRIS)
+	// The scan must be contiguous (`t += 1`): a stride would drop the partner triangle of a
+	// shared edge and silently lose concave/bend edges on meshes above V1_MAX_EDGE_TRIS.
+	scan_tris := min(tri_n, V1_MAX_EDGE_TRIS)
 	// Every scanned triangle contributes at most 3 distinct edges; pre-size so the map does
 	// not rehash while the half-edge scan runs.
 	edge_map := make(map[V1_Edge]V1_Edge_Ref, max(scan_tris * 3 + 16, 16), allocator)
 	defer delete(edge_map)
 
 	max_sharp_concave_deg := 0.0
-	for t := 0; t < m.tri_count; t += edge_step {
+	for t := 0; t < scan_tris; t += 1 {
+		if t * 3 + 2 >= len(m.idx) {
+			break
+		}
 		i0 := m.idx[t * 3 + 0]
 		i1 := m.idx[t * 3 + 1]
 		i2 := m.idx[t * 3 + 2]
+		if int(max(i0, max(i1, i2))) >= len(m.vx) {
+			continue
+		}
 		p := [3]V1_QPt{
-			v1_quantize(m.vx[i0], m.vy[i0], m.vz[i0], V1_QUANT_INV),
-			v1_quantize(m.vx[i1], m.vy[i1], m.vz[i1], V1_QUANT_INV),
-			v1_quantize(m.vx[i2], m.vy[i2], m.vz[i2], V1_QUANT_INV),
+			v1_quantize(m.vx[i0], m.vy[i0], m.vz[i0], quant_inv),
+			v1_quantize(m.vx[i1], m.vy[i1], m.vz[i1], quant_inv),
+			v1_quantize(m.vx[i2], m.vy[i2], m.vz[i2], quant_inv),
 		}
 		pairs := [3][2]V1_QPt{{p[0], p[1]}, {p[1], p[2]}, {p[2], p[0]}}
 		for k in 0 ..< 3 {
@@ -316,6 +399,11 @@ check_v1_metrics :: proc(
 			// Mark evaluated so a third non-manifold triangle on this edge does not double count.
 			edge_map[e] = V1_Edge_Ref{tri = -1, forward = prev.forward}
 
+			// NaN/Inf normals or centroids would poison acos/side tests into bogus bends.
+			if !v1_tri_finite(m, t0) || !v1_tri_finite(m, t1) {
+				continue
+			}
+
 			n0 := [3]f64{f64(m.nx[t0]), f64(m.ny[t0]), f64(m.nz[t0])}
 			n1 := [3]f64{f64(m.nx[t1]), f64(m.ny[t1]), f64(m.nz[t1])}
 			dot_n := n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2]
@@ -330,7 +418,7 @@ check_v1_metrics :: proc(
 			}
 			side0 := d0[0] * n0[0] + d0[1] * n0[1] + d0[2] * n0[2]
 			side1 := -(d0[0] * n1[0] + d0[1] * n1[1] + d0[2] * n1[2])
-			concave := side0 > V1_CONCAVE_EPS && side1 > V1_CONCAVE_EPS
+			concave := side0 > concave_eps && side1 > concave_eps
 
 			if concave && dihedral_deg >= v1.cnc_sharp_concave_deg {
 				metrics.sharp_concave_edges += 1
@@ -338,6 +426,8 @@ check_v1_metrics :: proc(
 					max_sharp_concave_deg = dihedral_deg
 				}
 			}
+			// Sheet metal bends are real bends in the convex AND the concave direction, so the
+			// count deliberately does not filter on `concave` (only the dihedral window).
 			if dihedral_deg >= v1.sheet_bend_min_deg && dihedral_deg <= V1_FLAT_DIHEDRAL_DEG {
 				metrics.bend_edge_count += 1
 			}
@@ -362,12 +452,12 @@ check_v1_metrics :: proc(
 	}
 
 	// --- Planar area ratio, bed contact area, overhang area ratio ---
-	overhang_cos := math.cos(f64(cfg.overhang_max_deg) * math.PI / 180.0)
-	overhang_thresh := -overhang_cos
+	// Match dfm.odin / metal_gpu.odin convention: overhang_max_deg measured from vertical.
+	overhang_thresh := -math.sin(f64(cfg.overhang_max_deg) * math.PI / 180.0)
 	bed_z_limit := f64(m.bounds_min[2]) + V1_BED_CONTACT_Z_MM
 	aligned_area: f64 = 0
 	overhang_area: f64 = 0
-	for t := 0; t < m.tri_count; t += 1 {
+	for t := 0; t < tri_n; t += 1 {
 		area := f64(m.tri_area[t])
 		if area <= 0 { continue }
 		ax := math.abs(f64(m.nx[t]))

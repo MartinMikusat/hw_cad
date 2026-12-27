@@ -6,10 +6,11 @@ import "core:math"
 //       centroid) for closed triangle meshes, plus engineering material mass/cost estimation.
 // Wiring: Depends on Tri_Mesh only; consumed by DFM checks, CLI reports and MCP mass-property tools.
 //
-// Numerics: every triangle contributes one signed tetrahedron (apex at a reference point near the part,
-// e.g. `bounds_min`) so that vertices far from the world origin (10 m fixtures) lose no precision to
-// catastrophic cancellation. Second moments are accumulated about that reference point and then shifted
-// to the exact centroid with the parallel-axis theorem.
+// Numerics: every triangle contributes one signed tetrahedron (apex at a reference point near the part —
+// the first finite triangle vertex, never the caller-provided `bounds_min`) so that vertices far from the
+// world origin (10 m fixtures) lose no precision to catastrophic cancellation. Second moments are
+// accumulated about that reference point and then shifted to the exact centroid with the parallel-axis
+// theorem. Non-finite geometry is rejected instead of poisoning the accumulated moments.
 
 // Engineering material presets with nominal density (g/cm^3) and stock cost (USD per kg).
 Material_Preset :: enum u8 {
@@ -70,8 +71,23 @@ Material_Estimate :: struct {
 	inertia_g_mm2: [3][3]f64,
 }
 
+// True only for three finite (neither NaN nor +-Inf) coordinates.
+@(private)
+mp_finite :: #force_inline proc(x, y, z: f64) -> bool {
+	if math.is_nan(x) || math.is_nan(y) || math.is_nan(z) {
+		return false
+	}
+	return !math.is_inf(x, 0) && !math.is_inf(y, 0) && !math.is_inf(z, 0)
+}
+
+// True when vertex `i` (already bounds-checked against the coordinate arrays) is finite.
+@(private)
+mp_vertex_finite :: #force_inline proc(m: ^Tri_Mesh, i: u32) -> bool {
+	return mp_finite(f64(m.vx[i]), f64(m.vy[i]), f64(m.vz[i]))
+}
+
 // Exact signed-tetrahedron integration over all triangles.
-// Returns valid = false (and all-zero fields) for empty or degenerate (|V| <= 1e-9 mm^3) meshes.
+// Returns valid = false (and all-zero fields) for empty, non-finite or degenerate (sheet-like) meshes.
 compute_mass_properties :: proc(m: ^Tri_Mesh) -> Mass_Properties {
 	res: Mass_Properties
 	tc := len(m.idx) / 3
@@ -81,7 +97,28 @@ compute_mass_properties :: proc(m: ^Tri_Mesh) -> Mass_Properties {
 	}
 
 	// Reference point near the geometry: shifting the tetrahedron apex here avoids precision loss.
-	ref := [3]f64{f64(m.bounds_min[0]), f64(m.bounds_min[1]), f64(m.bounds_min[2])}
+	// `m.bounds_min` is not trusted (zero, stale or non-finite when the caller never computed bounds),
+	// so the apex comes from the first triangle whose three vertex references are in range and finite.
+	ref := [3]f64{}
+	have_ref := false
+	for t in 0 ..< tc {
+		i0 := m.idx[t * 3 + 0]
+		i1 := m.idx[t * 3 + 1]
+		i2 := m.idx[t * 3 + 2]
+		if int(i0) >= vc || int(i1) >= vc || int(i2) >= vc {
+			continue
+		}
+		if !mp_vertex_finite(m, i0) || !mp_vertex_finite(m, i1) || !mp_vertex_finite(m, i2) {
+			continue
+		}
+		ref = [3]f64{f64(m.vx[i0]), f64(m.vy[i0]), f64(m.vz[i0])}
+		have_ref = true
+		break
+	}
+	if !have_ref {
+		// No usable geometry: every triangle is out of range or non-finite.
+		return res
+	}
 
 	vol: f64 = 0
 	area_sum: f64 = 0
@@ -101,6 +138,13 @@ compute_mass_properties :: proc(m: ^Tri_Mesh) -> Mass_Properties {
 			{f64(m.vx[i0]) - ref[0], f64(m.vy[i0]) - ref[1], f64(m.vz[i0]) - ref[2]},
 			{f64(m.vx[i1]) - ref[0], f64(m.vy[i1]) - ref[1], f64(m.vz[i1]) - ref[2]},
 			{f64(m.vx[i2]) - ref[0], f64(m.vy[i2]) - ref[1], f64(m.vz[i2]) - ref[2]},
+		}
+		// Reject NaN/Inf geometry before it poisons every accumulated moment. `ref` is finite, so a
+		// non-finite shifted coordinate means the source vertex itself was non-finite.
+		if !mp_finite(v[0][0], v[0][1], v[0][2]) ||
+		   !mp_finite(v[1][0], v[1][1], v[1][2]) ||
+		   !mp_finite(v[2][0], v[2][1], v[2][2]) {
+			continue
 		}
 
 		// Exact triangle area from the shifted edges (independent of stored caches).
@@ -128,19 +172,28 @@ compute_mass_properties :: proc(m: ^Tri_Mesh) -> Mass_Properties {
 		}
 
 		// Exact tetrahedral second moments:
-		// integral(x_i x_j dV) = det/120 * sum_{k,l} (1 + delta_kl) * v_k[i] * v_l[j]
-		// Diagonal terms double (k == l), off-diagonal terms appear twice (k != l).
+		// integral(x_i x_j dV) = det/120 * sum_{k,l} (1 + delta_kl) * v_k[i] * v_l[j].
+		// The double sum folds into  sum(v_k[i]*v_k[j]) + s[i]*s[j]  where s = v0 + v1 + v2
+		// (81 multiply-adds collapse to 6 per component); the matrix is symmetric, so only i <= j
+		// is evaluated and mirrored after the loop.
+		s0 := v[0][0] + v[1][0] + v[2][0]
+		s1 := v[0][1] + v[1][1] + v[2][1]
+		s2 := v[0][2] + v[1][2] + v[2][2]
+		sv := [3]f64{s0, s1, s2}
+		d120 := det / 120.0
 		for i in 0 ..< 3 {
-			for j in 0 ..< 3 {
-				s: f64 = 0
-				for k in 0 ..< 3 {
-					for l in 0 ..< 3 {
-						w: f64 = 2.0 if k == l else 1.0
-						s += w * v[k][i] * v[l][j]
-					}
-				}
-				m2[i][j] += det * s / 120.0
+			for j in i ..< 3 {
+				m2[i][j] +=
+					d120 *
+					(v[0][i] * v[0][j] + v[1][i] * v[1][j] + v[2][i] * v[2][j] + sv[i] * sv[j])
 			}
+		}
+	}
+
+	// The second-moment tensor is mathematically symmetric: complete the lower triangle exactly.
+	for i in 0 ..< 3 {
+		for j in i + 1 ..< 3 {
+			m2[j][i] = m2[i][j]
 		}
 	}
 
@@ -157,7 +210,19 @@ compute_mass_properties :: proc(m: ^Tri_Mesh) -> Mass_Properties {
 		}
 	}
 
-	if vol <= 1e-9 {
+	// Reject non-finite accumulations (overflowing coordinates) and non-positive volume: those are open
+	// shells or fully cancelled geometry, not solids.
+	if !mp_finite(vol, area_sum, 0) || !(vol > 0) {
+		return res
+	}
+
+	// Degeneracy floor: an absolute allowance keeps legitimate micro-parts (sub-micron features) valid,
+	// while the relative term area^(3/2) * 1e-12 rejects flat sheets whose signed tetrahedra cancel.
+	vol_floor := 1e-18
+	if area_sum > 0 {
+		vol_floor = max(vol_floor, math.sqrt(area_sum * area_sum * area_sum) * 1e-12)
+	}
+	if !(vol > vol_floor) {
 		return res
 	}
 
@@ -193,15 +258,22 @@ estimate_material :: proc(mp: Mass_Properties, preset: Material_Preset) -> Mater
 		return res
 	}
 	info := material_info(preset)
-	if info.density_g_cm3 <= 0 {
+	density := info.density_g_cm3
+	if !mp_finite(density, 0, 0) || !(density > 0) {
 		return res
+	}
+	// A non-finite or negative stock cost is meaningless: report mass/inertia and no cost rather than
+	// propagating a NaN price to the caller.
+	cost_usd_per_kg := info.cost_usd_per_kg
+	if !mp_finite(cost_usd_per_kg, 0, 0) || cost_usd_per_kg < 0 {
+		cost_usd_per_kg = 0
 	}
 
 	// mm^3 -> cm^3 is /1000; density is g/cm^3, so g/mm^3 is density/1000.
-	rho_g_mm3 := info.density_g_cm3 * 0.001
+	rho_g_mm3 := density * 0.001
 	res.mass_g = mp.volume_mm3 * rho_g_mm3
 	res.mass_kg = res.mass_g * 0.001
-	res.est_cost_usd = res.mass_kg * info.cost_usd_per_kg
+	res.est_cost_usd = res.mass_kg * cost_usd_per_kg
 	// Unit-density inertia (mm^5) * g/mm^3 -> g*mm^2.
 	for i in 0 ..< 3 {
 		for j in 0 ..< 3 {
