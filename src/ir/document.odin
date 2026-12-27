@@ -27,42 +27,64 @@ document_init :: proc(doc: ^Document, name: string, tolerance := DEFAULT_TOLERAN
 }
 
 document_destroy :: proc(doc: ^Document) {
-	alloc := doc.params.allocator
-	if alloc.procedure == nil {
-		return
+	// Each field is freed with the allocator that owns it, so a partially initialized document
+	// (some allocators nil) still releases everything it actually allocated.
+	if alloc := doc.params.allocator; alloc.procedure != nil {
+		delete(doc.name, alloc)
+		for p in doc.params {
+			delete(p.key, alloc)
+			delete(p.str_val, alloc)
+			delete(p.unit, alloc)
+		}
+		delete(doc.params)
 	}
-	delete(doc.name, alloc)
-	for p in doc.params {
-		delete(p.key, alloc)
-		delete(p.str_val, alloc)
-		delete(p.unit, alloc)
+	if alloc := doc.expr_ops.allocator; alloc.procedure != nil {
+		delete(doc.expr_ops)
 	}
-	for sk in doc.sketches {
-		delete(sk.name, alloc)
+	if alloc := doc.pts_2d.allocator; alloc.procedure != nil {
+		delete(doc.pts_2d)
 	}
-	for f in doc.features {
-		delete(f.label, alloc)
-		delete(f.ref_path, alloc)
+	if alloc := doc.sketch_segs.allocator; alloc.procedure != nil {
+		delete(doc.sketch_segs)
 	}
-	for m in doc.materials {
-		delete(m.key, alloc)
-		delete(m.process_hint, alloc)
+	if alloc := doc.sketch_ops.allocator; alloc.procedure != nil {
+		delete(doc.sketch_ops)
 	}
-	for n in doc.nodes {
-		delete(n.label, alloc)
+	if alloc := doc.sketches.allocator; alloc.procedure != nil {
+		for sk in doc.sketches {
+			delete(sk.name, alloc)
+		}
+		delete(doc.sketches)
 	}
-	delete(doc.params)
-	delete(doc.expr_ops)
-	delete(doc.pts_2d)
-	delete(doc.sketch_segs)
-	delete(doc.sketch_ops)
-	delete(doc.sketches)
-	delete(doc.feature_deps)
-	delete(doc.features)
-	delete(doc.prov_in_ids)
-	delete(doc.provenance)
-	delete(doc.materials)
-	delete(doc.nodes)
+	if alloc := doc.feature_deps.allocator; alloc.procedure != nil {
+		delete(doc.feature_deps)
+	}
+	if alloc := doc.features.allocator; alloc.procedure != nil {
+		for f in doc.features {
+			delete(f.label, alloc)
+			delete(f.ref_path, alloc)
+		}
+		delete(doc.features)
+	}
+	if alloc := doc.prov_in_ids.allocator; alloc.procedure != nil {
+		delete(doc.prov_in_ids)
+	}
+	if alloc := doc.provenance.allocator; alloc.procedure != nil {
+		delete(doc.provenance)
+	}
+	if alloc := doc.materials.allocator; alloc.procedure != nil {
+		for m in doc.materials {
+			delete(m.key, alloc)
+			delete(m.process_hint, alloc)
+		}
+		delete(doc.materials)
+	}
+	if alloc := doc.nodes.allocator; alloc.procedure != nil {
+		for n in doc.nodes {
+			delete(n.label, alloc)
+		}
+		delete(doc.nodes)
+	}
 	doc^ = {}
 }
 
@@ -347,6 +369,9 @@ document_sketch_hash :: proc(doc: ^Document, sk_id: Sketch_Id) -> u64 {
 	return h
 }
 
+// Mixed into a feature cache key when a declared dependency does not resolve to a known feature.
+MISSING_DEP_TAG :: u64(0x4D49_5353_494E_4744) // "MISSINGD"
+
 document_compute_feature_cache_key :: proc(doc: ^Document, f: Feature) -> u64 {
 	h := hash64_combine(HASH_TAG_CACHE, u64(f.id))
 	h = hash64_combine(h, u64(f.kind))
@@ -367,6 +392,8 @@ document_compute_feature_cache_key :: proc(doc: ^Document, f: Feature) -> u64 {
 		h = hash64_combine(h, u64(dep_id))
 		if idx, ok := document_find_feature(doc, dep_id); ok {
 			h = hash64_combine(h, doc.features[idx].cache_key)
+		} else {
+			h = hash64_combine(h, MISSING_DEP_TAG)
 		}
 	}
 	return h
@@ -440,19 +467,54 @@ document_resolve_selector :: proc(
 		}
 		append(&out, sel.entity_id)
 	case .By_Provenance:
-		deleted := make(map[Entity_Id]bool, 0, context.temp_allocator)
+		// Single forward pass: deletions retire ids, later non-deleted entries re-add them (recreate),
+		// and matched outputs are deduplicated so Created + Modified on one id resolve once.
+		active := make(map[Entity_Id]bool, 0, allocator)
+		defer delete(active)
+		seen_out := make(map[Entity_Id]bool, 0, allocator)
+		defer delete(seen_out)
+		dead_out := make(map[Entity_Id]bool, 0, allocator)
+		defer delete(dead_out)
 		for &entry in doc.provenance {
-			if entry.op == .Deleted && entry.out_id != 0 {
-				deleted[entry.out_id] = true
+			if entry.op == .Deleted {
+				if entry.out_id != 0 {
+					delete_key(&active, entry.out_id)
+					if seen_out[entry.out_id] {
+						dead_out[entry.out_id] = true
+					}
+				} else {
+					// out_id == 0 marks consumed inputs only; retire each named input from active.
+					in_end := min(len(doc.prov_in_ids), int(entry.in_ids.offset) + int(entry.in_ids.count))
+					for ii := int(entry.in_ids.offset); ii < in_end; ii += 1 {
+						delete_key(&active, doc.prov_in_ids[ii])
+					}
+				}
+				continue
 			}
-		}
-		for &entry in doc.provenance {
-			if entry.op == .Deleted || entry.out_id == 0 || deleted[entry.out_id] {
+			if entry.out_id == 0 {
+				continue
+			}
+			active[entry.out_id] = true
+			if seen_out[entry.out_id] {
+				// A recreated id stays matched once; undelete it.
+				delete_key(&dead_out, entry.out_id)
 				continue
 			}
 			if entry.feature_id == sel.feature_id && entry.role_tag == sel.role_tag {
+				seen_out[entry.out_id] = true
 				append(&out, entry.out_id)
 			}
+		}
+		// Drop outputs whose out_id was deleted and never recreated (consumed inputs stay selectable).
+		if len(dead_out) > 0 {
+			write := 0
+			for id in out {
+				if !dead_out[id] {
+					out[write] = id
+					write += 1
+				}
+			}
+			resize(&out, write)
 		}
 	}
 	if len(out) == 0 {
@@ -497,7 +559,10 @@ document_add_node :: proc(
 	explode_vec := [3]f64{0, 0, 0},
 ) -> Node_Id {
 	alloc := doc.nodes.allocator
-	parent_id := doc.nodes[parent - 1].id if (parent > 0 && int(parent) <= len(doc.nodes)) else Node_Id(0)
+	if parent > 0 && int(parent) > len(doc.nodes) {
+		return 0
+	}
+	parent_id := doc.nodes[parent - 1].id if parent > 0 else Node_Id(0)
 	id := derive_node_id(parent_id, label, u32(len(doc.nodes)))
 	append(&doc.nodes, Assembly_Node{
 		id           = id,
@@ -555,8 +620,12 @@ document_validate_spans :: proc(doc: ^Document) -> Eval_Error {
 		}
 		deps_end := int(f.deps.offset) + int(f.deps.count)
 		for di := int(f.deps.offset); di < deps_end; di += 1 {
-			if doc.feature_deps[di] == 0 {
+			dep_id := doc.feature_deps[di]
+			if dep_id == 0 {
 				return Eval_Error{kind = .Topology_Invalid, feature_id = f.id, message = "feature dependency id is 0"}
+			}
+			if dep_id == f.id {
+				return Eval_Error{kind = .Topology_Invalid, feature_id = f.id, message = "feature depends on itself"}
 			}
 		}
 	}
@@ -569,14 +638,69 @@ document_validate_spans :: proc(doc: ^Document) -> Eval_Error {
 			}
 		}
 	}
+	// Third pass: reject dependency cycles via a Kahn topological sort over the resolved graph.
+	n_feats := len(doc.features)
+	feat_index := make(map[Feature_Id]int, n_feats, context.temp_allocator)
+	defer delete(feat_index)
+	for f, fi in doc.features {
+		feat_index[f.id] = fi
+	}
+	indeg := make([]int, n_feats, context.temp_allocator)
+	defer delete(indeg, context.temp_allocator)
+	dependents := make([dynamic][dynamic]int, 0, context.temp_allocator)
+	defer {
+		for d in dependents {
+			delete(d)
+		}
+		delete(dependents)
+	}
+	for _ in 0 ..< n_feats {
+		append(&dependents, make([dynamic]int, 0, context.temp_allocator))
+	}
+	for f, fi in doc.features {
+		deps_end := int(f.deps.offset) + int(f.deps.count)
+		for di := int(f.deps.offset); di < deps_end; di += 1 {
+			dep_idx := feat_index[doc.feature_deps[di]]
+			append(&dependents[dep_idx], fi)
+			indeg[fi] += 1
+		}
+	}
+	queue := make([dynamic]int, 0, context.temp_allocator)
+	defer delete(queue)
+	for i in 0 ..< n_feats {
+		if indeg[i] == 0 {
+			append(&queue, i)
+		}
+	}
+	visited := 0
+	head := 0
+	for head < len(queue) {
+		u := queue[head]
+		head += 1
+		visited += 1
+		for v in dependents[u] {
+			indeg[v] -= 1
+			if indeg[v] == 0 {
+				append(&queue, v)
+			}
+		}
+	}
+	if visited != n_feats {
+		return Eval_Error{kind = .Topology_Invalid, message = "feature dependency graph contains a cycle"}
+	}
 	for &p in doc.provenance {
 		if u64(p.in_ids.offset) + u64(p.in_ids.count) > u64(len(doc.prov_in_ids)) {
 			return Eval_Error{kind = .Topology_Invalid, message = "provenance in_ids span out of bounds"}
 		}
 	}
-	for &n in doc.nodes {
-		if n.parent > 0 && int(n.parent) > len(doc.nodes) {
-			return Eval_Error{kind = .Topology_Invalid, message = "assembly node parent index out of bounds"}
+	for &n, ni in doc.nodes {
+		if n.parent > 0 {
+			if int(n.parent) > len(doc.nodes) {
+				return Eval_Error{kind = .Topology_Invalid, message = "assembly node parent index out of bounds"}
+			}
+			if int(n.parent) - 1 >= ni {
+				return Eval_Error{kind = .Topology_Invalid, message = "assembly node parent must reference an earlier node"}
+			}
 		}
 		if n.material_idx != 0 && int(n.material_idx) >= len(doc.materials) {
 			return Eval_Error{kind = .Topology_Invalid, message = "assembly node material index out of bounds"}

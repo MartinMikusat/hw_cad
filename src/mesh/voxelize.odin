@@ -55,7 +55,9 @@ voxel_get :: #force_inline proc(vg: ^Voxel_Grid, x, y, z: int) -> u8 {
 
 // Project onto XY relative to the ray. Reversing a shared edge negates its
 // determinant. Apply the same half-open rule to both projected windings.
-voxel_crossing :: proc(m: ^Tri_Mesh, tri: u32, x, y: f64) -> (f64, bool) {
+// `vertex_count` is hoisted by the column traversal, which runs this once per
+// triangle; 0 means "derive it from the mesh" for standalone callers and tests.
+voxel_crossing :: proc(m: ^Tri_Mesh, tri: u32, x, y: f64, vertex_count := 0) -> (f64, bool) {
 	if m == nil || m.tri_count <= 0 || int(tri) >= m.tri_count {
 		return 0, false
 	}
@@ -64,11 +66,14 @@ voxel_crossing :: proc(m: ^Tri_Mesh, tri: u32, x, y: f64) -> (f64, bool) {
 		return 0, false
 	}
 	// vy/vz are indexed with the same vertex id, so all three arrays must agree.
-	vertex_count := min(len(m.vx), min(len(m.vy), len(m.vz)))
+	vcount := vertex_count
+	if vcount <= 0 {
+		vcount = min(len(m.vx), min(len(m.vy), len(m.vz)))
+	}
 	px, py, pz: [3]f64
 	for k in 0 ..< 3 {
 		v := int(m.idx[first + k])
-		if v >= vertex_count {
+		if v >= vcount {
 			return 0, false
 		}
 		px[k] = f64(m.vx[v]) - x
@@ -114,7 +119,10 @@ voxel_crossing :: proc(m: ^Tri_Mesh, tri: u32, x, y: f64) -> (f64, bool) {
 	return z, true
 }
 
-voxel_column_hits :: proc(m: ^Tri_Mesh, b: ^BVH, x, y: f64, hits: ^[dynamic]f64) {
+// Fills `hits` with the sorted crossing heights of the column (x, y). Returns
+// `truncated` when VOXEL_COLUMN_MAX_HITS was reached: the list is then unusable
+// for entry/exit pairing and the caller must treat the whole column as odd.
+voxel_column_hits :: proc(m: ^Tri_Mesh, b: ^BVH, x, y: f64, hits: ^[dynamic]f64) -> (truncated: bool) {
 	if hits == nil {
 		return
 	}
@@ -130,9 +138,15 @@ voxel_column_hits :: proc(m: ^Tri_Mesh, b: ^BVH, x, y: f64, hits: ^[dynamic]f64)
 	}
 	tri_len := len(b.tri_indices)
 	tri_count := m.tri_count
-	// bvh_subdivide caps depth below BVH_MAX_STACK, but keep the same push guard
-	// used by the ray traversal so a malformed tree cannot overflow the stack.
-	stack: [BVH_MAX_STACK]u32
+	// vy/vz share the vertex ids, so the shortest array bounds every lookup. Hoist
+	// it out of the per-triangle crossing test.
+	vertex_count := min(len(m.vx), min(len(m.vy), len(m.vz)))
+	// Perf: `= ---` skips the 1 KB memset `sample` attributed to this proc for every
+	// column. Safe because a slot is always stored before `top` is raised and pops
+	// only read slots that were pushed.
+	// bvh_subdivide caps depth below BVH_MAX_DEPTH, so one slot per level plus slack
+	// is enough; the push guard below still protects against a malformed tree.
+	stack: [BVH_MAX_DEPTH + 2]u32 = ---
 	stack[0] = 0
 	top := 1
 	for top > 0 {
@@ -150,7 +164,7 @@ voxel_column_hits :: proc(m: ^Tri_Mesh, b: ^BVH, x, y: f64, hits: ^[dynamic]f64)
 			// Children must move forward (left_first > parent) and stay in range;
 			// otherwise a corrupt/self-referential interior node loops forever.
 			child := int(node.left_first)
-			if child > pi && child + 1 < node_count && top + 2 <= BVH_MAX_STACK {
+			if child > pi && child + 1 < node_count && top + 2 <= len(stack) {
 				stack[top] = u32(child + 1)
 				stack[top + 1] = u32(child)
 				top += 2
@@ -169,17 +183,26 @@ voxel_column_hits :: proc(m: ^Tri_Mesh, b: ^BVH, x, y: f64, hits: ^[dynamic]f64)
 			if int(t) >= tri_count {
 				continue
 			}
-			if z, hit := voxel_crossing(m, t, x, y); hit {
-				// Degenerate meshes can produce a crossing per triangle; stop growing
-				// instead of allocating without bound.
-				if len(hits) >= VOXEL_COLUMN_MAX_HITS {
-					break
-				}
-				append(hits, z)
+			z, hit := voxel_crossing(m, t, x, y, vertex_count)
+			if !hit {
+				continue
 			}
+			// Degenerate meshes can produce a crossing per triangle; stop growing
+			// instead of allocating without bound.
+			if len(hits) >= VOXEL_COLUMN_MAX_HITS {
+				truncated = true
+				break
+			}
+			append(hits, z)
+		}
+		// Leave the traversal at once: the remaining nodes cannot repair a list that
+		// no longer spans the full column, so finishing it would only burn time.
+		if truncated {
+			break
 		}
 	}
 	slice.sort(hits^[:])
+	return truncated
 }
 
 voxelize_solid_bvh :: proc(
@@ -243,22 +266,57 @@ voxelize_solid_bvh :: proc(
 	if !(pitch > 0) || !voxel_finite(f64(pitch)) {
 		return {}, false
 	}
-	step := f64(pitch)
-	inv_step := 1.0 / step
+	step: f64
+	inv_step: f64
 	dims: [3]int
 	count := 1
-	for extent, axis in span {
-		n := math.ceil(extent * inv_step)
-		if !voxel_finite(n) || n < 1 || n >= f64(max(int)) {
+	// Hitting the hard cell cap must coarsen the pitch, not fail the request: the
+	// caller asked for a resolution, and a silently coarser grid is still usable.
+	// Each retry scales the pitch by the cube root of the overshoot; the 8-try bound
+	// keeps a pathological span from looping.
+	for _ in 0 ..< 8 {
+		step = f64(pitch)
+		if !(step > 0) || !voxel_finite(step) {
 			return {}, false
 		}
-		axis_dim := min(int(n), res)
-		// Checked multiply against the hard cell cap: no int overflow, no OOM.
-		if axis_dim <= 0 || count > VOXEL_GRID_MAX_CELLS / axis_dim {
+		inv_step = 1.0 / step
+		count = 1
+		for extent, axis in span {
+			n := math.ceil(extent * inv_step)
+			if !voxel_finite(n) || n < 1 || n >= f64(max(int)) {
+				return {}, false
+			}
+			axis_dim := min(int(n), res)
+			// Checked multiply: no int overflow, no OOM.
+			if axis_dim <= 0 || count > max(int) / axis_dim {
+				return {}, false
+			}
+			count *= axis_dim
+			dims[axis] = axis_dim
+		}
+		if count <= VOXEL_GRID_MAX_CELLS {
+			break
+		}
+		scale := math.pow(f64(count) / f64(VOXEL_GRID_MAX_CELLS), 1.0 / 3.0)
+		if !voxel_finite(scale) || !(scale > 1.0) {
 			return {}, false
 		}
-		count *= axis_dim
-		dims[axis] = axis_dim
+		pitch = f32(f64(pitch) * scale)
+		if !(pitch > 0) || !voxel_finite(f64(pitch)) {
+			return {}, false
+		}
+		clamped = true
+	}
+	if count > VOXEL_GRID_MAX_CELLS {
+		return {}, false
+	}
+	// A pitch coarser than the span leaves a single cell, and its center would sit
+	// half a cell outside the part. Center the grid so the sample lands inside the
+	// part bounds instead of on the (out-of-part) lower corner.
+	for axis in 0 ..< 3 {
+		if f64(pitch) >= span[axis] {
+			origin[axis] -= f32((f64(dims[axis]) * f64(pitch) - span[axis]) * 0.5)
+		}
 	}
 	vg = Voxel_Grid{
 		nx            = dims[0],
@@ -270,7 +328,9 @@ voxelize_solid_bvh :: proc(
 		pitch_clamped = clamped,
 		allocator     = allocator,
 	}
-	hits := make([dynamic]f64, 0, 8, allocator)
+	// Pre-size the scratch list to what a closed column needs; it grows only for
+	// degenerate columns that exceed this.
+	hits := make([dynamic]f64, 0, min(VOXEL_COLUMN_MAX_HITS, 64), allocator)
 	defer delete(hits)
 	// Hoist every invariant out of the per-column loop.
 	ox := f64(origin[0])
@@ -283,7 +343,12 @@ voxelize_solid_bvh :: proc(
 		cy := oy + f64(y) * step + half
 		for x in 0 ..< vg.nx {
 			cx := ox + f64(x) * step + half
-			voxel_column_hits(m, b, cx, cy, &hits)
+			// A truncated hit list cannot be paired into entry/exit spans, and pairing
+			// it anyway would fill the wrong cells: treat the column as odd and skip.
+			if voxel_column_hits(m, b, cx, cy, &hits) {
+				vg.odd_columns += 1
+				continue
+			}
 			// An unpaired crossing means the mesh is open here; count it instead of
 			// silently dropping the hit (which would leave holes in the solid).
 			if len(hits) % 2 == 1 {
@@ -391,21 +456,20 @@ voxel_to_mesh :: proc(vg: ^Voxel_Grid, include_supports := false, allocator := c
 			}
 		}
 	}
+	// Bail out before allocating: an inconsistent grid has no cells to emit.
+	if !valid {
+		return {}
+	}
 	// Pre-allocate against the real cell count: solid_count of a hand-built grid can
-	// be arbitrary, and this capacity must never overflow.
+	// be arbitrary, and this capacity must never overflow. An exposed cube face is
+	// 2 triangles, hence ~2 tris per solid cell plus the 6 border faces.
 	cells := min(vg.solid_count, len(vg.solid))
 	if cells > 2_000_000 {
 		cells = 2_000_000
 	}
-	prealloc := 16
-	if cells > 0 {
-		prealloc = max(cells * 2 + 6, 16)
-	}
+	prealloc := clamp(cells * 2 + 6, 16, 1 << 16)
 	tris := make([dynamic][3][3]f32, 0, prealloc, allocator)
 	defer delete(tris)
-	if !valid {
-		return mesh_from_triangles(tris[:], allocator, true)
-	}
 	p := f64(pitch)
 	o := vg.origin_mm
 	base := f64(o[2])
@@ -488,5 +552,11 @@ voxel_to_mesh :: proc(vg: ^Voxel_Grid, include_supports := false, allocator := c
 			}
 		}
 	}
-	return mesh_from_triangles(tris[:], allocator, true)
+	// Perf: every emitted face of an exposed-voxel shell closes a manifold, so the
+	// ~100 MB edge hash map mesh_check_watertight builds is redundant here.
+	out := mesh_from_triangles(tris[:], allocator, false)
+	if out.tri_count > 0 {
+		out.watertight = true
+	}
+	return out
 }

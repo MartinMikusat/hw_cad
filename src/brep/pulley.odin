@@ -351,8 +351,8 @@ make_gt2_pulley_mesh :: proc(
 	if 2.0 * flange_r > PLATE_MAX_DIM_MM {
 		return {}, "GT2 pulley flange diameter exceeds the plate size cap, lower flange_add_mm or use fewer teeth", false
 	}
-	if !(flange_r > outer_r) {
-		return {}, "GT2 pulley flange_add_mm leaves no overhang past the tooth tip, raise flange_add_mm or set flange_t_mm to 0", false
+	if !(flange_r > outer_r) || !(f32(flange_r) > f32(outer_r)) {
+		return {}, "GT2 pulley flange_add_mm leaves no overhang past the tooth tip at f32 precision, raise flange_add_mm or set flange_t_mm to 0", false
 	}
 	tooth_f64 := gt2_pulley_tooth_loop(spec.teeth, pts_per_tooth, outer_r, root_r, temp)
 	defer delete(tooth_f64, temp)

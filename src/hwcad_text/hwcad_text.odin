@@ -125,8 +125,13 @@ format :: proc(doc: ^ir.Document, allocator := context.allocator) -> string {
 	// rescanning doc.features (linear `document_find_feature`) for every reference.
 	label_by_id := make(map[ir.Feature_Id]string, len(doc.features), context.temp_allocator)
 	defer delete(label_by_id)
-	for f in doc.features {
+	// Feature index per id: dependency labels only resolve to earlier-declared features, so
+	// forward/self dependencies must be emitted as `#<id>` to round-trip through `parse`.
+	feature_index_by_id := make(map[ir.Feature_Id]int, len(doc.features), context.temp_allocator)
+	defer delete(feature_index_by_id)
+	for f, fi in doc.features {
 		label_by_id[f.id] = f.label
+		feature_index_by_id[f.id] = fi
 	}
 
 	strings.write_string(&b, "doc ")
@@ -184,7 +189,7 @@ format :: proc(doc: ^ir.Document, allocator := context.allocator) -> string {
 		strings.write_byte(&b, '\n')
 	}
 
-	for f in doc.features {
+	for f, fi in doc.features {
 		strings.write_string(&b, "feature ")
 		write_quoted(&b, f.label)
 		strings.write_byte(&b, ' ')
@@ -217,10 +222,13 @@ format :: proc(doc: ^ir.Document, allocator := context.allocator) -> string {
 					continue
 				}
 				dep_id := doc.feature_deps[int(i)]
-				if dep_label, ok := label_by_id[dep_id]; ok {
+				dep_label, has_label := label_by_id[dep_id]
+				dep_index, has_index := feature_index_by_id[dep_id]
+				if has_label && has_index && dep_index < fi {
 					write_quoted(&b, dep_label)
 				} else {
-					// Unresolvable id: keep it verbatim instead of fabricating a label.
+					// Unresolvable, self or forward id: keep it verbatim instead of fabricating a
+					// label, because `parse` only resolves labels declared earlier.
 					strings.write_byte(&b, '#')
 					write_uint(&b, u64(dep_id))
 				}
@@ -230,18 +238,20 @@ format :: proc(doc: ^ir.Document, allocator := context.allocator) -> string {
 	}
 
 	for n in doc.nodes {
-		feat_label := ""
-		if n.body_feature != 0 {
-			if label, ok := label_by_id[n.body_feature]; ok {
-				feat_label = label
-			}
-		}
 		strings.write_string(&b, "node ")
 		write_quoted(&b, n.label)
 		strings.write_string(&b, " parent=")
 		write_uint(&b, u64(n.parent))
 		strings.write_string(&b, " feature=")
-		write_quoted(&b, feat_label)
+		if n.body_feature == 0 {
+			write_quoted(&b, "")
+		} else if feat_label, ok := label_by_id[n.body_feature]; ok {
+			write_quoted(&b, feat_label)
+		} else {
+			// Unresolvable feature id: keep it verbatim so parse(format(doc)) preserves it.
+			strings.write_byte(&b, '#')
+			write_uint(&b, u64(n.body_feature))
+		}
 		strings.write_string(&b, " mat=")
 		write_uint(&b, u64(n.material_idx))
 		strings.write_byte(&b, '\n')
@@ -250,33 +260,28 @@ format :: proc(doc: ^ir.Document, allocator := context.allocator) -> string {
 }
 
 // Advances past one raw token body: everything up to unquoted whitespace, skipping quoted
-// regions (with escapes) so `ref="my file.step"` stays a single token.
-scan_field :: proc(line: string, start: int) -> int {
+// regions (with escapes) so `ref="my file.step"` stays a single token. `closed` is false when a
+// quoted region has no closing quote.
+scan_field :: proc(line: string, start: int) -> (end: int, closed: bool) {
 	i := start
 	n := len(line)
 	for i < n && line[i] != ' ' && line[i] != '\t' && line[i] != '\r' {
 		if line[i] == '"' {
-			i += 1
-			for i < n && line[i] != '"' {
-				if line[i] == '\\' && i + 1 < n {
-					i += 1
-				}
-				i += 1
+			next, ok := scan_quoted(line, i)
+			if !ok {
+				return n, false
 			}
-			if i < n {
-				i += 1
-			}
+			i = next
 			continue
 		}
 		i += 1
 	}
-	return i
+	return i, true
 }
 
-scan_quoted :: proc(line: string, start: int) -> int {
-	i := start
+scan_quoted :: proc(line: string, start: int) -> (end: int, closed: bool) {
+	i := start + 1
 	n := len(line)
-	i += 1
 	for i < n && line[i] != '"' {
 		if line[i] == '\\' && i + 1 < n {
 			i += 1
@@ -284,15 +289,17 @@ scan_quoted :: proc(line: string, start: int) -> int {
 		i += 1
 	}
 	if i < n {
-		i += 1
+		return i + 1, true
 	}
-	return i
+	return n, false
 }
 
-// Splits one .hwcad line into raw field tokens. Quotes stay in the token text so quoted scalars
-// survive embedded spaces and escapes; values are decoded with `unquote` at the use site.
-tokenize_line :: proc(line: string, allocator := context.temp_allocator) -> [dynamic]string {
-	toks := make([dynamic]string, allocator)
+// Splits one .hwcad line into raw field tokens, reusing `toks` (cleared first). Quotes stay in
+// the token text so quoted scalars survive embedded spaces and escapes; values are decoded with
+// `unquote` at the use site. Returns `unterminated = true` when a quoted region has no closing
+// quote; the raw token is still emitted so structural errors can be reported first.
+tokenize_line :: proc(line: string, toks: ^[dynamic]string) -> (unterminated: bool) {
+	clear(toks)
 	i := 0
 	n := len(line)
 	for i < n {
@@ -300,13 +307,17 @@ tokenize_line :: proc(line: string, allocator := context.temp_allocator) -> [dyn
 		if i >= n || line[i] == '#' { break }
 		start := i
 		if line[i] == '"' {
-			i = scan_quoted(line, i)
+			next, closed := scan_quoted(line, i)
+			if !closed { unterminated = true }
+			i = next
 		} else {
-			i = scan_field(line, i)
+			next, closed := scan_field(line, i)
+			if !closed { unterminated = true }
+			i = next
 		}
 		// Keep spaced expressions in one source slice up to the next field.
-		is_param := len(toks) == 3 && toks[0] == "param"
-		is_args := len(toks) >= 3 && toks[0] == "feature" && strings.has_prefix(line[start:i], "p=")
+		is_param := len(toks^) == 3 && toks^[0] == "param"
+		is_args := len(toks^) >= 3 && toks^[0] == "feature" && strings.has_prefix(line[start:i], "p=")
 		if is_param || is_args {
 			for i < n {
 				next := i
@@ -318,12 +329,14 @@ tokenize_line :: proc(line: string, allocator := context.temp_allocator) -> [dyn
 					   strings.has_prefix(field, "unit=") { break }
 				} else if strings.has_prefix(field, "sketch=") || strings.has_prefix(field, "ref=") ||
 				          strings.has_prefix(field, "deps=") { break }
-				i = scan_field(line, next)
+				fend, fclosed := scan_field(line, next)
+				if !fclosed { unterminated = true }
+				i = fend
 			}
 		}
-		append(&toks, line[start:i])
+		append(toks, line[start:i])
 	}
-	return toks
+	return unterminated
 }
 
 strip_quotes :: proc(s: string) -> string {
@@ -386,7 +399,7 @@ split_fields :: proc(s: string, allocator := context.temp_allocator) -> [dynamic
 			}
 			i += 1
 		}
-		append(&out, s[start:i])
+		append(&out, strings.trim_space(s[start:i]))
 		if i >= n { break }
 		i += 1
 	}
@@ -556,26 +569,38 @@ parse_statement :: proc(
 		doc.name = strings.clone(name, doc.params.allocator)
 	case "tolerance":
 		if len(toks) < 2 { return perr(line_no, "tolerance requires at least one field") }
+		seen_linear := false
+		seen_angular := false
+		seen_chordal := false
+		seen_scale := false
 		for tok in toks[1:] {
 			if strings.has_prefix(tok, "linear=") {
+				if seen_linear { return perr(line_no, "duplicate tolerance field 'linear='") }
+				seen_linear = true
 				v, ok := strconv.parse_f64(tok[len("linear="):])
 				if !ok || !is_finite_f64(v) || v <= 0 {
 					return perr(line_no, "linear tolerance must be finite and > 0")
 				}
 				doc.tolerance.linear_mm = v
 			} else if strings.has_prefix(tok, "angular=") {
+				if seen_angular { return perr(line_no, "duplicate tolerance field 'angular='") }
+				seen_angular = true
 				v, ok := strconv.parse_f64(tok[len("angular="):])
 				if !ok || !is_finite_f64(v) || v <= 0 {
 					return perr(line_no, "angular tolerance must be finite and > 0")
 				}
 				doc.tolerance.angular_rad = v
 			} else if strings.has_prefix(tok, "chordal=") {
+				if seen_chordal { return perr(line_no, "duplicate tolerance field 'chordal='") }
+				seen_chordal = true
 				v, ok := strconv.parse_f64(tok[len("chordal="):])
 				if !ok || !is_finite_f64(v) || v <= 0 {
 					return perr(line_no, "chordal tolerance must be finite and > 0")
 				}
 				doc.tolerance.chordal_mm = v
 			} else if strings.has_prefix(tok, "scale=") {
+				if seen_scale { return perr(line_no, "duplicate tolerance field 'scale='") }
+				seen_scale = true
 				v, ok := strconv.parse_i64(tok[len("scale="):])
 				if !ok || v <= 0 { return perr(line_no, "polygon scale must be a positive integer") }
 				doc.tolerance.polygon_scale_inv = v
@@ -651,7 +676,13 @@ parse_statement :: proc(
 				return perr(line_no, fmt.tprintf("unknown material field '%s'", tok))
 			}
 		}
-		_ = ir.document_add_material(doc, unquote(toks[1]), color, density, proc_hint)
+		mat_key := unquote(toks[1])
+		for m in doc.materials {
+			if m.key == mat_key {
+				return perr(line_no, fmt.tprintf("duplicate material key '%s'", mat_key))
+			}
+		}
+		_ = ir.document_add_material(doc, mat_key, color, density, proc_hint)
 	case "feature":
 		if len(toks) < 3 { return perr(line_no, "feature requires label and kind") }
 		label := unquote(toks[1])
@@ -663,6 +694,7 @@ parse_statement :: proc(
 
 		params: [6]f64
 		have_params := false
+		have_deps := false
 		sketch_id := ir.Sketch_Id(0)
 		ref_path := ""
 		deps := make([dynamic]ir.Feature_Id, context.temp_allocator)
@@ -693,7 +725,8 @@ parse_statement :: proc(
 			} else if strings.has_prefix(tok, "ref=") {
 				ref_path = unquote(tok[len("ref="):])
 			} else if strings.has_prefix(tok, "deps=") {
-				if len(deps) > 0 { return perr(line_no, "duplicate deps= list") }
+				if have_deps { return perr(line_no, "duplicate deps= list") }
+				have_deps = true
 				elems := split_fields(tok[len("deps="):])
 				for elem in elems {
 					dep_id: ir.Feature_Id
@@ -741,16 +774,29 @@ parse_statement :: proc(
 			if strings.has_prefix(tok, "parent=") {
 				v, ok := strconv.parse_u64(tok[len("parent="):])
 				if !ok || v > MAX_U32 { return perr(line_no, "invalid node parent (must fit u32)") }
+				if v > u64(len(doc.nodes)) {
+					return perr(line_no, fmt.tprintf("node parent %d must be 0 or an earlier node index (<= %d)", v, len(doc.nodes)))
+				}
 				parent = u32(v)
 			} else if strings.has_prefix(tok, "feature=") {
-				fl := unquote(tok[len("feature="):])
-				if len(fl) == 0 {
-					feat_id = ir.Feature_Id(0)
-				} else if found_id, found := feature_by_label^[fl]; found {
-					feat_id = found_id
+				raw_feature := tok[len("feature="):]
+				if !is_quoted(raw_feature) && strings.has_prefix(raw_feature, "#") {
+					// Formatter fallback for a body feature id that no longer resolves to a label.
+					fv, ok := strconv.parse_u64(raw_feature[1:])
+					if !ok || fv == 0 {
+						return perr(line_no, fmt.tprintf("invalid feature id '%s' in feature=", raw_feature))
+					}
+					feat_id = ir.Feature_Id(fv)
 				} else {
-					// Left unresolved on purpose: document_validate_spans reports it with context.
-					feat_id = ir.derive_feature_id(0, fl)
+					fl := unquote(raw_feature)
+					if len(fl) == 0 {
+						feat_id = ir.Feature_Id(0)
+					} else if found_id, found := feature_by_label^[fl]; found {
+						feat_id = found_id
+					} else {
+						// Left unresolved on purpose: document_validate_spans reports it with context.
+						feat_id = ir.derive_feature_id(0, fl)
+					}
 				}
 			} else if strings.has_prefix(tok, "mat=") {
 				v, ok := strconv.parse_u64(tok[len("mat="):])
@@ -778,6 +824,17 @@ parse :: proc(src: string, out: ^ir.Document, allocator := context.allocator) ->
 	feature_by_label := make(map[string]ir.Feature_Id, 16, context.temp_allocator)
 	defer delete(feature_by_label)
 
+	unterminated_err :: proc(line_no: u32) -> ir.Eval_Error {
+		return ir.Eval_Error{
+			kind = .Parse_Failed,
+			line = line_no,
+			message = fmt.tprintf("line %d: unterminated quoted string", line_no),
+		}
+	}
+	// One reusable token buffer for the whole parse; `tokenize_line` clears it per line.
+	toks := make([dynamic]string, context.temp_allocator)
+	defer delete(toks)
+
 	line_no: u32 = 0
 	rest := src
 	for len(rest) > 0 {
@@ -791,16 +848,28 @@ parse :: proc(src: string, out: ^ir.Document, allocator := context.allocator) ->
 			line = rest[:nl]
 			rest = rest[nl + 1:]
 		}
-		toks := tokenize_line(line, context.temp_allocator)
+		unterminated := tokenize_line(line, &toks)
 		if len(toks) == 0 {
-			delete(toks)
+			if unterminated {
+				ir.document_destroy(&doc)
+				return unterminated_err(line_no)
+			}
 			continue
 		}
+		if unterminated && strings.has_prefix(toks[0], "\"") {
+			ir.document_destroy(&doc)
+			return unterminated_err(line_no)
+		}
 		line_err := parse_statement(&doc, toks[:], line_no, &param_idx, &feature_by_label)
-		delete(toks)
 		if line_err.kind != .None {
 			ir.document_destroy(&doc)
 			return line_err
+		}
+		// Structural errors win (e.g. `feature "a box p=1,2,3` reports the missing label/kind);
+		// otherwise a line whose only defect is an unterminated quote must not pass silently.
+		if unterminated {
+			ir.document_destroy(&doc)
+			return unterminated_err(line_no)
 		}
 	}
 

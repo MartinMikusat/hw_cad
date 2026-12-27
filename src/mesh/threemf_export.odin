@@ -157,6 +157,9 @@ threemf_xml_f32 :: #force_inline proc(v: f32) -> f32 {
 // appear in an XML 1.0 document, so the escaper drops them one byte at a time.
 @(private = "file")
 threemf_xml_decode :: proc(s: string, i: int) -> (cp: rune, size: int) {
+	if i < 0 || i >= len(s) {
+		return rune(-1), 1
+	}
 	b0 := u32(s[i])
 	if b0 < 0x80 {
 		return rune(b0), 1
@@ -224,12 +227,15 @@ threemf_xml_rune_ok :: proc(cp: rune) -> bool {
 // XML escaping for the object name attribute. Metacharacters become entities; every byte that
 // cannot be represented in a 1.0 document (invalid UTF-8, C0/DEL/C1 controls, surrogates,
 // noncharacters) is dropped so the part always parses and never carries a raw control byte.
+// CR/LF are written as character references because attribute-value normalisation would fold a
+// literal one into a space and the name would no longer round-trip; TAB stays literal, which is
+// the byte existing consumers of this attribute match on.
 @(private = "file")
 threemf_xml_escape :: proc(sb: ^strings.Builder, s: string) {
 	i := 0
 	for i < len(s) {
 		cp, size := threemf_xml_decode(s, i)
-		if size < 1 {
+		if size < 1 || size > len(s) - i {
 			size = 1
 		}
 		if threemf_xml_rune_ok(cp) {
@@ -244,6 +250,10 @@ threemf_xml_escape :: proc(sb: ^strings.Builder, s: string) {
 				strings.write_string(sb, "&quot;")
 			case '\'':
 				strings.write_string(sb, "&apos;")
+			case '\r':
+				strings.write_string(sb, "&#13;")
+			case '\n':
+				strings.write_string(sb, "&#10;")
 			case:
 				strings.write_string(sb, s[i:i + size])
 			}
@@ -291,6 +301,62 @@ threemf_write_rels :: proc(sb: ^strings.Builder) {
 	strings.write_string(sb, "</Relationships>\n")
 }
 
+// Byte budget for the `3D/3dmodel.model` part, shared by the pre-weld ZIP32 size check and the
+// model builder's initial capacity so the two can never disagree. A vertex line is ~72 bytes and
+// a triangle line ~52 at `%.9g` (worst-case magnitudes, not averages), plus 512 for the fixed XML
+// and name_len * 6 for worst-case attribute escaping. All products use i64 so a huge mesh cannot
+// wrap into a small budget, and a budget beyond the ZIP32 u32 limit is rejected rather than
+// truncated. `ok` is false when the estimate cannot be represented.
+@(private = "file")
+threemf_model_cap :: proc(vertex_count: int, tri_count: int, name_len: int) -> (cap: int, ok: bool) {
+	total := i64(vertex_count) * 72 + i64(tri_count) * 52 + i64(name_len) * 6 + 512
+	if total < 0 || total > i64(max(u32)) || total > i64(max(int)) {
+		return 0, false
+	}
+	return int(total), true
+}
+
+// Worst-case `<triangle v1="4294967295" v2="4294967295" v3="4294967295"/>` plus the newline:
+// 14 + 10 + 6 + 10 + 6 + 10 + 4 = 60 bytes, rounded up to the next multiple of 8.
+THREEMF_TRIANGLE_LINE_MAX :: int(64)
+
+// Append the decimal form of v to dst at off and return the offset just past it. Digits come out
+// of a reversed stack buffer, so a triangle line costs three u32 divides instead of a format-string
+// parse plus interface boxing per element. The caller must have reserved the space.
+@(private = "file")
+threemf_append_dec :: proc(dst: []byte, off: int, v: u32) -> (next: int) {
+	digits: [10]u8
+	d := 0
+	x := v
+	for {
+		digits[d] = u8('0' + x % 10)
+		d += 1
+		x /= 10
+		if x == 0 {
+			break
+		}
+	}
+	for k := 0; k < d; k += 1 {
+		dst[off + k] = digits[d - 1 - k]
+	}
+	return off + d
+}
+
+// Format `<triangle v1=".." v2=".." v3=".."/>\n` into dst (at least THREEMF_TRIANGLE_LINE_MAX
+// bytes) and return the line length, so the builder pays exactly one growth check per line.
+@(private = "file")
+threemf_triangle_line :: proc(dst: []byte, v1: u32, v2: u32, v3: u32) -> (n: int) {
+	assert(len(dst) >= THREEMF_TRIANGLE_LINE_MAX, "threemf_triangle_line needs 64 bytes of scratch")
+	off := copy(dst[0:], `<triangle v1="`)
+	off = threemf_append_dec(dst, off, v1)
+	off += copy(dst[off:], `" v2="`)
+	off = threemf_append_dec(dst, off, v2)
+	off += copy(dst[off:], `" v3="`)
+	off = threemf_append_dec(dst, off, v3)
+	off += copy(dst[off:], "\"/>\n")
+	return off
+}
+
 // `3D/3dmodel.model` — millimetre-unit model with one indexed mesh object and a build item.
 // Coordinates use `%.9g` so every f32 survives the text round trip bit-exactly; each line is
 // formatted into a stack buffer so the builder only pays its growth check once per line.
@@ -317,19 +383,19 @@ threemf_write_model :: proc(sb: ^strings.Builder, w: ^Tri_Mesh, name: string) {
 			threemf_xml_f32(w.vy[i]),
 			threemf_xml_f32(w.vz[i]),
 		)
-		strings.write_string(sb, s)
+		// A truncated format (buffer too small) yields nothing: skip it instead of writing a
+		// malformed line into the part.
+		if len(s) > 0 {
+			strings.write_string(sb, s)
+		}
 	}
 	strings.write_string(sb, "</vertices>\n<triangles>\n")
 	tc := len(w.idx) / 3
 	for t := 0; t < tc; t += 1 {
-		s := fmt.bprintf(
-			line_buf[:],
-			`<triangle v1="%d" v2="%d" v3="%d"/>` + "\n",
-			w.idx[t * 3 + 0],
-			w.idx[t * 3 + 1],
-			w.idx[t * 3 + 2],
-		)
-		strings.write_string(sb, s)
+		n := threemf_triangle_line(line_buf[:], w.idx[t * 3 + 0], w.idx[t * 3 + 1], w.idx[t * 3 + 2])
+		if n > 0 {
+			strings.write_string(sb, string(line_buf[:n]))
+		}
 	}
 	strings.write_string(sb, "</triangles>\n</mesh>\n</object>\n</resources>\n")
 	strings.write_string(sb, `<build><item objectid="1"/></build>` + "\n")
@@ -348,22 +414,31 @@ threemf_encode :: proc(m: ^Tri_Mesh, name := "hw_cad_part", allocator := context
 	if len(m.vy) != len(m.vx) || len(m.vz) != len(m.vx) {
 		return nil
 	}
-	src_tri_count := len(m.idx) / 3
+	// A positive cached triangle count is authoritative: it may describe fewer triangles than
+	// `len(idx)` holds when the tail of the buffer is scratch, so honour it and slice. A
+	// non-positive count means "not computed yet" (hand-built meshes leave it at 0), in which case
+	// the index buffer alone defines the surface — and a truncated final triangle then means the
+	// export could not be faithful, so reject instead of silently dropping it.
+	src_tri_count := 0
+	if m.tri_count > 0 {
+		// `tri_count * 3` must fit an int and stay inside the index buffer; a cached count that
+		// overruns either would make the export silently short or out of bounds.
+		if m.tri_count > max(int) / 3 || m.tri_count * 3 > len(m.idx) {
+			return nil
+		}
+		src_tri_count = m.tri_count
+	} else {
+		if len(m.idx) % 3 != 0 {
+			return nil
+		}
+		src_tri_count = len(m.idx) / 3
+	}
 	if src_tri_count < 1 {
 		return nil
 	}
-	// A cached triangle count that claims more triangles than the index buffer holds would make
-	// the export silently short: reject instead of emitting a truncated surface.
-	if m.tri_count > src_tri_count {
-		return nil
-	}
-	// Reject anything whose model part cannot fit the ZIP32 u32 size fields *before* allocating:
-	// one vertex line is ~56 bytes and one triangle line ~48 at `%.9g`, plus 512 for the fixed XML
-	// and len(name) * 6 for worst-case attribute escaping. All products use i64 to stay clear of
-	// `tri_count * 3`-style overflow.
-	model_cap_estimate :=
-		i64(len(m.vx)) * 56 + i64(src_tri_count) * 48 + i64(len(name)) * 6 + 512
-	if model_cap_estimate > i64(max(u32)) {
+	// Reject anything whose model part cannot fit the ZIP32 u32 size fields *before* allocating or
+	// welding: the welded mesh is never larger than the source, so this bound also holds later.
+	if _, cap_ok := threemf_model_cap(len(m.vx), src_tri_count, len(name)); !cap_ok {
 		return nil
 	}
 	// NaN/Inf would print as `nan`/`inf` and produce a model part no consumer can parse. The
@@ -375,8 +450,22 @@ threemf_encode :: proc(m: ^Tri_Mesh, name := "hw_cad_part", allocator := context
 		}
 	}
 
+	// 3MF triangle indices are 0-based and must address an existing vertex of the same object.
+	// Corrupt indices cannot be repaired by welding — the weld would silently drop the affected
+	// triangles — so validate the whole index buffer against the source vertices *before* welding.
+	// The shallow `src` view only narrows `idx`/`tri_count`; it owns nothing and is never destroyed.
+	src := m^
+	src.idx = m.idx[:src_tri_count * 3]
+	src.tri_count = src_tri_count
+	src_vertex_count := u64(len(src.vx))
+	for i := 0; i < len(src.idx); i += 1 {
+		if u64(src.idx[i]) >= src_vertex_count {
+			return nil
+		}
+	}
+
 	// Weld on a tight tolerance, scratch-backed so no heap churn escapes this call.
-	w := mesh_weld_vertices(m, f64(1e-4), context.temp_allocator)
+	w := mesh_weld_vertices(&src, f64(1e-4), context.temp_allocator)
 	defer mesh_destroy(&w)
 	if len(w.vx) == 0 || len(w.idx) < 3 {
 		return nil
@@ -388,8 +477,7 @@ threemf_encode :: proc(m: ^Tri_Mesh, name := "hw_cad_part", allocator := context
 	if tri_count < 1 {
 		return nil
 	}
-	// 3MF triangle indices are 0-based and must address an existing vertex of the same object;
-	// anything else is a corrupt archive, so validate the whole index buffer up front.
+	// Re-validate the welded copy: the remap is only as trustworthy as the weld itself.
 	vertex_count := u64(len(w.vx))
 	for i := 0; i < tri_count * 3; i += 1 {
 		if u64(w.idx[i]) >= vertex_count {
@@ -405,13 +493,13 @@ threemf_encode :: proc(m: ^Tri_Mesh, name := "hw_cad_part", allocator := context
 	defer strings.builder_destroy(&sb_rels)
 	threemf_write_rels(&sb_rels)
 
-	// Pre-size the model part from the welded vertex/triangle counts so the builder never
-	// reallocates mid-line while streaming several hundred thousand elements.
-	model_cap_i64 := i64(len(w.vx)) * 56 + i64(tri_count) * 48 + i64(len(name)) * 6 + 512
-	if model_cap_i64 > i64(max(u32)) {
+	// Pre-size the model part from the welded vertex/triangle counts, through the same budget
+	// helper used above, so the builder never reallocates mid-line while streaming out several
+	// hundred thousand elements.
+	model_cap, model_cap_ok := threemf_model_cap(len(w.vx), tri_count, len(name))
+	if !model_cap_ok {
 		return nil
 	}
-	model_cap := int(model_cap_i64)
 	sb_model := strings.builder_make_len_cap(0, model_cap, allocator)
 	defer strings.builder_destroy(&sb_model)
 	threemf_write_model(&sb_model, &w, name)
@@ -421,8 +509,13 @@ threemf_encode :: proc(m: ^Tri_Mesh, name := "hw_cad_part", allocator := context
 		{name = THREEMF_PART_RELS, data = strings.to_string(sb_rels)},
 		{name = THREEMF_PART_MODEL, data = strings.to_string(sb_model)},
 	}
-	for i := 0; i < len(entries); i += 1 {
-		entries[i].crc = threemf_crc32(entries[i].data)
+	// Payload lengths and CRCs are captured before any builder is released: the model builder is
+	// destroyed as soon as its bytes are copied into `out`, so its string must not be read after
+	// that point.
+	data_lens: [3]int
+	for e, i in entries {
+		data_lens[i] = len(e.data)
+		entries[i].crc = threemf_crc32(e.data)
 	}
 
 	// Layout: local headers + payloads, then the central directory, then the EOCD record.
@@ -430,11 +523,11 @@ threemf_encode :: proc(m: ^Tri_Mesh, name := "hw_cad_part", allocator := context
 	// i64 and reject anything that would truncate a field instead of writing a corrupt archive.
 	local_bytes := i64(0)
 	central_bytes := i64(0)
-	for e in entries {
-		if len(e.name) == 0 || len(e.name) > int(max(u16)) || i64(len(e.data)) > i64(max(u32)) {
+	for e, i in entries {
+		if len(e.name) == 0 || len(e.name) > int(max(u16)) || i64(data_lens[i]) > i64(max(u32)) {
 			return nil
 		}
-		local_bytes += i64(THREEMF_LOCAL_HEADER_BYTES + len(e.name) + len(e.data))
+		local_bytes += i64(THREEMF_LOCAL_HEADER_BYTES + len(e.name) + data_lens[i])
 		central_bytes += i64(THREEMF_CENTRAL_HEADER_BYTES + len(e.name))
 	}
 	central_off := local_bytes
@@ -459,16 +552,23 @@ threemf_encode :: proc(m: ^Tri_Mesh, name := "hw_cad_part", allocator := context
 		threemf_put_u16(out, p + 10, THREEMF_DOS_TIME)
 		threemf_put_u16(out, p + 12, THREEMF_DOS_DATE)
 		threemf_put_u32(out, p + 14, e.crc)
-		threemf_put_u32(out, p + 18, u32(len(e.data)))
-		threemf_put_u32(out, p + 22, u32(len(e.data)))
+		threemf_put_u32(out, p + 18, u32(data_lens[i]))
+		threemf_put_u32(out, p + 22, u32(data_lens[i]))
 		threemf_put_u16(out, p + 26, u16(len(e.name)))
 		threemf_put_u16(out, p + 28, u16(0)) // extra field length
 		name_off := p + THREEMF_LOCAL_HEADER_BYTES
 		copy(out[name_off:], e.name)
 		data_off := name_off + len(e.name)
 		copy(out[data_off:], e.data)
-		p = data_off + len(e.data)
+		p = data_off + data_lens[i]
 	}
+	// The model payload — by far the largest of the three — now lives inside `out`, so its builder
+	// is released here instead of being held live next to `out` until the function returns. The
+	// builder is reset so the deferred destroy above stays a no-op, and the entry keeps no
+	// dangling string: only `data_lens` is consulted from here on.
+	strings.builder_destroy(&sb_model)
+	sb_model = strings.Builder{}
+	entries[2].data = ""
 	// The local-header walk must land exactly where the central directory begins; a mismatch
 	// would produce offsets that no unpacker could follow.
 	if p != int(central_off) {
@@ -486,8 +586,8 @@ threemf_encode :: proc(m: ^Tri_Mesh, name := "hw_cad_part", allocator := context
 		threemf_put_u16(out, cd + 12, THREEMF_DOS_TIME)
 		threemf_put_u16(out, cd + 14, THREEMF_DOS_DATE)
 		threemf_put_u32(out, cd + 16, e.crc)
-		threemf_put_u32(out, cd + 20, u32(len(e.data)))
-		threemf_put_u32(out, cd + 24, u32(len(e.data)))
+		threemf_put_u32(out, cd + 20, u32(data_lens[i]))
+		threemf_put_u32(out, cd + 24, u32(data_lens[i]))
 		threemf_put_u16(out, cd + 28, u16(len(e.name)))
 		threemf_put_u16(out, cd + 30, u16(0)) // extra length
 		threemf_put_u16(out, cd + 32, u16(0)) // comment length
@@ -530,5 +630,17 @@ threemf_write_file :: proc(path: string, m: ^Tri_Mesh, name := "hw_cad_part") ->
 	if len(buf) == 0 {
 		return false
 	}
-	return os.write_entire_file_from_bytes(path, buf) == nil
+	// Write beside the destination and rename over it, so an interrupted or failed write can never
+	// truncate a good archive that is already on disk. The scratch name is released on both paths.
+	tmp_path := strings.concatenate({path, ".tmp"}, context.temp_allocator)
+	defer delete(tmp_path, context.temp_allocator)
+	if os.write_entire_file_from_bytes(tmp_path, buf) != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	if os.rename(tmp_path, path) != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	return true
 }
