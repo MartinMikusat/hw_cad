@@ -61,6 +61,20 @@ mesh_destroy :: proc(m: ^Tri_Mesh) {
 
 mesh_compute_derived :: proc(m: ^Tri_Mesh) {
 	a := m.allocator
+	if a.procedure == nil {
+		a = context.allocator
+		m.allocator = a
+	}
+	// Release previously derived slices so recomputing after edits never leaks.
+	if m.nx != nil { delete(m.nx, a) }
+	if m.ny != nil { delete(m.ny, a) }
+	if m.nz != nil { delete(m.nz, a) }
+	if m.cx != nil { delete(m.cx, a) }
+	if m.cy != nil { delete(m.cy, a) }
+	if m.cz != nil { delete(m.cz, a) }
+	if m.tri_area != nil { delete(m.tri_area, a) }
+	m.watertight = false
+
 	tc := len(m.idx) / 3
 	m.tri_count = tc
 	m.nx = make([]f32, tc, a)
@@ -71,12 +85,11 @@ mesh_compute_derived :: proc(m: ^Tri_Mesh) {
 	m.cz = make([]f32, tc, a)
 	m.tri_area = make([]f32, tc, a)
 
-	if len(m.vx) == 0 || tc == 0 {
+	if len(m.vx) == 0 || len(m.vy) != len(m.vx) || len(m.vz) != len(m.vx) || tc == 0 {
 		m.bounds_min = {0, 0, 0}
 		m.bounds_max = {0, 0, 0}
 		m.volume_mm3 = 0
 		m.surface_area_mm2 = 0
-		m.watertight = false
 		return
 	}
 
@@ -114,6 +127,9 @@ mesh_compute_derived :: proc(m: ^Tri_Mesh) {
 		i0 := int(idx[b + 0])
 		i1 := int(idx[b + 1])
 		i2 := int(idx[b + 2])
+		if i0 >= vc || i1 >= vc || i2 >= vc {
+			continue
+		}
 		ax, ay, az := f64(vx[i0]), f64(vy[i0]), f64(vz[i0])
 		bx, by, bz := f64(vx[i1]), f64(vy[i1]), f64(vz[i1])
 		cx, cy, cz := f64(vx[i2]), f64(vy[i2]), f64(vz[i2])
@@ -230,12 +246,16 @@ mesh_check_watertight :: proc(m: ^Tri_Mesh, quant_inv: f64 = 1000.0) -> bool {
 		mask := nslots - 1
 		vx, vy, vz := m.vx, m.vy, m.vz
 		idx := m.idx
-		tc := m.tri_count
+		vc := min(len(vx), min(len(vy), len(vz)))
+		tc := min(m.tri_count, len(idx) / 3)
 		for t := 0; t < tc; t += 1 {
 			b := t * 3
 			i0 := int(idx[b + 0])
 			i1 := int(idx[b + 1])
 			i2 := int(idx[b + 2])
+			if i0 >= vc || i1 >= vc || i2 >= vc {
+				return false
+			}
 			q0 := quantize(vx[i0], vy[i0], vz[i0], s)
 			q1 := quantize(vx[i1], vy[i1], vz[i1], s)
 			q2 := quantize(vx[i2], vy[i2], vz[i2], s)
@@ -279,12 +299,16 @@ mesh_check_watertight :: proc(m: ^Tri_Mesh, quant_inv: f64 = 1000.0) -> bool {
 		counts := make(map[Edge]Edge_State, m.tri_count * 3 / 2 + 1, context.temp_allocator)
 		vx, vy, vz := m.vx, m.vy, m.vz
 		idx := m.idx
-		tc := m.tri_count
+		vc := min(len(vx), min(len(vy), len(vz)))
+		tc := min(m.tri_count, len(idx) / 3)
 		for t := 0; t < tc; t += 1 {
 			b := t * 3
 			i0 := int(idx[b + 0])
 			i1 := int(idx[b + 1])
 			i2 := int(idx[b + 2])
+			if i0 >= vc || i1 >= vc || i2 >= vc {
+				return false
+			}
 			q0 := quantize(vx[i0], vy[i0], vz[i0], s)
 			q1 := quantize(vx[i1], vy[i1], vz[i1], s)
 			q2 := quantize(vx[i2], vy[i2], vz[i2], s)
@@ -308,14 +332,15 @@ mesh_check_watertight :: proc(m: ^Tri_Mesh, quant_inv: f64 = 1000.0) -> bool {
 
 	s := quant_inv
 	// ~1.5 * tri_count unique undirected edges => next_pow2(3 * tri_count) slots keeps
-	// the load factor at or below 0.5 (typically ~0.37).
+	// the load factor at or below 0.5 (typically ~0.37). Cap at 1<<22 (~117 MB) to avoid
+	// 469 MB temp spikes on multi-million-triangle meshes.
 	need := m.tri_count * 3
 	nslots := 1
 	for nslots < need {
 		nslots <<= 1
 	}
 	wt: bool
-	if nslots > (1 << 24) {
+	if nslots > (1 << 22) {
 		wt = run_map(m, s)
 	} else {
 		wt = run_hash(m, s, nslots)

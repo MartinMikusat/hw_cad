@@ -60,8 +60,9 @@ STEP_AB_BOX_FACE_AXIS :: [6][3]f64 {
 }
 
 // Conservative DATA-section byte budgets so the builder never walks its growth path: 8 VERTEX_POINTs
-// (~110 B each), 12 LINE-backed EDGE_CURVEs (~260 B), 6 PLANE faces with 4 ORIENTED_EDGEs (~900 B).
-STEP_AB_BOX_BYTES :: 8192
+// (~110 B each), 12 LINE-backed EDGE_CURVEs (~260 B), 6 PLANE faces with 4 ORIENTED_EDGEs (~900 B)
+// plus ~1.2 KB header/preamble ≈ 10.6 KB -> reserve 12 KB.
+STEP_AB_BOX_BYTES :: 12288
 STEP_AB_CYLINDER_BYTES :: 4096
 STEP_AB_SPHERE_BYTES :: 3072
 STEP_AB_BOX_HOLE_BYTES :: 16384
@@ -912,9 +913,9 @@ export_analytic_box_with_hole_step :: proc(
 
 	bore_edges := [4]u32{
 		step_ab_oriented_edge(&sb, &next_id, edge_bottom, false),
-		step_ab_oriented_edge(&sb, &next_id, edge_seam, false),
-		step_ab_oriented_edge(&sb, &next_id, edge_top, true),
 		step_ab_oriented_edge(&sb, &next_id, edge_seam, true),
+		step_ab_oriented_edge(&sb, &next_id, edge_top, true),
+		step_ab_oriented_edge(&sb, &next_id, edge_seam, false),
 	}
 	bore_loop := step_ab_edge_loop(&sb, &next_id, bore_edges[:])
 	bore_surface := step_ab_cylindrical_surface(

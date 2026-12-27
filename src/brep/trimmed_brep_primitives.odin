@@ -46,7 +46,7 @@ tbrep_face_counts :: proc(s: ^TBRep_Solid) -> (c: TBRep_Face_Counts) {
 	if s == nil {
 		return {}
 	}
-	for f in s.faces {
+	for &f in s.faces {
 		c.total += 1
 		if f.surf_kind == .NURBS {
 			c.nurbs += 1
@@ -106,6 +106,7 @@ tbrep_make_cylinder :: proc(
 	}
 
 	tbrep_init(&s, name, alloc)
+	base := ir.hash64_string(name)
 	ok_lat := tbrep_add_cylinder_face(
 		&s,
 		base_center,
@@ -115,7 +116,7 @@ tbrep_make_cylinder :: proc(
 		height,
 		2.0 * math.PI,
 		true,
-		ir.Entity_Id(ir.hash64_string("cyl:lat")),
+		ir.Entity_Id(ir.hash64_mix(base ~ ir.hash64_string("cyl:lat"))),
 	)
 	bottom_origin := [3]f64{base_center[0], base_center[1], base_center[2]}
 	top_origin := [3]f64{base_center[0], base_center[1], base_center[2] + height}
@@ -127,7 +128,7 @@ tbrep_make_cylinder :: proc(
 		disc[:],
 		nil,
 		true,
-		ir.Entity_Id(ir.hash64_string("cyl:-z")),
+		ir.Entity_Id(ir.hash64_mix(base ~ ir.hash64_string("cyl:-z"))),
 	)
 	ok_top := tbrep_add_plane_face(
 		&s,
@@ -137,7 +138,7 @@ tbrep_make_cylinder :: proc(
 		disc[:],
 		nil,
 		true,
-		ir.Entity_Id(ir.hash64_string("cyl:+z")),
+		ir.Entity_Id(ir.hash64_mix(base ~ ir.hash64_string("cyl:+z"))),
 	)
 	if !(ok_lat && ok_bot && ok_top) {
 		tbrep_destroy(&s)
@@ -158,7 +159,7 @@ tbrep_make_sphere :: proc(
 		return {}, false
 	}
 	tbrep_init(&s, name, allocator)
-	if !tbrep_add_sphere_face(&s, center, radius, true, ir.Entity_Id(ir.hash64_string("sph:surf"))) {
+	if !tbrep_add_sphere_face(&s, center, radius, true, ir.Entity_Id(ir.hash64_mix(ir.hash64_string(name) ~ ir.hash64_string("sph:surf")))) {
 		tbrep_destroy(&s)
 		return {}, false
 	}
@@ -207,35 +208,31 @@ tbrep_make_rounded_plate :: proc(
 		return {}, false
 	}
 
-	// Top cap (+Z): (u, v) = (x - ox, y - oy); profile is already CCW there.
-	top_uv := make([][2]f64, n, alloc)
-	if top_uv == nil {
-		return {}, false
-	}
-	defer delete(top_uv, alloc)
 	// Bottom cap (-Z): x_dir=(0,1,0), z_dir=(0,0,-1) -> (u, v) = (y - oy, x - ox), which
-	// mirrors chirality, so the reversed profile is CCW in this UV space.
+	// mirrors chirality, so the reversed profile is CCW in this UV space. Top cap passes
+	// `profile[:]` directly because tbrep_add_plane_face deep-copies its input loop.
 	bot_uv := make([][2]f64, n, alloc)
 	if bot_uv == nil {
 		return {}, false
 	}
 	defer delete(bot_uv, alloc)
-	for p, i in profile {
-		top_uv[i] = {p[0], p[1]}
+	for i in 0 ..< n {
 		q := profile[n - 1 - i]
 		bot_uv[i] = {q[1], q[0]}
 	}
 
 	tbrep_init(&s, name, alloc)
+	reserve(&s.faces, 2 + n)
+	base := ir.hash64_string(name)
 	top_ok := tbrep_add_plane_face(
 		&s,
 		{origin[0], origin[1], origin[2] + h},
 		{1, 0, 0},
 		{0, 0, 1},
-		top_uv[:],
+		profile[:],
 		nil,
 		true,
-		ir.Entity_Id(ir.hash64_string("rp:+z")),
+		ir.Entity_Id(ir.hash64_mix(base ~ ir.hash64_string("rp:+z"))),
 	)
 	bot_ok := tbrep_add_plane_face(
 		&s,
@@ -245,7 +242,7 @@ tbrep_make_rounded_plate :: proc(
 		bot_uv[:],
 		nil,
 		true,
-		ir.Entity_Id(ir.hash64_string("rp:-z")),
+		ir.Entity_Id(ir.hash64_mix(base ~ ir.hash64_string("rp:-z"))),
 	)
 	if !(top_ok && bot_ok) {
 		tbrep_destroy(&s)
@@ -254,7 +251,7 @@ tbrep_make_rounded_plate :: proc(
 
 	// One planar wall per profile segment: u runs along the chord, v runs up in Z, and the
 	// face normal is the CCW outward right normal (dy, -dx, 0) / len.
-	wall_id_base := ir.hash64_string("rp:wall")
+	wall_id_base := ir.hash64_mix(base ~ ir.hash64_string("rp:wall"))
 	for i in 0 ..< n {
 		a := profile[i]
 		b := profile[(i + 1) % n]
@@ -262,7 +259,8 @@ tbrep_make_rounded_plate :: proc(
 		dy := b[1] - a[1]
 		seg_len := math.sqrt(dx * dx + dy * dy)
 		if !(seg_len > 1e-12) {
-			continue
+			tbrep_destroy(&s)
+			return {}, false
 		}
 		tangent := [3]f64{dx / seg_len, dy / seg_len, 0}
 		normal := [3]f64{dy / seg_len, -dx / seg_len, 0}
@@ -294,7 +292,7 @@ tbrep_analytic_bounds :: proc(s: ^TBRep_Solid) -> (lo, hi: [3]f64, ok: bool) {
 		return {}, {}, false
 	}
 	seeded := false
-	for f in s.faces {
+	for &f in s.faces {
 		if f.surf_kind == .NURBS {
 			return {}, {}, false
 		}
@@ -371,11 +369,17 @@ fill_radial_bounds :: proc(lo, hi: ^[3]f64, center: [3]f64, radius: f64) {
 @(private = "file")
 axial_bounds :: proc(lo, hi: ^[3]f64, frame: step_brep.Axis2_Placement_3D, v0, v1, r_max: f64) {
 	axis := frame.z_dir
+	alen := math.sqrt(axis[0]*axis[0] + axis[1]*axis[1] + axis[2]*axis[2])
+	u_axis := axis
+	if alen > 1e-12 && tbp_finite(alen) {
+		inv := 1.0 / alen
+		u_axis = {axis[0] * inv, axis[1] * inv, axis[2] * inv}
+	}
 	r := max(0.0, r_max)
 	for i in 0 ..< 3 {
 		axial0 := frame.origin[i] + v0 * axis[i]
 		axial1 := frame.origin[i] + v1 * axis[i]
-		perp := r * math.sqrt(max(0.0, 1.0 - axis[i] * axis[i]))
+		perp := r * math.sqrt(max(0.0, 1.0 - u_axis[i] * u_axis[i]))
 		lo[i] = min(axial0, axial1) - perp
 		hi[i] = max(axial0, axial1) + perp
 	}

@@ -200,19 +200,27 @@ check_all_fused :: proc(
 		uc_max_dist = ext[2] + 2.0
 	}
 
+	if n_samples <= 0 || workers <= 0 {
+		return All_Reports{}
+	}
 	w := clamp(workers, 1, MAX_FUSED_WORKERS)
 	// Many small slices (>= 4 per worker) instead of `w` huge ones: with ~32 chunks a skewed mesh
 	// balances to within a chunk while per-chunk overhead stays negligible for >= 256 samples.
 	n_chunks := min(MAX_FUSED_CHUNKS, max(w * 4, n_samples / 128))
 	n_chunks = clamp(n_chunks, w, n_samples)
+	// Pad each chunk output header onto its own 64-byte cache line to avoid false
+	// sharing when interleaved worker threads append per sample.
+	Fused_Chunk_Out :: struct #align(64) {
+		buf: [dynamic]f32,
+	}
 	chunks: [MAX_FUSED_CHUNKS]Thickness_Chunk
-	chunk_outs: [MAX_FUSED_CHUNKS][dynamic]f32
+	chunk_outs: [MAX_FUSED_CHUNKS]Fused_Chunk_Out
 	ctxs: [MAX_FUSED_WORKERS]Fused_Worker_Ctx
 	threads: [MAX_FUSED_WORKERS]^thread.Thread
 	// Released on every return path, including the nil-thread inline fallbacks below.
 	defer {
 		for i := 0; i < n_chunks; i += 1 {
-			delete(chunk_outs[i])
+			delete(chunk_outs[i].buf)
 		}
 	}
 
@@ -224,11 +232,11 @@ check_all_fused :: proc(
 		if i < extra {
 			chunk_n += 1
 		}
-		chunk_outs[i] = make([dynamic]f32, 0, max(chunk_n, 1), allocator)
+		chunk_outs[i].buf = make([dynamic]f32, 0, max(chunk_n, 1), allocator)
 		chunks[i] = Thickness_Chunk{
 			m           = m,
 			b           = b,
-			out         = &chunk_outs[i],
+			out         = &chunk_outs[i].buf,
 			start       = start,
 			end         = start + chunk_n,
 			step        = step,
@@ -269,7 +277,7 @@ check_all_fused :: proc(
 	total := 0
 	undercut_count := 0
 	for i := 0; i < n_chunks; i += 1 {
-		total += len(chunk_outs[i])
+		total += len(chunk_outs[i].buf)
 		undercut_count += chunks[i].undercuts
 	}
 
@@ -278,11 +286,11 @@ check_all_fused :: proc(
 		samples := make([]f32, total, allocator)
 		off := 0
 		for i := 0; i < n_chunks; i += 1 {
-			n := len(chunk_outs[i])
+			n := len(chunk_outs[i].buf)
 			if n == 0 {
 				continue
 			}
-			copy(samples[off:off + n], chunk_outs[i][:])
+			copy(samples[off:off + n], chunk_outs[i].buf[:])
 			off += n
 		}
 		ts = build_thickness_stats(samples)
@@ -309,7 +317,8 @@ check_all :: proc(
 	}
 
 	ar := All_Reports{}
-	workers := resolve_workers(num_threads, m.tri_count)
+	tri_n := dfm_tri_attr_count(m)
+	workers := resolve_workers(num_threads, tri_n)
 	ext := [3]f32{
 		m.bounds_max[0] - m.bounds_min[0],
 		m.bounds_max[1] - m.bounds_min[1],
@@ -318,7 +327,6 @@ check_all :: proc(
 
 	// Dominant costs: overlap read-only ±Z undercut ray-casts with wall-thickness sampling
 	// when running multi-threaded; count_z_undercuts performs zero allocations.
-	tri_n := dfm_tri_attr_count(m)
 	step, _ := thickness_ray_plan(tri_n, cfg.max_thickness_rays)
 	n_samples := 0
 	if tri_n > 0 && step > 0 {
