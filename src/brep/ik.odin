@@ -335,15 +335,23 @@ solve_kinematic_ik :: proc(
 		y, lin_ok := ik_solve3(a, delta)
 		if !lin_ok { break }
 
-		// Clamp per joint before applying: revolute/cylindrical to IK_MAX_STEP_RAD, prismatic to
-		// a distance-proportional travel bound.
+		// Compute raw DLS step dq = J^T y, then scale the ENTIRE vector uniformly if any joint
+		// exceeds its per-iteration bound so the Newton descent direction is preserved.
+		step_scale := 1.0
 		k = 0
 		for &j in work {
 			if j.kind == .Fixed { continue }
 			if k >= m { break }
 			raw := jac[k][0]*y[0] + jac[k][1]*y[1] + jac[k][2]*y[2]
-			dq[k] = ik_clamp_joint_step(j.kind, raw, err)
+			dq[k] = raw
+			clamped := ik_clamp_joint_step(j.kind, raw, err)
+			if abs(raw) > 1e-12 && abs(clamped) < abs(raw) {
+				step_scale = min(step_scale, abs(clamped) / abs(raw))
+			}
 			k += 1
+		}
+		if step_scale < 1.0 {
+			for i := 0; i < m; i += 1 { dq[i] *= step_scale }
 		}
 
 		// Adaptive backtracking: halve the step up to four times while the residual grows.

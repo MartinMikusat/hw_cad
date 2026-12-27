@@ -27,7 +27,7 @@ print_usage :: proc() {
 	fmt.println("usage:")
 	fmt.println("  hw_cad info <file.step|file.stl|file.obj|file.3mf|file.hwcad|file.hwcb>")
 	fmt.println("  hw_cad dfm <file.stl> [--process printing|molding|cnc|sheet]")
-	fmt.println("  hw_cad batch-dfm <file.stl> [--gpu]")
+	fmt.println("  hw_cad batch-dfm <file.stl> [--gpu] [--svg out.svg]")
 	fmt.println("  hw_cad step-to-stl <in.step> <out.stl> [--res N]")
 	fmt.println("  hw_cad nurbs-info <file.step>")
 	fmt.println("  hw_cad asm-tree <file.step> [--limit N]")
@@ -51,6 +51,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad sheet-bracket <width> <leg_a> <leg_b> <t> <R_in> <out.stl> [--k K] [--dxf flat.dxf]")
 	fmt.println("  hw_cad bolt-plate <w> <h> <t> <bc_r> <count> <hole_r> <out.stl> [--corner R] [--bore R] [--start-deg D] [--segs N]")
 	fmt.println("  hw_cad grid-plate <w> <h> <t> <cols> <rows> <pitch_x> <pitch_y> <hole_r> <out.stl> [--corner R] [--segs N]")
+	fmt.println("  hw_cad enclosure <w> <d> <h> <wall> <floor> <out.stl> [--corner R] [--standoff-r R] [--standoff-h H] [--bore-r R] [--inset M] [--segs N]")
 	fmt.println("  hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>")
 	fmt.println("  hw_cad repair <in.stl|in.obj> [out.stl]")
 	fmt.println("  hw_cad mass <in.stl|in.obj> [--material pla|petg|abs|pa12|al6061|steel|brass|ti]")
@@ -401,10 +402,16 @@ cmd_primitive :: proc(args: []string) -> int {
 }
 
 cmd_batch_dfm :: proc(args: []string) -> int {
-	if len(args) < 1 { fmt.eprintln("usage: hw_cad batch-dfm <file.stl> [--gpu]"); return 2 }
+	if len(args) < 1 { fmt.eprintln("usage: hw_cad batch-dfm <file.stl> [--gpu] [--svg out.svg]"); return 2 }
 	use_gpu := false
+	svg_out := ""
 	for i := 1; i < len(args); i += 1 {
-		if args[i] == "--gpu" { use_gpu = true }
+		if args[i] == "--gpu" {
+			use_gpu = true
+		} else if args[i] == "--svg" && i + 1 < len(args) {
+			i += 1
+			svg_out = args[i]
+		}
 	}
 	t0 := time.now()
 	m, msg, ok := mesh.stl_load_file(args[0], context.allocator, true)
@@ -429,6 +436,103 @@ cmd_batch_dfm :: proc(args: []string) -> int {
 			fmt.println("  gpu-dfm: unavailable")
 		}
 	}
+	if svg_out != "" {
+		card_status :: proc(r: ^dfm.Report) -> render.DFM_Scorecard_Status {
+			for f in r.findings {
+				if f.severity == .Error { return .Fail }
+			}
+			for f in r.findings {
+				if f.severity == .Warning { return .Warn }
+			}
+			return .Pass
+		}
+		card_detail :: proc(r: ^dfm.Report) -> string {
+			if len(r.findings) == 0 { return "No issues detected" }
+			return r.findings[0].message
+		}
+		ts := dfm.sample_wall_thickness_stats(&m, &b, dfm.DEFAULT_CONFIG.max_thickness_rays, context.temp_allocator)
+		_, base := os.split_path(args[0])
+		sc := render.DFM_Scorecard_Data{
+			part_name        = base,
+			tri_count        = m.tri_count,
+			watertight       = m.watertight,
+			volume_mm3       = m.volume_mm3,
+			thickness_min_mm = f64(ts.min_mm),
+			thickness_med_mm = f64(ts.med_mm),
+			thickness_p95_mm = f64(ts.p95_mm),
+			overhang_ratio   = v1.overhang_area_ratio,
+			bed_area_mm2     = v1.bed_contact_area_mm2,
+			processes = {
+				{name = "PRINTING", status = card_status(&ar.printing), finding_count = len(ar.printing.findings), detail = card_detail(&ar.printing)},
+				{name = "MOLDING",  status = card_status(&ar.molding),  finding_count = len(ar.molding.findings),  detail = card_detail(&ar.molding)},
+				{name = "CNC",      status = card_status(&ar.cnc),      finding_count = len(ar.cnc.findings),      detail = card_detail(&ar.cnc)},
+				{name = "SHEET",    status = card_status(&ar.sheet),    finding_count = len(ar.sheet.findings),    detail = card_detail(&ar.sheet)},
+			},
+		}
+		if !render.write_dfm_scorecard_svg(svg_out, sc) {
+			fmt.eprintln("error: failed to write DFM scorecard SVG:", svg_out)
+			return 1
+		}
+		fmt.printf("  wrote SVG: %s\n", svg_out)
+	}
+	return 0
+}
+
+cmd_enclosure :: proc(args: []string) -> int {
+	if len(args) < 6 {
+		fmt.eprintln("usage: hw_cad enclosure <w> <d> <h> <wall> <floor> <out.stl> [--corner R] [--standoff-r R] [--standoff-h H] [--bore-r R] [--inset M] [--segs N]")
+		return 2
+	}
+	spec: brep.Enclosure_Spec
+	if !plate_set_f64(args[0], "w", &spec.outer_w_mm) ||
+	   !plate_set_f64(args[1], "d", &spec.outer_d_mm) ||
+	   !plate_set_f64(args[2], "h", &spec.outer_h_mm) ||
+	   !plate_set_f64(args[3], "wall", &spec.wall_mm) ||
+	   !plate_set_f64(args[4], "floor", &spec.floor_mm) {
+		return 2
+	}
+	out_path := args[5]
+	for i := 6; i < len(args); i += 1 {
+		switch args[i] {
+		case "--corner":
+			if i + 1 >= len(args) { fmt.eprintln("error: --corner requires a value"); return 2 }
+			i += 1
+			if !plate_set_f64(args[i], "--corner", &spec.corner_r_mm) { return 2 }
+		case "--standoff-r":
+			if i + 1 >= len(args) { fmt.eprintln("error: --standoff-r requires a value"); return 2 }
+			i += 1
+			if !plate_set_f64(args[i], "--standoff-r", &spec.standoff_r_mm) { return 2 }
+		case "--standoff-h":
+			if i + 1 >= len(args) { fmt.eprintln("error: --standoff-h requires a value"); return 2 }
+			i += 1
+			if !plate_set_f64(args[i], "--standoff-h", &spec.standoff_h_mm) { return 2 }
+		case "--bore-r":
+			if i + 1 >= len(args) { fmt.eprintln("error: --bore-r requires a value"); return 2 }
+			i += 1
+			if !plate_set_f64(args[i], "--bore-r", &spec.standoff_bore_r_mm) { return 2 }
+		case "--inset":
+			if i + 1 >= len(args) { fmt.eprintln("error: --inset requires a value"); return 2 }
+			i += 1
+			if !plate_set_f64(args[i], "--inset", &spec.standoff_inset_mm) { return 2 }
+		case "--segs":
+			if i + 1 >= len(args) { fmt.eprintln("error: --segs requires a value"); return 2 }
+			i += 1
+			if !plate_set_int(args[i], "--segs", &spec.segs) { return 2 }
+		case:
+			fmt.eprintln("error: unknown option:", args[i])
+			return 2
+		}
+	}
+	m, err_msg, ok := brep.make_enclosure_base_mesh(spec)
+	if !ok { fmt.eprintln("error:", err_msg); return 1 }
+	defer mesh.mesh_destroy(&m)
+	buf := mesh.stl_encode_binary(&m, "hw_cad_enclosure", context.temp_allocator)
+	if os.write_entire_file_from_bytes(out_path, buf) != nil {
+		fmt.eprintln("error: failed to write STL:", out_path)
+		return 1
+	}
+	fmt.printf("enclosure: %s | %.1fx%.1fx%.1f wall=%.2f floor=%.2f -> tris=%d wt=%v vol=%.2f mm^3\n",
+		out_path, spec.outer_w_mm, spec.outer_d_mm, spec.outer_h_mm, spec.wall_mm, spec.floor_mm, m.tri_count, m.watertight, m.volume_mm3)
 	return 0
 }
 
@@ -1487,6 +1591,8 @@ main :: proc() {
 		code = cmd_bolt_plate(os.args[2:])
 	case "grid-plate":
 		code = cmd_grid_plate(os.args[2:])
+	case "enclosure":
+		code = cmd_enclosure(os.args[2:])
 	case "csg":
 		code = cmd_csg(os.args[2:])
 	case "repair":

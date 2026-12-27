@@ -35,7 +35,7 @@ DFM_REPORT_DEFAULT_PART :: "Unnamed Part"
 // applied after escaping, so an entity is never cut in half.
 DFM_REPORT_PART_MAX_RUNES :: 44
 DFM_REPORT_NAME_MAX_RUNES :: 20
-DFM_REPORT_DETAIL_MAX_RUNES :: 58
+DFM_REPORT_DETAIL_MAX_RUNES :: 72
 
 DFM_Scorecard_Status :: enum u8 {
 	Pass,
@@ -198,13 +198,15 @@ dfm_report_card :: proc(sb: ^strings.Builder, card: DFM_Process_Card, x: f64, y:
 	if findings < 0 {
 		findings = 0
 	}
+	finding_label := "FINDING" if findings == 1 else "FINDINGS"
 	fmt.sbprintf(
 		sb,
-		`<text x="%.2f" y="%.2f" font-size="9" letter-spacing="1.4" fill="%s">%d FINDINGS</text>`,
+		`<text x="%.2f" y="%.2f" font-size="9" letter-spacing="1.4" fill="%s">%d %s</text>`,
 		x + 16.0,
 		y + 58.0,
 		DFM_REPORT_MUTED,
 		findings,
+		finding_label,
 	)
 
 	// Hairline rule separates the verdict block from the free-text detail.
