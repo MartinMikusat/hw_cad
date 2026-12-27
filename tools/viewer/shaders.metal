@@ -4,6 +4,7 @@ using namespace metal;
 struct VertexIn {
     packed_float3 pos;
     packed_float3 normal;
+    packed_float3 color;
 };
 
 struct Uniforms {
@@ -13,13 +14,14 @@ struct Uniforms {
     float4   rim_mode;     // xyz = rim_dir, w = mode (as float: 0/1/2)
     float4   cam_pos;      // xyz = cam_pos, w = grid_step_mm
     float4   base_color;   // xyz = albedo, w = grid_radius_mm
-    float4   clip_params;  // x = clip_z_mm, y = clip_enabled (0/1), z = band_mm
+    float4   clip_params;  // x = clip_z_mm, y = clip_enabled (0/1), z = band_mm, w = use_vert_color (0/1)
 };
 
 struct Varyings {
     float4 clip_pos [[position]];
     float3 world_pos;
     float3 world_normal;
+    float3 vert_color;
 };
 
 vertex Varyings cad_vs(
@@ -33,6 +35,7 @@ vertex Varyings cad_vs(
     out.clip_pos = u.mvp * float4(p, 1.0);
     out.world_pos = p;
     out.world_normal = normalize(n);
+    out.vert_color = float3(verts[vid].color);
     return out;
 }
 
@@ -54,7 +57,7 @@ fragment float4 cad_fs(
     }
 
     float3 view_dir = normalize(u.cam_pos.xyz - in.world_pos);
-    float3 albedo = u.base_color.xyz;
+    float3 albedo = (u.clip_params.w > 0.5) ? in.vert_color : u.base_color.xyz;
     if (u.clip_params.y > 0.5 && (u.clip_params.x - in.world_pos.z) < u.clip_params.z) {
         albedo = float3(0.95, 0.58, 0.14); // Section-cut amber highlight band
     } else if (!is_front && u.clip_params.y > 0.5) {

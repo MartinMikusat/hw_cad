@@ -25,6 +25,7 @@ METALLIB_BYTES :: #load("../../build/viewer.metallib")
 GPU_Vertex :: struct {
 	pos:    [3]f32,
 	normal: [3]f32,
+	color:  [3]f32,
 }
 
 Uniforms :: struct #align(16) {
@@ -52,6 +53,7 @@ App :: struct {
 	smooth:       bool,
 	wireframe:    bool,
 	show_grid:    bool,
+	color_parts:  bool,
 	clip_frac:    f32, // 1.0 = disabled, < 1.0 = slice at bounds_min.z + frac * extent_z
 	step_res:     int,
 	dragging:     bool,
@@ -72,18 +74,93 @@ App :: struct {
 	vert_count:   int,
 }
 
+PART_PALETTE := [8][3]f32{
+	{0.70, 0.72, 0.74}, // brushed aluminum
+	{0.44, 0.53, 0.62}, // anodized steel-blue
+	{0.76, 0.61, 0.31}, // machined brass
+	{0.52, 0.55, 0.58}, // titanium
+	{0.35, 0.58, 0.54}, // muted teal
+	{0.70, 0.45, 0.35}, // bronze-copper
+	{0.58, 0.52, 0.64}, // muted slate-violet
+	{0.62, 0.66, 0.54}, // olive-pewter
+}
+
+// Fast welded-vertex Union-Find labeling connected parts/sub-assemblies for multi-color shading.
+compute_part_colors :: proc(m: ^mesh.Tri_Mesh, allocator := context.temp_allocator) -> [][3]f32 {
+	tc := m.tri_count
+	colors := make([][3]f32, tc, allocator)
+	if tc == 0 { return colors }
+
+	parent := make([]int, tc, allocator)
+	for i in 0 ..< tc { parent[i] = i }
+
+	find_root :: proc(parent: []int, x: int) -> int {
+		r := x
+		for parent[r] != r { r = parent[r] }
+		cur := x
+		for parent[cur] != r {
+			nxt := parent[cur]
+			parent[cur] = r
+			cur = nxt
+		}
+		return r
+	}
+
+	QKey :: struct { x, y, z: i32 }
+	span := max(
+		max(m.bounds_max[0] - m.bounds_min[0], m.bounds_max[1] - m.bounds_min[1]),
+		max(m.bounds_max[2] - m.bounds_min[2], 1.0),
+	)
+	inv := min(200.0, 1.0e8 / f64(span))
+	first_tri := make(map[QKey]int, len(m.vx), allocator)
+	for t := 0; t < tc; t += 1 {
+		for k := 0; k < 3; k += 1 {
+			vi := m.idx[t * 3 + k]
+			key := QKey{
+				x = i32(math.round((f64(m.vx[vi]) - f64(m.bounds_min[0])) * inv)),
+				y = i32(math.round((f64(m.vy[vi]) - f64(m.bounds_min[1])) * inv)),
+				z = i32(math.round((f64(m.vz[vi]) - f64(m.bounds_min[2])) * inv)),
+			}
+			if other, ok := first_tri[key]; ok {
+				ra := find_root(parent, t)
+				rb := find_root(parent, other)
+				if ra != rb { parent[ra] = rb }
+			} else {
+				first_tri[key] = t
+			}
+		}
+	}
+
+	root_slot := make(map[int]int, 64, allocator)
+	next_slot := 0
+	for t := 0; t < tc; t += 1 {
+		r := find_root(parent, t)
+		slot, ok := root_slot[r]
+		if !ok {
+			slot = next_slot
+			root_slot[r] = slot
+			next_slot += 1
+		}
+		colors[t] = PART_PALETTE[slot % len(PART_PALETTE)]
+	}
+	return colors
+}
+
 build_gpu_verts :: proc(m: ^mesh.Tri_Mesh, smooth: bool, allocator := context.allocator) -> []GPU_Vertex {
 	n := m.tri_count * 3
 	out := make([]GPU_Vertex, n, allocator)
+	part_cols := compute_part_colors(m, context.temp_allocator)
 	if smooth && m.tri_count > 0 {
 		vnx, vny, vnz := mesh.compute_vertex_normals(m, 45.0, context.temp_allocator)
 		for t := 0; t < m.tri_count; t += 1 {
+			col := part_cols[t]
 			for k := 0; k < 3; k += 1 {
 				c := t * 3 + k
 				vi := m.idx[c]
 				out[c] = GPU_Vertex{
 					pos    = {m.vx[vi], m.vy[vi], m.vz[vi]},
 					normal = {vnx[c], vny[c], vnz[c]},
+					color  = col,
 				}
 			}
 		}
@@ -91,11 +168,13 @@ build_gpu_verts :: proc(m: ^mesh.Tri_Mesh, smooth: bool, allocator := context.al
 	}
 	for t := 0; t < m.tri_count; t += 1 {
 		norm := [3]f32{m.nx[t], m.ny[t], m.nz[t]}
+		col := part_cols[t]
 		for k := 0; k < 3; k += 1 {
 			vi := m.idx[t * 3 + k]
 			out[t * 3 + k] = GPU_Vertex{
 				pos    = {m.vx[vi], m.vy[vi], m.vz[vi]},
 				normal = norm,
+				color  = col,
 			}
 		}
 	}
@@ -389,7 +468,7 @@ make_uniforms :: proc(app: ^App, w, h: int) -> Uniforms {
 		rim_mode     = {rdir.x, rdir.y, rdir.z, f32(app.mode)},
 		cam_pos      = {cam_pos.x, cam_pos.y, cam_pos.z, grid_step},
 		base_color   = {mat_rgb[0], mat_rgb[1], mat_rgb[2], grid_rad},
-		clip_params  = {clip_z, clip_on, band_mm, 0},
+		clip_params  = {clip_z, clip_on, band_mm, f32(1.0) if app.color_parts else f32(0.0)},
 	}
 }
 
@@ -476,6 +555,7 @@ on_frame :: proc(f: ^platform.Frame) -> bool {
 			case .S: app.smooth = !app.smooth
 			case .W: app.wireframe = !app.wireframe
 			case .G: app.show_grid = !app.show_grid
+			case .P: app.color_parts = !app.color_parts
 			case .M: app.material_idx = (app.material_idx + 1) % len(MATERIAL_PRESETS)
 			case .F: _ = apply_view_preset(app, "front")
 			case .B: _ = apply_view_preset(app, "back")
@@ -569,8 +649,9 @@ main :: proc() {
 		switch os.args[i] {
 		case "--smooth":   app.smooth = true
 		case "--flat":     app.smooth = false
-		case "--wire":     app.wireframe = true
-		case "--no-grid":  app.show_grid = false
+		case "--wire":        app.wireframe = true
+		case "--no-grid":     app.show_grid = false
+		case "--color-parts": app.color_parts = true
 		case "--clip-z":   if i + 1 < len(os.args) { app.clip_frac, _ = strconv.parse_f32(os.args[i + 1]); i += 1 }
 		case "--png":      if i + 1 < len(os.args) { png_path = os.args[i + 1]; i += 1 }
 		case "--width":    if i + 1 < len(os.args) { width, _ = strconv.parse_int(os.args[i + 1]); i += 1 }

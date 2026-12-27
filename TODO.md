@@ -95,5 +95,8 @@
 - [x] Expand stdio MCP server (`src/mcp/`) to 27 JSON-validated native tools (added `cad_dxf_extrude`, `cad_fillet_boss`, `cad_convert_mesh`).
 - [x] Re-swept 609 real STEP files after Wave 9 Newton endpoints fix: **606/609 OK (0 err)**, **261,693/261,838 faces (99.94%, 145 skipped — down from 295!)**, **15.70M tris** (worst file down to 14 skips in `EC_FPC_PCB.step`).
 - [x] Re-ran 203-STL `dfm_bench` after Wave 9 shared undercut pass: **`all-1T` median 33.93 ms** (down from 44.2 ms, **-23%**), `cnc` 7.11 ms, `molding` 7.44 ms, `sheet` 0.00 ms, `printing` 0.03 ms.
+- [x] Upgrade `step_mesh.odin` to try conformal UV-polygon B-spline clipping first with safe fallbacks (`hd17-wave-generator` **404 ms → 131 ms**, `hd17-base-preloader` **1,021 ms → 520 ms**, 571/571 faces, 0 skip).
+- [x] Add multi-part anodized color tinting (`--color-parts`, `P`) to Metal viewer (`tools/viewer/`).
+- [x] Add pure-Odin STEP assembly BOM reporter (`src/brep/bom.odin` — `PRODUCT_DEFINITION` walk, RFC-4180 CSV & Markdown) + `hw_cad bom` CLI.
 - [ ] Continue `references/usd-brep` port: general trimmed NURBS surface-surface intersection & B-rep boolean parity against `acid-1` to `acid-10` / `arris` blend operand pairs.
 - [ ] Close remaining 244/261,838 (0.09%) STEP tessellation skips (starting with `hd17-output-preloader.step` 30 cylinder faces) and add true curved-face boundary loop clipping for zero-gap rendering.

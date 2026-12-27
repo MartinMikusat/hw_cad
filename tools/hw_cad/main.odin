@@ -41,6 +41,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad simplify <in.stl|in.obj|in.3mf> <out.stl> [--target N] [--cell MM]")
 	fmt.println("  hw_cad print-est <in.stl|in.obj|in.3mf> [--layer-height MM] [--infill R] [--perimeters N] [--gcode out.gcode]")
 	fmt.println("  hw_cad dxf-extrude <in.dxf> <height_mm> <out.stl>")
+	fmt.println("  hw_cad bom <file.step> [--csv | --md]")
 	fmt.println("  hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>")
 	fmt.println("  hw_cad repair <in.stl|in.obj> [out.stl]")
 	fmt.println("  hw_cad mass <in.stl|in.obj> [--material pla|petg|abs|pa12|al6061|steel|brass|ti]")
@@ -955,6 +956,34 @@ cmd_dxf_extrude :: proc(args: []string) -> int {
 	return 0
 }
 
+cmd_bom :: proc(args: []string) -> int {
+	if len(args) < 1 { fmt.eprintln("usage: hw_cad bom <file.step> [--csv | --md]"); return 2 }
+	as_csv := false
+	for i := 1; i < len(args); i += 1 {
+		if args[i] == "--csv" { as_csv = true }
+	}
+	data, err := os.read_entire_file_from_path(args[0], context.allocator)
+	if err != nil { fmt.eprintln("error: read failed:", err); return 1 }
+	defer delete(data)
+	f: p21.File
+	perr := p21.parse(data, &f)
+	if perr.message != "" { fmt.eprintf("error: line %d: %s\n", perr.line, perr.message); return 1 }
+	defer p21.file_destroy(&f)
+
+	rep := brep.build_step_bom(&f)
+	defer brep.bom_destroy(&rep)
+	if as_csv {
+		txt := brep.bom_format_csv(&rep)
+		defer delete(txt)
+		fmt.print(txt)
+	} else {
+		txt := brep.bom_format_markdown(&rep)
+		defer delete(txt)
+		fmt.print(txt)
+	}
+	return 0
+}
+
 cmd_export_3mf :: proc(args: []string) -> int {
 	if len(args) < 2 { fmt.eprintln("usage: hw_cad export-3mf <in.stl|in.obj> <out.3mf> [--name PART]"); return 2 }
 	part_name := "hw_cad_part"
@@ -1131,6 +1160,8 @@ main :: proc() {
 		code = cmd_print_est(os.args[2:])
 	case "dxf-extrude":
 		code = cmd_dxf_extrude(os.args[2:])
+	case "bom":
+		code = cmd_bom(os.args[2:])
 	case "csg":
 		code = cmd_csg(os.args[2:])
 	case "repair":

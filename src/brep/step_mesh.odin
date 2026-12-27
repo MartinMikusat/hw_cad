@@ -604,9 +604,7 @@ try_trim_bspline_face :: proc(
 	res: int,
 	out: ^[dynamic][3][3]f32,
 ) -> bool {
-	// Perf: 64 boundary samples already exceed the grid density used below; the old 128 cap
-	// doubled the Newton projection cost for no visible accuracy gain.
-	MAX_LOOP_POINTS :: 64
+	MAX_LOOP_POINTS :: 128
 	MAX_FACE_POINTS :: 512
 	if len(rf.loops) == 0 || len(rf.loops) > MAX_FACE_POINTS / 3 { return false }
 	if nurbs.validate_tess_grid(bsurf, res, res) != .None { return false }
@@ -614,6 +612,7 @@ try_trim_bspline_face :: proc(
 	v0, v1 := bsurf.knots_v[bsurf.deg_v], bsurf.knots_v[bsurf.nv]
 	lo, hi := [2]f64{u1, v1}, [2]f64{u0, v0}
 	loops := make([]nurbs.Trim_Loop_2D, len(rf.loops), context.temp_allocator)
+	projected_loops := make([][][2]f64, len(loops), context.temp_allocator)
 	uv: [MAX_LOOP_POINTS][2]f64
 	remaining := MAX_FACE_POINTS
 	for loop, li in rf.loops {
@@ -647,22 +646,36 @@ try_trim_bspline_face :: proc(
 		if n < 3 { return false }
 		// Use nesting parity because STEP can omit the explicit outer bound.
 		loops[li] = nurbs.trim_loop_make(uv[:n], false, context.temp_allocator)
-		if loops[li].signed_area == 0 { return false }
+		// A nonzero signed area requires at least three distinct UV points.
+		if len(loops[li].pts) < 3 || loops[li].signed_area == 0 { return false }
+		projected_loops[li] = loops[li].pts
 		for d in 0 ..< 2 {
+			if loops[li].bmax[d] <= loops[li].bmin[d] { return false }
 			lo[d] = min(lo[d], loops[li].bmin[d])
 			hi[d] = max(hi[d], loops[li].bmax[d])
 		}
 	}
 	du, dv := hi[0] - lo[0], hi[1] - lo[1]
 	if !(du > 0 && dv > 0) { return false }
+	// Preserve the full patch's sampling density over the smaller UV rectangle.
+	nu := max(1, int(math.ceil(f64(res) * (du / (u1 - u0)))))
+	nv := max(1, int(math.ceil(f64(res) * (dv / (v1 - v0)))))
+	sub_nu, sub_nv := clamp(nu, 2, res), clamp(nv, 2, res)
+	clipped, _, clipped_ok := conformal_trim_tessellate_nurbs(
+		bsurf, projected_loops, sub_nu, sub_nv, rf.same_sense, context.temp_allocator,
+	)
+	if clipped_ok && len(clipped) > 0 {
+		for tri in clipped {
+			append(out, tri)
+		}
+		return true
+	}
+
 	ts := nurbs.Trimmed_Surface{
 		surf = bsurf, loops = loops,
 		u_min = lo[0], u_max = hi[0], v_min = lo[1], v_max = hi[1],
 		tol = max(du, dv) * 0.02,
 	}
-	// Preserve the full patch's sampling density over the smaller UV rectangle.
-	nu := max(1, int(math.ceil(f64(res) * (du / (u1 - u0)))))
-	nv := max(1, int(math.ceil(f64(res) * (dv / (v1 - v0)))))
 	verts, norms, tris, ok := nurbs.trimmed_surface_tessellate(&ts, nu, nv, context.temp_allocator)
 	if !ok || len(tris) == 0 { return false }
 	for tri in tris {
