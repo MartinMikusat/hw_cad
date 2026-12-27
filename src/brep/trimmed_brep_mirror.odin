@@ -86,7 +86,8 @@ tbrep_mirror_plane :: proc(s: ^TBRep_Solid, origin: [3]f64, normal: [3]f64) -> b
 			f.v_min = -old_v_max
 			f.v_max = -old_v_min
 		}
-		f.same_sense = !f.same_sense
+		// Do not flip same_sense: reflecting z_dir already reflects the outward normal,
+		// and negating y_dir restored right-handedness (cross(x', -y') == z').
 	}
 	return true
 }
