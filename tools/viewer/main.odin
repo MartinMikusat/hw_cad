@@ -72,20 +72,29 @@ App :: struct {
 	caliper_mode: bool,
 	has_pick_a:   bool,
 	pick_a:       [3]f32,
+	pick_b:       [3]f32,
+	has_pick_b:   bool,
+	picked_feat_idx: int, // -1 = nothing highlighted
 	view_w:       int,
 	view_h:       int,
 
 	device:       ^MTL.Device,
 	pipeline:     ^MTL.RenderPipelineState,
 	grid_pipe:    ^MTL.RenderPipelineState,
+	overlay_pipe: ^MTL.RenderPipelineState,
 	depth_state:  ^MTL.DepthStencilState,
 	grid_depth:   ^MTL.DepthStencilState,
+	overlay_depth: ^MTL.DepthStencilState,
 	depth_tex:    ^MTL.Texture,
 	depth_w:      int,
 	depth_h:      int,
 	vbuf_flat:    ^MTL.Buffer,
 	vbuf_smooth:  ^MTL.Buffer,
 	vert_count:   int,
+	overlay_tri_buf:    ^MTL.Buffer,
+	overlay_tri_count:  int,
+	overlay_line_buf:   ^MTL.Buffer,
+	overlay_line_count: int,
 }
 
 PART_PALETTE := [8][3]f32{
@@ -358,6 +367,10 @@ maybe_hot_reload :: proc(app: ^App) {
 	delete(old_verts)
 	delete(old_title)
 	reupload_gpu_buffers(app)
+	app.picked_feat_idx = -1
+	app.has_pick_a = false
+	app.has_pick_b = false
+	rebuild_overlay_buffers(app)
 	fmt.printf("viewer: hot-reloaded %s (%d tris)\n", app.in_path, app.mesh_data.tri_count)
 }
 
@@ -452,12 +465,40 @@ init_metal :: proc(device: ^MTL.Device, format: MTL.PixelFormat, user: rawptr) -
 		app.grid_pipe = gpso
 	}
 
+	ods := MTL.DepthStencilDescriptor.alloc()->init()
+	defer ods->release()
+	ods->setDepthCompareFunction(.LessEqual)
+	ods->setDepthWriteEnabled(false)
+	app.overlay_depth = device->newDepthStencilStateWithDescriptor(ods)
+
+	ovs := lib->newFunctionWithName(NS.AT("overlay_vs"))
+	ofs := lib->newFunctionWithName(NS.AT("overlay_fs"))
+	if ovs != nil && ofs != nil {
+		defer ovs->release()
+		defer ofs->release()
+		opdesc := MTL.RenderPipelineDescriptor.alloc()->init()
+		defer opdesc->release()
+		opdesc->setVertexFunction(ovs)
+		opdesc->setFragmentFunction(ofs)
+		oca := opdesc->colorAttachments()->object(0)
+		oca->setPixelFormat(format)
+		oca->setBlendingEnabled(true)
+		oca->setSourceRGBBlendFactor(.SourceAlpha)
+		oca->setDestinationRGBBlendFactor(.OneMinusSourceAlpha)
+		oca->setSourceAlphaBlendFactor(.One)
+		oca->setDestinationAlphaBlendFactor(.OneMinusSourceAlpha)
+		opdesc->setDepthAttachmentPixelFormat(.Depth32Float)
+		opso, _ := device->newRenderPipelineStateWithDescriptor(opdesc)
+		app.overlay_pipe = opso
+	}
+
 	if app.vert_count > 0 {
 		byte_len := NS.UInteger(len(app.verts) * size_of(GPU_Vertex))
 		app.vbuf_flat = device->newBufferWithBytes(raw_data(app.verts), byte_len, MTL.ResourceOptions{})
 		sverts := build_gpu_verts(&app.mesh_data, true, context.temp_allocator)
 		app.vbuf_smooth = device->newBufferWithBytes(raw_data(sverts), byte_len, MTL.ResourceOptions{})
 	}
+	rebuild_overlay_buffers(app)
 	return true
 }
 
@@ -594,6 +635,68 @@ make_uniforms :: proc(app: ^App, w, h: int) -> Uniforms {
 	}
 }
 
+// Matches Metal's `struct OverlayVertex { packed_float3 pos; packed_float4 color; }` (28 bytes).
+Overlay_Vertex :: struct #packed {
+	pos:   [3]f32,
+	color: [4]f32,
+}
+
+OVERLAY_TRI_COLOR :: [4]f32{1.0, 0.58, 0.14, 0.35} // semi-transparent amber
+OVERLAY_LINE_COLOR :: [4]f32{1.0, 0.85, 0.22, 0.95} // crisp amber-yellow caliper
+
+overlay_append_cross :: proc(dst: ^[dynamic]Overlay_Vertex, p: [3]f32, s: f32, col: [4]f32) {
+	axes := [3][3]f32{{s, 0, 0}, {0, s, 0}, {0, 0, s}}
+	for a in axes {
+		append(dst, Overlay_Vertex{pos = p - a, color = col}, Overlay_Vertex{pos = p + a, color = col})
+	}
+}
+
+// Rebuilds the selection-highlight triangle list and the caliper line list from
+// current viewer state, then uploads them to shared-memory Metal buffers.
+rebuild_overlay_buffers :: proc(app: ^App) {
+	if app.overlay_tri_buf != nil { app.overlay_tri_buf->release(); app.overlay_tri_buf = nil }
+	if app.overlay_line_buf != nil { app.overlay_line_buf->release(); app.overlay_line_buf = nil }
+	app.overlay_tri_count = 0
+	app.overlay_line_count = 0
+	if app.device == nil { return }
+
+	tris := make([dynamic]Overlay_Vertex, 0, 512, context.temp_allocator)
+	defer delete(tris)
+	lines := make([dynamic]Overlay_Vertex, 0, 16, context.temp_allocator)
+	defer delete(lines)
+
+	if app.picked_feat_idx >= 0 && app.picked_feat_idx < len(app.feat_rec.features) {
+		m := &app.mesh_data
+		limit := min(m.tri_count, len(app.feat_rec.tri_to_id))
+		for t := 0; t < limit; t += 1 {
+			if app.feat_rec.tri_to_id[t] != app.picked_feat_idx { continue }
+			for k := 0; k < 3; k += 1 {
+				vi := m.idx[t * 3 + k]
+				append(&tris, Overlay_Vertex{pos = {m.vx[vi], m.vy[vi], m.vz[vi]}, color = OVERLAY_TRI_COLOR})
+			}
+		}
+	}
+
+	if app.has_pick_a {
+		tick := max(app.radius * 0.03, 0.05)
+		overlay_append_cross(&lines, app.pick_a, tick, OVERLAY_LINE_COLOR)
+		if app.has_pick_b {
+			append(&lines, Overlay_Vertex{pos = app.pick_a, color = OVERLAY_LINE_COLOR})
+			append(&lines, Overlay_Vertex{pos = app.pick_b, color = OVERLAY_LINE_COLOR})
+			overlay_append_cross(&lines, app.pick_b, tick, OVERLAY_LINE_COLOR)
+		}
+	}
+
+	if len(tris) > 0 {
+		app.overlay_tri_buf = app.device->newBufferWithBytes(raw_data(tris), NS.UInteger(len(tris) * size_of(Overlay_Vertex)), MTL.ResourceOptions{})
+		app.overlay_tri_count = len(tris)
+	}
+	if len(lines) > 0 {
+		app.overlay_line_buf = app.device->newBufferWithBytes(raw_data(lines), NS.UInteger(len(lines) * size_of(Overlay_Vertex)), MTL.ResourceOptions{})
+		app.overlay_line_count = len(lines)
+	}
+}
+
 encode_frame :: proc(app: ^App, cmd: ^MTL.CommandBuffer, target: ^MTL.Texture) {
 	w := int(target->width())
 	h := int(target->height())
@@ -632,6 +735,21 @@ encode_frame :: proc(app: ^App, cmd: ^MTL.CommandBuffer, target: ^MTL.Texture) {
 		enc->setFragmentBytes(&u, size_of(u), 1)
 		enc->drawPrimitives(.Triangle, 0, 6)
 	}
+	if app.overlay_pipe != nil && app.overlay_depth != nil {
+		enc->setTriangleFillMode(.Fill)
+		enc->setRenderPipelineState(app.overlay_pipe)
+		enc->setDepthStencilState(app.overlay_depth)
+		enc->setVertexBytes(&u, size_of(u), 1)
+		enc->setFragmentBytes(&u, size_of(u), 1)
+		if app.overlay_tri_buf != nil && app.overlay_tri_count > 0 {
+			enc->setVertexBuffer(app.overlay_tri_buf, 0, 0)
+			enc->drawPrimitives(.Triangle, 0, NS.UInteger(app.overlay_tri_count))
+		}
+		if app.overlay_line_buf != nil && app.overlay_line_count > 0 {
+			enc->setVertexBuffer(app.overlay_line_buf, 0, 0)
+			enc->drawPrimitives(.Line, 0, NS.UInteger(app.overlay_line_count))
+		}
+	}
 	enc->endEncoding()
 }
 
@@ -662,11 +780,13 @@ on_frame :: proc(f: ^platform.Frame) -> bool {
 					v := ev.pos.y / f32(app.view_h)
 					if rh, pt, norm, hit := pick_at_uv(app, u, v, app.view_w, app.view_h); hit {
 						feat_label := ""
+						feat_idx := -1
 						ti := int(rh.tri)
 						if ti >= 0 && ti < len(app.feat_rec.tri_to_id) {
 							fi := app.feat_rec.tri_to_id[ti]
 							if fi >= 0 && fi < len(app.feat_rec.features) {
 								feat_label = brep.format_rec_feature(app.feat_rec.features[fi], context.temp_allocator)
+								feat_idx = fi
 							}
 						}
 						if feat_label != "" {
@@ -675,20 +795,32 @@ on_frame :: proc(f: ^platform.Frame) -> bool {
 							fmt.printf("pick: tri=%d pt=[%.3f, %.3f, %.3f] mm n=[%.3f, %.3f, %.3f]\n",
 								rh.tri, pt[0], pt[1], pt[2], norm[0], norm[1], norm[2])
 						}
+						app.picked_feat_idx = feat_idx
 						if app.caliper_mode {
 							if !app.has_pick_a {
 								app.pick_a = pt
 								app.has_pick_a = true
+								app.has_pick_b = false
 								fmt.printf("caliper A set: [%.3f, %.3f, %.3f] mm (click point B)\n", pt[0], pt[1], pt[2])
-							} else {
+							} else if !app.has_pick_b {
 								d := pt - app.pick_a
+								app.pick_b = pt
+								app.has_pick_b = true
 								fmt.printf("caliper: dist=%.3f mm (dx=%.3f dy=%.3f dz=%.3f)\n",
 									linalg.length(d), d[0], d[1], d[2])
-								app.has_pick_a = false
+							} else {
+								app.pick_a = pt
+								app.has_pick_b = false
+								fmt.printf("caliper A set: [%.3f, %.3f, %.3f] mm (click point B)\n", pt[0], pt[1], pt[2])
 							}
 						}
+						rebuild_overlay_buffers(app)
 					} else {
 						fmt.println("pick: miss")
+						app.picked_feat_idx = -1
+						app.has_pick_a = false
+						app.has_pick_b = false
+						rebuild_overlay_buffers(app)
 					}
 				}
 			} else if ev.button == .Right {
@@ -722,6 +854,8 @@ on_frame :: proc(f: ^platform.Frame) -> bool {
 			case .C:
 				app.caliper_mode = !app.caliper_mode
 				app.has_pick_a = false
+				app.has_pick_b = false
+				rebuild_overlay_buffers(app)
 				fmt.printf("viewer: caliper mode %v\n", app.caliper_mode)
 			case .M: app.material_idx = (app.material_idx + 1) % len(MATERIAL_PRESETS)
 			case .F: _ = apply_view_preset(app, "front")
@@ -805,13 +939,14 @@ main :: proc() {
 	width := 960
 	height := 720
 	app := App{
-		azimuth_deg   = 42.0,
-		elevation_deg = 24.0,
-		zoom          = 1.0,
-		smooth        = true,
-		show_grid     = true,
-		clip_frac     = 1.0,
-		step_res      = 12,
+		azimuth_deg     = 42.0,
+		elevation_deg   = 24.0,
+		zoom            = 1.0,
+		smooth          = true,
+		show_grid       = true,
+		clip_frac       = 1.0,
+		step_res        = 12,
+		picked_feat_idx = -1,
 	}
 	for i := 2; i < len(os.args); i += 1 {
 		switch os.args[i] {
@@ -851,6 +986,8 @@ main :: proc() {
 	defer mesh.mesh_destroy(&app.mesh_data)
 	defer delete(app.title)
 
+	// Runs before --png so an offscreen capture also contains the amber feature
+	// highlight (init_metal uploads the overlay buffers when the pick is known).
 	if pick_spec != "" {
 		comma := strings.index_byte(pick_spec, ',')
 		if comma > 0 {
@@ -859,13 +996,16 @@ main :: proc() {
 			if ok_u && ok_v {
 				if rh, pt, norm, hit := pick_at_uv(&app, pu, pv, max(width, 64), max(height, 64)); hit {
 					feat_label := ""
+					feat_idx := -1
 					ti := int(rh.tri)
 					if ti >= 0 && ti < len(app.feat_rec.tri_to_id) {
 						fi := app.feat_rec.tri_to_id[ti]
 						if fi >= 0 && fi < len(app.feat_rec.features) {
 							feat_label = brep.format_rec_feature(app.feat_rec.features[fi], context.temp_allocator)
+							feat_idx = fi
 						}
 					}
+					app.picked_feat_idx = feat_idx
 					if feat_label != "" {
 						fmt.printf("pick(%.2f,%.2f): tri=%d pt=[%.3f, %.3f, %.3f] mm | %s\n",
 							pu, pv, rh.tri, pt[0], pt[1], pt[2], feat_label)
