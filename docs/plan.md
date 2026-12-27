@@ -141,7 +141,7 @@ We avoid duplicating the hardest geometry math unnecessarily by using:
 ## 7. Decisions & Open Items
 
 - **Repository license (decided):** **MIT** ([LICENSE](../LICENSE)). Keep `hw_cad` free of GPL dependencies so it remains permissively licensed.
+- **Authoring front-end (decided):** **Pure native IR/DSL only (`.hwcad`)** — zero Python anywhere in the runtime or authoring workflow.
+- **SMLib reference policy (decided):** **Direct port** from `NVIDIA-Omniverse/usd-brep` (Apache-2.0, cloned into gitignored `references/usd-brep` at `v2.0.0` / `f5aa90d`) with Apache-2.0 attribution recorded in [NOTICE](../NOTICE).
+- **Temporary Phase 1 `OCCT` C shim (decided):** **Include an optional dev-only `OCCT` C shim** in Phase 1 for immediate STEP viewing while Phase 2 builds native analytic B-rep. Retire the shim once Phase 3 native STEP AP242 lands.
 - **Test-case suite (planned):** Build a full differential test suite (primitives, booleans, fillets, shells, assemblies, DFM, STEP round-trips, and real-world mechanical parts) once active implementation starts.
-- **Authoring front-end (open):** Pure native IR/DSL (`.hwcad` / `.hwsdesign`-style, zero Python anywhere) vs an optional thin Python front-end that compiles `build123d`-like scripts down to the Odin IR for LLM familiarity.
-- **SMLib reference policy (open):** Clean-room Odin implementation informed by `usd-brep` algorithms vs direct port (carrying Apache-2.0 attribution/NOTICE).
-- **Temporary Phase 1 `OCCT` C shim (open):** Whether to include an optional dev-only `OCCT` C shim during Phase 1 for immediate end-to-end STEP viewing, or jump straight to native mesh + analytic B-rep.

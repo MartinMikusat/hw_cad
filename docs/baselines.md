@@ -1,0 +1,72 @@
+# hw_cad — Phase 0 Baselines (`text-to-cad` 0.11.24)
+
+Measured **2026-12-27** on Apple Silicon macOS (10 cores, 32 GB RAM) using `/Users/martin/.cache/cad/base/58e23c68761883cc/bin/python` (CPython 3.14, `cad` 0.11.24, `build123d`, `OCP` 8.0).
+
+## Measurement Caveats
+
+- **Host load:** Background processes pushed load average from **84.4** (early runs: `dirigera_mount`, `hg8145x6_mount`, `dfm_bench`) down to **28.1** (`cr_box` and end of run). Treat absolute wall times as order-of-magnitude baselines until re-run on an idle host; **peak RSS**, **call counts**, and **relative `cProfile` shares** remain directly actionable.
+- **Profiler overhead:** `profile=True` wraps Python calls with `cProfile` (`builtins=False`), inflating call-heavy Python overhead slightly while attributing native `OCP` C++ calls to their calling functions.
+- **Lazy imports:** Bare `import cad; import build123d; import OCP` measured **0.6–1.4 ms / 20.0 MB RSS** only because `__init__.py` defers submodule loading. Actual dynamic loading (`_imp.create_dynamic` for **161** native extensions) executes during the build call itself.
+- **Cache mode:** Model builds ran with `daemon=False` and an isolated temp `CAD_CACHE_DIR`/`CAD_STATE_DIR` (to avoid touching `~/.cache/cad`). Both runs reported `cache.used = False` (`"the engine keeps no cache to take it from"`), so "cold" vs "warm" reflect OS disk-cache warmth rather than memo replay.
+
+## 1. Real Assembly Builds (`api.build_script(..., profile=True, daemon=False)`)
+
+| Model | Run | Elapsed (s) | Peak RSS (MB) | Bodies | Memo misses | Queries run | `dis.py` self (s) | Import/marshal self (s) | Ser. self (s) | `OCP.*` top-20 self (s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `dirigera_mount_assembly` | cold | 102.2 | 544.9 | 4 | 252 | 250 | 21.8 | 17.8 | 0.00 | 4.24 |
+| `dirigera_mount_assembly` | warm | 47.3 | 498.2 | 4 | 252 | 250 | 11.4 | 7.14 | 0.00 | 4.04 |
+| `hg8145x6_mount_assembly` | cold | 142.0 | 368.2 | 4 | 290 | 578 | 26.4 | 26.6 | 0.00 | 6.84 |
+| `hg8145x6_mount_assembly` | warm | 116.1 | 489.0 | 4 | 290 | 578 | 17.0 | 39.8 | 0.00 | 1.33 |
+| `standby_dock_assembly` | cold | 70.1 | 566.8 | 6 | 553 | 900 | 12.0 | 8.11 | 0.00 | 1.64 |
+| `standby_dock_assembly` | warm | 22.1 | 576.3 | 6 | 553 | 900 | 2.13 | 4.92 | 0.00 | 0.35 |
+| `cr_box_assembly` | cold | 22.6 | 954.4 | 16 | 1,265 | 2,184 | 2.27 | 2.18 | 3.42 | 0.72 |
+| `cr_box_assembly` | warm | 25.7 | 951.6 | 16 | 1,265 | 2,184 | 3.13 | 3.74 | 2.13 | 0.72 |
+
+Notes on top-20 self-time rows:
+- **`cr_box_assembly` (cold, load ~28):** The #1 single function by self time is **`json.encoder.iterencode` (`2.20 s`, 384 calls)**, followed by `_imp.create_dynamic` (`1.90 s`, 161 calls), `dis._get_instructions_bytes` (`0.94 s` self / `2.52 s` cumulative, 243k calls), `binascii.b2a_base64` (`0.86 s`, 486 calls), `dis._unpack_opargs` (`0.62 s`, 486k calls), and **`dict.get` (`0.58 s`, 1.88M calls)**. No `OCP.*` geometry call reached the top 8 self-time functions.
+- **`standby_dock_assembly` (cold):** `_imp.create_dynamic` (`7.38 s`, 161 calls), `dis._get_instructions_bytes` (`4.94 s` self / `13.3 s` cumulative, 226k calls), `memo.py:Build` (`1.37 s`, 122 calls), **`dict.get` (`1.26 s`, 1.53M calls)**, `OCP.TopExp.MapShapes_s` (`0.86 s`, 13.3k calls), `OCP.collections.FindKey` (`0.78 s`, 147k calls).
+- **`dirigera_mount_assembly` (cold/warm):** `dis._get_instructions_bytes` cumulative is **23.5 s / 12.0 s** (~23% / 25% of total elapsed). `OCP.BRepAlgoAPI.Build` is **2.61 s / 1.75 s** (2.6% / 3.7%); `OCP.BRepBndLib.AddOptimal_s` is `2.29 s` warm.
+
+## 2. DFM Benchmarks (`scripts/bench/dfm_bench.py`)
+
+Ran on the 8 smallest STEP parts in `~/projects/text-to-CAD/projects/` (31 completed checks across 4 processes before stopping to reduce contention; 40 STEP files exist in total). Routed through the persistent `cad` daemon worker (~316 MB RSS).
+
+### Summary (first 7 complete parts × 4 processes)
+
+| Process | Parts | Median (s) | p95 (s) | Max (s) | Raised | Unmeasured |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cnc` | 7 | 3.33 | 27.8 | 27.8 | 0 | 0 |
+| `sheet` | 7 | 0.745 | 5.07 | 5.07 | 0 | 1 |
+| `molding` | 7 | 18.2 | 32.6 | 32.6 | 0 | 0 |
+| `printing` | 7 | 8.25 | 18.0 | 18.0 | 0 | 0 |
+
+### Per-part timings (all 31 completed checks)
+
+| Part | Size (KB) | Faces | `cnc` (s) | `sheet` (s) | `molding` (s) | `printing` (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `precision_shaft_d05_l0100_chamfered.step` | 13.5 | 6 | 27.8* | 0.745 | 10.7 | 2.74 |
+| `set_screw_m3_l0006_cup_point_simple.step` | 32.4 | 12 | 2.37 | 0.538 | 18.2 | 14.2 |
+| `bearing_625_zz_shielded_simple.step` | 38.0 | 16 | 3.33 | 1.62 | 31.4 | 8.25 |
+| `iso4762_socket_head_cap_screw_m5x20.step` | 38.6 | 15 | 2.60 | 0.386 | 11.7 | 1.86 |
+| `shaft_collar_set_screw_bore_d05_simple.step` | 44.4 | 13 | 0.320 | 0.203 | 16.1 | 8.94 |
+| `iso4762_socket_head_cap_screw_m3x12.step` | 57.4 | 16 | 7.31 | 1.90 | 31.6 | 18.0 |
+| `punch_band_feeler_arm.step` | 86.9 | 22 | 6.43 | 5.07 | 32.6 | 7.14 |
+| `iso4032_hex_nut_m5.step` | 89.1 | 23 | 4.14 | 1.92 | 23.9 | — |
+
+*\*First `cnc` check likely includes one-time worker lazy-import warmup.*
+
+Even on trivial 6–23 face mechanical parts (a chamfered shaft, M3/M5 screws, hex nut), **`molding` DFM takes 10.7–32.6 s** and **`printing` DFM takes 1.86–18.0 s**.
+
+## 3. Ranked Structural Bottlenecks & `hw_cad` Remedies
+
+| Rank | Bottleneck | Observed Cost | `hw_cad` Remedy |
+| --- | --- | --- | --- |
+| **1** | **Bytecode-disassembly memoization (`dis.py`)** | 10–25% of total elapsed (`226k–252k` `_get_instructions_bytes` calls per build) | Native IR canonical hashing over flat feature/RPN structs (zero bytecode introspection) |
+| **2** | **Dynamic Python/C-extension startup (`_imp.create_dynamic`)** | 161 `.so` loads per process (`1.9–39.8 s`) + ~316–954 MB RSS | Single statically linked Odin + Metal binary (~10 ms launch, arena-bounded RSS) |
+| **3** | **JSON + base64 document serialization** | Top #1 self-time on `cr_box` (`3.42 s` cold / `2.13 s` warm, 13.5% of total) | Flat binary `.hwcb` arena snapshot + zero-copy Metal unified memory |
+| **4** | **Python/OCCT DFM checking on small parts** | 10.7–32.6 s (`molding`), 1.86–18.0 s (`printing`) for 6–23 face parts | SoA mesh + BVH + parallel CPU/Metal compute kernels for draft/overhang/wall/undercut |
+| **5** | **Topology query churn & wrapper overhead** | `1.53M–1.88M` `dict.get` calls, `13.3k` `MapShapes_s`, `147k` `FindKey`, `2.18k` queries | Deterministic 64-bit `Entity_Id`s + explicit `Provenance_Entry` records in contiguous arrays |
+
+## 4. Next Verification Step (Idle-Host Re-run)
+
+Once the host load drops below ~2.0, re-run an interleaved idle-host baseline for both `profile_phase0.py` and `dfm_bench.py` (including `wall_cleat.step`, `dirigera_holder.step`, and `cr_box_assembly.step`) to tighten wall-time confidence intervals (median ± IQR) for Phase 1 A/B comparisons.

@@ -1,0 +1,12 @@
+# Third-Party Notices
+
+`hw_cad` itself is licensed under the MIT License (see `LICENSE`).
+
+## NVIDIA-Omniverse/usd-brep (SMLib)
+
+Algorithms and direct ports derived from `NVIDIA-Omniverse/usd-brep` (SMLib, tag `v2.0.0`, commit `f5aa90d`) are used under the Apache License, Version 2.0.
+
+- Upstream: https://github.com/NVIDIA-Omniverse/usd-brep
+- License: Apache-2.0 (see `references/usd-brep/LICENSE` and `references/usd-brep/THIRD_PARTY_NOTICES.md` for upstream notices)
+
+Ported source files will carry per-file provenance headers listing the corresponding upstream file and commit.

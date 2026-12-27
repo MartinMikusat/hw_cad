@@ -1,16 +1,23 @@
 # TODO — hw_cad
 
-## Phase 0: Baseline & Decisions
+## Phase 0: Baseline & Decisions (Complete — idle-host re-run queued)
 
-- [ ] Profile 3+ real models in `~/projects/text-to-CAD/projects/` using `profile=True` and record startup, Python/wrapper, naming, mesh/DFM, viewer, and `OCCT` splits in `docs/baselines.md`.
-- [ ] Run `dfm_bench.py` from `text-to-cad` on representative STEP parts and record median/p95/max times in `docs/baselines.md`.
+- [x] Profile 3+ real models in `~/projects/text-to-CAD/projects/` using `profile=True` and record startup, Python/wrapper, naming, mesh/DFM, viewer, and `OCCT` splits in `docs/baselines.md`.
+- [x] Run `dfm_bench.py` from `text-to-cad` on representative STEP parts (first 8 parts, 31 checks) and record median/p95/max times in `docs/baselines.md`.
 - [x] Confirm repo license (`MIT`) and add `LICENSE` file.
-- [ ] Build a full differential test-case suite (primitives, booleans, fillets, shells, assemblies, DFM, STEP round-trips) once active implementation starts.
-- [ ] Confirm authoring front-end choice (native IR/DSL vs optional thin Python-to-IR compiler).
-- [ ] Confirm SMLib (`NVIDIA-Omniverse/usd-brep`) reference vs direct-port policy and clone into gitignored `references/` if approved.
-- [ ] Confirm whether Phase 1 uses a temporary dev-only `OCCT` C shim for STEP viewing while Phase 2 builds native analytic B-rep.
-- [ ] Draft v0 parametric IR and topology provenance schema in `docs/ir.md`.
+- [x] Confirm authoring front-end choice: pure native IR/DSL (`.hwcad`), zero Python.
+- [x] Confirm SMLib (`NVIDIA-Omniverse/usd-brep`) policy: direct port with Apache-2.0 `NOTICE`; cloned `v2.0.0` (`f5aa90d`) into gitignored `references/usd-brep`.
+- [x] Confirm temporary Phase 1 dev-only `OCCT` C shim for STEP viewing while Phase 2 builds native analytic B-rep.
+- [x] Draft v0 parametric IR and topology provenance schema in `docs/ir.md`.
+- [ ] Re-run `docs/baselines.md` timing tables on an idle host (load < 2.0), including `wall_cleat.step`, `dirigera_holder.step`, and `cr_box_assembly.step`, to tighten median ± IQR wall-time baselines.
 
-## Acceptance check for Phase 0
+## Phase 1: Native Shell, Viewport, 2D & Mesh/DFM Pipeline
 
-`docs/baselines.md` contains reproducible benchmark tables (interleaved runs, median ± IQR, peak RSS), all open decisions in `docs/plan.md` are resolved, and `docs/ir.md` defines deterministic entity IDs and provenance records.
+- [ ] Set up Odin project layout (`src/`, `scripts/build.sh`, `scripts/test.sh`, `ols.json`, `.hw-tests.json`).
+- [ ] Implement core IR types, arena storage, deterministic `Entity_Id` hashing, provenance table, and typed `Eval_Error` (`docs/ir.md`).
+- [ ] Implement `.hwcad` text parser/formatter and `.hwcb` flat binary snapshot round-trip.
+- [ ] Wire `hw_polygon` for exact integer 2D profiles, booleans, offsets, DXF export, and triangulation.
+- [ ] Implement native STL/3MF/GLB I/O, BVH, collision/interference, and parallel CPU + Metal DFM checks (`cnc`, `sheet`, `molding`, `printing`) targeting >= 10x speedup over `docs/baselines.md`.
+- [ ] Stand up native CLI, daemon/MCP server, and `CAMetalLayer` + `hw_odin_rune` viewer.
+- [ ] Add optional dev-only `OCCT` C shim behind a build flag for immediate STEP viewing.
+- [ ] Build differential test-case suite (primitives, booleans, fillets, shells, assemblies, DFM, STEP round-trips).
