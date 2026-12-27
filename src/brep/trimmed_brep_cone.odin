@@ -123,10 +123,9 @@ tbrep_add_cone_face :: proc(
 	if !tbco_finite(tan_a) || !tbco_finite(cos_a) || !(cos_a > 1e-12) {
 		return false
 	}
-	// The single positive-radius nappe must still be positive at the top: a
-	// converging cone whose half-angle eats the base radius is not representable.
+	// Allow tiny ULP round-off so pointed cones (where r + h*tan(atan2(-r, h)) can hit -1e-15) pass.
 	top_radius := base_radius + height * tan_a
-	if !tbco_finite(top_radius) || !(top_radius >= 0) {
+	if !tbco_finite(top_radius) || !(top_radius >= -1e-9 * max(1.0, base_radius)) {
 		return false
 	}
 	if !tbco_finite(u_span) || !(u_span > 0) || u_span > 2.0 * math.PI + 1e-9 {
