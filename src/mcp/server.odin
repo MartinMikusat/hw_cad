@@ -1301,17 +1301,19 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"required":["path"]}}`,
 		`,`,
 		`{"name":"cad_export_mech_step",`,
-		`"description":"Export a lossless ISO 10303-21 AP242 ADVANCED_FACE STEP solid for a mechanical analytic part (tube, flange-bushing, l-bracket, u-channel, pocket-plate, counterbore-plate, tslot-plate, stair-block, dovetail-plate, or rib-plate), optionally writing it to disk.",`,
+		`"description":"Export a lossless ISO 10303-21 AP242 ADVANCED_FACE STEP solid for a mechanical analytic part (tube, flange-bushing, l-bracket, u-channel, pocket-plate, counterbore-plate, tslot-plate, stair-block, dovetail-plate, rib-plate, rect-tube, hex-prism, or hex-standoff), optionally writing it to disk.",`,
 		`"inputSchema":{"type":"object","properties":{`,
-		`"shape":{"type":"string","enum":["tube","flange-bushing","l-bracket","u-channel","pocket-plate","counterbore-plate","tslot-plate","stair-block","dovetail-plate","rib-plate"],"description":"Mechanical solid kind"},`,
+		`"shape":{"type":"string","enum":["tube","flange-bushing","l-bracket","u-channel","pocket-plate","counterbore-plate","tslot-plate","stair-block","dovetail-plate","rib-plate","rect-tube","hex-prism","hex-standoff"],"description":"Mechanical solid kind"},`,
 		`"name":{"type":"string","description":"STEP part name (default hw_cad_mech)"},`,
 		`"out_step":{"type":"string","description":"Optional output .step file path"},`,
 		`"outer_r":{"type":"number","description":"Tube outer radius in mm"},`,
 		`"inner_r":{"type":"number","description":"Tube inner radius in mm"},`,
-		`"h":{"type":"number","description":"Tube height in mm"},`,
+		`"h":{"type":"number","description":"Tube, hex-prism, or hex-standoff height in mm"},`,
+		`"wall":{"type":"number","description":"Rect-tube wall thickness in mm"},`,
+		`"across_flats":{"type":"number","description":"Hex-prism or hex-standoff across-flats width in mm"},`,
 		`"flange_r":{"type":"number","description":"Flange-bushing flange radius in mm"},`,
 		`"boss_r":{"type":"number","description":"Flange-bushing boss radius in mm"},`,
-		`"bore_r":{"type":"number","description":"Flange-bushing bore radius in mm"},`,
+		`"bore_r":{"type":"number","description":"Flange-bushing or hex-standoff bore radius in mm"},`,
 		`"flange_h":{"type":"number","description":"Flange-bushing flange height in mm"},`,
 		`"boss_h":{"type":"number","description":"Flange-bushing boss height in mm"},`,
 		`"width":{"type":"number","description":"L-bracket width or U-channel width in mm"},`,
@@ -1320,9 +1322,9 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"t":{"type":"number","description":"Bracket or channel wall thickness in mm"},`,
 		`"length":{"type":"number","description":"U-channel length in mm"},`,
 		`"height":{"type":"number","description":"U-channel height in mm"},`,
-		`"sx":{"type":"number","description":"Plate X size in mm (pocket-plate, counterbore-plate)"},`,
-		`"sy":{"type":"number","description":"Plate Y size in mm (pocket-plate, counterbore-plate)"},`,
-		`"sz":{"type":"number","description":"Plate height in mm (pocket-plate, counterbore-plate)"},`,
+		`"sx":{"type":"number","description":"Plate or rect-tube X size in mm (pocket-plate, counterbore-plate, rect-tube)"},`,
+		`"sy":{"type":"number","description":"Plate or rect-tube Y size in mm (pocket-plate, counterbore-plate, rect-tube)"},`,
+		`"sz":{"type":"number","description":"Plate or rect-tube Z size in mm (pocket-plate, counterbore-plate, rect-tube)"},`,
 		`"px":{"type":"number","description":"Pocket X origin in mm"},`,
 		`"py":{"type":"number","description":"Pocket Y origin in mm"},`,
 		`"pw":{"type":"number","description":"Pocket X size in mm"},`,
@@ -1361,19 +1363,21 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`{"name":"cad_tbrep_euler_check",`,
 		`"description":"Bridge a trimmed analytic B-Rep solid to the oriented half-edge mesh and report its Euler characteristic, genus (for closed connected manifolds), vertex/edge/face counts, and validity, returning JSON.",`,
 		`"inputSchema":{"type":"object","properties":{`,
-		`"shape":{"type":"string","enum":["box","cylinder","tube","flange-bushing","l-bracket","u-channel","pocket-plate","chamfered-plate","rounded-plate","tslot-plate","stair-block","dovetail-plate","rib-plate"],"description":"Solid kind to build and check"},`,
+		`"shape":{"type":"string","enum":["box","cylinder","tube","flange-bushing","l-bracket","u-channel","pocket-plate","chamfered-plate","rounded-plate","tslot-plate","stair-block","dovetail-plate","rib-plate","rect-tube","hex-prism","hex-standoff"],"description":"Solid kind to build and check"},`,
 		`"name":{"type":"string","description":"Solid name (default hw_cad_euler)"},`,
 		`"grid_res":{"type":"integer","description":"Tessellation grid resolution for the half-edge bridge (default 32)"},`,
-		`"sx":{"type":"number","description":"Box or plate X size in mm"},`,
-		`"sy":{"type":"number","description":"Box or plate Y size in mm"},`,
-		`"sz":{"type":"number","description":"Box or plate Z size in mm"},`,
+		`"sx":{"type":"number","description":"Box, plate, or rect-tube X size in mm"},`,
+		`"sy":{"type":"number","description":"Box, plate, or rect-tube Y size in mm"},`,
+		`"sz":{"type":"number","description":"Box, plate, or rect-tube Z size in mm"},`,
+		`"wall":{"type":"number","description":"Rect-tube wall thickness in mm"},`,
+		`"across_flats":{"type":"number","description":"Hex-prism or hex-standoff across-flats width in mm"},`,
 		`"r":{"type":"number","description":"Cylinder radius in mm"},`,
-		`"h":{"type":"number","description":"Cylinder or tube height in mm"},`,
+		`"h":{"type":"number","description":"Cylinder, tube, hex-prism, or hex-standoff height in mm"},`,
 		`"outer_r":{"type":"number","description":"Tube outer radius in mm"},`,
 		`"inner_r":{"type":"number","description":"Tube inner radius in mm"},`,
 		`"flange_r":{"type":"number","description":"Flange-bushing flange radius in mm"},`,
 		`"boss_r":{"type":"number","description":"Flange-bushing boss radius in mm"},`,
-		`"bore_r":{"type":"number","description":"Flange-bushing bore radius in mm"},`,
+		`"bore_r":{"type":"number","description":"Flange-bushing or hex-standoff bore radius in mm"},`,
 		`"flange_h":{"type":"number","description":"Flange-bushing flange height in mm"},`,
 		`"boss_h":{"type":"number","description":"Flange-bushing boss height in mm"},`,
 		`"width":{"type":"number","description":"L-bracket, U-channel, T-slot plate, or stair-block width in mm"},`,
@@ -1403,6 +1407,18 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"rib_t":{"type":"number","description":"Rib-plate rib thickness in mm"},`,
 		`"rib_h":{"type":"number","description":"Rib-plate rib height above the base in mm"}},`,
 		`"required":["shape"]}}`,
+		`,`,
+		`{"name":"cad_dfm_v2_scorecard_svg",`,
+		`"description":"Run the DFM v2 rule engine across all four manufacturing processes (CNC, sheet, molding, printing) on one STL, OBJ, or 3MF mesh with one shared mesh load, BVH build, wall-thickness sample, and v1 metrics pass, then emit a Swiss-Grid Dark 960x540 scorecard SVG, returning JSON with the byte count, overall pass flag, and either the written out_svg path or the inline SVG markup.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"path":{"type":"string","description":"Input .stl, .obj, or .3mf mesh path"},`,
+		`"out_svg":{"type":"string","description":"Optional output SVG path (must end in .svg and may not overwrite 'path'); omit to return inline SVG"},`,
+		`"part_name":{"type":"string","description":"Part name shown in the SVG header (default: input file base name)"},`,
+		`"resin":{"type":"string","description":"Optional resin/material lookup key for molding clamp and wall limits (e.g. nylon_gf)"},`,
+		`"tech":{"type":"string","enum":["fdm","sla","sls","mjf","pbf"],"description":"Additive print technology (default fdm)"},`,
+		`"cavities":{"type":"integer","description":"Molding cavity count (default 1)"},`,
+		`"nozzle_mm":{"type":"number","description":"FDM nozzle diameter in mm (default 0.4)"}},`,
+		`"required":["path"]}}`,
 		`]}`,
 	}
 	return strings.concatenate(parts[:], allocator)
@@ -1421,6 +1437,40 @@ dfm_matrix_write_counts :: proc(sb: ^strings.Builder, findings: []dfm.Finding) {
 		}
 	}
 	fmt.sbprintf(sb, `"errors":%d,"warnings":%d`, errors, warnings)
+}
+
+// Summarizes one DFM v2 process report into a plain scorecard card: severity census, caller-chosen
+// metric line, and up to four unique rule codes copied into `codes_buf` (borrowed until render).
+dfm_v2_summary :: proc(rep: ^dfm.V2_Report, name, metric: string, codes_buf: []string) -> render.DFM_V2_Process_Summary {
+	errors := 0
+	warnings := 0
+	n := 0
+	for f in rep.findings {
+		switch f.severity {
+		case .Info:
+		case .Warning: warnings += 1
+		case .Error:   errors += 1
+		}
+		if n >= len(codes_buf) { continue }
+		dup := false
+		for i in 0 ..< n {
+			if codes_buf[i] == f.code {
+				dup = true
+				break
+			}
+		}
+		if dup { continue }
+		codes_buf[n] = f.code
+		n += 1
+	}
+	return render.DFM_V2_Process_Summary{
+		name     = name,
+		ok       = rep.ok,
+		errors   = errors,
+		warnings = warnings,
+		metric   = metric,
+		codes    = codes_buf[:n],
+	}
 }
 
 exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_allocator) -> Tool_Result {
@@ -5766,6 +5816,114 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		return wrap(strings.to_string(sb), false, allocator)
 	}
 
+	case "cad_dfm_v2_scorecard_svg": {
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		out_svg := get_str_arg(args, "out_svg")
+		if len(out_svg) > 0 {
+			if !strings.has_suffix(strings.to_lower(out_svg, context.temp_allocator), ".svg") {
+				return wrap(fmt.tprintf("out_svg must end in .svg, got '%s'", out_svg), true, allocator)
+			}
+			if tool_same_path(path, out_svg) {
+				return wrap(tool_overwrite_msg("path", path, "out_svg", allocator), true, allocator)
+			}
+		}
+		cfg := dfm.DEFAULT_V2_CONFIG
+		tech_str := get_str_arg(args, "tech", "fdm")
+		switch tech_str {
+		case "fdm": cfg.tech = .FDM
+		case "sla": cfg.tech = .SLA
+		case "sls": cfg.tech = .SLS
+		case "mjf": cfg.tech = .MJF
+		case "pbf": cfg.tech = .PBF
+		case: return wrap(fmt.tprintf("unknown tech '%s' (expected fdm|sla|sls|mjf|pbf)", tech_str), true, allocator)
+		}
+		cfg.resin = get_str_arg(args, "resin", "")
+		if len(cfg.resin) > 0 {
+			if _, ok_r := dfm.dfm_lookup_resin(cfg.resin); !ok_r {
+				return wrap(fmt.tprintf("unknown resin '%s' (expected abs|pom|pmma|lcp|nylon|nylon_gf|pc|pbt|petg|pe|hdpe|ldpe|pp|ps|pps|tpu|pu|lft or alias)", cfg.resin), true, allocator)
+			}
+		}
+		cav_req := get_f64_arg(args, "cavities", f64(cfg.cavities))
+		if !f64_is_finite(cav_req) || cav_req != math.floor(cav_req) || cav_req < 1 || cav_req > 1_000_000 {
+			return wrap(fmt.tprintf("invalid cavities %g (must be a finite integer in 1..1000000)", cav_req), true, allocator)
+		}
+		cfg.cavities = int(cav_req)
+		nozzle_req := get_f64_arg(args, "nozzle_mm", cfg.nozzle_mm)
+		if !f64_is_finite(nozzle_req) || !(nozzle_req > 0) {
+			return wrap(fmt.tprintf("invalid nozzle_mm %g (must be finite and > 0 mm)", nozzle_req), true, allocator)
+		}
+		cfg.nozzle_mm = nozzle_req
+
+		m, load_msg, load_ok := load_mesh_any(path, context.temp_allocator, true)
+		if !load_ok { return wrap(load_msg, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		b := mesh.bvh_build(&m, context.temp_allocator)
+		defer mesh.bvh_destroy(&b)
+		thick := dfm.sample_wall_thickness_stats(&m, &b, dfm.DEFAULT_CONFIG.max_thickness_rays, context.temp_allocator)
+		defer delete(thick.samples, context.temp_allocator)
+		v1_report, v1 := dfm.check_v1_metrics(&m, &b, .Printing, dfm.DEFAULT_CONFIG, dfm.DEFAULT_V1_CONFIG, context.allocator)
+		defer dfm.destroy_v1_report(&v1_report)
+		rcnc := dfm.check_v2(&m, &b, .CNC, thick, v1, cfg, context.allocator)
+		defer dfm.v2_report_destroy(&rcnc)
+		rsheet := dfm.check_v2(&m, &b, .Sheet, thick, v1, cfg, context.allocator)
+		defer dfm.v2_report_destroy(&rsheet)
+		rmolding := dfm.check_v2(&m, &b, .Molding, thick, v1, cfg, context.allocator)
+		defer dfm.v2_report_destroy(&rmolding)
+		rprint := dfm.check_v2(&m, &b, .Printing, thick, v1, cfg, context.allocator)
+		defer dfm.v2_report_destroy(&rprint)
+		all_ok := rcnc.ok && rsheet.ok && rmolding.ok && rprint.ok
+
+		part_name := get_str_arg(args, "part_name", "")
+		if len(part_name) == 0 {
+			_, base := os.split_path(path)
+			part_name = base
+		}
+		axis_names := [6]string{"+X", "-X", "+Y", "-Y", "+Z", "-Z"}
+		axis_idx := rmolding.pull.best_axis_index
+		if axis_idx < 0 || axis_idx > 5 { axis_idx = 0 }
+		sheet_metric := "THICK n/a"
+		if len(thick.samples) > 0 {
+			sheet_metric = fmt.tprintf("THICK %.2f mm", f64(thick.med_mm))
+		}
+
+		cnc_codes: [4]string
+		sheet_codes: [4]string
+		molding_codes: [4]string
+		printing_codes: [4]string
+		sc := render.DFM_V2_Scorecard_Input{
+			part_name  = part_name,
+			resin      = cfg.resin,
+			tech       = tech_str,
+			tri_count  = rcnc.tri_count,
+			volume_mm3 = rcnc.volume_mm3,
+			cnc = dfm_v2_summary(&rcnc, "CNC", fmt.tprintf("SETUPS %d", rcnc.cnc_setups_needed), cnc_codes[:]),
+			sheet = dfm_v2_summary(&rsheet, "SHEET", sheet_metric, sheet_codes[:]),
+			molding = dfm_v2_summary(&rmolding, "MOLDING",
+				fmt.tprintf("CLAMP %.1f t (%s)", rmolding.est_clamp_tons, axis_names[axis_idx]), molding_codes[:]),
+			printing = dfm_v2_summary(&rprint, "PRINTING",
+				fmt.tprintf("WARP %.1f mm", rprint.warp_diag_xy_mm), printing_codes[:]),
+		}
+		svg := render.render_dfm_v2_scorecard_svg(sc, allocator)
+
+		sb := strings.builder_make(allocator)
+		strings.write_byte(&sb, '{')
+		fmt.sbprintf(&sb, `"bytes":%d,"all_ok":`, len(svg))
+		strings.write_string(&sb, "true" if all_ok else "false")
+		if len(out_svg) > 0 {
+			if werr := os.write_entire_file_from_string(out_svg, svg); werr != nil {
+				return wrap(fmt.tprintf("DFM v2 scorecard SVG write failed: '%s' -> '%s': %v", path, out_svg, werr), true, allocator)
+			}
+			strings.write_string(&sb, `,"out_svg":`)
+			strings.write_string(&sb, json_quote(out_svg, allocator))
+		} else {
+			strings.write_string(&sb, `,"out_svg":"","svg":`)
+			strings.write_string(&sb, json_quote(svg, allocator))
+		}
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+	}
+
 	case "cad_optimal_pull_axis": {
 		path := get_str_arg(args, "path")
 		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
@@ -5904,8 +6062,26 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 				get_f64_arg(args, "rib_t", 0),
 				get_f64_arg(args, "rib_h", 0),
 				allocator)
+		case "rect-tube":
+			solid, ok = brep.tbrep_make_rect_tube(part_name, {0, 0, 0},
+				get_f64_arg(args, "sx", 0),
+				get_f64_arg(args, "sy", 0),
+				get_f64_arg(args, "sz", 0),
+				get_f64_arg(args, "wall", 0),
+				allocator)
+		case "hex-prism":
+			solid, ok = brep.tbrep_make_hex_prism(part_name, {0, 0}, 0,
+				get_f64_arg(args, "across_flats", 0),
+				get_f64_arg(args, "h", 0),
+				allocator)
+		case "hex-standoff":
+			solid, ok = brep.tbrep_make_hex_standoff(part_name, {0, 0}, 0,
+				get_f64_arg(args, "across_flats", 0),
+				get_f64_arg(args, "bore_r", 0),
+				get_f64_arg(args, "h", 0),
+				32, allocator)
 		case:
-			return wrap(fmt.tprintf("unknown mechanical shape '%s' (expected tube|flange-bushing|l-bracket|u-channel|pocket-plate|counterbore-plate|tslot-plate|stair-block|dovetail-plate|rib-plate)", shape), true, allocator)
+			return wrap(fmt.tprintf("unknown mechanical shape '%s' (expected tube|flange-bushing|l-bracket|u-channel|pocket-plate|counterbore-plate|tslot-plate|stair-block|dovetail-plate|rib-plate|rect-tube|hex-prism|hex-standoff)", shape), true, allocator)
 		}
 		if !ok {
 			return wrap(fmt.tprintf("invalid geometry parameters for mechanical shape '%s'", shape), true, allocator)
@@ -6042,8 +6218,26 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 				get_f64_arg(args, "rib_t", 0),
 				get_f64_arg(args, "rib_h", 0),
 				allocator)
+		case "rect-tube":
+			solid, ok = brep.tbrep_make_rect_tube(part_name, {0, 0, 0},
+				get_f64_arg(args, "sx", 0),
+				get_f64_arg(args, "sy", 0),
+				get_f64_arg(args, "sz", 0),
+				get_f64_arg(args, "wall", 0),
+				allocator)
+		case "hex-prism":
+			solid, ok = brep.tbrep_make_hex_prism(part_name, {0, 0}, 0,
+				get_f64_arg(args, "across_flats", 0),
+				get_f64_arg(args, "h", 0),
+				allocator)
+		case "hex-standoff":
+			solid, ok = brep.tbrep_make_hex_standoff(part_name, {0, 0}, 0,
+				get_f64_arg(args, "across_flats", 0),
+				get_f64_arg(args, "bore_r", 0),
+				get_f64_arg(args, "h", 0),
+				segs, allocator)
 		case:
-			return wrap(fmt.tprintf("unknown shape '%s' (expected box|cylinder|tube|flange-bushing|l-bracket|u-channel|pocket-plate|chamfered-plate|rounded-plate|tslot-plate|stair-block|dovetail-plate|rib-plate)", shape), true, allocator)
+			return wrap(fmt.tprintf("unknown shape '%s' (expected box|cylinder|tube|flange-bushing|l-bracket|u-channel|pocket-plate|chamfered-plate|rounded-plate|tslot-plate|stair-block|dovetail-plate|rib-plate|rect-tube|hex-prism|hex-standoff)", shape), true, allocator)
 		}
 		if !ok {
 			if len(make_err) > 0 {
