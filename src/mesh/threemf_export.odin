@@ -138,41 +138,117 @@ threemf_crc32 :: proc(data: string) -> u32 {
 // True when v survives an XML float round trip (no NaN, no ±Inf).
 @(private = "file")
 threemf_finite_f32 :: #force_inline proc(v: f32) -> bool {
-	return !(math.is_nan(v) || math.is_inf(v, 0))
+	return !math.is_nan(v) && !math.is_inf(v, 0)
 }
 
-// Canonicalise a finite f32 for XML output: negative zero becomes positive zero so archives are
-// byte-identical regardless of which producer built the mesh.
+// Canonicalise an f32 for XML output: non-finite values collapse to zero so the model part can
+// never carry an unparsable `nan`/`inf` token, and negative zero becomes positive zero so the
+// archive is byte-identical regardless of which producer built the mesh.
 @(private = "file")
 threemf_xml_f32 :: #force_inline proc(v: f32) -> f32 {
+	if !threemf_finite_f32(v) {
+		return f32(0)
+	}
 	return v == 0 ? f32(0) : v
 }
 
-// Minimal XML escaping for the object name attribute. Bytes outside the XML 1.0 character set
-// (control codes below 0x20 other than TAB/LF/CR) are dropped: they cannot be represented in a
-// 1.0 document even as escaped entities and would make the part unparsable.
+// Strict UTF-8 decode of one scalar value starting at s[i]. Returns a negative rune with size 1
+// when the sequence is truncated, overlong, out of range, or a surrogate: those forms cannot
+// appear in an XML 1.0 document, so the escaper drops them one byte at a time.
+@(private = "file")
+threemf_xml_decode :: proc(s: string, i: int) -> (cp: rune, size: int) {
+	b0 := u32(s[i])
+	if b0 < 0x80 {
+		return rune(b0), 1
+	}
+	n := 0
+	acc := u32(0)
+	switch {
+	case b0 & 0xE0 == 0xC0:
+		n, acc = 2, b0 & 0x1F
+	case b0 & 0xF0 == 0xE0:
+		n, acc = 3, b0 & 0x0F
+	case b0 & 0xF8 == 0xF0:
+		n, acc = 4, b0 & 0x07
+	case:
+		return rune(-1), 1
+	}
+	if n > len(s) - i {
+		return rune(-1), 1
+	}
+	for k in 1 ..< n {
+		b := u32(s[i + k])
+		if b & 0xC0 != 0x80 {
+			return rune(-1), 1
+		}
+		acc = (acc << 6) | (b & 0x3F)
+	}
+	if (n == 2 && acc < 0x80) || (n == 3 && acc < 0x800) || (n == 4 && acc < 0x10000) || acc > 0x10FFFF {
+		return rune(-1), 1
+	}
+	return rune(acc), n
+}
+
+// True when the code point is in the XML 1.0 `Char` production. TAB/LF/CR are the only C0
+// controls allowed; DEL, the C1 range, surrogates, and the noncharacter blocks are excluded.
+@(private = "file")
+threemf_xml_rune_ok :: proc(cp: rune) -> bool {
+	if cp < 0 {
+		return false
+	}
+	if cp == '\t' || cp == '\n' || cp == '\r' {
+		return true
+	}
+	if cp < 0x20 || cp == 0x7F {
+		return false
+	}
+	if cp >= 0x80 && cp <= 0x9F {
+		return false
+	}
+	if cp >= 0xD800 && cp <= 0xDFFF {
+		return false
+	}
+	if cp >= 0xFDD0 && cp <= 0xFDEF {
+		return false
+	}
+	if cp > 0x10FFFF {
+		return false
+	}
+	// U+xFFFE / U+xFFFF are noncharacters in every plane.
+	if cp & 0xFFFE == 0xFFFE {
+		return false
+	}
+	return true
+}
+
+// XML escaping for the object name attribute. Metacharacters become entities; every byte that
+// cannot be represented in a 1.0 document (invalid UTF-8, C0/DEL/C1 controls, surrogates,
+// noncharacters) is dropped so the part always parses and never carries a raw control byte.
 @(private = "file")
 threemf_xml_escape :: proc(sb: ^strings.Builder, s: string) {
-	for i := 0; i < len(s); i += 1 {
-		c := s[i]
-		switch c {
-		case '&':
-			strings.write_string(sb, "&amp;")
-		case '<':
-			strings.write_string(sb, "&lt;")
-		case '>':
-			strings.write_string(sb, "&gt;")
-		case '"':
-			strings.write_string(sb, "&quot;")
-		case '\'':
-			strings.write_string(sb, "&apos;")
-		case '\t', '\n', '\r':
-			strings.write_string(sb, s[i:i + 1])
-		case:
-			if c >= 0x20 {
-				strings.write_string(sb, s[i:i + 1])
+	i := 0
+	for i < len(s) {
+		cp, size := threemf_xml_decode(s, i)
+		if size < 1 {
+			size = 1
+		}
+		if threemf_xml_rune_ok(cp) {
+			switch cp {
+			case '&':
+				strings.write_string(sb, "&amp;")
+			case '<':
+				strings.write_string(sb, "&lt;")
+			case '>':
+				strings.write_string(sb, "&gt;")
+			case '"':
+				strings.write_string(sb, "&quot;")
+			case '\'':
+				strings.write_string(sb, "&apos;")
+			case:
+				strings.write_string(sb, s[i:i + size])
 			}
 		}
+		i += size
 	}
 }
 
@@ -261,13 +337,33 @@ threemf_write_model :: proc(sb: ^strings.Builder, w: ^Tri_Mesh, name: string) {
 }
 
 // Encode m as an uncompressed 3MF archive. Vertices are welded so the stored mesh is minimal
-// and watertight-indexed. Returns nil for a nil or degenerately small mesh, for non-finite
-// vertex coordinates, or when the archive would exceed the ZIP32 field limits.
+// and watertight-indexed. Returns nil for a nil or degenerately small mesh, for a SoA layout
+// mismatch (vy/vz shorter than vx, indices outside the vertex array, cached triangle count
+// exceeding the index buffer), for non-finite vertex coordinates, or when the archive would
+// exceed the ZIP32 field limits.
 threemf_encode :: proc(m: ^Tri_Mesh, name := "hw_cad_part", allocator := context.allocator) -> []byte {
 	if m == nil || len(m.vx) == 0 || len(m.idx) < 3 {
 		return nil
 	}
 	if len(m.vy) != len(m.vx) || len(m.vz) != len(m.vx) {
+		return nil
+	}
+	src_tri_count := len(m.idx) / 3
+	if src_tri_count < 1 {
+		return nil
+	}
+	// A cached triangle count that claims more triangles than the index buffer holds would make
+	// the export silently short: reject instead of emitting a truncated surface.
+	if m.tri_count > src_tri_count {
+		return nil
+	}
+	// Reject anything whose model part cannot fit the ZIP32 u32 size fields *before* allocating:
+	// one vertex line is ~56 bytes and one triangle line ~48 at `%.9g`, plus 512 for the fixed XML
+	// and len(name) * 6 for worst-case attribute escaping. All products use i64 to stay clear of
+	// `tri_count * 3`-style overflow.
+	model_cap_estimate :=
+		i64(len(m.vx)) * 56 + i64(src_tri_count) * 48 + i64(len(name)) * 6 + 512
+	if model_cap_estimate > i64(max(u32)) {
 		return nil
 	}
 	// NaN/Inf would print as `nan`/`inf` and produce a model part no consumer can parse. The
@@ -285,17 +381,37 @@ threemf_encode :: proc(m: ^Tri_Mesh, name := "hw_cad_part", allocator := context
 	if len(w.vx) == 0 || len(w.idx) < 3 {
 		return nil
 	}
+	if len(w.vy) != len(w.vx) || len(w.vz) != len(w.vx) {
+		return nil
+	}
+	tri_count := len(w.idx) / 3
+	if tri_count < 1 {
+		return nil
+	}
+	// 3MF triangle indices are 0-based and must address an existing vertex of the same object;
+	// anything else is a corrupt archive, so validate the whole index buffer up front.
+	vertex_count := u64(len(w.vx))
+	for i := 0; i < tri_count * 3; i += 1 {
+		if u64(w.idx[i]) >= vertex_count {
+			return nil
+		}
+	}
 
-	sb_ct := strings.builder_make(allocator)
+	sb_ct := strings.builder_make_len_cap(0, 512, allocator)
 	defer strings.builder_destroy(&sb_ct)
 	threemf_write_content_types(&sb_ct)
 
-	sb_rels := strings.builder_make(allocator)
+	sb_rels := strings.builder_make_len_cap(0, 512, allocator)
 	defer strings.builder_destroy(&sb_rels)
 	threemf_write_rels(&sb_rels)
 
-	// One vertex line is ~56 bytes and one triangle line ~48 at `%.9g`; 512 covers the fixed XML.
-	model_cap := len(w.vx) * 56 + (len(w.idx) / 3) * 48 + 512
+	// Pre-size the model part from the welded vertex/triangle counts so the builder never
+	// reallocates mid-line while streaming several hundred thousand elements.
+	model_cap_i64 := i64(len(w.vx)) * 56 + i64(tri_count) * 48 + i64(len(name)) * 6 + 512
+	if model_cap_i64 > i64(max(u32)) {
+		return nil
+	}
+	model_cap := int(model_cap_i64)
 	sb_model := strings.builder_make_len_cap(0, model_cap, allocator)
 	defer strings.builder_destroy(&sb_model)
 	threemf_write_model(&sb_model, &w, name)
@@ -310,23 +426,27 @@ threemf_encode :: proc(m: ^Tri_Mesh, name := "hw_cad_part", allocator := context
 	}
 
 	// Layout: local headers + payloads, then the central directory, then the EOCD record.
-	// Every count/size/offset lands in a ZIP32 field, so reject anything that would truncate.
-	local_bytes := 0
-	central_bytes := 0
+	// Every count/size/offset lands in a ZIP32 u32 field (names in a u16 field), so accumulate in
+	// i64 and reject anything that would truncate a field instead of writing a corrupt archive.
+	local_bytes := i64(0)
+	central_bytes := i64(0)
 	for e in entries {
-		if len(e.name) > int(max(u16)) || len(e.data) > int(max(u32)) {
+		if len(e.name) == 0 || len(e.name) > int(max(u16)) || i64(len(e.data)) > i64(max(u32)) {
 			return nil
 		}
-		local_bytes += THREEMF_LOCAL_HEADER_BYTES + len(e.name) + len(e.data)
-		central_bytes += THREEMF_CENTRAL_HEADER_BYTES + len(e.name)
+		local_bytes += i64(THREEMF_LOCAL_HEADER_BYTES + len(e.name) + len(e.data))
+		central_bytes += i64(THREEMF_CENTRAL_HEADER_BYTES + len(e.name))
 	}
 	central_off := local_bytes
-	total := local_bytes + central_bytes + THREEMF_EOCD_BYTES
-	if total > int(max(u32)) || central_bytes > int(max(u32)) || central_off > int(max(u32)) {
+	total := local_bytes + central_bytes + i64(THREEMF_EOCD_BYTES)
+	if total > i64(max(u32)) || central_bytes > i64(max(u32)) || central_off > i64(max(u32)) {
+		return nil
+	}
+	if total < i64(THREEMF_EOCD_BYTES) {
 		return nil
 	}
 
-	out := make([]byte, total, allocator)
+	out := make([]byte, int(total), allocator)
 
 	offsets: [3]int
 	p := 0
@@ -349,8 +469,14 @@ threemf_encode :: proc(m: ^Tri_Mesh, name := "hw_cad_part", allocator := context
 		copy(out[data_off:], e.data)
 		p = data_off + len(e.data)
 	}
+	// The local-header walk must land exactly where the central directory begins; a mismatch
+	// would produce offsets that no unpacker could follow.
+	if p != int(central_off) {
+		delete(out, allocator)
+		return nil
+	}
 
-	cd := central_off
+	cd := int(central_off)
 	for e, i in entries {
 		threemf_put_u32(out, cd + 0, THREEMF_ZIP_CENTRAL)
 		threemf_put_u16(out, cd + 4, THREEMF_ZIP_VERSION) // version made by
@@ -373,7 +499,12 @@ threemf_encode :: proc(m: ^Tri_Mesh, name := "hw_cad_part", allocator := context
 		cd += THREEMF_CENTRAL_HEADER_BYTES + len(e.name)
 	}
 
-	eocd := total - THREEMF_EOCD_BYTES
+	eocd := int(total) - THREEMF_EOCD_BYTES
+	// The central directory must end exactly where the EOCD record starts.
+	if cd != eocd {
+		delete(out, allocator)
+		return nil
+	}
 	threemf_put_u32(out, eocd + 0, THREEMF_ZIP_EOCD)
 	threemf_put_u16(out, eocd + 4, u16(0)) // this disk
 	threemf_put_u16(out, eocd + 6, u16(0)) // disk with central directory
@@ -388,10 +519,16 @@ threemf_encode :: proc(m: ^Tri_Mesh, name := "hw_cad_part", allocator := context
 
 // Write the .3mf encoding of m to path, returning true on success.
 threemf_write_file :: proc(path: string, m: ^Tri_Mesh, name := "hw_cad_part") -> bool {
+	if len(path) == 0 || m == nil {
+		return false
+	}
 	buf := threemf_encode(m, name, context.allocator)
-	if len(buf) == 0 {
+	if buf == nil {
 		return false
 	}
 	defer delete(buf)
+	if len(buf) == 0 {
+		return false
+	}
 	return os.write_entire_file_from_bytes(path, buf) == nil
 }

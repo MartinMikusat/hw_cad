@@ -26,6 +26,14 @@ GLB_TARGET_ELEMENT_ARRAY_BUFFER :: 34963
 GLB_MODE_TRIANGLES :: 4
 GLB_PAD_JSON :: byte(0x20) // space
 
+// Bytes each per-corner vertex contributes to the BIN chunk: POSITION(3*f32) + NORMAL(3*f32)
+// + INDICES(1*u32). Used to prove the whole BIN chunk still fits a u32 length.
+GLB_BYTES_PER_CORNER :: int(28)
+
+// U+FFFD replacement character (UTF-8 bytes), substituted for malformed input sequences so the
+// JSON chunk is always decodable by strict parsers.
+GLB_REPLACEMENT_UTF8 :: "\xEF\xBF\xBD"
+
 // Fallback material colour, also used per-component when input is NaN/Inf.
 GLB_DEFAULT_BASE_COLOR :: [4]f32{0.72, 0.71, 0.68, 1.0}
 
@@ -44,13 +52,21 @@ glb_is_finite :: proc(v: f32) -> bool {
 	return !math.is_nan(f64(v)) && !math.is_inf(f64(v), 0)
 }
 
-// Pass through a finite normal, else fall back to +Z so the BIN stream never carries NaN.
+// Pass through a finite normal re-normalized to unit length (the glTF 2.0 spec requires unit
+// normals); degenerate or non-finite input falls back to +Z so the BIN stream never carries NaN.
 @(private = "file")
 glb_safe_normal :: proc(x, y, z: f32) -> [3]f32 {
 	if !glb_is_finite(x) || !glb_is_finite(y) || !glb_is_finite(z) {
 		return {0, 0, 1}
 	}
-	return {x, y, z}
+	// f64 accumulation keeps the squared length from overflowing for large finite inputs.
+	l := f64(x) * f64(x) + f64(y) * f64(y) + f64(z) * f64(z)
+	if !(l > 1e-24) {
+		// Zero-length (or denormal-squared) normal: pick a stable axis instead of emitting 0,0,0.
+		return {0, 0, 1}
+	}
+	inv := 1.0 / math.sqrt(l)
+	return {f32(f64(x) * inv), f32(f64(y) * inv), f32(f64(z) * inv)}
 }
 
 // Write a u32 as four little-endian bytes (explicit, endian-agnostic).
@@ -85,31 +101,90 @@ glb_face_normal :: proc(a, b, c: [3]f32) -> [3]f32 {
 	return {f32(nx * inv), f32(ny * inv), f32(nz * inv)}
 }
 
+// Byte width of the well-formed UTF-8 sequence starting at s[i], or 0 when it is malformed
+// (overlong, surrogate, > U+10FFFF, truncated, or a stray continuation byte). Rejects exactly
+// what a strict JSON/UTF-8 decoder rejects, without allocating or importing a decoder.
+@(private = "file")
+glb_utf8_width :: proc(s: string, i: int) -> int {
+	b0 := s[i]
+	n := 0
+	lo := byte(0x80) // allowed range for the second byte of the sequence
+	hi := byte(0xBF)
+	switch {
+	case b0 >= 0xC2 && b0 <= 0xDF:
+		n = 2
+	case b0 == 0xE0:
+		n, lo = 3, 0xA0 // exclude overlong 3-byte forms
+	case b0 >= 0xE1 && b0 <= 0xEC:
+		n = 3
+	case b0 == 0xED:
+		n, hi = 3, 0x9F // exclude UTF-16 surrogates
+	case b0 >= 0xEE && b0 <= 0xEF:
+		n = 3
+	case b0 == 0xF0:
+		n, lo = 4, 0x90 // exclude overlong 4-byte forms
+	case b0 >= 0xF1 && b0 <= 0xF3:
+		n = 4
+	case b0 == 0xF4:
+		n, hi = 4, 0x8F // exclude > U+10FFFF
+	case:
+		return 0
+	}
+	if n > len(s) - i {
+		return 0 // truncated sequence
+	}
+	for k := 1; k < n; k += 1 {
+		b := s[i + k]
+		l, h := byte(0x80), byte(0xBF)
+		if k == 1 {
+			l, h = lo, hi
+		}
+		if b < l || b > h {
+			return 0
+		}
+	}
+	return n
+}
+
 // Emit s as a JSON string body (escaped, no surrounding quotes appended here).
 @(private = "file")
 glb_json_escape :: proc(sb: ^strings.Builder, s: string) {
-	for i := 0; i < len(s); i += 1 {
+	for i := 0; i < len(s); {
 		ch := s[i]
-		switch ch {
-		case '"':
-			strings.write_string(sb, "\\\"")
-		case '\\':
-			strings.write_string(sb, "\\\\")
-		case '\n':
-			strings.write_string(sb, "\\n")
-		case '\r':
-			strings.write_string(sb, "\\r")
-		case '\t':
-			strings.write_string(sb, "\\t")
-		case:
-			if ch < 0x20 {
-				// Stack-only \u00XX escape: no allocation, no format machinery.
-				hex := [6]u8{'\\', 'u', '0', '0', glb_hex_digit(u8(ch >> 4) & 0xF), glb_hex_digit(ch & 0xF)}
-				strings.write_string(sb, string(hex[:]))
-			} else {
-				strings.write_byte(sb, ch)
+		if ch < 0x80 {
+			switch ch {
+			case '"':
+				strings.write_string(sb, "\\\"")
+			case '\\':
+				strings.write_string(sb, "\\\\")
+			case '\n':
+				strings.write_string(sb, "\\n")
+			case '\r':
+				strings.write_string(sb, "\\r")
+			case '\t':
+				strings.write_string(sb, "\\t")
+			case:
+				if ch < 0x20 {
+					// Stack-only \u00XX escape: no allocation, no format machinery.
+					hex := [6]u8{'\\', 'u', '0', '0', glb_hex_digit(ch >> 4), glb_hex_digit(ch & 0xF)}
+					strings.write_string(sb, string(hex[:]))
+				} else {
+					strings.write_byte(sb, ch)
+				}
 			}
+			i += 1
+			continue
 		}
+		// Multi-byte text: valid UTF-8 is copied verbatim, malformed bytes become U+FFFD so the
+		// glTF JSON chunk can never contain illegal UTF-8.
+		w := glb_utf8_width(s, i)
+		if w == 0 {
+			strings.write_string(sb, GLB_REPLACEMENT_UTF8)
+			i += 1
+			continue
+		}
+		strings.write_string(sb, s[i:i + w])
+		i += w
 	}
 }
 
@@ -127,6 +202,8 @@ glb_pad_for :: proc(n: int) -> int {
 // Returns nil (never panics) for nil, empty, or internally inconsistent meshes.
 // POSITION/NORMAL are per-corner (tri_count * 3 vertices) so unwelded STL input and indexed
 // input both export correctly; INDICES are then simply 0 .. corners-1.
+// Coordinates are emitted verbatim: the source frame is already right-handed, and no axis is
+// mirrored, so CCW source winding stays CCW (front-facing) in the glTF primitive.
 glb_encode :: proc(
 	m: ^Tri_Mesh,
 	name := "hw_cad_mesh",
@@ -138,18 +215,27 @@ glb_encode :: proc(
 	if m == nil {
 		return nil
 	}
+	if m.tri_count <= 0 || len(m.vx) == 0 || len(m.vy) == 0 || len(m.vz) == 0 {
+		return nil
+	}
+	// tri_count * 3 must not wrap before it is compared against len(m.idx).
+	if m.tri_count > max(int) / 3 {
+		return nil
+	}
 	corners := m.tri_count * 3
-	if corners <= 0 || len(m.vx) == 0 || len(m.idx) < corners {
+	if len(m.idx) < corners {
 		return nil
 	}
-	// u32 container guard: chunk lengths and bufferView offsets are 32-bit on disk, so bail
+	// u32 container guard: every chunk length and bufferView offset is 32-bit on disk, so bail
 	// out before allocating anything rather than truncating a huge mesh silently.
-	if i64(corners) > i64(max(u32)) / 12 {
+	if i64(corners) > i64(max(u32)) / i64(GLB_BYTES_PER_CORNER) - i64(GLB_ALIGN) {
 		return nil
 	}
-	// Reject out-of-range indices up front: the binary writer must never bounds-panic.
+	// Reject out-of-range indices up front (the SoA arrays may disagree in length, so index
+	// against the shortest one): the binary writer must never bounds-panic on vx/vy/vz.
+	nverts := min(len(m.vx), min(len(m.vy), len(m.vz)))
 	for c := 0; c < corners; c += 1 {
-		if int(m.idx[c]) >= len(m.vx) {
+		if int(m.idx[c]) >= nverts {
 			return nil
 		}
 	}
@@ -166,15 +252,14 @@ glb_encode :: proc(
 		}
 	}
 
-	pos_len := corners * 3 * 4
+	pos_len := corners * (3 * 4)
 	nrm_len := pos_len
 	idx_len := corners * 4
 	bin_len := pos_len + nrm_len + idx_len
 
-	bin := make([]byte, bin_len, allocator)
-	defer delete(bin, allocator)
-
-	// BufferView 0: POSITION, plus exact accessor min/max while we are streaming.
+	// Pass 1: validate every referenced position and accumulate the exact POSITION accessor
+	// min/max from referenced finite vertices only, as glTF 2.0 requires. BIN payloads are
+	// written later, straight into the final container, so no intermediate copy is allocated.
 	bmin := [3]f32{m.vx[int(m.idx[0])], m.vy[int(m.idx[0])], m.vz[int(m.idx[0])]}
 	bmax := bmin
 	for c := 0; c < corners; c += 1 {
@@ -186,10 +271,6 @@ glb_encode :: proc(
 		if !glb_is_finite(x) || !glb_is_finite(y) || !glb_is_finite(z) {
 			return nil
 		}
-		off := c * 12
-		glb_put_f32(bin, off + 0, x)
-		glb_put_f32(bin, off + 4, y)
-		glb_put_f32(bin, off + 8, z)
 		bmin[0] = min(bmin[0], x)
 		bmin[1] = min(bmin[1], y)
 		bmin[2] = min(bmin[2], z)
@@ -198,47 +279,11 @@ glb_encode :: proc(
 		bmax[2] = max(bmax[2], z)
 	}
 
-	// BufferView 1: NORMAL. Crease-aware smooth normals when available, else flat face normals.
-	wrote_normals := false
-	if smooth {
-		vnx, vny, vnz := compute_vertex_normals(m, crease_deg, allocator)
-		defer delete(vnx, allocator)
-		defer delete(vny, allocator)
-		defer delete(vnz, allocator)
-		if len(vnx) >= corners && len(vny) >= corners && len(vnz) >= corners {
-			for c := 0; c < corners; c += 1 {
-				off := pos_len + c * 12
-				n := glb_safe_normal(vnx[c], vny[c], vnz[c])
-				glb_put_f32(bin, off + 0, n[0])
-				glb_put_f32(bin, off + 4, n[1])
-				glb_put_f32(bin, off + 8, n[2])
-			}
-			wrote_normals = true
-		}
-	}
-	if !wrote_normals {
-		for t := 0; t < m.tri_count; t += 1 {
-			a := [3]f32{m.vx[int(m.idx[t * 3 + 0])], m.vy[int(m.idx[t * 3 + 0])], m.vz[int(m.idx[t * 3 + 0])]}
-			b := [3]f32{m.vx[int(m.idx[t * 3 + 1])], m.vy[int(m.idx[t * 3 + 1])], m.vz[int(m.idx[t * 3 + 1])]}
-			c := [3]f32{m.vx[int(m.idx[t * 3 + 2])], m.vy[int(m.idx[t * 3 + 2])], m.vz[int(m.idx[t * 3 + 2])]}
-			n := glb_face_normal(a, b, c)
-			n = glb_safe_normal(n[0], n[1], n[2])
-			for k := 0; k < 3; k += 1 {
-				off := pos_len + (t * 3 + k) * 12
-				glb_put_f32(bin, off + 0, n[0])
-				glb_put_f32(bin, off + 4, n[1])
-				glb_put_f32(bin, off + 8, n[2])
-			}
-		}
-	}
-
-	// BufferView 2: INDICES (u32, trivial because vertices are already per-corner).
-	for c := 0; c < corners; c += 1 {
-		glb_put_u32(bin, pos_len + nrm_len + c * 4, u32(c))
-	}
-
 	// Minimal glTF 2.0 JSON document (single mesh/scene/node/material/primitive).
-	sb := strings.builder_make_len_cap(0, 1024, allocator)
+	// The document reserves its exact upper bound up front: 1 KiB of fixed text plus both
+	// escaped name slots (6 bytes per input byte each) so the builder never re-grows.
+	json_cap := 1024 + 12 * len(name)
+	sb := strings.builder_make_len_cap(0, json_cap, allocator)
 	defer strings.builder_destroy(&sb)
 
 	strings.write_string(&sb, `{"asset":{"version":"2.0","generator":"hw_cad glTF 2.0 binary exporter"}`)
@@ -320,7 +365,7 @@ glb_encode :: proc(
 
 	glb_put_u32(out, 12, u32(json_total))
 	glb_put_u32(out, 16, GLB_CHUNK_JSON)
-	json_base := 20
+	json_base := GLB_HEADER_BYTES + GLB_CHUNK_HEADER_BYTES
 	copy(out[json_base:], json_str)
 	for &b in out[json_base + json_len:json_base + json_total] {
 		b = GLB_PAD_JSON
@@ -330,7 +375,54 @@ glb_encode :: proc(
 	glb_put_u32(out, bin_hdr, u32(bin_total))
 	glb_put_u32(out, bin_hdr + 4, GLB_CHUNK_BIN)
 	bin_base := bin_hdr + GLB_CHUNK_HEADER_BYTES
-	copy(out[bin_base:], bin)
+
+	// BufferView 0: POSITION, streamed straight into the container (no intermediate copy).
+	for c := 0; c < corners; c += 1 {
+		vi := int(m.idx[c])
+		off := bin_base + c * 12
+		glb_put_f32(out, off + 0, m.vx[vi])
+		glb_put_f32(out, off + 4, m.vy[vi])
+		glb_put_f32(out, off + 8, m.vz[vi])
+	}
+
+	// BufferView 1: NORMAL. Crease-aware smooth normals when available, else flat face normals.
+	wrote_normals := false
+	if smooth {
+		vnx, vny, vnz := compute_vertex_normals(m, crease_deg, allocator)
+		defer delete(vnx, allocator)
+		defer delete(vny, allocator)
+		defer delete(vnz, allocator)
+		if len(vnx) >= corners && len(vny) >= corners && len(vnz) >= corners {
+			for c := 0; c < corners; c += 1 {
+				off := bin_base + pos_len + c * 12
+				n := glb_safe_normal(vnx[c], vny[c], vnz[c])
+				glb_put_f32(out, off + 0, n[0])
+				glb_put_f32(out, off + 4, n[1])
+				glb_put_f32(out, off + 8, n[2])
+			}
+			wrote_normals = true
+		}
+	}
+	if !wrote_normals {
+		for t := 0; t < m.tri_count; t += 1 {
+			a := [3]f32{m.vx[int(m.idx[t * 3 + 0])], m.vy[int(m.idx[t * 3 + 0])], m.vz[int(m.idx[t * 3 + 0])]}
+			b := [3]f32{m.vx[int(m.idx[t * 3 + 1])], m.vy[int(m.idx[t * 3 + 1])], m.vz[int(m.idx[t * 3 + 1])]}
+			c := [3]f32{m.vx[int(m.idx[t * 3 + 2])], m.vy[int(m.idx[t * 3 + 2])], m.vz[int(m.idx[t * 3 + 2])]}
+			n := glb_face_normal(a, b, c)
+			n = glb_safe_normal(n[0], n[1], n[2])
+			for k := 0; k < 3; k += 1 {
+				off := bin_base + pos_len + (t * 3 + k) * 12
+				glb_put_f32(out, off + 0, n[0])
+				glb_put_f32(out, off + 4, n[1])
+				glb_put_f32(out, off + 8, n[2])
+			}
+		}
+	}
+
+	// BufferView 2: INDICES (u32, trivial because vertices are already per-corner).
+	for c := 0; c < corners; c += 1 {
+		glb_put_u32(out, bin_base + pos_len + nrm_len + c * 4, u32(c))
+	}
 	// Remaining bin_pad bytes stay zero (already so from make).
 
 	return out
@@ -345,6 +437,10 @@ glb_write_file :: proc(
 	smooth := true,
 	crease_deg: f32 = 45.0,
 ) -> bool {
+	// An empty path would reach the OS as an invalid argument: reject it before encoding.
+	if len(path) == 0 || m == nil {
+		return false
+	}
 	buf := glb_encode(m, name, base_color, smooth, crease_deg, context.allocator)
 	if len(buf) == 0 {
 		return false

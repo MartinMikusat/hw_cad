@@ -9,9 +9,22 @@ import la "core:math/linalg"
 // Role: Differential geometry, arc length and signed offsets.
 // Wiring: Uses eval.odin and basis.odin. Only the planar sample slice allocates.
 
+// Runaway guards. Sample and panel counts feed `make` and quadrature loops, so a
+// hostile or buggy caller must not be able to pick an unbounded work load.
+@(private = "file")
+OFFSET_MAX_SAMPLES :: 1 << 20
+
+@(private = "file")
+OFFSET_MAX_PANELS :: 1 << 14
+
 @(private = "file")
 offset_is_finite :: proc(x: f64) -> bool {
 	return !math.is_nan(x) && !math.is_inf(x, 0)
+}
+
+@(private = "file")
+offset_point_valid :: proc(p: [3]f64) -> bool {
+	return offset_is_finite(p[0]) && offset_is_finite(p[1]) && offset_is_finite(p[2])
 }
 
 // Knots must be finite and non-decreasing; a NaN knot would silently stall the
@@ -32,7 +45,7 @@ offset_knots_valid :: proc(knots: []f64) -> bool {
 @(private = "file")
 offset_ctrl_valid :: proc(ctrl: [][3]f64) -> bool {
 	for p in ctrl {
-		if !offset_is_finite(p[0]) || !offset_is_finite(p[1]) || !offset_is_finite(p[2]) {
+		if !offset_point_valid(p) {
 			return false
 		}
 	}
@@ -84,14 +97,11 @@ offset_curve_domain :: proc(c: ^Curve) -> (lo, hi: f64, err: Basis_Error) {
 }
 
 // Split uniform Gauss-Legendre panels at knots so no rule straddles a speed jump.
-curve_arc_length :: proc(c: ^Curve, u0, u1: f64, panels := 32) -> (length: f64, err: Basis_Error) {
-	lo, hi, domain_err := offset_curve_domain(c)
-	if domain_err != .None {
-		return 0, domain_err
-	}
-	if panels < 1 || !(lo <= u0 && u0 <= u1 && u1 <= hi) {
-		return 0, .Invalid_Knots
-	}
+// Assumes the curve was already validated by `offset_curve_domain` (used by the
+// Newton loop in `curve_param_at_length`, which would otherwise re-walk the whole
+// knot/ctrl array on every iteration).
+@(private = "file")
+offset_arc_length_span :: proc(c: ^Curve, u0, u1: f64, panels: int) -> (length: f64, err: Basis_Error) {
 	if u0 == u1 {
 		return 0, .None
 	}
@@ -126,19 +136,32 @@ curve_arc_length :: proc(c: ^Curve, u0, u1: f64, panels := 32) -> (length: f64, 
 	return length, .None
 }
 
+curve_arc_length :: proc(c: ^Curve, u0, u1: f64, panels := 32) -> (length: f64, err: Basis_Error) {
+	lo, hi, domain_err := offset_curve_domain(c)
+	if domain_err != .None {
+		return 0, domain_err
+	}
+	if panels < 1 || !(lo <= u0 && u0 <= u1 && u1 <= hi) {
+		return 0, .Invalid_Knots
+	}
+	// Clamp instead of allocating/integrating an unbounded panel count.
+	return offset_arc_length_span(c, u0, u1, min(panels, OFFSET_MAX_PANELS))
+}
+
 // Clamp lengths outside the curve to the nearest endpoint.
 curve_param_at_length :: proc(c: ^Curve, target_len: f64, tol := 1e-8) -> (u: f64, err: Basis_Error) {
 	start, finish, domain_err := offset_curve_domain(c)
 	if domain_err != .None {
 		return 0, domain_err
 	}
-	if !(tol > 0) || math.is_nan(target_len) {
+	// NaN has no sensible clamp; ±Inf is documented to snap to the endpoints.
+	if !(tol > 0) || !offset_is_finite(tol) || math.is_nan(target_len) {
 		return 0, .Invalid_Knots
 	}
 	if target_len <= 0 {
 		return start, .None
 	}
-	total, total_err := curve_arc_length(c, start, finish)
+	total, total_err := offset_arc_length_span(c, start, finish, 32)
 	if total_err != .None {
 		return 0, total_err
 	}
@@ -153,7 +176,7 @@ curve_param_at_length :: proc(c: ^Curve, target_len: f64, tol := 1e-8) -> (u: f6
 	span_len := finish - start
 	lo, hi := start, finish
 	u = lo + (hi - lo) * (target_len / total)
-	travel, travel_err := curve_arc_length(c, start, u)
+	travel, travel_err := offset_arc_length_span(c, start, u, 32)
 	if travel_err != .None {
 		return 0, travel_err
 	}
@@ -187,7 +210,7 @@ curve_param_at_length :: proc(c: ^Curve, target_len: f64, tol := 1e-8) -> (u: f6
 		if span_len > 0 {
 			step_panels = max(1, int(math.ceil(32.0 * step / span_len)))
 		}
-		delta, delta_err := curve_arc_length(c, min(prev, next), max(prev, next), step_panels)
+		delta, delta_err := offset_arc_length_span(c, min(prev, next), max(prev, next), min(step_panels, OFFSET_MAX_PANELS))
 		if delta_err != .None {
 			return 0, delta_err
 		}
@@ -215,6 +238,11 @@ curve_curvature :: proc(c: ^Curve, u: f64) -> (kappa: f64, k_vec: [3]f64, err: B
 	}
 	k_vec = (d2 - d1 * (la.dot(d1, d2) / speed_sq)) / speed_sq
 	kappa = la.length(la.cross(d1, d2)) / (speed_sq * math.sqrt(speed_sq))
+	// A near-cusp speed can overflow the closed-form curvature; report it instead
+	// of handing NaN to the offset builder.
+	if !offset_is_finite(kappa) || !offset_point_valid(k_vec) {
+		return 0, {}, .Degenerate_Span
+	}
 	return kappa, k_vec, .None
 }
 
@@ -230,12 +258,14 @@ curve_offset_planar :: proc(
 	if domain_err != .None {
 		return nil, domain_err
 	}
-	if samples < 2 || !(la.dot(plane_normal, plane_normal) > 0) || !offset_is_finite(distance) ||
-	   !offset_is_finite(plane_normal[0]) || !offset_is_finite(plane_normal[1]) ||
-	   !offset_is_finite(plane_normal[2]) {
+	if samples < 2 || samples > OFFSET_MAX_SAMPLES ||
+	   !(la.dot(plane_normal, plane_normal) > 0) || !offset_is_finite(distance) ||
+	   !offset_point_valid(plane_normal) {
 		return nil, .Degenerate_Span
 	}
 	pts = make([][3]f64, samples, allocator)
+	prev_side := [3]f64{}
+	have_prev := false
 	for i in 0..<samples {
 		u := hi if i == samples - 1 else lo + (hi - lo) * (f64(i) / f64(samples - 1))
 		p, d1, _, eval_err := curve_eval_derivs(c, u)
@@ -245,11 +275,26 @@ curve_offset_planar :: proc(
 		}
 		side := la.cross(plane_normal, d1)
 		size := la.length(side)
-		if !(size > 0) {
+		// |n x T| == 0 means the tangent is parallel to the plane normal: no
+		// in-plane offset direction exists (degenerate/cusp sample).
+		if !(size > 0) || !offset_is_finite(size) || !offset_point_valid(p) {
 			delete(pts, allocator)
 			return nil, .Degenerate_Span
 		}
-		pts[i] = p + side * (distance / size)
+		unit := side / size
+		// A tangent reversal (cusp) flips the offset to the other side, which would
+		// silently emit a self-intersecting path. Reject instead of emitting it.
+		if have_prev && la.dot(prev_side, unit) < 0 {
+			delete(pts, allocator)
+			return nil, .Degenerate_Span
+		}
+		prev_side = unit
+		have_prev = true
+		pts[i] = p + unit * distance
+		if !offset_point_valid(pts[i]) {
+			delete(pts, allocator)
+			return nil, .Degenerate_Span
+		}
 	}
 	return pts, .None
 }
@@ -263,7 +308,13 @@ surface_eval_second_derivs :: proc(
 	if s == nil || s.deg_u < 0 || s.deg_u > MAX_DEGREE || s.deg_v < 0 || s.deg_v > MAX_DEGREE {
 		return {}, {}, {}, {}, {}, {}, .Invalid_Degree
 	}
-	if s.nu <= s.deg_u || s.nv <= s.deg_v || len(s.ctrl) != s.nu * s.nv ||
+	if !offset_is_finite(u) || !offset_is_finite(v) {
+		return {}, {}, {}, {}, {}, {}, .Degenerate_Span
+	}
+	// `s.nu * s.nv` must not be allowed to wrap: bound each factor by the control
+	// net it is checked against before forming the product.
+	if s.nu <= s.deg_u || s.nv <= s.deg_v || s.nu > len(s.ctrl) || s.nv > len(s.ctrl) ||
+	   len(s.ctrl) != s.nu * s.nv ||
 	   len(s.knots_u) != s.nu + s.deg_u + 1 || len(s.knots_v) != s.nv + s.deg_v + 1 ||
 	   (len(s.weights) != 0 && len(s.weights) != len(s.ctrl)) {
 		return {}, {}, {}, {}, {}, {}, .Invalid_Knots
@@ -302,7 +353,8 @@ surface_eval_second_derivs :: proc(
 			}
 		}
 	}
-	if math.abs(w[0]) < 1e-24 {
+	// NaN must not slip through: `!(x > eps)` also rejects NaN denominators.
+	if !(math.abs(w[0]) > 1e-24) {
 		return {}, {}, {}, {}, {}, {}, .Degenerate_Span
 	}
 	p = a[0] / w[0]
@@ -316,19 +368,23 @@ surface_eval_second_derivs :: proc(
 
 @(private = "file")
 offset_forms :: proc(du, dv, duu, duv, dvv: [3]f64) -> (sc: Surface_Curvature, normal: [3]f64) {
+	if !offset_point_valid(du) || !offset_point_valid(dv) || !offset_point_valid(duu) ||
+	   !offset_point_valid(duv) || !offset_point_valid(dvv) {
+		return sc, {}
+	}
 	sc.E = la.dot(du, du)
 	sc.F = la.dot(du, dv)
 	sc.G = la.dot(dv, dv)
 	cross := la.cross(du, dv)
 	size := la.length(cross)
-	if size <= 1e-18 {
+	if !(size > 1e-18) || !offset_point_valid(cross) {
 		return sc, {}
 	}
 	normal = cross / size
 	det := sc.E * sc.G - sc.F * sc.F
 	// det > 1e-24 alone does not imply E > 1e-24 (G can be huge); dividing L / E
 	// below would then overflow into the principal curvatures.
-	if det <= 1e-24 || !(sc.E > 1e-24) {
+	if !(det > 1e-24) || !(sc.E > 1e-24) {
 		return sc, normal
 	}
 	sc.L = la.dot(normal, duu)
@@ -343,6 +399,16 @@ offset_forms :: proc(du, dv, duu, duv, dvv: [3]f64) -> (sc: Surface_Curvature, n
 	spread := math.sqrt(diagonal * diagonal + off_diagonal * off_diagonal)
 	sc.k1 = sc.mean + spread
 	sc.k2 = sc.mean - spread
+	// Near-parabolic/focal samples can overflow the closed forms; report the
+	// sample as singular rather than leaking NaN into an offset position.
+	if !offset_is_finite(sc.k1) || !offset_is_finite(sc.k2) ||
+	   !offset_is_finite(sc.mean) || !offset_is_finite(sc.gaussian) {
+		sc.gaussian = 0
+		sc.mean = 0
+		sc.k1 = 0
+		sc.k2 = 0
+		return sc, normal
+	}
 	sc.has_value = true
 	return sc, normal
 }
@@ -368,10 +434,13 @@ surface_offset_sample :: proc(
 		return {}, {}, false, eval_err
 	}
 	sc, n := offset_forms(du, dv, duu, duv, dvv)
-	if la.dot(n, n) == 0 {
+	if !(la.dot(n, n) > 0) || !offset_point_valid(n) {
 		return p, {}, false, .None
 	}
 	pos = p + n * distance
+	if !offset_point_valid(pos) {
+		return {}, {}, false, .Degenerate_Span
+	}
 	// The shifted tangent cross product scales by det(I - distance * W).
 	// Keep the base normal when the shape operator or shifted frame is singular.
 	if sc.has_value {
