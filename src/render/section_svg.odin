@@ -350,10 +350,12 @@ render_section_svg :: proc(
 
 	span_x := max(bx1 - bx0, 1e-9)
 	span_y := max(by1 - by0, 1e-9)
-	// Overflow-safe midpoint: `(a + b) * 0.5` saturates to +Inf for coordinates
-	// near f64 max, which would poison every projected vertex.
-	mid_x := bx0 + (bx1 - bx0) * 0.5
-	mid_y := by0 + (by1 - by0) * 0.5
+	// Overflow-safe midpoint: halving each term avoids Inf from `bx1 - bx0` on opposite extremes.
+	mid_x := bx0 * 0.5 + bx1 * 0.5
+	mid_y := by0 * 0.5 + by1 * 0.5
+	if !section_svg_finite(mid_x) || !section_svg_finite(mid_y) {
+		return "", false
+	}
 
 	// Sheet layout: header strip, plot field, scale-bar strip, title block.
 	plot_left := pad
@@ -372,7 +374,7 @@ render_section_svg :: proc(
 	geom_h := max(avail_h - 40.0, 1.0)
 	scale := min(geom_w / span_x, geom_h / span_y)
 	if !(scale > 0) || !section_svg_finite(scale) {
-		scale = 1.0
+		return "", false
 	}
 	gw, gh := span_x * scale, span_y * scale
 	cx := (plot_left + 48.0 + plot_right) * 0.5
@@ -641,10 +643,23 @@ write_section_svg_file :: proc(
 	loops: [][][2]f64,
 	opts := DEFAULT_SECTION_SVG_OPTIONS,
 ) -> bool {
+	if len(path) == 0 {
+		return false
+	}
 	doc, ok := render_section_svg(loops, opts)
 	if !ok {
 		return false
 	}
 	defer delete(doc)
-	return os.write_entire_file_from_string(path, doc) == nil
+	tmp_path := strings.concatenate({path, ".tmp"}, context.temp_allocator)
+	defer delete(tmp_path, context.temp_allocator)
+	if os.write_entire_file_from_string(tmp_path, doc) != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	if os.rename(tmp_path, path) != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	return true
 }

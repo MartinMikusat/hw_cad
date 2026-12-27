@@ -157,7 +157,8 @@ rvx_corner_wall_hits :: proc(
 		if !(total > 0) || !rvx_finite(total) {
 			continue
 		}
-		if flat > RVX_VERTICAL_SLOPE * total {
+		// Keep near-vertical side facets (|nz| / |n| <= RVX_VERTICAL_SLOPE); reject horizontal caps.
+		if math.abs(gz) > RVX_VERTICAL_SLOPE * total {
 			continue
 		}
 		verts := [3][3]f64{p0, p1, p2}
@@ -379,8 +380,11 @@ reverse_build_rounded_plate_profile :: proc(
 	if r > limit {
 		r = limit
 	}
-	if !(r > 0) {
+	if r <= 1e-6 * min(w, h) {
 		rect := make([][2]f64, 4, allocator)
+		if rect == nil {
+			return nil
+		}
 		rect[0] = [2]f64{0, 0}
 		rect[1] = [2]f64{w, 0}
 		rect[2] = [2]f64{w, h}
@@ -388,7 +392,9 @@ reverse_build_rounded_plate_profile :: proc(
 		return rect
 	}
 
-	loop := make([][2]f64, 4 * (n + 1), allocator)
+	at_stadium := r == limit
+	pts_per_corner := n if at_stadium else n + 1
+	loop := make([][2]f64, 4 * pts_per_corner, allocator)
 	if loop == nil {
 		return nil
 	}
@@ -399,7 +405,7 @@ reverse_build_rounded_plate_profile :: proc(
 	for c, k in centers {
 		// The south-east arc starts at -90 degrees; each further corner adds 90.
 		base := -math.PI * 0.5 + f64(k) * math.PI * 0.5
-		for j in 0 ..= n {
+		for j in 0 ..< pts_per_corner {
 			theta := base + step * f64(j)
 			loop[idx] = [2]f64{c[0] + r * math.cos(theta), c[1] + r * math.sin(theta)}
 			idx += 1

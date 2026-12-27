@@ -754,7 +754,8 @@ export_analytic_sphere_step :: proc(
 	ref_dir := [3]f64{1, 0, 0}
 	// The meridian plane contains the sphere axis, so its normal is perpendicular to +Z and its
 	// reference direction is that axis itself: parameter 0 is the north pole, parameter pi the south.
-	meridian_normal := [3]f64{1, 0, 0}
+	// Meridian normal along -Y puts the seam in the XZ plane (u = 0 for ref_dir = +X).
+	meridian_normal := [3]f64{0, -1, 0}
 	north := [3]f64{center[0], center[1], center[2] + radius}
 	south := [3]f64{center[0], center[1], center[2] - radius}
 	if !step_ab_finite3(north) || !step_ab_finite3(south) {
@@ -882,9 +883,8 @@ export_analytic_box_with_hole_step :: proc(
 		append(&faces, face)
 	}
 
-	// Bottom cap: -Z plane, outer square plus the rim hole. The rim is traversed against the bore's
-	// forward direction so the two faces disagree in the usual manifold way.
-	bottom_hole_edges := [1]u32{step_ab_oriented_edge(&sb, &next_id, edge_bottom, false)}
+	// Bottom cap (-Z normal): inner hole runs opposite (+Z) per ISO 10303-42 left-hand rule.
+	bottom_hole_edges := [1]u32{step_ab_oriented_edge(&sb, &next_id, edge_bottom, true)}
 	bottom_hole_loop := step_ab_edge_loop(&sb, &next_id, bottom_hole_edges[:])
 	bottom_face, ok_bottom := step_ab_box_face_with_hole(
 		&sb,
@@ -900,7 +900,8 @@ export_analytic_box_with_hole_step :: proc(
 	}
 	append(&faces, bottom_face)
 
-	top_hole_edges := [1]u32{step_ab_oriented_edge(&sb, &next_id, edge_top, true)}
+	// Top cap (+Z normal): inner hole runs opposite (-Z) per ISO 10303-42 left-hand rule.
+	top_hole_edges := [1]u32{step_ab_oriented_edge(&sb, &next_id, edge_top, false)}
 	top_hole_loop := step_ab_edge_loop(&sb, &next_id, top_hole_edges[:])
 	top_face, ok_top := step_ab_box_face_with_hole(&sb, &next_id, corners, edge_ids, 1, top_hole_loop)
 	if !ok_top {
@@ -910,10 +911,10 @@ export_analytic_box_with_hole_step :: proc(
 	append(&faces, top_face)
 
 	bore_edges := [4]u32{
-		step_ab_oriented_edge(&sb, &next_id, edge_bottom, true),
-		step_ab_oriented_edge(&sb, &next_id, edge_seam, true),
-		step_ab_oriented_edge(&sb, &next_id, edge_top, false),
+		step_ab_oriented_edge(&sb, &next_id, edge_bottom, false),
 		step_ab_oriented_edge(&sb, &next_id, edge_seam, false),
+		step_ab_oriented_edge(&sb, &next_id, edge_top, true),
+		step_ab_oriented_edge(&sb, &next_id, edge_seam, true),
 	}
 	bore_loop := step_ab_edge_loop(&sb, &next_id, bore_edges[:])
 	bore_surface := step_ab_cylindrical_surface(
