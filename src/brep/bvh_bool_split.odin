@@ -968,6 +968,9 @@ bvh_csg_boolean :: proc(
 	if len(a.idx) < a.tri_count * 3 || len(b.idx) < b.tri_count * 3 {
 		return {}, false
 	}
+	if math.is_nan(eps) || math.is_inf(eps, 0) || !(eps > 0) {
+		return {}, false
+	}
 
 	bvh_a := mesh.bvh_build(a, allocator)
 	defer mesh.bvh_destroy(&bvh_a)

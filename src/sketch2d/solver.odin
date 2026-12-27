@@ -183,6 +183,7 @@ validate_constraint :: proc(c: Solver_Constraint, np, nl, nc: int) -> string {
 	case .Distance_PP:
 		if !in_range(c.p0, np) || !in_range(c.p1, np) { return "solver: Distance_PP point index out of range" }
 		if !all_finite(c.value) { return "solver: Distance_PP distance is not finite" }
+		if c.value < 0 { return "solver: Distance_PP distance must be non-negative" }
 	case .Parallel, .Perpendicular, .Equal_Length, .Angle:
 		if !in_range(c.line0, nl) || !in_range(c.line1, nl) {
 			return "solver: two-line constraint line index out of range"
@@ -191,6 +192,7 @@ validate_constraint :: proc(c: Solver_Constraint, np, nl, nc: int) -> string {
 	case .Radius:
 		if !in_range(c.circle0, nc) { return "solver: Radius circle index out of range" }
 		if !all_finite(c.value) { return "solver: Radius value is not finite" }
+		if c.value < 0 { return "solver: Radius value must be non-negative" }
 	case .Point_On_Line:
 		if !in_range(c.p0, np) { return "solver: Point_On_Line point index out of range" }
 		if !in_range(c.line0, nl) { return "solver: Point_On_Line line index out of range" }
@@ -404,7 +406,12 @@ eval_system :: proc(e: ^Eval_Ctx, cons: []Solver_Constraint) -> int {
 			bx, by, _ := line_dir(e, c.line1)
 			crs := ax * by - ay * bx
 			dt := ax * bx + ay * by
-			e.res[row] = math.atan2(crs, dt) - c.value
+			// Wrap the angular difference into [-PI, PI] so targets near +-PI do not jump across
+			// the branch cut and drive the solver to the wrong orientation.
+			diff := math.atan2(crs, dt) - c.value
+			for diff > math.PI { diff -= 2.0 * math.PI }
+			for diff < -math.PI { diff += 2.0 * math.PI }
+			e.res[row] = diff
 			// theta = atan2(crs, dot): dtheta/dcrs = dot/|..|^2, dtheta/ddot = -crs/|..|^2.
 			sq := crs * crs + dt * dt
 			dc := 0.0
@@ -889,8 +896,13 @@ solver_solve :: proc(
 	// Stalled just above tolerance: still a usable configuration, report solvability only.
 	if res.dof > 0 {
 		res.status = .Underconstrained
-	} else {
+	} else if res.dof < 0 {
 		res.status = .Overconstrained
+	} else {
+		// A well-constrained system (dof == 0) that fails to reach tolerance is conflicting,
+		// not overconstrained; labeling it Overconstrained would misreport a solvable DOF count.
+		res.status = .Inconsistent
+		res.err_msg = "solver: well-constrained system stalled above tolerance; constraints may be near-singular or conflicting"
 	}
 	return res
 }

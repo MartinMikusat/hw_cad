@@ -77,6 +77,7 @@ App :: struct {
 	picked_feat_idx: int, // -1 = nothing highlighted
 	view_w:       int,
 	view_h:       int,
+	view_scale:   f32, // frame backing scale (backing points -> drawable pixels, 2.0 on Retina)
 
 	device:       ^MTL.Device,
 	pipeline:     ^MTL.RenderPipelineState,
@@ -759,6 +760,9 @@ on_frame :: proc(f: ^platform.Frame) -> bool {
 		app.view_w = int(f.target->width())
 		app.view_h = int(f.target->height())
 	}
+	// Event positions arrive in backing points while the drawable (and the pick buffer) are in
+	// device pixels, so remember the frame scale to map clicks on Retina displays.
+	app.view_scale = f.scale if f.scale > 0.0 else 1.0
 	maybe_hot_reload(app)
 	for ev in f.events {
 		switch ev.kind {
@@ -776,8 +780,9 @@ on_frame :: proc(f: ^platform.Frame) -> bool {
 				moved := linalg.length(ev.pos - app.down_pos)
 				app.dragging = false
 				if moved < 4.0 && app.view_w > 0 && app.view_h > 0 {
-					u := ev.pos.x / f32(app.view_w)
-					v := ev.pos.y / f32(app.view_h)
+					// C1: ev.pos is in backing points, view_w/view_h are drawable pixels.
+					u := (ev.pos.x * app.view_scale) / f32(app.view_w)
+					v := (ev.pos.y * app.view_scale) / f32(app.view_h)
 					if rh, pt, norm, hit := pick_at_uv(app, u, v, app.view_w, app.view_h); hit {
 						feat_label := ""
 						feat_idx := -1
@@ -928,9 +933,15 @@ render_headless_png :: proc(app: ^App, out_path: string, w, h: int) -> bool {
 	return true
 }
 
+// Prints an actionable CLI diagnostic and exits with the usage status (2).
+cli_fail :: proc(msg: string) {
+	fmt.eprintln("viewer:", msg)
+	os.exit(2)
+}
+
 main :: proc() {
 	if len(os.args) < 2 {
-		fmt.eprintln("usage: viewer <file.stl|file.obj|file.3mf|file.hwcad|file.step|file.stp> [--png out.png] [--width W] [--height H] [--mode studio|normal|overhang] [--view iso|front|back|left|right|top|bottom] [--material aluminum|titanium|steel|brass|copper|pla|slate] [--az DEG] [--el DEG] [--clip-z FRAC] [--watch] [--pick U,V] [--caliper U1,V1,U2,V2]")
+		fmt.eprintln("usage: viewer <file.stl|file.obj|file.3mf|file.hwcad|file.step|file.stp> [--png out.png] [--width W] [--height H] [--mode studio|normal|overhang] [--view iso|front|back|left|right|top|bottom] [--material aluminum|titanium|steel|brass|copper|pla|slate] [--az DEG] [--el DEG] [--clip-z FRAC] [--step-res N] [--watch] [--pick U,V] [--caliper U1,V1,U2,V2]")
 		os.exit(2)
 	}
 	in_path := os.args[1]
@@ -957,26 +968,115 @@ main :: proc() {
 		case "--no-grid":     app.show_grid = false
 		case "--color-parts": app.color_parts = true
 		case "--watch":       app.watch = true
-		case "--pick":     if i + 1 < len(os.args) { pick_spec = os.args[i + 1]; i += 1 }
-		case "--caliper":  if i + 1 < len(os.args) { caliper_spec = os.args[i + 1]; i += 1 }
-		case "--clip-z":   if i + 1 < len(os.args) { app.clip_frac, _ = strconv.parse_f32(os.args[i + 1]); i += 1 }
-		case "--png":      if i + 1 < len(os.args) { png_path = os.args[i + 1]; i += 1 }
-		case "--width":    if i + 1 < len(os.args) { width, _ = strconv.parse_int(os.args[i + 1]); i += 1 }
-		case "--height":   if i + 1 < len(os.args) { height, _ = strconv.parse_int(os.args[i + 1]); i += 1 }
-		case "--step-res": if i + 1 < len(os.args) { app.step_res, _ = strconv.parse_int(os.args[i + 1]); i += 1 }
-		case "--az":       if i + 1 < len(os.args) { app.azimuth_deg, _ = strconv.parse_f32(os.args[i + 1]); i += 1 }
-		case "--el":       if i + 1 < len(os.args) { app.elevation_deg, _ = strconv.parse_f32(os.args[i + 1]); i += 1 }
-		case "--view":     if i + 1 < len(os.args) { _ = apply_view_preset(&app, strings.to_lower(os.args[i + 1], context.temp_allocator)); i += 1 }
-		case "--material": if i + 1 < len(os.args) { _ = apply_material_preset(&app, os.args[i + 1]); i += 1 }
-		case "--mode":
-			if i + 1 < len(os.args) {
-				switch os.args[i + 1] {
-				case "studio":   app.mode = 0
-				case "normal":   app.mode = 1
-				case "overhang": app.mode = 2
-				}
-				i += 1
+		case "--pick":
+			if i + 1 >= len(os.args) {
+				cli_fail("--pick needs a U,V value")
 			}
+			pick_spec = os.args[i + 1]
+			i += 1
+		case "--caliper":
+			if i + 1 >= len(os.args) {
+				cli_fail("--caliper needs a U1,V1,U2,V2 value")
+			}
+			caliper_spec = os.args[i + 1]
+			i += 1
+		case "--clip-z":
+			if i + 1 >= len(os.args) {
+				cli_fail("--clip-z needs a fraction of the model height (0..1)")
+			}
+			cv, ok_c := strconv.parse_f32(os.args[i + 1])
+			if !ok_c {
+				cli_fail(fmt.tprintf("--clip-z expects a number, got \"%s\"", os.args[i + 1]))
+			}
+			app.clip_frac = cv
+			i += 1
+		case "--png":
+			if i + 1 >= len(os.args) {
+				cli_fail("--png needs an output path")
+			}
+			png_path = os.args[i + 1]
+			i += 1
+		case "--width":
+			if i + 1 >= len(os.args) {
+				cli_fail("--width needs a pixel count")
+			}
+			wv, ok_w := strconv.parse_int(os.args[i + 1])
+			if !ok_w || wv <= 0 {
+				cli_fail(fmt.tprintf("--width expects a positive integer, got \"%s\"", os.args[i + 1]))
+			}
+			width = int(wv)
+			i += 1
+		case "--height":
+			if i + 1 >= len(os.args) {
+				cli_fail("--height needs a pixel count")
+			}
+			hv, ok_h := strconv.parse_int(os.args[i + 1])
+			if !ok_h || hv <= 0 {
+				cli_fail(fmt.tprintf("--height expects a positive integer, got \"%s\"", os.args[i + 1]))
+			}
+			height = int(hv)
+			i += 1
+		case "--step-res":
+			if i + 1 >= len(os.args) {
+				cli_fail("--step-res needs a NURBS tessellation resolution")
+			}
+			sv, ok_s := strconv.parse_int(os.args[i + 1])
+			if !ok_s || sv <= 0 {
+				cli_fail(fmt.tprintf("--step-res expects a positive integer, got \"%s\"", os.args[i + 1]))
+			}
+			app.step_res = int(sv)
+			i += 1
+		case "--az":
+			if i + 1 >= len(os.args) {
+				cli_fail("--az needs a camera azimuth in degrees")
+			}
+			zv, ok_z := strconv.parse_f32(os.args[i + 1])
+			if !ok_z {
+				cli_fail(fmt.tprintf("--az expects a number, got \"%s\"", os.args[i + 1]))
+			}
+			app.azimuth_deg = zv
+			i += 1
+		case "--el":
+			if i + 1 >= len(os.args) {
+				cli_fail("--el needs a camera elevation in degrees")
+			}
+			lv, ok_l := strconv.parse_f32(os.args[i + 1])
+			if !ok_l {
+				cli_fail(fmt.tprintf("--el expects a number, got \"%s\"", os.args[i + 1]))
+			}
+			app.elevation_deg = lv
+			i += 1
+		case "--view":
+			if i + 1 >= len(os.args) {
+				cli_fail("--view needs iso|front|back|left|right|top|bottom")
+			}
+			if !apply_view_preset(&app, strings.to_lower(os.args[i + 1], context.temp_allocator)) {
+				cli_fail(fmt.tprintf("unknown --view \"%s\" (expected iso|front|back|left|right|top|bottom)", os.args[i + 1]))
+			}
+			i += 1
+		case "--material":
+			if i + 1 >= len(os.args) {
+				cli_fail("--material needs aluminum|titanium|steel|brass|copper|pla|slate")
+			}
+			if !apply_material_preset(&app, os.args[i + 1]) {
+				cli_fail(fmt.tprintf("unknown --material \"%s\" (expected aluminum|titanium|steel|brass|copper|pla|slate)", os.args[i + 1]))
+			}
+			i += 1
+		case "--mode":
+			if i + 1 >= len(os.args) {
+				cli_fail("--mode needs studio|normal|overhang")
+			}
+			mode_name := strings.to_lower(os.args[i + 1], context.temp_allocator)
+			switch mode_name {
+			case "studio":   app.mode = 0
+			case "normal":   app.mode = 1
+			case "overhang": app.mode = 2
+			case:
+				cli_fail(fmt.tprintf("unknown --mode \"%s\" (expected studio|normal|overhang)", os.args[i + 1]))
+			}
+			i += 1
+		case:
+			cli_fail(fmt.tprintf("unknown argument \"%s\"", os.args[i]))
 		}
 	}
 	if !load_cad_file(in_path, &app) {

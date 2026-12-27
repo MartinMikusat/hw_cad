@@ -125,6 +125,10 @@ SKETCH_MAX_POINTS      :: 512
 SKETCH_MAX_LINES       :: 512
 SKETCH_MAX_CIRCLES     :: 128
 SKETCH_MAX_CONSTRAINTS :: 1024
+// Solver workspace ceiling for the spec DSL. The LM solve allocates an m x n Jacobian plus a ~2n x n
+// normal/step workspace, so a 1 MB inline spec could otherwise ask for tens of gigabytes: the
+// estimate is checked in u64 space right after parsing and refused above this byte budget.
+SKETCH_MAX_SOLVE_BYTES :: 64 * 1024 * 1024
 
 // Spec-DSL solve budget. The DSL front end allocates nothing request-sized, so only the LM iteration
 // count needs a ceiling; it is clamped in f64 space BEFORE narrowing to int (see FEATURE_*).
@@ -135,6 +139,9 @@ SPEC_SOLVE_MAX_MAX_ITERS     :: 500
 
 // Mesh-heal weld tolerance default, matching brep.heal_mesh_gaps so the tool and kernel agree.
 HEAL_DEFAULT_TOL_MM :: 0.05
+// Weld tolerance ceiling: heal_mesh_gaps buckets vertices by tolerance, so a large tol_mm collapses
+// the spatial hash into a single O(N^2) cell and the request becomes quadratic in triangle count.
+HEAL_MAX_TOL_MM :: 10.0
 
 // Feature-recognition angle windows. Coplanar flood-fill is meaningless at 0 degrees and swallows
 // every facet past ~45, while the cylinder strip test needs a band strictly inside (0, 90) degrees.
@@ -395,13 +402,24 @@ mcp_joint_int :: proc(obj: json.Object, key: string, default_val: int) -> (val: 
 	if n != math.floor(n) {
 		return 0, fmt.tprintf("'%s' must be an integer", key)
 	}
+	// Same magnitude guard as mcp_obj_int: a huge request must never saturate the int cast.
+	if n < -2.0e9 || n > 2.0e9 {
+		return 0, fmt.tprintf("'%s' must be inside +-2e9", key)
+	}
 	return int(n), ""
 }
 
 // Reads an optional [x, y, z] JSON array of finite numbers into `out`; absent keys leave it untouched.
-mcp_triple_arg :: proc(obj: json.Object, key: string, out: ^[3]f64) -> (msg: string) {
+// A `required` key that is absent is an error, so a schema-required triple never silently becomes
+// {0, 0, 0} (which would move a plane origin or zero a cone axis without saying so).
+mcp_triple_arg :: proc(obj: json.Object, key: string, out: ^[3]f64, required := false) -> (msg: string) {
 	v, has := obj[key]
-	if !has { return "" }
+	if !has {
+		if required {
+			return fmt.tprintf("missing required parameter '%s' ([x, y, z] array of 3 numbers)", key)
+		}
+		return ""
+	}
 	arr, is_arr := v.(json.Array)
 	if !is_arr || len(arr) != 3 {
 		return fmt.tprintf("'%s' must be a [x, y, z] array of 3 numbers", key)
@@ -618,6 +636,87 @@ mcp_sketch_svg_status :: proc(status: sketch2d.Solver_Status) -> render.Sketch_S
 	case .Overconstrained:  return .Overconstrained
 	}
 	return .Inconsistent
+}
+
+// Per-kind field a JSON constraint must carry. The kernel reads a missing index as 0 (the first
+// point/line/circle) and a missing value as 0, so an omitted field silently retargets the wrong
+// entity or zeroes a dimension: each kind therefore names the fields it actually consumes.
+mcp_sketch_constraint_missing_field :: proc(co: json.Object, kind: sketch2d.Constraint_Kind) -> string {
+	switch kind {
+	case .Fixed_Point:
+		if !mcp_obj_has(co, "p0") { return "p0" }
+	case .Coincident:
+		if !mcp_obj_has(co, "p0") { return "p0" }
+		if !mcp_obj_has(co, "p1") { return "p1" }
+	case .Horizontal, .Vertical:
+		if !mcp_obj_has(co, "line0") { return "line0" }
+	case .Distance_PP:
+		if !mcp_obj_has(co, "p0") { return "p0" }
+		if !mcp_obj_has(co, "p1") { return "p1" }
+		if !mcp_obj_has(co, "value") { return "value" }
+	case .Parallel, .Perpendicular, .Equal_Length:
+		if !mcp_obj_has(co, "line0") { return "line0" }
+		if !mcp_obj_has(co, "line1") { return "line1" }
+	case .Angle:
+		if !mcp_obj_has(co, "line0") { return "line0" }
+		if !mcp_obj_has(co, "line1") { return "line1" }
+		if !mcp_obj_has(co, "value") { return "value" }
+	case .Radius:
+		if !mcp_obj_has(co, "circle0") { return "circle0" }
+		if !mcp_obj_has(co, "value") { return "value" }
+	case .Point_On_Line:
+		if !mcp_obj_has(co, "p0") { return "p0" }
+		if !mcp_obj_has(co, "line0") { return "line0" }
+	case .Point_On_Circle:
+		if !mcp_obj_has(co, "p0") { return "p0" }
+		if !mcp_obj_has(co, "circle0") { return "circle0" }
+	case .Tangent_LC:
+		if !mcp_obj_has(co, "line0") { return "line0" }
+		if !mcp_obj_has(co, "circle0") { return "circle0" }
+	case .Tangent_CC:
+		if !mcp_obj_has(co, "circle0") { return "circle0" }
+		if !mcp_obj_has(co, "circle1") { return "circle1" }
+	case .Midpoint:
+		if !mcp_obj_has(co, "p0") { return "p0" }
+		if !mcp_obj_has(co, "line0") { return "line0" }
+	}
+	return ""
+}
+
+// Post-parse budget guard for the spec DSL. `parse_sketch_spec` grows the solver system straight from
+// the request text, so a ~1 MB inline spec can declare tens of thousands of points and make the dense
+// LM workspace (m*n Jacobian plus ~2*n*n normal/step arrays) ask for tens of gigabytes. The entity
+// counts are capped and the byte estimate is computed in u64 space so it cannot wrap.
+sketch_spec_budget_msg :: proc(sys: ^sketch2d.Solver_System) -> string {
+	n := len(sys.points)
+	m := len(sys.constraints)
+	if n < 1 || n > SKETCH_MAX_POINTS {
+		return fmt.tprintf(
+			"spec declares %d points; a sketch may hold 1..%d points", n, SKETCH_MAX_POINTS)
+	}
+	if len(sys.lines) > SKETCH_MAX_LINES {
+		return fmt.tprintf(
+			"spec declares %d lines; a sketch may hold at most %d lines", len(sys.lines), SKETCH_MAX_LINES)
+	}
+	if len(sys.circles) > SKETCH_MAX_CIRCLES {
+		return fmt.tprintf(
+			"spec declares %d circles; a sketch may hold at most %d circles",
+			len(sys.circles), SKETCH_MAX_CIRCLES)
+	}
+	if m > SKETCH_MAX_CONSTRAINTS {
+		return fmt.tprintf(
+			"spec declares %d constraints; a sketch may hold at most %d constraints",
+			m, SKETCH_MAX_CONSTRAINTS)
+	}
+	// f64 elements the LM solve needs for its Jacobian plus the normal matrix and step vector.
+	elements := u64(m) * u64(n) + 2 * u64(n) * u64(n)
+	bytes := elements * 8
+	if bytes > u64(SKETCH_MAX_SOLVE_BYTES) {
+		return fmt.tprintf(
+			"spec of %d points and %d constraints needs %d MB of solver workspace (ceiling %d MB); split the sketch into smaller specs",
+			n, m, bytes / (1024 * 1024), SKETCH_MAX_SOLVE_BYTES / (1024 * 1024))
+	}
+	return ""
 }
 
 // SDF payload for cad_gyroid: a gyroid shell intersected with the centering box so the lattice is
@@ -1050,8 +1149,7 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"path":{"type":"string","description":"Path to a .txt or .sketch DSL file; mutually exclusive with 'spec'"},`,
 		`"out_svg":{"type":"string","description":"Optional output SVG path (must end in .svg and may not overwrite 'path')"},`,
 		`"tol":{"type":"number","description":"Residual-norm convergence tolerance (default 1e-8, must be finite and > 0)"},`,
-		`"max_iters":{"type":"integer","description":"Max Levenberg-Marquardt iterations, clamped to 1..500 (default 100)"}},`,
-		`"anyOf":[{"required":["spec"]},{"required":["path"]}]}}`,
+		`"max_iters":{"type":"integer","description":"Max Levenberg-Marquardt iterations, clamped to 1..500 (default 100)"}},"anyOf":[{"required":["spec"]},{"required":["path"]}]}}`,
 		`,`,
 		`{"name":"cad_split_plane",`,
 		`"description":"Slice any closed STL, OBJ, or 3MF mesh by an arbitrary plane (origin, normal) in exact f64, capping both halves cleanly with ear-clipped cross-section loops (including holes) and optionally exporting pos and neg halves as binary STL.",`,
@@ -3634,6 +3732,13 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 					"constraints[%d] has unknown kind '%s' (expected fixed_point|coincident|horizontal|vertical|distance_pp|parallel|perpendicular|equal_length|angle|radius|point_on_line|point_on_circle|tangent_lc|tangent_cc|midpoint)",
 					i, kind_name), true, allocator)
 			}
+			// The kernel treats an absent index as 0 and an absent value as 0, so every field this
+			// kind actually reads must be present instead of being silently defaulted.
+			if missing := mcp_sketch_constraint_missing_field(co, kind); len(missing) > 0 {
+				return wrap(fmt.tprintf(
+					"constraints[%d] (kind '%s') is missing the required field '%s'",
+					i, kind_name, missing), true, allocator)
+			}
 			p0, p0_ok := mcp_obj_int(co, "p0")
 			if !p0_ok { return wrap(fmt.tprintf("constraints[%d].p0 must be an integer", i), true, allocator) }
 			p1, p1_ok := mcp_obj_int(co, "p1")
@@ -3767,6 +3872,13 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if !f64_is_finite(tol_mm) || tol_mm < 0 {
 			return wrap(fmt.tprintf("invalid tol_mm %g (must be finite and >= 0)", tol_mm), true, allocator)
 		}
+		// A weld radius past the ceiling collapses the spatial hash into one bucket, turning the heal
+		// into an O(N^2) pairing pass and welding unrelated shells together.
+		if tol_mm > HEAL_MAX_TOL_MM {
+			return wrap(fmt.tprintf(
+				"invalid tol_mm %g (max %g mm; a larger weld radius collapses the spatial hash into a single O(N^2) cell)",
+				tol_mm, HEAL_MAX_TOL_MM), true, allocator)
+		}
 		m, load_msg, ok := load_mesh_any(path, context.temp_allocator, false)
 		if !ok { return wrap(load_msg, true, allocator) }
 		defer mesh.mesh_destroy(&m)
@@ -3867,8 +3979,8 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		case "sphere_sphere":
 			a: nurbs.SSI_Sphere
 			b: nurbs.SSI_Sphere
-			if msg := mcp_triple_arg(args, "center_a", &a.center); len(msg) > 0 { return wrap(msg, true, allocator) }
-			if msg := mcp_triple_arg(args, "center_b", &b.center); len(msg) > 0 { return wrap(msg, true, allocator) }
+			if msg := mcp_triple_arg(args, "center_a", &a.center, true); len(msg) > 0 { return wrap(msg, true, allocator) }
+			if msg := mcp_triple_arg(args, "center_b", &b.center, true); len(msg) > 0 { return wrap(msg, true, allocator) }
 			a.radius = get_f64_arg(args, "radius_a")
 			b.radius = get_f64_arg(args, "radius_b")
 			if !f64_is_finite(a.radius) || !(a.radius > 0) {
@@ -3893,10 +4005,10 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		case "plane_cone":
 			plane: nurbs.SSI_Plane
 			cone: nurbs.SSI_Cone
-			if msg := mcp_triple_arg(args, "plane_origin", &plane.origin); len(msg) > 0 { return wrap(msg, true, allocator) }
-			if msg := mcp_triple_arg(args, "plane_normal", &plane.normal); len(msg) > 0 { return wrap(msg, true, allocator) }
-			if msg := mcp_triple_arg(args, "cone_apex", &cone.apex); len(msg) > 0 { return wrap(msg, true, allocator) }
-			if msg := mcp_triple_arg(args, "cone_axis", &cone.axis); len(msg) > 0 { return wrap(msg, true, allocator) }
+			if msg := mcp_triple_arg(args, "plane_origin", &plane.origin, true); len(msg) > 0 { return wrap(msg, true, allocator) }
+			if msg := mcp_triple_arg(args, "plane_normal", &plane.normal, true); len(msg) > 0 { return wrap(msg, true, allocator) }
+			if msg := mcp_triple_arg(args, "cone_apex", &cone.apex, true); len(msg) > 0 { return wrap(msg, true, allocator) }
+			if msg := mcp_triple_arg(args, "cone_axis", &cone.axis, true); len(msg) > 0 { return wrap(msg, true, allocator) }
 			half_deg := get_f64_arg(args, "cone_half_angle_deg")
 			if !f64_is_finite(half_deg) || !(half_deg > 0) || !(half_deg < 90) {
 				return wrap(
@@ -3918,14 +4030,36 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			strings.write_byte(&sb, '{')
 			strings.write_string(&sb, `"kind":`)
 			strings.write_string(&sb, json_quote(mcp_ssi_conic_kind_name(res.kind), allocator))
-			strings.write_string(&sb, `,"center":`)
-			mcp_write_f64_triple(&sb, center)
-			strings.write_string(&sb, `,"radius":`)
-			strings.write_string(&sb, json_f64_6(res.circle.radius, allocator))
-			strings.write_string(&sb, `,"semi_a":`)
-			strings.write_string(&sb, json_f64_6(semi_a, allocator))
-			strings.write_string(&sb, `,"semi_b":`)
-			strings.write_string(&sb, json_f64_6(semi_b, allocator))
+			// A point section is the apex and a tangent/apex-cutting plane yields generators, not a
+			// conic: report those carriers instead of zeroed circle/ellipse fields that would read
+			// like a valid section at the origin.
+			switch res.kind {
+			case .Point:
+				strings.write_string(&sb, `,"point":`)
+				mcp_write_f64_triple(&sb, res.point)
+			case .One_Line, .Two_Lines:
+				strings.write_string(&sb, `,"line0":{"origin":`)
+				mcp_write_f64_triple(&sb, res.line0.origin)
+				strings.write_string(&sb, `,"dir":`)
+				mcp_write_f64_triple(&sb, res.line0.dir)
+				strings.write_byte(&sb, '}')
+				if res.kind == .Two_Lines {
+					strings.write_string(&sb, `,"line1":{"origin":`)
+					mcp_write_f64_triple(&sb, res.line1.origin)
+					strings.write_string(&sb, `,"dir":`)
+					mcp_write_f64_triple(&sb, res.line1.dir)
+					strings.write_byte(&sb, '}')
+				}
+			case .None, .Circle, .Ellipse, .Parabola, .Hyperbola:
+				strings.write_string(&sb, `,"center":`)
+				mcp_write_f64_triple(&sb, center)
+				strings.write_string(&sb, `,"radius":`)
+				strings.write_string(&sb, json_f64_6(res.circle.radius, allocator))
+				strings.write_string(&sb, `,"semi_a":`)
+				strings.write_string(&sb, json_f64_6(semi_a, allocator))
+				strings.write_string(&sb, `,"semi_b":`)
+				strings.write_string(&sb, json_f64_6(semi_b, allocator))
+			}
 			strings.write_byte(&sb, '}')
 		case:
 			return wrap(fmt.tprintf("unknown kind '%s' (expected sphere_sphere|plane_cone)", kind_name), true, allocator)
@@ -4054,6 +4188,11 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			}
 			return wrap(perr.message, true, allocator)
 		}
+		// The DSL front end grows the solver system straight from the request text, so the entity
+		// budget and the LM workspace estimate are enforced before the first dense allocation.
+		if budget_msg := sketch_spec_budget_msg(&sys); len(budget_msg) > 0 {
+			return wrap(budget_msg, true, allocator)
+		}
 
 		opts := sketch2d.DEFAULT_SOLVER_OPTIONS
 		opts.tol = tol
@@ -4145,8 +4284,8 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		path := get_str_arg(args, "path")
 		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
 		origin, normal: [3]f64
-		if msg := mcp_triple_arg(args, "origin", &origin); len(msg) > 0 { return wrap(msg, true, allocator) }
-		if msg := mcp_triple_arg(args, "normal", &normal); len(msg) > 0 { return wrap(msg, true, allocator) }
+		if msg := mcp_triple_arg(args, "origin", &origin, true); len(msg) > 0 { return wrap(msg, true, allocator) }
+		if msg := mcp_triple_arg(args, "normal", &normal, true); len(msg) > 0 { return wrap(msg, true, allocator) }
 		out_pos := get_str_arg(args, "out_pos_stl")
 		out_neg := get_str_arg(args, "out_neg_stl")
 		if len(out_pos) > 0 {
@@ -4172,6 +4311,7 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		m, lmsg, lok := load_mesh_any(path, context.allocator, false)
 		if !lok { return wrap(lmsg, true, allocator) }
 		defer mesh.mesh_destroy(&m)
+		pos_written, neg_written := false, false
 		sres, sok := brep.split_mesh_by_plane(&m, origin, normal, eps, context.allocator)
 		defer brep.plane_split_result_destroy(&sres)
 		if !sok {
@@ -4183,6 +4323,7 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			if werr := os.write_entire_file_from_bytes(out_pos, bin); werr != nil {
 				return wrap(fmt.tprintf("write failed for '%s': %v", out_pos, werr), true, allocator)
 			}
+			pos_written = true
 		}
 		if len(out_neg) > 0 && sres.neg.tri_count > 0 {
 			bin := mesh.stl_encode_binary(&sres.neg, "hw_cad split neg", context.temp_allocator)
@@ -4190,6 +4331,7 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			if werr := os.write_entire_file_from_bytes(out_neg, bin); werr != nil {
 				return wrap(fmt.tprintf("write failed for '%s': %v", out_neg, werr), true, allocator)
 			}
+			neg_written = true
 		}
 		sb := strings.builder_make(allocator)
 		strings.write_byte(&sb, '{')
@@ -4201,6 +4343,13 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		fmt.sbprintf(&sb, `}},"neg":{{"tri_count":%d,"watertight":%v,"volume_mm3":`, sres.neg.tri_count, sres.neg.watertight)
 		strings.write_string(&sb, json_f64_6(sres.neg.volume_mm3, allocator))
 		strings.write_string(&sb, `}`)
+		// The caller must be able to tell an unwritten half (empty side, or no path requested) from a
+		// written one without stat-ing the file system.
+		fmt.sbprintf(&sb, `,"pos_written":%v,"neg_written":%v`, pos_written, neg_written)
+		strings.write_string(&sb, `,"out_pos_stl":`)
+		strings.write_string(&sb, json_quote(out_pos, allocator))
+		strings.write_string(&sb, `,"out_neg_stl":`)
+		strings.write_string(&sb, json_quote(out_neg, allocator))
 		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
 
@@ -4217,10 +4366,9 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if !f64_is_finite(pad_mm) || pad_mm < 0 {
 			return wrap(fmt.tprintf("invalid stock_pad_mm %g (must be finite and >= 0)", pad_mm), true, allocator)
 		}
-		emit_params := true
-		if v, has := args["emit_params"]; has {
-			if b, is_b := v.(json.Boolean); is_b { emit_params = bool(b) }
-		}
+		// Tolerant reader so "true"/"1" work like the other boolean flags instead of silently
+		// falling back to the default.
+		emit_params := get_bool_arg(args, "emit_params", true)
 		m, lmsg, lok := load_mesh_any(path, context.allocator, false)
 		if !lok { return wrap(lmsg, true, allocator) }
 		defer mesh.mesh_destroy(&m)
@@ -4243,11 +4391,15 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		}
 		sb := strings.builder_make(allocator)
 		strings.write_byte(&sb, '{')
-		fmt.sbprintf(&sb, `"holes_emitted":%d,"features_total":%d,"bytes":%d,"out_hwcad":`,
-			holes, len(fr.features), len(txt))
+		fmt.sbprintf(&sb, `"holes_emitted":%d,"features_total":%d,"bytes":%d,"hwcad_text_bytes":%d,"out_hwcad":`,
+			holes, len(fr.features), len(txt), len(txt))
 		strings.write_string(&sb, json_quote(out_hwcad, allocator))
-		strings.write_string(&sb, `,"hwcad_text":`)
-		strings.write_string(&sb, json_quote(txt, allocator))
+		// When the document is already on disk the inline echo is omitted: duplicating a
+		// megabyte-sized body in the reply is what makes this tool's response unbounded.
+		if len(out_hwcad) == 0 {
+			strings.write_string(&sb, `,"hwcad_text":`)
+			strings.write_string(&sb, json_quote(txt, allocator))
+		}
 		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
 
@@ -4316,6 +4468,11 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 				return wrap(fmt.tprintf("line %d: %s", perr.line, perr.message), true, allocator)
 			}
 			return wrap(perr.message, true, allocator)
+		}
+		// The DSL front end grows the solver system straight from the request text, so the entity
+		// budget and the LM workspace estimate are enforced before the first dense allocation.
+		if budget_msg := sketch_spec_budget_msg(&sys); len(budget_msg) > 0 {
+			return wrap(budget_msg, true, allocator)
 		}
 
 		opts := sketch2d.DEFAULT_SOLVER_OPTIONS
@@ -4415,6 +4572,7 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 
 		if len(out_stl) > 0 {
 			bin := mesh.stl_encode_binary(&m, "hw_cad extrude sketch", context.temp_allocator)
+			defer delete(bin, context.temp_allocator)
 			if werr := os.write_entire_file_from_bytes(out_stl, bin); werr != nil {
 				return wrap(fmt.tprintf("write failed for '%s': %v", out_stl, werr), true, allocator)
 			}
@@ -4502,6 +4660,11 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			}
 			return wrap(perr.message, true, allocator)
 		}
+		// The DSL front end grows the solver system straight from the request text, so the entity
+		// budget and the LM workspace estimate are enforced before the first dense allocation.
+		if budget_msg := sketch_spec_budget_msg(&sys); len(budget_msg) > 0 {
+			return wrap(budget_msg, true, allocator)
+		}
 
 		opts := sketch2d.DEFAULT_SOLVER_OPTIONS
 		opts.tol = tol
@@ -4547,6 +4710,7 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 
 		if len(out_stl) > 0 {
 			bin := mesh.stl_encode_binary(&m, "hw_cad revolve sketch", context.temp_allocator)
+			defer delete(bin, context.temp_allocator)
 			if werr := os.write_entire_file_from_bytes(out_stl, bin); werr != nil {
 				return wrap(fmt.tprintf("write failed for '%s': %v", out_stl, werr), true, allocator)
 			}

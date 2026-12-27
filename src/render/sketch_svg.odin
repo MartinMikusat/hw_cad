@@ -143,19 +143,42 @@ sketch_svg_escape :: proc(sb: ^strings.Builder, value: string, max_runes: int) {
 	}
 }
 
-// Rune count, capped: a pill is sized from this without allocating.
+// Rune count of what `sketch_svg_escape` will actually *emit*, capped: a pill is
+// sized from this without allocating. The XML 1.0 `Char` filter is applied here
+// too, otherwise a badge of dropped control characters would reserve space for
+// glyphs that never reach the sheet and the pill would be drawn too wide.
 sketch_svg_rune_count :: proc(value: string, limit: int) -> int {
 	n := 0
 	if limit <= 0 {
 		return 0
 	}
-	for _ in value {
-		n += 1
+	for ch in value {
 		if n >= limit {
 			break
 		}
+		emit := true
+		switch ch {
+		case '&', '<', '>', '"', '\'':
+			// Escaped to an entity, but still one emitted rune.
+		case:
+			noncharacter := (ch & 0xFFFE) == 0xFFFE || (ch >= 0xFDD0 && ch <= 0xFDEF)
+			surrogate := ch >= 0xD800 && ch <= 0xDFFF
+			if !(ch >= ' ' && ch <= 0x10FFFF && !noncharacter && !surrogate && !(ch >= 0x7F && ch <= 0x9F)) {
+				emit = false
+			}
+		}
+		if emit {
+			n += 1
+		}
 	}
 	return n
+}
+
+// A span is usable when it is positive and finite: anything else (a poisoned
+// extent, or opposite-signed 1e308 corners overflowing the subtraction) would
+// leak a literal `NaN`/`Inf` into every SVG attribute downstream.
+sketch_svg_span_ok :: proc(span: f64) -> bool {
+	return span > 0 && sketch_svg_is_finite(span)
 }
 
 sketch_svg_status_label :: proc(status: Sketch_SVG_Status) -> string {
@@ -208,12 +231,21 @@ sketch_svg_nice_step :: proc(span: f64, target: int) -> f64 {
 		steps += 1
 	}
 	for nominal > 0 && nominal < 1.0 && steps < 600 {
+		next_mag := mag / 10.0
+		// Stop *before* `mag` underflows to zero: on a subnormal span the
+		// division would reach 0 and a `1.0` step would then be millions of
+		// times the whole sketch.
+		if !(next_mag > 0) || math.is_nan(next_mag) || math.is_inf(next_mag, 1) {
+			break
+		}
 		nominal *= 10.0
-		mag /= 10.0
+		mag = next_mag
 		steps += 1
 	}
 	if !(mag > 0) || math.is_nan(mag) || math.is_inf(mag, 1) {
-		return 1
+		// Degenerate decade walk: the span itself is the only positive, finite
+		// and correctly scaled answer left.
+		return span
 	}
 	mult := 10.0
 	if nominal <= 1.0 {
@@ -532,17 +564,33 @@ render_sketch_svg :: proc(
 
 	span_x := max_x - min_x
 	span_y := max_y - min_y
-	// A single point (or a perfectly straight run) has a zero span; open it up
-	// by one unit so the scale stays finite and the drawing stays centred.
-	if !(span_x > 1.0e-9) {
-		min_x -= 0.5
-		max_x += 0.5
+	// A single point (or a perfectly straight run) has a zero span. Open it with
+	// a *relative* epsilon taken from the coordinate magnitude, so a millimetre
+	// profile gets a millimetre grid instead of a fixed ±0.5 that dwarfs it, and
+	// a sketch parked near 1e6 keeps float precision in the subtraction.
+	tiny_x := 1.0e-9 * max(1.0, math.abs(min_x), math.abs(max_x))
+	if !(span_x > tiny_x) || !sketch_svg_is_finite(span_x) {
+		center_x := sketch_svg_finite((min_x + max_x) * 0.5, 0)
+		half_x := max(math.abs(center_x) * 1.0e-9, 1.0e-12)
+		min_x = center_x - half_x
+		max_x = center_x + half_x
 		span_x = max_x - min_x
 	}
-	if !(span_y > 1.0e-9) {
-		min_y -= 0.5
-		max_y += 0.5
+	tiny_y := 1.0e-9 * max(1.0, math.abs(min_y), math.abs(max_y))
+	if !(span_y > tiny_y) || !sketch_svg_is_finite(span_y) {
+		center_y := sketch_svg_finite((min_y + max_y) * 0.5, 0)
+		half_y := max(math.abs(center_y) * 1.0e-9, 1.0e-12)
+		min_y = center_y - half_y
+		max_y = center_y + half_y
 		span_y = max_y - min_y
+	}
+	// Refuse to carry a non-finite box any further: the extents are summed,
+	// padded and divided into the sheet below, and one `NaN` would print
+	// verbatim into every `x=`/`y=` attribute of the document.
+	if !sketch_svg_span_ok(span_x) || !sketch_svg_span_ok(span_y) {
+		min_x, max_x = -1.0, 1.0
+		min_y, max_y = -1.0, 1.0
+		span_x, span_y = 2.0, 2.0
 	}
 
 	// Breathing room around the geometry, proportional so a mm-scale profile and
@@ -555,6 +603,12 @@ render_sketch_svg :: proc(
 	max_y += pad_y
 	span_x = max_x - min_x
 	span_y = max_y - min_y
+	// Padding can itself overflow a near-max_f64 box; re-validate after it.
+	if !sketch_svg_span_ok(span_x) || !sketch_svg_span_ok(span_y) {
+		min_x, max_x = -1.0, 1.0
+		min_y, max_y = -1.0, 1.0
+		span_x, span_y = 2.0, 2.0
+	}
 
 	// --- Sheet mapping: uniform scale, y flipped to screen orientation --------
 	plot_x0 := margin
@@ -575,6 +629,21 @@ render_sketch_svg :: proc(
 	// sx = to_x + wx * scale, sy = to_y - wy * scale.
 	to_x := origin_x - min_x * scale
 	to_y := origin_y + max_y * scale
+	if !sketch_svg_is_finite(used_w) || !sketch_svg_is_finite(used_h) || !sketch_svg_is_finite(to_x) || !sketch_svg_is_finite(to_y) {
+		// Extents that only overflow *after* the uniform scale is applied: drop
+		// back to the unit square so the sheet stays a valid document instead of
+		// becoming a `NaN` stencil.
+		min_x, max_x = -1.0, 1.0
+		min_y, max_y = -1.0, 1.0
+		span_x, span_y = 2.0, 2.0
+		scale = min(plot_w / span_x, plot_h / span_y)
+		used_w = span_x * scale
+		used_h = span_y * scale
+		origin_x = plot_x0 + (plot_w - used_w) * 0.5
+		origin_y = plot_y0 + (plot_h - used_h) * 0.5
+		to_x = origin_x - min_x * scale
+		to_y = origin_y + max_y * scale
+	}
 
 	sb := strings.builder_make_len_cap(0, 8192, allocator)
 	fmt.sbprintf(
@@ -586,6 +655,18 @@ render_sketch_svg :: proc(
 		sheet_h,
 	)
 	fmt.sbprintf(&sb, `<rect width="%.1f" height="%.1f" fill="%s" stroke="none"/>`, sheet_w, sheet_h, SKETCH_SVG_BG)
+
+	// Clip the drawing field to its panel: a long entity label, a badge pinned to
+	// a vertex on the border, or a stray grid tick must never bleed into the
+	// header, the footer strip or the margin.
+	fmt.sbprintf(
+		&sb,
+		`<defs><clipPath id="plotClip"><rect x="%.2f" y="%.2f" width="%.2f" height="%.2f"/></clipPath></defs>`,
+		plot_x0,
+		plot_y0,
+		plot_w,
+		plot_h,
+	)
 
 	sketch_svg_header(&sb, data, title, sheet_w, margin)
 
@@ -600,6 +681,7 @@ render_sketch_svg :: proc(
 		SKETCH_SVG_PANEL,
 		SKETCH_SVG_FRAME,
 	)
+	strings.write_string(&sb, `<g clip-path="url(#plotClip)">`)
 
 	// --- Edge-to-edge metric grid, snapped to 1-2-5 intervals -----------------
 	grid_step := sketch_svg_nice_step(max(span_x, span_y), SKETCH_SVG_GRID_DIVISIONS)
@@ -811,6 +893,9 @@ render_sketch_svg :: proc(
 		sketch_svg_escape(&sb, b.text, SKETCH_SVG_BADGE_MAX_RUNES)
 		strings.write_string(&sb, "</text>")
 	}
+
+	// Close the clipped drawing field before the footer strip.
+	strings.write_string(&sb, "</g>")
 
 	sketch_svg_footer(&sb, data, sheet_w, margin, 524.0)
 

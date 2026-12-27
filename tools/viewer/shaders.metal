@@ -17,6 +17,13 @@ struct Uniforms {
     float4   clip_params;  // x = clip_z_mm, y = clip_enabled (0/1), z = band_mm, w = use_vert_color (0/1)
 };
 
+// Zero-length vectors (degenerate vertex normals, camera sitting exactly on a fragment)
+// would otherwise produce NaN pixels from the 0/0 inside normalize(). Fall back to +Z.
+static float3 safe_normalize(float3 v) {
+    float len_sq = dot(v, v);
+    return (len_sq > 1e-12) ? v * rsqrt(len_sq) : float3(0.0, 0.0, 1.0);
+}
+
 struct Varyings {
     float4 clip_pos [[position]];
     float3 world_pos;
@@ -34,7 +41,7 @@ vertex Varyings cad_vs(
     Varyings out;
     out.clip_pos = u.mvp * float4(p, 1.0);
     out.world_pos = p;
-    out.world_normal = normalize(n);
+    out.world_normal = safe_normalize(n);
     out.vert_color = float3(verts[vid].color);
     return out;
 }
@@ -47,7 +54,7 @@ fragment float4 cad_fs(
     if (u.clip_params.y > 0.5 && in.world_pos.z > u.clip_params.x) {
         discard_fragment();
     }
-    float3 n = normalize(in.world_normal);
+    float3 n = safe_normalize(in.world_normal);
     if (!is_front) {
         n = -n;
     }
@@ -56,7 +63,7 @@ fragment float4 cad_fs(
         return float4(n * 0.5 + 0.5, 1.0);
     }
 
-    float3 view_dir = normalize(u.cam_pos.xyz - in.world_pos);
+    float3 view_dir = safe_normalize(u.cam_pos.xyz - in.world_pos);
     float3 albedo = (u.clip_params.w > 0.5) ? in.vert_color : u.base_color.xyz;
     if (u.clip_params.y > 0.5 && (u.clip_params.x - in.world_pos.z) < u.clip_params.z) {
         albedo = float3(0.95, 0.58, 0.14); // Section-cut amber highlight band
@@ -66,13 +73,13 @@ fragment float4 cad_fs(
         albedo = float3(0.92, 0.16, 0.12);
     }
 
-    float3 key_d = normalize(u.key_overhang.xyz);
-    float3 fill_d = normalize(u.fill_zfloor.xyz);
-    float3 rim_d = normalize(u.rim_mode.xyz);
+    float3 key_d = safe_normalize(u.key_overhang.xyz);
+    float3 fill_d = safe_normalize(u.fill_zfloor.xyz);
+    float3 rim_d = safe_normalize(u.rim_mode.xyz);
     float ndotl_k = max(dot(n, key_d), 0.0);
     float ndotl_f = max(dot(n, fill_d), 0.0);
     float ndotl_r = max(dot(n, rim_d), 0.0);
-    float3 h = normalize(key_d + view_dir);
+    float3 h = safe_normalize(key_d + view_dir);
     float spec = pow(max(dot(n, h), 0.0), 32.0) * 0.28;
     float lit = 0.14 + 0.72 * ndotl_k + 0.24 * ndotl_f + 0.22 * ndotl_r;
     float3 color = albedo * lit + float3(spec);
@@ -170,8 +177,12 @@ vertex OverlayVaryings overlay_vs(
     OverlayVaryings out;
     float4 clip = u.mvp * float4(p, 1.0);
     // Metal NDC depth is [0, 1]; bias slightly toward the camera so coplanar
-    // selection triangles never z-fight the base mesh.
-    clip.z = max(0.0, clip.z - 0.0002 * clip.w);
+    // selection triangles never z-fight the base mesh. Only meaningful for
+    // vertices in front of the camera (clip.w > 0): for clip.w <= 0 the sign of
+    // the bias flips and would push geometry the wrong way.
+    if (clip.w > 0.0) {
+        clip.z = max(0.0, clip.z - 0.0002 * clip.w);
+    }
     out.clip_pos = clip;
     out.color = verts[vid].color;
     out.world_pos = p;

@@ -634,6 +634,11 @@ cmd_solve_sketch :: proc(args: []string) -> int {
 				return 2
 			}
 			if !plate_set_f64(args[i + 1], "--tol", &opts.tol) { return 2 }
+			// `!(tol > 0)` alone lets +Inf through, so reject non-finite tolerances explicitly.
+			if math.is_nan(opts.tol) || math.is_inf(opts.tol, 0) {
+				fmt.eprintln("error: --tol must be a finite number, got", args[i + 1])
+				return 2
+			}
 			i += 1
 		case "--max-iters":
 			if i + 1 >= len(args) {
@@ -748,15 +753,30 @@ cmd_heal :: proc(args: []string) -> int {
 	out_path := ""
 	tol_mm := 0.05
 	for i := 1; i < len(args); i += 1 {
-		if args[i] == "--tol" && i + 1 < len(args) {
+		switch args[i] {
+		case "--tol":
+			if i + 1 >= len(args) {
+				fmt.eprintln("error: --tol needs a gap tolerance in mm, e.g. --tol 0.05")
+				return 2
+			}
+			if !plate_set_f64(args[i + 1], "--tol", &tol_mm) { return 2 }
 			i += 1
-			if !plate_set_f64(args[i], "--tol", &tol_mm) { return 2 }
-		} else if out_path == "" {
+		case:
+			// A flag must never be mistaken for the optional positional out path.
+			if strings.has_prefix(args[i], "--") {
+				fmt.eprintln("error: unknown heal option:", args[i])
+				return 2
+			}
+			if out_path != "" {
+				fmt.eprintln("error: unexpected extra argument:", args[i])
+				return 2
+			}
 			out_path = args[i]
-		} else {
-			fmt.eprintln("error: unknown option:", args[i])
-			return 2
 		}
+	}
+	if math.is_nan(tol_mm) || math.is_inf(tol_mm, 0) || !(tol_mm > 0) {
+		fmt.eprintln("error: --tol must be a finite number > 0 mm")
+		return 2
 	}
 	lower := strings.to_lower(in_path, context.temp_allocator)
 	m: mesh.Tri_Mesh
@@ -878,6 +898,10 @@ cmd_split :: proc(args: []string) -> int {
 		case "--eps":
 			if i + 1 >= len(args) { fmt.eprintln("error: --eps requires a number"); return 2 }
 			if !plate_set_f64(args[i + 1], "--eps", &eps) { return 2 }
+			if math.is_nan(eps) || math.is_inf(eps, 0) || !(eps > 0) {
+				fmt.eprintln("error: --eps must be a finite number > 0, got", args[i + 1])
+				return 2
+			}
 			i += 1
 		case:
 			fmt.eprintln("error: unknown option:", args[i])
@@ -940,6 +964,11 @@ cmd_reverse :: proc(args: []string) -> int {
 		case "--pad":
 			if i + 1 >= len(args) { fmt.eprintln("error: --pad requires a number"); return 2 }
 			if !plate_set_f64(args[i + 1], "--pad", &opts.stock_pad_mm) { return 2 }
+			// Reject bad stock padding instead of letting the reverse step silently clamp it to 0.
+			if math.is_nan(opts.stock_pad_mm) || math.is_inf(opts.stock_pad_mm, 0) || opts.stock_pad_mm < 0 {
+				fmt.eprintln("error: --pad must be a finite number >= 0 mm, got", args[i + 1])
+				return 2
+			}
 			i += 1
 		case "--no-params":
 			opts.emit_params = false
@@ -1290,15 +1319,20 @@ cmd_csg :: proc(args: []string) -> int {
 		case "--bvh":
 			use_bvh = true
 		case "--eps":
-			if i + 1 < len(args) {
-				v, ok := strconv.parse_f64(args[i + 1])
-				if !ok || !(v > 0) {
-					fmt.eprintln("error: --eps must be a positive number")
-					return 2
-				}
-				eps = v
-				i += 1
+			if i + 1 >= len(args) {
+				fmt.eprintln("error: --eps needs a number, e.g. --eps 1e-7")
+				return 2
 			}
+			v, vok := strconv.parse_f64(args[i + 1])
+			if !vok || math.is_nan(v) || math.is_inf(v, 0) || !(v > 0) {
+				fmt.eprintln("error: --eps must be a finite number > 0, got", args[i + 1])
+				return 2
+			}
+			eps = v
+			i += 1
+		case:
+			fmt.eprintln("error: unknown csg option:", args[i])
+			return 2
 		}
 	}
 	t0 := time.now()
@@ -1582,6 +1616,11 @@ cmd_extrude_sketch :: proc(args: []string) -> int {
 				return 2
 			}
 			if !plate_set_f64(args[i + 1], "--tol", &opts.tol) { return 2 }
+			// `!(tol > 0)` alone lets +Inf through, so reject non-finite tolerances explicitly.
+			if math.is_nan(opts.tol) || math.is_inf(opts.tol, 0) {
+				fmt.eprintln("error: --tol must be a finite number, got", args[i + 1])
+				return 2
+			}
 			i += 1
 		case "--chord":
 			if i + 1 >= len(args) {
@@ -1764,6 +1803,11 @@ cmd_revolve_sketch :: proc(args: []string) -> int {
 				return 2
 			}
 			if !plate_set_f64(args[i + 1], "--tol", &opts.tol) { return 2 }
+			// `!(tol > 0)` alone lets +Inf through, so reject non-finite tolerances explicitly.
+			if math.is_nan(opts.tol) || math.is_inf(opts.tol, 0) {
+				fmt.eprintln("error: --tol must be a finite number, got", args[i + 1])
+				return 2
+			}
 			i += 1
 		case:
 			fmt.eprintln("error: unknown revolve-sketch option:", args[i])

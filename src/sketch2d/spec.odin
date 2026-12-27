@@ -15,7 +15,8 @@ import "core:strconv"
 // 1-based line number, the offending directive and a concrete fix. Nothing outlives the call:
 // name maps are released before returning, and no allocation bypasses the caller's allocator.
 //
-// Grammar (blank lines are skipped, `#` starts a comment that runs to end of line):
+// Grammar (blank lines are skipped; `#` starts a comment only at the start of a line or right
+// after whitespace, so a stray mid-token `#` is a loud parse error instead of silent truncation):
 //   point  <name> <x> <y> [fixed]
 //   line   <name> <p0> <p1>
 //   circle <name> <center> <radius> [fixed_r]
@@ -32,8 +33,13 @@ import "core:strconv"
 // `tangent_cc` defaults to external tangency (value = 1.0) and the `internal` flag selects
 // internal tangency (value = -1.0). `fixed <p> <x> <y>` pins a still-free point with two
 // equations instead of flipping the point's `fixed` flag, so `dof = free_vars - constraint_eqs`
-// stays exact; on a point already declared `point ... fixed` the coordinates must agree instead
-// of silently adding a dead row.
+// stays exact; a point that is already pinned — by `point ... fixed` or by an earlier `fixed`
+// directive — must instead *agree* with the new coordinates (within SKETCH_SPEC_PIN_EPS relative
+// slack) rather than silently adding a dead row that deflates DOF. `radius` follows the same rule
+// against a `fixed_r` declaration or an earlier `radius`. `coincident`/`concentric` likewise skip
+// their row when both sides are already pinned and agree, since it would be all zeros. `distance`
+// must be non-negative, and `parallel`/`perpendicular`/`equal`/`collinear`/`concentric`/`tangent_cc*`
+// reject naming the same entity twice.
 //
 // The high-level directives are pure sugar over the exact primitives and add no new solver
 // term: `concentric <c0> <c1>` is `.Coincident` on the two centre points, `collinear <l0> <l1>`
@@ -45,8 +51,12 @@ SKETCH_SPEC_DEG_TO_RAD :: math.PI / 180.0
 // Largest whitespace-separated field count any directive may carry (`circle n c r fixed_r`).
 SKETCH_SPEC_MAX_FIELDS :: 5
 // Coordinate/radius agreement slack for a redundant `fixed`/`radius` directive on an
-// already-pinned entity: hand-written specs round, so exact equality is too strict.
+// already-pinned entity: hand-written specs round, so exact equality is too strict. The check is
+// relative — SKETCH_SPEC_PIN_EPS * max(1.0, abs(coord)) — so large coordinates keep the same
+// number of significant digits of slack while small ones stay at the absolute 1e-9 floor.
 SKETCH_SPEC_PIN_EPS :: 1e-9
+// Every accepted directive head, in documentation order (used by the unknown-directive error).
+SKETCH_SPEC_DIRECTIVE_LIST :: "point|line|circle|fixed|coincident|horizontal|vertical|distance|parallel|perpendicular|equal|angle|radius|on_line|on_circle|tangent_lc|tangent_cc|tangent_cc_internal|tangent_cc_external|concentric|collinear|midpoint"
 
 // Typed, actionable parse failure: `line` is 1-based (0 for a whole-file problem) and `message`
 // names the directive plus the concrete fix. Owned by the allocator passed to parse_sketch_spec.
@@ -100,11 +110,14 @@ spec_tokenize :: proc(line: string, toks: []string) -> (n: int, overflow: bool) 
 	for i < len(line) {
 		c := line[i]
 		if c == ' ' || c == '\t' || c == '\r' { i += 1; continue }
+		// `#` only opens a comment at a token boundary (line start or after whitespace); inside a
+		// field it stays part of the field, so `fixed p 0 0#` fails as a malformed number instead
+		// of being silently truncated to a valid one.
 		if c == '#' { break }
 		start := i
 		for i < len(line) {
 			c2 := line[i]
-			if c2 == ' ' || c2 == '\t' || c2 == '\r' || c2 == '#' { break }
+			if c2 == ' ' || c2 == '\t' || c2 == '\r' { break }
 			i += 1
 		}
 		if n >= len(toks) { return n, true }
@@ -114,6 +127,43 @@ spec_tokenize :: proc(line: string, toks: []string) -> (n: int, overflow: bool) 
 	return n, false
 }
 
+// Field-count problems are only meaningful for a real directive, so the head is validated first:
+// a typo such as `circel c 0 0 5 fixed_r` must report "unknown directive", not "too many fields".
+@(private = "file")
+spec_directive_known :: proc(head: string) -> bool {
+	known := [?]string {
+		"point",               "line",                "circle",
+		"fixed",               "coincident",          "horizontal",
+		"vertical",            "distance",            "parallel",
+		"perpendicular",       "equal",               "angle",
+		"radius",              "on_line",             "on_circle",
+		"tangent_lc",          "tangent_cc",          "midpoint",
+		"concentric",          "collinear",           "tangent_cc_internal",
+		"tangent_cc_external",
+	}
+	for k in known {
+		if k == head { return true }
+	}
+	return false
+}
+
+// Two coordinates agree for pinning purposes when they match to SKETCH_SPEC_PIN_EPS relative to
+// the larger magnitude (with a 1.0 floor, so near-zero coordinates get the absolute slack).
+@(private = "file")
+spec_pin_close :: proc(a, b: f64) -> bool {
+	scale := abs(a)
+	if bb := abs(b); bb > scale { scale = bb }
+	if scale < 1.0 { scale = 1.0 }
+	return abs(a - b) <= SKETCH_SPEC_PIN_EPS * scale
+}
+
+// Bounds-safe read of the per-entity "already pinned" bookkeeping kept by parse_sketch_spec.
+@(private = "file")
+spec_pinned_at :: proc(pinned: []bool, idx: int) -> bool {
+	if idx < 0 || idx >= len(pinned) { return false }
+	return pinned[idx]
+}
+
 @(private = "file")
 spec_value :: proc(tok, directive, field: string, line: int, allocator: mem.Allocator) -> (f64, Sketch_Spec_Error) {
 	v, parsed := strconv.parse_f64(tok)
@@ -121,7 +171,7 @@ spec_value :: proc(tok, directive, field: string, line: int, allocator: mem.Allo
 		return 0, Sketch_Spec_Error {
 			line = line,
 			message = fmt.aprintf(
-				"`%s` %s: '%s' is not a finite number (write a plain decimal such as 12.5)",
+				"`%s` %s: '%s' is not a finite number (write a plain decimal such as 12.5 or 0.125, or scientific notation such as 1.5e-3 — no units, hex, fractions or inf/nan)",
 				directive, field, tok, allocator = allocator),
 		}
 	}
@@ -175,12 +225,14 @@ spec_add_constraint :: proc(sys: ^Solver_System, c: Solver_Constraint) {
 	_ = solver_add_constraint(sys, c)
 }
 
-// `fixed <p> <x> <y>`: two equations on a free point, or an agreement check on a point that was
-// declared pinned (whose two variables are already removed, so a second row would only inflate
-// the equation count and hide real under-constraint).
+// `fixed <p> <x> <y>`: two equations on a still-free point, or an agreement check when the point is
+// already pinned — either by its `point ... fixed` declaration or by an earlier `fixed` directive
+// (its two variables are removed, so a second row would only inflate the equation count and hide
+// real under-constraint). `pinned` is the parser's per-point pin bookkeeping.
 @(private = "file")
 spec_add_fixed :: proc(
 	sys: ^Solver_System,
+	pinned: []bool,
 	idx: int,
 	x, y: f64,
 	name: string,
@@ -188,12 +240,12 @@ spec_add_fixed :: proc(
 	allocator: mem.Allocator,
 ) -> Sketch_Spec_Error {
 	p := &sys.points[idx]
-	if p.fixed {
-		if abs(p.x - x) > SKETCH_SPEC_PIN_EPS || abs(p.y - y) > SKETCH_SPEC_PIN_EPS {
+	if p.fixed || spec_pinned_at(pinned, idx) {
+		if !spec_pin_close(p.x, x) || !spec_pin_close(p.y, y) {
 			return Sketch_Spec_Error {
 				line = line,
 				message = fmt.aprintf(
-					"point '%s' is pinned at (%v, %v) by its `point ... fixed` declaration but `fixed` asks for (%v, %v) — drop one of the two directives or set both to the same coordinates",
+					"point '%s' is already pinned at (%v, %v) but `fixed` asks for (%v, %v) — drop one of the two directives or set both to the same coordinates",
 					name, p.x, p.y, x, y, allocator = allocator),
 			}
 		}
@@ -203,10 +255,12 @@ spec_add_fixed :: proc(
 	return Sketch_Spec_Error{}
 }
 
-// `radius <circle> <val>`, mirroring spec_add_fixed for circles declared `fixed_r`.
+// `radius <circle> <val>`, mirroring spec_add_fixed for a radius already pinned by a `fixed_r`
+// declaration or an earlier `radius` directive.
 @(private = "file")
 spec_add_radius :: proc(
 	sys: ^Solver_System,
+	radius_set: []bool,
 	idx: int,
 	r: f64,
 	name: string,
@@ -214,12 +268,12 @@ spec_add_radius :: proc(
 	allocator: mem.Allocator,
 ) -> Sketch_Spec_Error {
 	c := &sys.circles[idx]
-	if c.fixed_r {
-		if abs(c.radius - r) > SKETCH_SPEC_PIN_EPS {
+	if c.fixed_r || spec_pinned_at(radius_set, idx) {
+		if !spec_pin_close(c.radius, r) {
 			return Sketch_Spec_Error {
 				line = line,
 				message = fmt.aprintf(
-					"circle '%s' has radius %v fixed by its `fixed_r` declaration but `radius` asks for %v — drop one of the two directives or set both to the same value",
+					"circle '%s' already has its radius pinned to %v but `radius` asks for %v — drop one of the two directives or set both to the same value",
 					name, c.radius, r, allocator = allocator),
 			}
 		}
@@ -248,6 +302,15 @@ parse_sketch_spec :: proc(
 	names := make(map[string]Spec_Name, allocator)
 	defer delete(names)
 
+	// Per-entity pin bookkeeping, indexed exactly like sys.points / sys.circles: true once the
+	// entity's coordinates/radius are pinned, whether by its declaration (`point ... fixed`,
+	// `circle ... fixed_r`) or by a `fixed`/`radius` directive already emitted for it. A second
+	// pin request then only has to agree, instead of adding a dead all-zero Jacobian row.
+	pinned := make([dynamic]bool, allocator)
+	defer delete(pinned)
+	radius_set := make([dynamic]bool, allocator)
+	defer delete(radius_set)
+
 	line := 0
 	pos := 0
 	for pos < len(text) {
@@ -259,15 +322,24 @@ parse_sketch_spec :: proc(
 
 		toks: [SKETCH_SPEC_MAX_FIELDS]string
 		n_tok, too_many := spec_tokenize(raw, toks[:])
+		if n_tok == 0 && !too_many { continue }
+
+		// Validate the directive head before the field count, so a typo that also happens to
+		// carry too many fields is reported as the typo it is.
+		head := toks[0]
+		if !spec_directive_known(head) {
+			return spec_error(
+				line, allocator,
+				"unknown directive '%s': expected one of %s",
+				head, SKETCH_SPEC_DIRECTIVE_LIST)
+		}
 		if too_many {
 			return spec_error(
 				line, allocator,
 				"more than %d fields: put one directive per line, e.g. `point p 0 0` then `fixed p 0 0`",
 				int(SKETCH_SPEC_MAX_FIELDS))
 		}
-		if n_tok == 0 { continue }
 
-		head := toks[0]
 		switch head {
 		case "point":
 			if n_tok != 4 && n_tok != 5 {
@@ -290,6 +362,7 @@ parse_sketch_spec :: proc(
 				fixed = true
 			}
 			names[name] = Spec_Name{kind = .Point, index = solver_add_point(sys, x, y, fixed), line = line}
+			append(&pinned, fixed)
 
 		case "line":
 			if n_tok != 4 {
@@ -333,6 +406,7 @@ parse_sketch_spec :: proc(
 				fixed_r = true
 			}
 			names[name] = Spec_Name{kind = .Circle, index = solver_add_circle(sys, center, radius, fixed_r), line = line}
+			append(&radius_set, fixed_r)
 
 		case "fixed":
 			if n_tok != 4 {
@@ -344,7 +418,8 @@ parse_sketch_spec :: proc(
 			if xerr.message != "" { return xerr, false }
 			y, yerr := spec_value(toks[3], head, "y", line, allocator)
 			if yerr.message != "" { return yerr, false }
-			if ferr := spec_add_fixed(sys, p, x, y, toks[1], line, allocator); ferr.message != "" { return ferr, false }
+			if ferr := spec_add_fixed(sys, pinned[:], p, x, y, toks[1], line, allocator); ferr.message != "" { return ferr, false }
+			if p >= 0 && p < len(pinned) { pinned[p] = true }
 
 		case "coincident":
 			if n_tok != 3 {
@@ -354,7 +429,21 @@ parse_sketch_spec :: proc(
 			if e0.message != "" { return e0, false }
 			p1, e1 := spec_entity(&names, toks[2], head, .Point, line, allocator)
 			if e1.message != "" { return e1, false }
-			spec_add_constraint(sys, Solver_Constraint{kind = .Coincident, p0 = p0, p1 = p1})
+			// Both endpoints already pinned by their own variables: the row would be all zeros, so
+			// it only inflates the equation count (turning honest Overconstrained into noise).
+			// Require the pins to agree instead, and emit nothing when they do.
+			if spec_pinned_at(pinned[:], p0) && spec_pinned_at(pinned[:], p1) {
+				a := sys.points[p0]
+				b := sys.points[p1]
+				if !spec_pin_close(a.x, b.x) || !spec_pin_close(a.y, b.y) {
+					return spec_error(
+						line, allocator,
+						"`coincident` needs '%s' and '%s' at the same coordinates, but both are pinned at (%v, %v) and (%v, %v) — unpin one of them or move the pins together",
+						toks[1], toks[2], a.x, a.y, b.x, b.y)
+				}
+			} else {
+				spec_add_constraint(sys, Solver_Constraint{kind = .Coincident, p0 = p0, p1 = p1})
+			}
 
 		case "horizontal", "vertical":
 			if n_tok != 2 {
@@ -376,6 +465,14 @@ parse_sketch_spec :: proc(
 			if e1.message != "" { return e1, false }
 			v, verr := spec_value(toks[3], head, "distance", line, allocator)
 			if verr.message != "" { return verr, false }
+			// A negative separation is not a direction: the solver compares squared distances, so a
+			// negative value can never be satisfied and would only stall the solve.
+			if v < 0 {
+				return spec_error(
+					line, allocator,
+					"`distance` between '%s' and '%s' must not be negative, got %v — write the separation as a positive value",
+					toks[1], toks[2], v)
+			}
 			spec_add_constraint(sys, Solver_Constraint{kind = .Distance_PP, p0 = p0, p1 = p1, value = v})
 
 		case "parallel", "perpendicular", "equal":
@@ -386,6 +483,12 @@ parse_sketch_spec :: proc(
 			if e0.message != "" { return e0, false }
 			l1, e1 := spec_entity(&names, toks[2], head, .Line, line, allocator)
 			if e1.message != "" { return e1, false }
+			if l0 == l1 {
+				return spec_error(
+					line, allocator,
+					"`%s` needs two distinct lines, but both names are the same line '%s' — pass the two line names to relate",
+					head, toks[1])
+			}
 			kind: Constraint_Kind = .Parallel
 			if head == "perpendicular" {
 				kind = .Perpendicular
@@ -419,7 +522,8 @@ parse_sketch_spec :: proc(
 			if r <= 0 {
 				return spec_error(line, allocator, "`radius` for circle '%s' must be positive, got %v", toks[1], r)
 			}
-			if ferr := spec_add_radius(sys, c, r, toks[1], line, allocator); ferr.message != "" { return ferr, false }
+			if ferr := spec_add_radius(sys, radius_set[:], c, r, toks[1], line, allocator); ferr.message != "" { return ferr, false }
+			if c >= 0 && c < len(radius_set) { radius_set[c] = true }
 
 		case "on_line":
 			if n_tok != 3 {
@@ -461,6 +565,12 @@ parse_sketch_spec :: proc(
 			if e0.message != "" { return e0, false }
 			c1, e1 := spec_entity(&names, toks[2], head, .Circle, line, allocator)
 			if e1.message != "" { return e1, false }
+			if c0 == c1 {
+				return spec_error(
+					line, allocator,
+					"`tangent_cc` needs two distinct circles, but both names are the same circle '%s' — pass the two circle names that must touch",
+					toks[1])
+			}
 			// Solver_Constraint.value >= 0 selects external tangency (centre distance r0 + r1),
 			// value < 0 selects internal tangency (centre distance |r0 - r1|).
 			value := 1.0
@@ -507,7 +617,20 @@ parse_sketch_spec :: proc(
 			centre0 := sys.circles[c0].center
 			centre1 := sys.circles[c1].center
 			if centre0 != centre1 {
-				spec_add_constraint(sys, Solver_Constraint{kind = .Coincident, p0 = centre0, p1 = centre1})
+				// Two already-pinned centres would give an all-zero Jacobian row: require the pins
+				// to agree and emit nothing, instead of inflating the equation count.
+				if spec_pinned_at(pinned[:], centre0) && spec_pinned_at(pinned[:], centre1) {
+					a := sys.points[centre0]
+					b := sys.points[centre1]
+					if !spec_pin_close(a.x, b.x) || !spec_pin_close(a.y, b.y) {
+						return spec_error(
+							line, allocator,
+							"`concentric` needs '%s' and '%s' to share a centre, but their centre points are pinned at (%v, %v) and (%v, %v) — unpin one of them or move the pins together",
+							toks[1], toks[2], a.x, a.y, b.x, b.y)
+					}
+				} else {
+					spec_add_constraint(sys, Solver_Constraint{kind = .Coincident, p0 = centre0, p1 = centre1})
+				}
 			}
 
 		// `collinear <l0> <l1>`: parallel directions (`.Parallel`) plus `l1.p0` sitting on `l0`
@@ -540,15 +663,23 @@ parse_sketch_spec :: proc(
 			if e0.message != "" { return e0, false }
 			c1, e1 := spec_entity(&names, toks[2], head, .Circle, line, allocator)
 			if e1.message != "" { return e1, false }
+			if c0 == c1 {
+				return spec_error(
+					line, allocator,
+					"`%s` needs two distinct circles, but both names are the same circle '%s' — pass the two circle names that must touch",
+					head, toks[1])
+			}
 			value := 1.0
 			if head == "tangent_cc_internal" { value = -1.0 }
 			spec_add_constraint(sys, Solver_Constraint{kind = .Tangent_CC, circle0 = c0, circle1 = c1, value = value})
 
 		case:
+			// Unreachable: the head is validated against SKETCH_SPEC_DIRECTIVE_LIST above. Kept so
+			// a future directive added to one place but not the other still fails loudly.
 			return spec_error(
 				line, allocator,
-				"unknown directive '%s': expected one of point|line|circle|fixed|coincident|horizontal|vertical|distance|parallel|perpendicular|equal|angle|radius|on_line|on_circle|tangent_lc|tangent_cc|tangent_cc_internal|tangent_cc_external|concentric|collinear|midpoint",
-				head)
+				"unknown directive '%s': expected one of %s",
+				head, SKETCH_SPEC_DIRECTIVE_LIST)
 		}
 	}
 

@@ -804,7 +804,10 @@ split_mesh_by_plane :: proc(
 	n := bps_scale(normal, 1.0 / nl)
 	bu, bv := bps_basis(n)
 	frame := BPS_Frame{o = origin, u = bu, v = bv}
-	tol := math.max(eps, 0)
+	if !bps_finite(eps) || !(eps > 0) {
+		return {}, false
+	}
+	tol := eps
 
 	pos_tris := make([dynamic][3][3]f64, 0, m.tri_count + 32, allocator)
 	neg_tris := make([dynamic][3][3]f64, 0, m.tri_count + 32, allocator)
