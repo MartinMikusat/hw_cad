@@ -1086,12 +1086,13 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"anyOf":[{"required":["spec"]},{"required":["path"]}]}}`,
 		`,`,
 		`{"name":"cad_mesh_diff",`,
-		`"description":"Accept or reject a candidate STL, OBJ, or 3MF mesh against a reference mesh: reports the triangle/watertight census, signed volume and surface-area deltas, per-axis bbox growth, and the sampled symmetric surface deviation (Hausdorff, RMS, mean, worst A->B and B->A) with a tolerance verdict, all in one JSON object.",`,
+		`"description":"Accept or reject a candidate STL, OBJ, or 3MF mesh against a reference mesh: reports the triangle/watertight census, signed volume and surface-area deltas, per-axis bbox growth, and the sampled symmetric surface deviation (Hausdorff, RMS, mean, worst A->B and B->A) with a tolerance verdict, all in one JSON object, optionally writing the verdict as a Swiss-Grid Dark SVG scorecard.",`,
 		`"inputSchema":{"type":"object","properties":{`,
 		`"path_a":{"type":"string","description":"Candidate .stl, .obj, or .3mf path"},`,
 		`"path_b":{"type":"string","description":"Reference .stl, .obj, or .3mf path"},`,
 		`"samples":{"type":"integer","description":"Deviation sample budget per direction, clamped to 16..65536 (default 1024)"},`,
-		`"tol_mm":{"type":"number","description":"Hausdorff acceptance tolerance in mm (default 0.1, must be finite and > 0)"}},`,
+		`"tol_mm":{"type":"number","description":"Hausdorff acceptance tolerance in mm (default 0.1, must be finite and > 0)"},`,
+		`"out_svg":{"type":"string","description":"Optional output SVG path of the Swiss-Grid Dark diff scorecard (must end in .svg and may not overwrite 'path_a' or 'path_b')"}},`,
 		`"required":["path_a","path_b"]}}`,
 		`,`,
 		`{"name":"cad_reverse_hwcad",`,
@@ -4591,6 +4592,20 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		if !f64_is_finite(tol_mm) || !(tol_mm > 0) {
 			return wrap(fmt.tprintf("invalid tol_mm %g (must be finite and > 0)", tol_mm), true, allocator)
 		}
+		out_svg := get_str_arg(args, "out_svg")
+		if len(out_svg) > 0 {
+			if !strings.has_suffix(strings.to_lower(out_svg, context.temp_allocator), ".svg") {
+				return wrap(fmt.tprintf("out_svg must end in .svg, got '%s'", out_svg), true, allocator)
+			}
+			// Overwriting either input with the scorecard would destroy the meshes the verdict was
+			// computed from, so an in-place export is refused before any file is touched.
+			if tool_same_path(path_a, out_svg) {
+				return wrap(tool_overwrite_msg("path_a", path_a, "out_svg", allocator), true, allocator)
+			}
+			if tool_same_path(path_b, out_svg) {
+				return wrap(tool_overwrite_msg("path_b", path_b, "out_svg", allocator), true, allocator)
+			}
+		}
 		ma, msga, oka := load_mesh_any(path_a, context.allocator, false)
 		if !oka { return wrap(msga, true, allocator) }
 		defer mesh.mesh_destroy(&ma)
@@ -4607,7 +4622,54 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 				path_a, ma.tri_count, path_b, mb.tri_count, tol_mm,
 			), true, allocator)
 		}
-		return wrap(brep.format_mesh_diff_json(&diff, allocator), false, allocator)
+		json_text := brep.format_mesh_diff_json(&diff, allocator)
+		if len(out_svg) == 0 {
+			return wrap(json_text, false, allocator)
+		}
+		// The scorecard is a review artifact, not the verdict: the JSON is only extended once the
+		// sheet is on disk, so a failed export is a named error instead of a phantom path.
+		_, base_a := os.split_path(path_a)
+		_, base_b := os.split_path(path_b)
+		if !render.write_diff_report_svg(out_svg, render.Diff_SVG_Data{
+			title          = "MESH DIFF SCORECARD",
+			label_a        = base_a,
+			label_b        = base_b,
+			tri_a          = diff.tri_a,
+			tri_b          = diff.tri_b,
+			wt_a           = diff.wt_a,
+			wt_b           = diff.wt_b,
+			vol_a          = diff.vol_a,
+			vol_b          = diff.vol_b,
+			vol_delta_pct  = diff.vol_delta_pct,
+			area_a         = diff.area_a,
+			area_b         = diff.area_b,
+			area_delta_pct = diff.area_delta_pct,
+			bbox_delta_mm  = diff.bbox_delta_mm,
+			hausdorff_mm   = diff.hausdorff_mm,
+			rms_mm         = diff.rms_mm,
+			mean_mm        = diff.mean_mm,
+			max_a_to_b_mm  = diff.max_a_to_b_mm,
+			max_b_to_a_mm  = diff.max_b_to_a_mm,
+			tol_mm         = tol_mm,
+			pass_tol       = diff.pass_tol,
+		}) {
+			return wrap(fmt.tprintf(
+				"diff scorecard SVG export failed: '%s' -> '%s' (check the directory exists and is writable)",
+				path_a, out_svg,
+			), true, allocator)
+		}
+		// Splice `out_svg` into the finished object: drop the closing brace, append the field, and
+		// re-close, so the formatter stays the single source of truth for every measured field.
+		body := json_text
+		if n := len(body); n > 0 && body[n - 1] == '}' {
+			body = body[:n - 1]
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, body)
+		strings.write_string(&sb, `,"out_svg":`)
+		strings.write_string(&sb, json_quote(out_svg, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
 	}
 
 	return wrap(fmt.tprintf("unknown tool '%s'", name), true, allocator)

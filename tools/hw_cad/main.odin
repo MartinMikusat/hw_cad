@@ -46,7 +46,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad revolve-sketch <spec.txt> <out.stl|out.obj|out.step> [--angle DEG] [--segs N] [--tol E]")
 	fmt.println("  hw_cad bom <file.step> [--csv | --md]")
 	fmt.println("  hw_cad deviation <a.stl|obj|3mf> <b.stl|obj|3mf> [--samples N]")
-	fmt.println("  hw_cad diff <a.stl|obj|3mf> <b.stl|obj|3mf> [--samples N] [--tol MM] [--json]")
+	fmt.println("  hw_cad diff <a.stl|obj|3mf> <b.stl|obj|3mf> [--samples N] [--tol MM] [--json] [--svg out.svg]")
 	fmt.println("  hw_cad gyroid <size_mm> <cell_mm> <wall_mm> <out.stl> [--res N]")
 	fmt.println("  hw_cad spring <mean_r> <wire_r> <pitch> <turns> <out.stl> [--segs N] [--wire-segs N]")
 	fmt.println("  hw_cad orient <in.stl|in.obj|in.3mf> [--overhang-deg DEG]")
@@ -1959,7 +1959,7 @@ cmd_deviation :: proc(args: []string) -> int {
 // Hausdorff distance is within --tol, so a differential-test loop can test the status directly.
 cmd_diff :: proc(args: []string) -> int {
 	if len(args) < 2 {
-		fmt.eprintln("usage: hw_cad diff <a.stl|obj|3mf> <b.stl|obj|3mf> [--samples N] [--tol MM] [--json]")
+		fmt.eprintln("usage: hw_cad diff <a.stl|obj|3mf> <b.stl|obj|3mf> [--samples N] [--tol MM] [--json] [--svg out.svg]")
 		return 2
 	}
 	a_path := args[0]
@@ -1967,6 +1967,7 @@ cmd_diff :: proc(args: []string) -> int {
 	samples := 1024
 	tol_mm := 0.1
 	as_json := false
+	svg_out := ""
 	for i := 2; i < len(args); i += 1 {
 		switch args[i] {
 		case "--samples":
@@ -1981,6 +1982,10 @@ cmd_diff :: proc(args: []string) -> int {
 			i += 1
 		case "--json":
 			as_json = true
+		case "--svg":
+			if i + 1 >= len(args) { fmt.eprintln("error: --svg requires an output path"); return 2 }
+			svg_out = args[i + 1]
+			i += 1
 		case:
 			fmt.eprintln("error: unknown option:", args[i])
 			return 2
@@ -2000,6 +2005,41 @@ cmd_diff :: proc(args: []string) -> int {
 	if !dok {
 		fmt.eprintln("error: diff failed: empty or malformed mesh, non-positive --tol, or BVH build failure")
 		return 1
+	}
+
+	if len(svg_out) > 0 {
+		_, base_a := os.split_path(a_path)
+		_, base_b := os.split_path(b_path)
+		sheet := render.Diff_SVG_Data{
+			title          = "MESH DIFF SCORECARD",
+			label_a        = base_a,
+			label_b        = base_b,
+			tri_a          = diff.tri_a,
+			tri_b          = diff.tri_b,
+			wt_a           = diff.wt_a,
+			wt_b           = diff.wt_b,
+			vol_a          = diff.vol_a,
+			vol_b          = diff.vol_b,
+			vol_delta_pct  = diff.vol_delta_pct,
+			area_a         = diff.area_a,
+			area_b         = diff.area_b,
+			area_delta_pct = diff.area_delta_pct,
+			bbox_delta_mm  = diff.bbox_delta_mm,
+			hausdorff_mm   = diff.hausdorff_mm,
+			rms_mm         = diff.rms_mm,
+			mean_mm        = diff.mean_mm,
+			max_a_to_b_mm  = diff.max_a_to_b_mm,
+			max_b_to_a_mm  = diff.max_b_to_a_mm,
+			tol_mm         = tol_mm,
+			pass_tol       = diff.pass_tol,
+		}
+		if !render.write_diff_report_svg(svg_out, sheet) {
+			fmt.eprintln("error: SVG diff scorecard export failed:", svg_out)
+			return 1
+		}
+		if !as_json {
+			fmt.printf("  wrote SVG: %s\n", svg_out)
+		}
 	}
 
 	if as_json {
