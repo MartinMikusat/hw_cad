@@ -3,11 +3,44 @@
 // SPDX-License-Identifier: Apache-2.0
 package nurbs
 
+import "core:math"
+
 // Role: B-spline knot-span search, non-vanishing basis evaluation, and derivatives up to order MAX_DERIV.
 // Wiring: Core stack-allocated (zero-heap) basis math used by eval.odin and future SSI/tessellation kernels.
 
 MAX_DEGREE :: 16
 MAX_DERIV  :: 2
+
+// Relative knot tolerance: two knot values are "the same" when they agree to within
+// KNOT_REL_TOL of their own magnitude (with a tiny absolute floor so 0 ~ 0 still holds).
+// An absolute 1e-12 tolerance is wrong at both ends of the scale: at nm/µm scale every
+// distinct knot looks coincident (falsely turning unclamped vectors into Kronecker deltas),
+// and at large coordinates genuinely distinct knots can collapse.
+KNOT_REL_TOL :: 1e-12
+KNOT_ABS_FLOOR :: 1e-30
+
+knot_eq :: proc(a, b: f64) -> bool {
+	return abs(a - b) <= KNOT_REL_TOL * max(abs(a), abs(b), KNOT_ABS_FLOOR)
+}
+
+// Returns true when every knot value is finite and the vector is non-decreasing.
+// Knot vectors are tiny (len == m + 1, typically <= 20 for splines), so this stays cheap;
+// it runs once per query so NaN/inf or out-of-order knots fail loudly instead of corrupting spans.
+@(private)
+knots_sane :: proc(knots: []f64) -> bool {
+	prev := knots[0]
+	if !(abs(prev) <= math.F64_MAX) {
+		return false
+	}
+	for k := 1; k < len(knots); k += 1 {
+		cur := knots[k]
+		if !(abs(cur) <= math.F64_MAX) || cur < prev {
+			return false
+		}
+		prev = cur
+	}
+	return true
+}
 
 Basis_Error :: enum u8 {
 	None,
@@ -28,18 +61,25 @@ find_span :: proc(knots: []f64, degree: int, u: f64, left_side := false) -> (spn
 	if m < 2 * p + 1 {
 		return 0, .Invalid_Knots
 	}
+	// Reject NaN/inf parameters before any comparison: clamp(NaN, ...) would silently
+	// yield `knots[p]` and produce a plausible-but-wrong span.
+	if !(abs(u) <= math.F64_MAX) {
+		return 0, .Invalid_Knots
+	}
+	if !knots_sane(knots) {
+		return 0, .Invalid_Knots
+	}
 
-	KNOT_TOL :: 1e-12
 	if u >= knots[m - p] {
 		i_tmp := m - p - 1
-		for i_tmp > p && knots[i_tmp + 1] < knots[i_tmp] + KNOT_TOL {
+		for i_tmp > p && knot_eq(knots[i_tmp + 1], knots[i_tmp]) {
 			i_tmp -= 1
 		}
 		return i_tmp, .None
 	}
 	if u <= knots[p] {
 		i_tmp := p
-		for i_tmp < m - p - 1 && knots[i_tmp + 1] < knots[i_tmp] + KNOT_TOL {
+		for i_tmp < m - p - 1 && knot_eq(knots[i_tmp + 1], knots[i_tmp]) {
 			i_tmp += 1
 		}
 		return i_tmp, .None
@@ -90,22 +130,30 @@ basis_eval :: proc(knots: []f64, degree: int, u: f64, out_n: []f64) -> (spn: int
 	if m < 2 * p + 1 {
 		return 0, .Invalid_Knots
 	}
+	if !(abs(u) <= math.F64_MAX) {
+		return 0, .Invalid_Knots
+	}
+	if !knots_sane(knots) {
+		return 0, .Invalid_Knots
+	}
+	// Clamp consistently with basis_derivs so out-of-domain parameters give the same
+	// values/derivatives instead of one path clamping and the other not.
+	u_clamped := clamp(u, knots[p], knots[m - p])
 
 	ZERO_TOL :: 1e-24
-	KNOT_TOL :: 1e-12
 	// Only take the endpoint Kronecker shortcut when the knot vector is actually clamped
 	// (multiplicity p+1 at that boundary). Unclamped vectors must run the full recurrence.
-	if u <= knots[p] {
+	if u_clamped <= knots[p] {
 		clamped_lo := true
 		for k := 0; k < p; k += 1 {
-			if knots[k + 1] - knots[k] > KNOT_TOL {
+			if !knot_eq(knots[k + 1], knots[k]) {
 				clamped_lo = false
 				break
 			}
 		}
 		if clamped_lo {
 			spn = p
-			for spn < m - p - 1 && knots[spn + 1] - knots[spn] < KNOT_TOL {
+			for spn < m - p - 1 && knot_eq(knots[spn + 1], knots[spn]) {
 				spn += 1
 			}
 			out_n[0] = 1.0
@@ -115,17 +163,17 @@ basis_eval :: proc(knots: []f64, degree: int, u: f64, out_n: []f64) -> (spn: int
 			return spn, .None
 		}
 	}
-	if u >= knots[m - p] {
+	if u_clamped >= knots[m - p] {
 		clamped_hi := true
 		for k := m - p; k < m; k += 1 {
-			if knots[k + 1] - knots[k] > KNOT_TOL {
+			if !knot_eq(knots[k + 1], knots[k]) {
 				clamped_hi = false
 				break
 			}
 		}
 		if clamped_hi {
 			spn = m - p - 1
-			for spn > p && knots[spn + 1] - knots[spn] < KNOT_TOL {
+			for spn > p && knot_eq(knots[spn + 1], knots[spn]) {
 				spn -= 1
 			}
 			for k := 0; k < p; k += 1 {
@@ -145,18 +193,19 @@ basis_eval :: proc(knots: []f64, degree: int, u: f64, out_n: []f64) -> (spn: int
 	right: [MAX_DEGREE + 2]f64
 	out_n[0] = 1.0
 	for k := 1; k <= p; k += 1 {
-		left[k] = u - knots[spn + 1 - k]
-		right[k] = knots[spn + k] - u
+		left[k] = u_clamped - knots[spn + 1 - k]
+		right[k] = knots[spn + k] - u_clamped
 		saved := 0.0
 		for l := 0; l < k; l += 1 {
 			delta := right[l + 1] + left[k - l]
 			if delta < ZERO_TOL {
 				return spn, .Degenerate_Span
 			}
+			// One reciprocal, two multiplies: hoisted out of the ratio expressions below.
+			inv := 1.0 / delta
 			tmp := out_n[l]
-			// Keep division inside parens to avoid overflow/loss when knot spans are tiny (SMLib note).
-			out_n[l] = saved + tmp * (right[l + 1] / delta)
-			saved = tmp * (left[k - l] / delta)
+			out_n[l] = saved + tmp * (right[l + 1] * inv)
+			saved = tmp * (left[k - l] * inv)
 		}
 		out_n[k] = saved
 	}
@@ -173,8 +222,16 @@ basis_derivs :: proc(
 	out_ders: ^[MAX_DERIV + 1][MAX_DEGREE + 1]f64,
 ) -> (spn: int, err: Basis_Error) {
 	p := degree
+	if out_ders == nil {
+		return 0, .Invalid_Degree
+	}
+	// Deterministic output: tail rows/columns stay zeroed even on early error returns.
+	out_ders^ = {}
 	if p < 0 || p > MAX_DEGREE {
 		return 0, .Invalid_Degree
+	}
+	if !(abs(u) <= math.F64_MAX) {
+		return 0, .Invalid_Knots
 	}
 	dmax := clamp(max_d, 0, min(MAX_DERIV, p))
 	spn, err = find_span(knots, p, u, false)

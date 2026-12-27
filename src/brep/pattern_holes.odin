@@ -1,5 +1,6 @@
 package brep
 
+import "core:fmt"
 import "core:math"
 import ir "hwcad:ir"
 import "hwcad:mesh"
@@ -18,6 +19,20 @@ PLATE_MIN_SEGS :: 8
 PLATE_MAX_SEGS :: 128
 PLATE_MAX_BOLTS :: 64
 PLATE_MAX_GRID :: 32
+
+// Beyond this the f32 vertex store and the integer polygon grid both lose
+// resolution, so an oversized plate is rejected up front instead of failing with
+// a misleading closure or fptosi error deep inside the extrusion.
+PLATE_MAX_DIM_MM :: 1.0e4
+
+// mesh.mesh_check_watertight quantizes vertices at 1000 per mm, so a thinner
+// extrusion collapses its two caps onto the same key; keep at least two steps.
+PLATE_MIN_THICK_MM :: 2.0 / 1000.0
+
+// Both hw_polygon's triangulation and its union accept at most 65536 input
+// vertices; staying at half of that leaves headroom for the union's own
+// generated intersection vertices.
+PLATE_MAX_VERTS :: 32768
 
 // A clamped corner radius stays this far below half the short side so two
 // corner arcs can never collapse onto the same point.
@@ -69,6 +84,27 @@ plate_dim_ok :: proc(v: f64) -> bool {
 	return plate_finite(v) && v > 0
 }
 
+// plate_dim_bounded also rejects dimensions past PLATE_MAX_DIM_MM: those overflow
+// the i64 polygon grid (and their f32 vertices lose all sub-millimetre detail).
+plate_dim_bounded :: proc(v: f64) -> bool {
+	return plate_dim_ok(v) && v <= PLATE_MAX_DIM_MM
+}
+
+// plate_thick_bounded keeps the extrusion tall enough for the watertightness
+// quantizer to keep the two caps in separate key columns.
+plate_thick_bounded :: proc(v: f64) -> bool {
+	return plate_dim_bounded(v) && v >= PLATE_MIN_THICK_MM
+}
+
+// plate_vertex_budget_ok pre-flights the ring count so a plate can never trip
+// hw_polygon's 65536 input-vertex limit with an opaque failure.
+plate_vertex_budget_ok :: proc(ring_count, segs: int) -> bool {
+	if !(ring_count > 0) || !(segs > 0) {
+		return false
+	}
+	return ring_count * segs <= PLATE_MAX_VERTS
+}
+
 // plate_corner_radius clamps a requested fillet below half the short side.
 // Anything <= 0 (or a plate too small to hold a fillet) stays sharp.
 plate_corner_radius :: proc(requested, w_mm, h_mm: f64) -> f64 {
@@ -79,12 +115,48 @@ plate_corner_radius :: proc(requested, w_mm, h_mm: f64) -> f64 {
 	if !(limit > PLATE_CORNER_SLACK_MM) {
 		return 0
 	}
-	return min(requested, limit - PLATE_CORNER_SLACK_MM)
+	r := min(requested, limit - PLATE_CORNER_SLACK_MM)
+	// A fillet narrower than a few polygon grid cells snaps into a single column
+	// and emits a degenerate quarter arc, so keep such a corner sharp.
+	scale := ir.DEFAULT_TOLERANCE.polygon_scale_inv
+	if scale > 0 && r < 4.0 / f64(scale) {
+		return 0
+	}
+	return r
+}
+
+// plate_unit_circle samples the unit circle once. Every bore and bolt hole then
+// only scales and translates these samples, so an N-hole plate pays for one
+// sin/cos sweep instead of N (the grid pattern can hold hundreds of holes).
+// Counter-clockwise samples serve material loops, clockwise ones serve holes, so
+// the even-odd union keeps material on the left of every directed wall edge.
+plate_unit_circle :: proc(segs: int, clockwise: bool, allocator := context.temp_allocator) -> [][2]f64 {
+	sign := f64(-1) if clockwise else f64(1)
+	step := sign * 2.0 * math.PI / f64(segs)
+	unit := make([][2]f64, segs, allocator)
+	for &p, i in unit {
+		theta := step * f64(i)
+		p = [2]f64{math.cos(theta), math.sin(theta)}
+	}
+	return unit
+}
+
+// plate_circle_loop_from_unit places the pre-sampled unit circle at `center`.
+plate_circle_loop_from_unit :: proc(
+	unit: [][2]f64,
+	center: [2]f64,
+	radius_mm: f64,
+	allocator := context.temp_allocator,
+) -> [][2]f64 {
+	loop := make([][2]f64, len(unit), allocator)
+	for &p, i in loop {
+		p = [2]f64{center[0] + radius_mm * unit[i][0], center[1] + radius_mm * unit[i][1]}
+	}
+	return loop
 }
 
 // plate_circle_loop emits `segs` points on a circle of `radius_mm` around
-// `center`. Outer loops run counter-clockwise and holes clockwise, so the
-// even-odd union keeps material on the left of every directed wall edge.
+// `center` for a single ring (the standoff and boss callers).
 plate_circle_loop :: proc(
 	center: [2]f64,
 	radius_mm: f64,
@@ -92,18 +164,12 @@ plate_circle_loop :: proc(
 	clockwise: bool,
 	allocator := context.temp_allocator,
 ) -> [][2]f64 {
-	sign := f64(-1) if clockwise else f64(1)
-	step := sign * 2.0 * math.PI / f64(segs)
-	loop := make([][2]f64, segs, allocator)
-	for &p, i in loop {
-		theta := step * f64(i)
-		p = [2]f64{center[0] + radius_mm * math.cos(theta), center[1] + radius_mm * math.sin(theta)}
-	}
-	return loop
+	unit := plate_unit_circle(segs, clockwise, allocator)
+	return plate_circle_loop_from_unit(unit, center, radius_mm, allocator)
 }
 
 // plate_rect_loop is the sharp rectangle variant: four counter-clockwise
-// corners starting at the south-east one.
+// corners starting at the south-west one.
 plate_rect_loop :: proc(hw, hh: f64, allocator := context.temp_allocator) -> [][2]f64 {
 	loop := make([][2]f64, 4, allocator)
 	loop[0] = [2]f64{-hw, -hh}
@@ -114,16 +180,17 @@ plate_rect_loop :: proc(hw, hh: f64, allocator := context.temp_allocator) -> [][
 }
 
 // plate_round_rect_loop walks the four corner arcs counter-clockwise from the
-// +X end of the south-east corner. Each corner contributes its start point
-// only, so the loop closes by wraparound with no duplicated join vertex and
-// still touches exactly +/-hw and +/-hh.
+// +X end of the south-east corner. Each corner contributes its whole arc,
+// including the tangency endpoint, so consecutive corners are joined by straight
+// tangent-to-tangent flats instead of bowed chords, and the loop still touches
+// exactly +/-hw and +/-hh.
 plate_round_rect_loop :: proc(
 	hw, hh, corner: f64,
 	segs: int,
 	allocator := context.temp_allocator,
 ) -> [][2]f64 {
 	arc_segs := max(2, segs / 4)
-	loop := make([][2]f64, 4 * arc_segs, allocator)
+	loop := make([][2]f64, 4 * (arc_segs + 1), allocator)
 	centers := [4][2]f64{
 		{hw - corner, -(hh - corner)},
 		{hw - corner, hh - corner},
@@ -135,7 +202,7 @@ plate_round_rect_loop :: proc(
 	idx := 0
 	for c, k in centers {
 		base := -math.PI * 0.5 + f64(k) * math.PI * 0.5
-		for j in 0 ..< arc_segs {
+		for j in 0 ..= arc_segs {
 			theta := base + step * f64(j)
 			loop[idx] = [2]f64{c[0] + corner * math.cos(theta), c[1] + corner * math.sin(theta)}
 			idx += 1
@@ -202,10 +269,14 @@ plate_mesh_from_loops :: proc(
 		}
 		scaled[i] = sketch2d.loop_to_path64(loop, scale, temp)
 	}
-	outline, unioned := poly.boolean(.Union, .Even_Odd, scaled, nil, temp)
+	// preserve_collinear = false keeps the union's vertex set identical to the one
+	// poly.triangulate produces (it drops collinear ring points too), so no wall
+	// edge is left dangling against a cap that skipped its midpoint.
+	outline, unioned := poly.boolean(.Union, .Even_Odd, scaled, nil, temp, preserve_collinear = false)
 	if !unioned || len(outline) == 0 {
 		return {}, "plate outline does not union, keep every hole strictly inside the boundary and non-overlapping", false
 	}
+	defer poly.destroy_paths(outline, temp)
 	area := sketch2d.paths_area_mm2(outline, scale)
 	if area == 0 {
 		return {}, "plate profile encloses no area, use positive outer dimensions and hole radii below the plate size", false
@@ -214,6 +285,7 @@ plate_mesh_from_loops :: proc(
 	if !capped || len(caps) == 0 {
 		return {}, "plate cap triangulation failed, reduce hole_count/cols/rows or enlarge the plate", false
 	}
+	defer poly.destroy_paths(caps, temp)
 
 	Triangle :: [3][3]f32
 	wall_pts, max_loop := 0, 0
@@ -289,17 +361,27 @@ plate_mesh_from_loops :: proc(
 }
 
 // Builds a watertight mounting plate centered on XY with Z in [0, thickness_mm].
-// Rejects non-finite, non-positive outer/thickness dimensions, overlapping holes,
-// or holes extending past the plate boundary with a static typed error message.
+// Rejects non-finite, non-positive or oversized outer/thickness dimensions
+// (<= PLATE_MAX_DIM_MM, thickness >= PLATE_MIN_THICK_MM), pattern counts above
+// the ring/vertex budgets, overlapping holes, or holes extending past the plate
+// boundary with a typed error message naming the field and the concrete fix.
 make_bolt_circle_plate_mesh :: proc(
 	spec: Bolt_Circle_Plate_Spec,
 	allocator := context.allocator,
 ) -> (m: mesh.Tri_Mesh, err_msg: string, ok: bool) {
-	if !plate_dim_ok(spec.outer_w_mm) || !plate_dim_ok(spec.outer_h_mm) || !plate_dim_ok(spec.thickness_mm) {
-		return {}, "bolt-circle plate needs finite positive outer_w_mm, outer_h_mm and thickness_mm, e.g. a NEMA 17 plate at 42.3 x 42.3 x 5 mm", false
+	if !plate_dim_bounded(spec.outer_w_mm) || !plate_dim_bounded(spec.outer_h_mm) || !plate_thick_bounded(spec.thickness_mm) {
+		return {}, fmt.tprintf(
+			"bolt-circle plate outer_w_mm/outer_h_mm must be in (0, %g] mm and thickness_mm in [%g, %g] mm, e.g. a NEMA 17 plate at 42.3 x 42.3 x 5 mm",
+			PLATE_MAX_DIM_MM,
+			PLATE_MIN_THICK_MM,
+			PLATE_MAX_DIM_MM,
+		), false
 	}
 	if spec.hole_count < 0 || spec.hole_count > PLATE_MAX_BOLTS {
-		return {}, "bolt-circle plate hole_count must stay in 0..64, lower hole_count", false
+		return {}, fmt.tprintf(
+			"bolt-circle plate hole_count must stay in 0..%d, lower hole_count",
+			PLATE_MAX_BOLTS,
+		), false
 	}
 	if !plate_finite(spec.start_angle_rad) {
 		return {}, "bolt-circle plate start_angle_rad must be finite, use a value in [0, 2*pi)", false
@@ -325,6 +407,19 @@ make_bolt_circle_plate_mesh :: proc(
 	segs := plate_segs(spec.segs)
 	bore_r := spec.center_bore_r_mm
 	temp := context.temp_allocator
+
+	// Pre-flight the vertex budget before building any ring: the outer boundary
+	// plus one ring per bolt hole plus the optional bore.
+	ring_count := spec.hole_count + 1 + (1 if bore_r > 0 else 0)
+	if !plate_vertex_budget_ok(ring_count, segs) {
+		return {}, fmt.tprintf(
+			"bolt-circle plate needs %d rings x %d segs = %d vertices, above the %d vertex budget, lower segs or hole_count",
+			ring_count,
+			segs,
+			ring_count * segs,
+			PLATE_MAX_VERTS,
+		), false
+	}
 
 	centers := make([][2]f64, spec.hole_count, temp)
 	defer delete(centers, temp)
@@ -371,11 +466,13 @@ make_bolt_circle_plate_mesh :: proc(
 	} else {
 		append(&loops, plate_rect_loop(hw, hh, temp))
 	}
+	// One unit circle serves every ring: each hole only scales and translates it.
+	unit := plate_unit_circle(segs, true, temp)
 	if bore_r > 0 {
-		append(&loops, plate_circle_loop([2]f64{}, bore_r, segs, true, temp))
+		append(&loops, plate_circle_loop_from_unit(unit, [2]f64{}, bore_r, temp))
 	}
 	for center in centers {
-		append(&loops, plate_circle_loop(center, spec.hole_r_mm, segs, true, temp))
+		append(&loops, plate_circle_loop_from_unit(unit, center, spec.hole_r_mm, temp))
 	}
 
 	return plate_mesh_from_loops(loops[:], spec.thickness_mm, allocator)
@@ -387,14 +484,25 @@ make_grid_plate_mesh :: proc(
 	spec: Grid_Plate_Spec,
 	allocator := context.allocator,
 ) -> (m: mesh.Tri_Mesh, err_msg: string, ok: bool) {
-	if !plate_dim_ok(spec.outer_w_mm) || !plate_dim_ok(spec.outer_h_mm) || !plate_dim_ok(spec.thickness_mm) {
-		return {}, "grid plate needs finite positive outer_w_mm, outer_h_mm and thickness_mm, e.g. 100 x 60 x 6 mm", false
+	if !plate_dim_bounded(spec.outer_w_mm) || !plate_dim_bounded(spec.outer_h_mm) || !plate_thick_bounded(spec.thickness_mm) {
+		return {}, fmt.tprintf(
+			"grid plate outer_w_mm/outer_h_mm must be in (0, %g] mm and thickness_mm in [%g, %g] mm, e.g. 100 x 60 x 6 mm",
+			PLATE_MAX_DIM_MM,
+			PLATE_MIN_THICK_MM,
+			PLATE_MAX_DIM_MM,
+		), false
 	}
 	if spec.cols < 1 || spec.cols > PLATE_MAX_GRID {
-		return {}, "grid plate cols must stay in 1..32, lower cols", false
+		return {}, fmt.tprintf(
+			"grid plate cols must stay in 1..%d, lower cols",
+			PLATE_MAX_GRID,
+		), false
 	}
 	if spec.rows < 1 || spec.rows > PLATE_MAX_GRID {
-		return {}, "grid plate rows must stay in 1..32, lower rows", false
+		return {}, fmt.tprintf(
+			"grid plate rows must stay in 1..%d, lower rows",
+			PLATE_MAX_GRID,
+		), false
 	}
 	if !plate_finite(spec.corner_r_mm) || spec.corner_r_mm < 0 {
 		return {}, "grid plate corner_r_mm must be finite and >= 0, use 0 for sharp corners", false
@@ -419,6 +527,19 @@ make_grid_plate_mesh :: proc(
 	corner := plate_corner_radius(spec.corner_r_mm, spec.outer_w_mm, spec.outer_h_mm)
 	segs := plate_segs(spec.segs)
 	temp := context.temp_allocator
+
+	// Pre-flight the vertex budget before building any ring: the outer boundary
+	// plus one ring per grid hole.
+	ring_count := spec.cols * spec.rows + 1
+	if !plate_vertex_budget_ok(ring_count, segs) {
+		return {}, fmt.tprintf(
+			"grid plate needs %d rings x %d segs = %d vertices, above the %d vertex budget, lower segs, cols or rows",
+			ring_count,
+			segs,
+			ring_count * segs,
+			PLATE_MAX_VERTS,
+		), false
+	}
 
 	span_x := f64(spec.cols - 1) * spec.pitch_x_mm
 	span_y := f64(spec.rows - 1) * spec.pitch_y_mm
@@ -449,8 +570,10 @@ make_grid_plate_mesh :: proc(
 	} else {
 		append(&loops, plate_rect_loop(hw, hh, temp))
 	}
+	// One unit circle serves every hole: each center only scales and translates it.
+	unit := plate_unit_circle(segs, true, temp)
 	for center in centers {
-		append(&loops, plate_circle_loop(center, spec.hole_r_mm, segs, true, temp))
+		append(&loops, plate_circle_loop_from_unit(unit, center, spec.hole_r_mm, temp))
 	}
 
 	return plate_mesh_from_loops(loops[:], spec.thickness_mm, allocator)

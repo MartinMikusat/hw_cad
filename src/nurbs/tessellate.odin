@@ -40,6 +40,12 @@ chord_exceeds_tol :: proc(a, b, mid: [3]f64, tol: f64) -> bool {
 	return tess_dot(delta, delta) > tol * tol
 }
 
+// `tol * tol` must stay finite: a tol above sqrt(F64_MAX) squares to +Inf and would
+// silently disable all refinement (every chord test becomes false).
+chord_tol_valid :: #force_inline proc(tol: f64) -> bool {
+	return tol > 0 && tol <= abs_sqrt_f64(math.F64_MAX)
+}
+
 Tess_Vertex :: struct {
 	pos, normal: [3]f64,
 }
@@ -74,6 +80,30 @@ tess_vertex :: proc(s: ^Surface, u, v: f64) -> (vertex: Tess_Vertex, err: Basis_
 
 Tess_Quad :: [4]Tess_Vertex
 
+// Hard cap on generated grid cells (2 triangles each) so a huge segs_u*segs_v request
+// fails as a typed error instead of a multi-GB allocation panic.
+MAX_TESS_CELLS :: 1 << 20
+
+// Constant corner table: two counterclockwise triangles in UV order (du x dv consistent).
+tess_quad_tris :: [2][3]int{{0, 1, 2}, {0, 2, 3}}
+
+// Rejects NaN/Inf and magnitudes that would overflow when narrowed to f32,
+// mirroring the guards in tess_vertex and tess_curve_point.
+tess_vertex_representable :: #force_inline proc(v: Tess_Vertex) -> bool {
+	limit := f64(max(f32))
+	for x in v.pos {
+		if !(abs(x) <= limit) {
+			return false
+		}
+	}
+	for x in v.normal {
+		if !(abs(x) <= limit) {
+			return false
+		}
+	}
+	return true
+}
+
 tess_create_buffer :: proc(cells: int, allocator := context.allocator) -> Tri_Buffer {
 	return {
 		tris      = make([][3][3]f32, 2 * cells, allocator),
@@ -84,8 +114,7 @@ tess_create_buffer :: proc(cells: int, allocator := context.allocator) -> Tri_Bu
 
 tess_write_quad :: proc(tb: ^Tri_Buffer, cell: int, q: Tess_Quad) {
 	// Counterclockwise in UV, consistent with du cross dv.
-	indices := [2][3]int{{0, 1, 2}, {0, 2, 3}}
-	for tri, i in indices {
+	for tri, i in tess_quad_tris {
 		for corner, j in tri {
 			for d in 0 ..< 3 {
 				tb.tris[2 * cell + i][j][d] = f32(q[corner].pos[d])
@@ -96,7 +125,8 @@ tess_write_quad :: proc(tb: ^Tri_Buffer, cell: int, q: Tess_Quad) {
 }
 
 validate_tess_grid :: proc(s: ^Surface, nu, nv: int) -> Basis_Error {
-	if s == nil || nu < 1 || nv < 1 || nu > max(int) / size_of(Tess_Quad) / nv {
+	if s == nil || nu < 1 || nv < 1 || nu > max(int) / size_of(Tess_Quad) / nv ||
+	   nu > MAX_TESS_CELLS / nv {
 		return .Invalid_Knots
 	}
 	validate_knot_axis(s.knots_u, s.deg_u, s.nu) or_return
@@ -104,6 +134,20 @@ validate_tess_grid :: proc(s: ^Surface, nu, nv: int) -> Basis_Error {
 	if s.nu > max(int) / s.nv || len(s.ctrl) != s.nu * s.nv ||
 	   (len(s.weights) != 0 && len(s.weights) != len(s.ctrl)) {
 		return .Invalid_Knots
+	}
+	// Control points and weights feed the rational sum directly, so non-finite data (or a
+	// non-positive weight, which can zero the denominator) is rejected before any allocation.
+	for c in s.ctrl {
+		for d in 0 ..< 3 {
+			if !(abs(c[d]) <= max(f64)) {
+				return .Invalid_Knots
+			}
+		}
+	}
+	for w in s.weights {
+		if !(w > 0) || !(abs(w) <= max(f64)) {
+			return .Invalid_Knots
+		}
 	}
 	return .None
 }
@@ -119,25 +163,34 @@ surface_tessellate_grid :: proc(
 	if err != .None {
 		return {}, err
 	}
+	// Only rows 0 (value) and 1 (first derivative) are ever read from a sample, so the
+	// tables store 2 rows instead of MAX_DERIV+1 and share one full-rank scratch buffer.
 	Axis_Sample :: struct {
 		spn:  int,
-		ders: [MAX_DERIV + 1][MAX_DEGREE + 1]f64,
+		ders: [2][MAX_DEGREE + 1]f64,
 	}
 	u_tabs := make([]Axis_Sample, segs_u + 1, context.temp_allocator)
 	v_tabs := make([]Axis_Sample, segs_v + 1, context.temp_allocator)
+	ders_full: [MAX_DERIV + 1][MAX_DEGREE + 1]f64
 	umin, umax := s.knots_u[s.deg_u], s.knots_u[s.nu]
 	vmin, vmax := s.knots_v[s.deg_v], s.knots_v[s.nv]
 	for i in 0 ..= segs_u {
 		u := tess_parameter(umin, umax, i, segs_u)
-		spn, berr := basis_derivs(s.knots_u, s.deg_u, u, 1, &u_tabs[i].ders)
+		ders_full = {}
+		spn, berr := basis_derivs(s.knots_u, s.deg_u, u, 1, &ders_full)
 		if berr != .None { return {}, berr }
 		u_tabs[i].spn = spn
+		u_tabs[i].ders[0] = ders_full[0]
+		u_tabs[i].ders[1] = ders_full[1]
 	}
 	for j in 0 ..= segs_v {
 		v := tess_parameter(vmin, vmax, j, segs_v)
-		spn, berr := basis_derivs(s.knots_v, s.deg_v, v, 1, &v_tabs[j].ders)
+		ders_full = {}
+		spn, berr := basis_derivs(s.knots_v, s.deg_v, v, 1, &ders_full)
 		if berr != .None { return {}, berr }
 		v_tabs[j].spn = spn
+		v_tabs[j].ders[0] = ders_full[0]
+		v_tabs[j].ders[1] = ders_full[1]
 	}
 
 	tb := tess_create_buffer(segs_u * segs_v, allocator)
@@ -150,22 +203,42 @@ surface_tessellate_grid :: proc(
 			vt := &v_tabs[j]
 			a00, a10, a01: [3]f64
 			w00, w10, w01: f64
-			for bi in 0 ..= s.deg_u {
-				iu := ut.spn - s.deg_u + bi
-				nu0 := ut.ders[0][bi]
-				nu1 := ut.ders[1][bi]
-				crow := iu * s.nv
-				for bj in 0 ..= s.deg_v {
-					iv := vt.spn - s.deg_v + bj
-					idx := crow + iv
-					w := s.weights[idx] if rational else 1.0
-					pt_c := s.ctrl[idx]
-					c00 := nu0 * vt.ders[0][bj] * w
-					c10 := nu1 * vt.ders[0][bj] * w
-					c01 := nu0 * vt.ders[1][bj] * w
-					a00[0] += c00 * pt_c[0]; a00[1] += c00 * pt_c[1]; a00[2] += c00 * pt_c[2]; w00 += c00
-					a10[0] += c10 * pt_c[0]; a10[1] += c10 * pt_c[1]; a10[2] += c10 * pt_c[2]; w10 += c10
-					a01[0] += c01 * pt_c[0]; a01[1] += c01 * pt_c[1]; a01[2] += c01 * pt_c[2]; w01 += c01
+			// The rational/polynomial split is loop invariant per call: keep the polynomial
+			// path free of the per-control-point multiply by 1.0.
+			if rational {
+				for bi in 0 ..= s.deg_u {
+					iu := ut.spn - s.deg_u + bi
+					nu0 := ut.ders[0][bi]
+					nu1 := ut.ders[1][bi]
+					crow := iu * s.nv
+					for bj in 0 ..= s.deg_v {
+						iv := vt.spn - s.deg_v + bj
+						idx := crow + iv
+						pt_c := s.ctrl[idx]
+						w := s.weights[idx]
+						c00 := nu0 * vt.ders[0][bj] * w
+						c10 := nu1 * vt.ders[0][bj] * w
+						c01 := nu0 * vt.ders[1][bj] * w
+						a00[0] += c00 * pt_c[0]; a00[1] += c00 * pt_c[1]; a00[2] += c00 * pt_c[2]; w00 += c00
+						a10[0] += c10 * pt_c[0]; a10[1] += c10 * pt_c[1]; a10[2] += c10 * pt_c[2]; w10 += c10
+						a01[0] += c01 * pt_c[0]; a01[1] += c01 * pt_c[1]; a01[2] += c01 * pt_c[2]; w01 += c01
+					}
+				}
+			} else {
+				for bi in 0 ..= s.deg_u {
+					iu := ut.spn - s.deg_u + bi
+					nu0 := ut.ders[0][bi]
+					nu1 := ut.ders[1][bi]
+					crow := iu * s.nv
+					for bj in 0 ..= s.deg_v {
+						pt_c := s.ctrl[crow + vt.spn - s.deg_v + bj]
+						c00 := nu0 * vt.ders[0][bj]
+						c10 := nu1 * vt.ders[0][bj]
+						c01 := nu0 * vt.ders[1][bj]
+						a00[0] += c00 * pt_c[0]; a00[1] += c00 * pt_c[1]; a00[2] += c00 * pt_c[2]; w00 += c00
+						a10[0] += c10 * pt_c[0]; a10[1] += c10 * pt_c[1]; a10[2] += c10 * pt_c[2]; w10 += c10
+						a01[0] += c01 * pt_c[0]; a01[1] += c01 * pt_c[1]; a01[2] += c01 * pt_c[2]; w01 += c01
+					}
 				}
 			}
 			if abs(w00) < 1e-24 {
@@ -191,6 +264,11 @@ surface_tessellate_grid :: proc(
 					tri_buffer_destroy(&tb)
 					return {}, sample_err
 				}
+			}
+			// Same finite/f32-representable contract the adaptive path gets from tess_vertex.
+			if !tess_vertex_representable(var_pt) {
+				tri_buffer_destroy(&tb)
+				return {}, .Degenerate_Span
 			}
 			if i > 0 && j > 0 {
 				cell := (i - 1) * segs_v + j - 1
@@ -256,7 +334,7 @@ surface_tessellate_adaptive :: proc(
 	allocator := context.allocator,
 ) -> (tb: Tri_Buffer, err: Basis_Error) {
 	validate_tess_grid(s, min_u, min_v) or_return
-	if max_depth < 0 || !(chordal_tol_mm > 0 && chordal_tol_mm <= max(f64)) {
+	if max_depth < 0 || !chord_tol_valid(chordal_tol_mm) {
 		return {}, .Invalid_Knots
 	}
 	leaves := make([dynamic]Tess_Quad, 0, min_u * min_v, allocator)
@@ -327,7 +405,7 @@ curve_tessellate_adaptive :: proc(
 ) -> (result: [][3]f64, err: Basis_Error) {
 	validate_curve_data(c) or_return
 	if min_segs < 1 || min_segs >= max(int) / size_of([3]f64) || max_depth < 0 ||
-	   !(chordal_tol_mm > 0 && chordal_tol_mm <= max(f64)) {
+	   !chord_tol_valid(chordal_tol_mm) {
 		return nil, .Invalid_Knots
 	}
 	lo, hi := c.knots[c.degree], c.knots[len(c.ctrl)]

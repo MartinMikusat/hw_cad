@@ -26,7 +26,7 @@ Snapshot_Config :: struct {
 	elevation_deg:    f32,    // Camera elevation above XY plane (default 28 deg)
 	fov_deg:          f32,    // Vertical field of view (default 35 deg)
 	mode:             Shade_Mode,
-	overhang_max_deg: f32,    // Red highlight threshold in DFM_Overhang mode (default 45 deg)
+	overhang_max_deg: f32,    // Red highlight threshold, angle from vertical (default 45 deg)
 	base_rgb:         [3]f32, // Clean CAD clay/aluminum color
 	bg_rgb:           [3]f32, // Top/studio background gradient base
 }
@@ -51,6 +51,29 @@ SRGB_LUT_MAX :: f32(SRGB_LUT_SIZE - 1)
 MAX_RENDER_THREADS :: 6
 PARALLEL_MIN_PIXELS :: 32768
 ROW_TILE :: 8
+
+// Hard upper bound on requested output dimensions so a bogus config (e.g. width = 1e9) cannot
+// overflow `w * h * 3` or attempt a multi-terabyte allocation.
+MAX_SNAPSHOT_DIM :: 8192
+MIN_SNAPSHOT_DIM :: 16
+
+// Replace NaN and +/-Inf with `fallback`. `x - x` is NaN exactly for +/-Inf and NaN fails
+// self-equality, so one test covers both cases without pulling in math.inf constants.
+finite_or :: #force_inline proc(x: f32, fallback: f32) -> f32 {
+	if !(x == x) { return fallback }
+	d := x - x
+	if !(d == d) { return fallback }
+	return x
+}
+
+// Clamp a color into [0, 1] with NaN/Inf replaced by the matching fallback channel.
+sanitize_rgb :: proc(c: [3]f32, fallback: [3]f32) -> [3]f32 {
+	return {
+		clamp(finite_or(c[0], fallback[0]), 0.0, 1.0),
+		clamp(finite_or(c[1], fallback[1]), 0.0, 1.0),
+		clamp(finite_or(c[2], fallback[2]), 0.0, 1.0),
+	}
+}
 
 v3_dot :: proc(a, b: [3]f32) -> f32 { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2] }
 
@@ -78,8 +101,14 @@ build_srgb_lut :: proc(lut: ^[SRGB_LUT_SIZE]u8) {
 	}
 }
 
+// LUT lookup. The index is clamped explicitly: under `-o:speed` array bounds checks are elided,
+// so a NaN/Inf `x` that reached the `int(...)` conversion would turn into an out-of-bounds read
+// instead of merely a wrong pixel.
 srgb_u8 :: #force_inline proc(lut: ^[SRGB_LUT_SIZE]u8, x: f32) -> u8 {
-	return lut[int(clamp(x, 0.0, 1.0) * SRGB_LUT_MAX + 0.5)]
+	c := finite_or(x, 0.0)
+	c = clamp(c, 0.0, 1.0)
+	idx := int(c * SRGB_LUT_MAX + 0.5)
+	return lut[clamp(idx, 0, SRGB_LUT_SIZE - 1)]
 }
 
 // x^28 in five multiplies (replaces math.pow(x, 28.0)).
@@ -206,9 +235,25 @@ render_rgb :: proc(
 	cfg := DEFAULT_SNAPSHOT,
 	allocator := context.allocator,
 ) -> []u8 {
-	w := max(cfg.width, 16)
-	h := max(cfg.height, 16)
+	cfg := cfg
+	// H2: sanitize camera/shading config once at entry. NaN/Inf would otherwise propagate into the
+	// sRGB LUT index, the light dot products, and the background gradient.
+	cfg.fov_deg = clamp(finite_or(cfg.fov_deg, DEFAULT_SNAPSHOT.fov_deg), 10.0, 90.0)
+	cfg.azimuth_deg = finite_or(cfg.azimuth_deg, DEFAULT_SNAPSHOT.azimuth_deg)
+	cfg.elevation_deg = finite_or(cfg.elevation_deg, DEFAULT_SNAPSHOT.elevation_deg)
+	cfg.bg_rgb = sanitize_rgb(cfg.bg_rgb, DEFAULT_SNAPSHOT.bg_rgb)
+	cfg.base_rgb = sanitize_rgb(cfg.base_rgb, DEFAULT_SNAPSHOT.base_rgb)
+	cfg.overhang_max_deg = finite_or(cfg.overhang_max_deg, DEFAULT_SNAPSHOT.overhang_max_deg)
+
+	w := clamp(cfg.width, MIN_SNAPSHOT_DIM, MAX_SNAPSHOT_DIM)
+	h := clamp(cfg.height, MIN_SNAPSHOT_DIM, MAX_SNAPSHOT_DIM)
 	pixels := make([]u8, w * h * 3, allocator)
+
+	// Degenerate inputs: no BVH or no mesh means there is nothing to cast against. Return a blank
+	// (zero-filled) buffer of the requested size instead of dereferencing nil below.
+	if b == nil || m == nil {
+		return pixels
+	}
 
 	center := [3]f32{
 		(m.bounds_min[0] + m.bounds_max[0]) * 0.5,
@@ -221,6 +266,7 @@ render_rgb :: proc(
 		m.bounds_max[2] - m.bounds_min[2],
 	}
 	diag := math.sqrt(ext[0]*ext[0] + ext[1]*ext[1] + ext[2]*ext[2])
+	if !(diag == diag) { diag = 0.0 } // NaN/Inf extents (corrupt mesh) must not poison the camera.
 	radius := max(diag * 0.5, 1.0)
 
 	az := cfg.azimuth_deg * math.PI / 180.0
@@ -230,7 +276,10 @@ render_rgb :: proc(
 	aspect := f32(w) / f32(h)
 	half_w := half_h * aspect
 
-	dist := radius / math.sin(fov * 0.5) * 1.25
+	// Frame from the *smaller* of the two half-extents: in portrait aspect (`aspect < 1`, where
+	// half_w < half_h) driving distance off the vertical FOV alone crops wide/flat parts.
+	half_ang := math.atan(min(half_h, half_w))
+	dist := radius / math.sin(half_ang) * 1.25
 	cam_dir := [3]f32{math.cos(el) * math.cos(az), math.cos(el) * math.sin(az), math.sin(el)}
 	cam_pos := [3]f32{center[0] + cam_dir[0]*dist, center[1] + cam_dir[1]*dist, center[2] + cam_dir[2]*dist}
 
@@ -242,7 +291,7 @@ render_rgb :: proc(
 		ref_up = {0, 1, 0}
 	}
 	right := v3_norm(v3_cross(forward, ref_up))
-	up := v3_cross(right, forward)
+	up := v3_norm(v3_cross(right, forward))
 
 	// Studio 3-point lighting anchored in camera/world frame.
 	key_l := v3_norm({right[0]*0.55 + up[0]*0.65 - forward[0]*0.55,
@@ -255,7 +304,12 @@ render_rgb :: proc(
 	                  forward[1]*0.6 + up[1]*0.7,
 	                  forward[2]*0.6 + up[2]*0.7})
 
-	overhang_thresh := -math.sin(cfg.overhang_max_deg * math.PI / 180.0)
+	// `overhang_max_deg` is an angle **from vertical** (matches dfm.odin:26, dfm_v1.odin, and
+	// metal_gpu.odin): a triangle is an overhang when its normal satisfies nz < -sin(angle).
+	// Clamp away from the 0/90 deg degenerate ends so the threshold never becomes "all triangles"
+	// or "no triangles", and sanitize first so NaN/Inf fall back to the 45 deg default.
+	overhang_deg := clamp(cfg.overhang_max_deg, 1.0, 89.0)
+	overhang_thresh := -math.sin(overhang_deg * math.PI / 180.0)
 	z_floor := m.bounds_min[2] + 0.05
 
 	job := Render_Job{
@@ -290,13 +344,22 @@ render_rgb :: proc(
 		render_rows(&job)
 	} else {
 		threads: [MAX_RENDER_THREADS]^thread.Thread
+		started := 0
 		for i := 0; i < nworkers; i += 1 {
 			t := thread.create(render_worker)
+			if t == nil {
+				// Thread spawn failed (resource exhaustion). Tiles are claimed atomically through
+				// `job.next_y`, so finishing the remaining work inline here is safe and does not
+				// duplicate any rows — and it avoids dereferencing a nil handle.
+				render_rows(&job)
+				break
+			}
 			t.data = &job
 			threads[i] = t
 			thread.start(t)
+			started += 1
 		}
-		for i := 0; i < nworkers; i += 1 {
+		for i := 0; i < started; i += 1 {
 			thread.join(threads[i])
 			thread.destroy(threads[i])
 		}
@@ -310,8 +373,10 @@ save_png :: proc(
 	b: ^mesh.BVH,
 	cfg := DEFAULT_SNAPSHOT,
 ) -> (err: image.Error) {
-	w := max(cfg.width, 16)
-	h := max(cfg.height, 16)
+	// Must mirror render_rgb's dimension clamping exactly, otherwise the pixel slice length and the
+	// PNG dimensions would disagree.
+	w := clamp(cfg.width, MIN_SNAPSHOT_DIM, MAX_SNAPSHOT_DIM)
+	h := clamp(cfg.height, MIN_SNAPSHOT_DIM, MAX_SNAPSHOT_DIM)
 	pixels := render_rgb(m, b, cfg, context.allocator)
 	defer delete(pixels)
 	rgb_triples := (cast([^][3]u8)raw_data(pixels))[:w * h]

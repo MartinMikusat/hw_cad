@@ -63,6 +63,41 @@ vec3_norm :: proc(v: [3]f64) -> ([3]f64, bool) {
 	return {v[0] / l, v[1] / l, v[2] / l}, true
 }
 
+is_finite :: proc(v: f64) -> bool {
+	return !math.is_nan(v) && !math.is_inf(v)
+}
+
+is_finite3 :: proc(v: [3]f64) -> bool {
+	return is_finite(v[0]) && is_finite(v[1]) && is_finite(v[2])
+}
+
+// Read argument `i` as a strictly-positive, finite length in millimetres.
+// Rejects non-numeric kinds (`$`, `*`, `#ref`, lists, strings) and non-finite or
+// non-positive magnitudes, so no NaN/Inf leaks into downstream geometry math.
+read_len :: proc(pa: p21.Parsed_Args, i: u32, scale: f64) -> (f64, bool) {
+	if int(i) >= len(pa.values) { return 0, false }
+	v := &pa.values[i]
+	raw: f64
+	#partial switch v.kind {
+	case .Real:
+		raw = v.real_val
+	case .Int:
+		raw = f64(v.int_val)
+	case:
+		return 0, false
+	}
+	if !(raw > 0) || !is_finite(raw) { return 0, false }
+	out := raw * scale
+	if !is_finite(out) { return 0, false }
+	return out, true
+}
+
+// Gram-Schmidt projection of `seed` onto the plane orthogonal to `z`, normalized.
+ortho_project :: proc(seed, z: [3]f64) -> ([3]f64, bool) {
+	d := vec3_dot(seed, z)
+	return vec3_norm({seed[0] - d * z[0], seed[1] - d * z[1], seed[2] - d * z[2]})
+}
+
 resolve_direction_any :: proc(f: ^p21.File, id: u32) -> (dir: [3]f64, is_2d: bool, ok: bool) {
 	ent, found := p21.file_find_entity(f, id)
 	if !found || ent.type_name != "DIRECTION" {
@@ -136,14 +171,21 @@ build_ortho_frame :: proc(origin, z_raw: [3]f64, x_opt: [3]f64, has_x: bool) -> 
 	if !has_x {
 		x_seed = {1, 0, 0} if math.abs(z[0]) < 0.9 else {0, 1, 0}
 	}
-	// Gram-Schmidt orthogonalization against z.
-	d := vec3_dot(x_seed, z)
-	x_ortho := [3]f64{x_seed[0] - d * z[0], x_seed[1] - d * z[1], x_seed[2] - d * z[2]}
-	x, ok_x := vec3_norm(x_ortho)
+	// Gram-Schmidt orthogonalization against z. When x_seed is (anti)parallel to
+	// z the projection collapses to ~0, so reseed from a fixed axis chosen to be
+	// provably non-parallel to z instead of relying on the near-zero normalize.
+	x: [3]f64
+	ok_x: bool
+	if math.abs(vec3_dot(x_seed, z)) > 1.0 - 1e-9 {
+		alt := [3]f64{1, 0, 0} if math.abs(z[0]) < 0.9 else {0, 1, 0}
+		x, ok_x = ortho_project(alt, z)
+	} else {
+		x, ok_x = ortho_project(x_seed, z)
+	}
 	if !ok_x {
 		alt := [3]f64{1, 0, 0} if math.abs(z[0]) < 0.9 else {0, 1, 0}
-		d2 := vec3_dot(alt, z)
-		x, _ = vec3_norm({alt[0] - d2 * z[0], alt[1] - d2 * z[1], alt[2] - d2 * z[2]})
+		x, ok_x = ortho_project(alt, z)
+		if !ok_x { x = {1, 0, 0} }
 	}
 	y := vec3_cross(z, x)
 	return Axis2_Placement_3D{origin = origin, z_dir = z, x_dir = x, y_dir = y}
@@ -158,7 +200,8 @@ resolve_axis2_placement :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> (Axis2_
 	if pa.top.count < 2 || pa.values[pa.top.offset + 1].kind != .Ref {
 		return {}, false
 	}
-	origin, ok_o := resolve_cartesian_point(f, pa.values[pa.top.offset + 1].ref_id, scale_mm)
+	// `resolve_cartesian_point_any` tolerates both 2- and 3-coordinate points.
+	origin, _, ok_o := resolve_cartesian_point_any(f, pa.values[pa.top.offset + 1].ref_id, scale_mm)
 	if !ok_o { return {}, false }
 
 	z := [3]f64{0, 0, 1}
@@ -190,6 +233,10 @@ resolve_axis2_placement :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> (Axis2_
 
 extract_analytic_surface :: proc(f: ^p21.File, ent: ^p21.Entity, scale_mm := 1.0, angle_scale_rad := 1.0) -> (Analytic_Surface, bool) {
 	if ent.is_complex { return {}, false }
+	// Reject degenerate unit conversions up front: a zero/negative/non-finite
+	// scale would silently collapse or poison every extracted parameter.
+	if !(scale_mm > 0) || !is_finite(scale_mm) { return {}, false }
+	if !(angle_scale_rad > 0) || !is_finite(angle_scale_rad) { return {}, false }
 	// Filter entity kind BEFORE parsing arguments (skips ~97% of entities on typical STEP files).
 	switch ent.type_name {
 	case "PLANE", "CYLINDRICAL_SURFACE", "CONICAL_SURFACE", "SPHERICAL_SURFACE", "TOROIDAL_SURFACE":
@@ -203,36 +250,39 @@ extract_analytic_surface :: proc(f: ^p21.File, ent: ^p21.Entity, scale_mm := 1.0
 	frame, ok_f := resolve_axis2_placement(f, pa.values[pa.top.offset + 1].ref_id, scale_mm)
 	if !ok_f { return {}, false }
 
-	is_pos_fin :: proc(v: f64) -> bool {
-		return v > 0 && v * 0.0 == 0.0
-	}
-
 	switch ent.type_name {
 	case "PLANE":
+		if !is_finite3(frame.origin) { return {}, false }
 		return Analytic_Surface{kind = .Plane, frame = frame}, true
 	case "CYLINDRICAL_SURFACE":
-		if pa.top.count < 3 { return {}, false }
-		r := pa.values[pa.top.offset + 2].real_val * scale_mm
-		if !is_pos_fin(r) { return {}, false }
+		r, ok_r := read_len(pa, pa.top.offset + 2, scale_mm)
+		if !ok_r { return {}, false }
 		return Analytic_Surface{kind = .Cylinder, frame = frame, radius = r}, true
 	case "CONICAL_SURFACE":
 		if pa.top.count < 4 { return {}, false }
-		r := pa.values[pa.top.offset + 2].real_val * scale_mm
-		ang := pa.values[pa.top.offset + 3].real_val * angle_scale_rad
-		if !(r >= 0 && r * 0.0 == 0.0) || !(ang > 0 && ang < math.PI * 0.5) {
+		// Cone base radius may legitimately be 0 (pure cone), so validate the kind
+		// and finiteness here rather than through the strictly-positive read_len.
+		rv := &pa.values[pa.top.offset + 2]
+		raw_r: f64
+		#partial switch rv.kind {
+		case .Real: raw_r = rv.real_val
+		case .Int:  raw_r = f64(rv.int_val)
+		case: return {}, false
+		}
+		r := raw_r * scale_mm
+		ang, ok_a := read_len(pa, pa.top.offset + 3, angle_scale_rad)
+		if !(r >= 0 && is_finite(r)) || !ok_a || !(ang < math.PI * 0.5) {
 			return {}, false
 		}
 		return Analytic_Surface{kind = .Cone, frame = frame, radius = r, semi_angle = ang}, true
 	case "SPHERICAL_SURFACE":
-		if pa.top.count < 3 { return {}, false }
-		r := pa.values[pa.top.offset + 2].real_val * scale_mm
-		if !is_pos_fin(r) { return {}, false }
+		r, ok_r := read_len(pa, pa.top.offset + 2, scale_mm)
+		if !ok_r { return {}, false }
 		return Analytic_Surface{kind = .Sphere, frame = frame, radius = r}, true
 	case "TOROIDAL_SURFACE":
-		if pa.top.count < 4 { return {}, false }
-		rmaj := pa.values[pa.top.offset + 2].real_val * scale_mm
-		rmin := pa.values[pa.top.offset + 3].real_val * scale_mm
-		if !is_pos_fin(rmaj) || !is_pos_fin(rmin) { return {}, false }
+		rmaj, ok_maj := read_len(pa, pa.top.offset + 2, scale_mm)
+		rmin, ok_min := read_len(pa, pa.top.offset + 3, scale_mm)
+		if !ok_maj || !ok_min { return {}, false }
 		return Analytic_Surface{kind = .Torus, frame = frame, radius = rmaj, radius_minor = rmin}, true
 	}
 	return {}, false
@@ -240,13 +290,24 @@ extract_analytic_surface :: proc(f: ^p21.File, ent: ^p21.Entity, scale_mm := 1.0
 
 extract_analytic_curve :: proc(f: ^p21.File, ent: ^p21.Entity, scale_mm := 1.0) -> (Analytic_Curve, bool) {
 	if ent.is_complex { return {}, false }
+	// Reject degenerate unit conversion up front (zero/negative/non-finite scale).
+	if !(scale_mm > 0) || !is_finite(scale_mm) { return {}, false }
+	// Filter entity kind BEFORE parsing arguments: most entities in a STEP file
+	// are not analytic curves, so skip the parse entirely for them.
+	switch ent.type_name {
+	case "LINE", "CIRCLE", "ELLIPSE":
+	case:
+		return {}, false
+	}
 	pa := p21.parse_args(ent.args_raw, context.temp_allocator)
 	switch ent.type_name {
 	case "LINE":
 		if pa.top.count < 3 || pa.values[pa.top.offset + 1].kind != .Ref || pa.values[pa.top.offset + 2].kind != .Ref {
 			return {}, false
 		}
-		origin, pt_2d, ok_o := resolve_cartesian_point_any(f, pa.values[pa.top.offset + 1].ref_id, scale_mm)
+		// Resolve the point unscaled first: 2D pcurve coordinates live in
+		// parametric (UV) space and must not be converted to millimetres.
+		origin, pt_2d, ok_o := resolve_cartesian_point_any(f, pa.values[pa.top.offset + 1].ref_id, 1.0)
 		if !ok_o { return {}, false }
 		vec_ent, ok_v := p21.file_find_entity(f, pa.values[pa.top.offset + 2].ref_id)
 		if !ok_v || vec_ent.type_name != "VECTOR" { return {}, false }
@@ -255,25 +316,33 @@ extract_analytic_curve :: proc(f: ^p21.File, ent: ^p21.Entity, scale_mm := 1.0) 
 		dir, dir_2d, ok_d := resolve_direction_any(f, vpa.values[vpa.top.offset + 1].ref_id)
 		if !ok_d { return {}, false }
 		is_2d := pt_2d || dir_2d
-		mag := vpa.values[vpa.top.offset + 2].real_val * (1.0 if is_2d else scale_mm)
+		if !is_2d {
+			origin = {origin[0] * scale_mm, origin[1] * scale_mm, origin[2] * scale_mm}
+		}
+		mag, ok_m := read_len(vpa, vpa.top.offset + 2, 1.0 if is_2d else scale_mm)
+		if !ok_m { return {}, false }
 		frame := build_ortho_frame(origin, dir, {}, false)
 		return Analytic_Curve{kind = .Line, frame = frame, r1 = mag, is_2d = is_2d}, true
 	case "CIRCLE":
 		if pa.top.count < 3 || pa.values[pa.top.offset + 1].kind != .Ref { return {}, false }
 		frame, is_2d, ok_f := resolve_axis2_placement_any(f, pa.values[pa.top.offset + 1].ref_id, scale_mm)
 		if !ok_f { return {}, false }
-		s := 1.0 if is_2d else scale_mm
-		return Analytic_Curve{kind = .Circle, frame = frame, r1 = pa.values[pa.top.offset + 2].real_val * s, is_2d = is_2d}, true
+		r1, ok_r := read_len(pa, pa.top.offset + 2, 1.0 if is_2d else scale_mm)
+		if !ok_r { return {}, false }
+		return Analytic_Curve{kind = .Circle, frame = frame, r1 = r1, is_2d = is_2d}, true
 	case "ELLIPSE":
 		if pa.top.count < 4 || pa.values[pa.top.offset + 1].kind != .Ref { return {}, false }
 		frame, is_2d, ok_f := resolve_axis2_placement_any(f, pa.values[pa.top.offset + 1].ref_id, scale_mm)
 		if !ok_f { return {}, false }
 		s := 1.0 if is_2d else scale_mm
+		r1, ok_r1 := read_len(pa, pa.top.offset + 2, s)
+		r2, ok_r2 := read_len(pa, pa.top.offset + 3, s)
+		if !ok_r1 || !ok_r2 { return {}, false }
 		return Analytic_Curve{
 			kind  = .Ellipse,
 			frame = frame,
-			r1    = pa.values[pa.top.offset + 2].real_val * s,
-			r2    = pa.values[pa.top.offset + 3].real_val * s,
+			r1    = r1,
+			r2    = r2,
 			is_2d = is_2d,
 		}, true
 	}
@@ -286,27 +355,38 @@ analytic_surface_signed_distance :: proc(s: ^Analytic_Surface, p: [3]f64) -> f64
 	lx := vec3_dot(d, s.frame.x_dir)
 	ly := vec3_dot(d, s.frame.y_dir)
 	lz := vec3_dot(d, s.frame.z_dir)
-	rho := math.sqrt(lx * lx + ly * ly)
+	// NOTE: `rho` is only needed by the rotationally-symmetric arms, so it is
+	// computed inside them instead of unconditionally before the switch.
 	switch s.kind {
 	case .Plane:
 		return lz
 	case .Cylinder:
-		return rho - s.radius
+		return math.sqrt(lx * lx + ly * ly) - s.radius
 	case .Sphere:
 		return math.sqrt(lx * lx + ly * ly + lz * lz) - s.radius
 	case .Torus:
+		rho := math.sqrt(lx * lx + ly * ly)
 		q := rho - s.radius
 		return math.sqrt(q * q + lz * lz) - s.radius_minor
 	case .Cone:
-		// Exact distance to the single positive-radius nappe (r(t) = s.radius + t*sa >= 0).
+		// NOTE: `v` is generator arc length, not height: r(v) = radius + v*sin(a)
+		// and z(v) = v*cos(a) (see `analytic_surface_eval`). This parameterization is
+		// deliberately kept in sync with src/brep/step_mesh.odin's cone tessellation.
+		// Exact distance to the single positive-radius nappe (r(t) = radius + t*sa >= 0).
+		rho := math.sqrt(lx * lx + ly * ly)
 		ca := math.cos(s.semi_angle)
 		sa := math.sin(s.semi_angle)
 		dr := rho - s.radius
-		// Projection along generator ray from (s.radius, 0) in (rho, z) plane.
+		// Projection along generator ray from (s.radius, 0) in the (rho, z) plane.
 		s_proj := dr * sa + lz * ca
-		s_apex := -s.radius / sa if sa > 1e-12 else -1e308
-		if s_proj < s_apex {
-			return math.sqrt(rho * rho + (lz - (-s.radius * ca / sa)) * (lz - (-s.radius * ca / sa)))
+		if sa > 1e-12 {
+			s_apex := -s.radius / sa
+			if s_proj < s_apex {
+				// Beyond the apex: the nearest point is the apex itself.
+				apex_z := -s.radius * ca / sa
+				dz := lz - apex_z
+				return math.sqrt(rho * rho + dz * dz)
+			}
 		}
 		return dr * ca - lz * sa
 	}
