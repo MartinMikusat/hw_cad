@@ -279,7 +279,7 @@ v1_sample_sheet_thickness :: proc(
 	}
 	eps, diag := part_ray_eps(ext)
 	eps_f := f64(eps)
-	if v1_non_finite(eps_f) || v1_non_finite(f64(diag)) || eps_f <= 0 {
+	if v1_non_finite(eps_f) || v1_non_finite(f64(diag)) || !(diag > 0) || eps_f <= 0 {
 		return 0, 0, 0, 0
 	}
 	max_dist := diag + 1.0
@@ -526,18 +526,18 @@ check_v1_metrics :: proc(
 			if u == w { continue }
 			forward := v1_qpt_less(u, w)
 			e := V1_Edge{a = u, b = w} if forward else V1_Edge{a = w, b = u}
-			prev, found := edge_map[e]
+			ref, found := &edge_map[e]
 			if !found {
 				edge_map[e] = V1_Edge_Ref{tri = t, forward = forward}
 				continue
 			}
-			if prev.tri < 0 || prev.tri == t {
+			if ref.tri < 0 || ref.tri == t {
 				continue
 			}
-			t0 := prev.tri
+			t0 := ref.tri
 			t1 := t
 			// Mark evaluated so a third non-manifold triangle on this edge does not double count.
-			edge_map[e] = V1_Edge_Ref{tri = -1, forward = prev.forward}
+			ref.tri = -1
 
 			// NaN/Inf normals or centroids would poison acos/side tests into bogus bends.
 			if !v1_tri_finite(m, t0) || !v1_tri_finite(m, t1) {
@@ -631,7 +631,7 @@ check_v1_metrics :: proc(
 					thr.cnc_min_internal_radius_mm, thr.cnc_min_internal_radius_mm)
 			}
 		}
-		if depth_to_width > thr.cnc_max_depth_to_width {
+		if min_xy >= V1_MIN_ASPECT_EXTENT_MM && depth_to_width > thr.cnc_max_depth_to_width {
 			v1_add_finding(&findings, allocator, .Warning, "cnc.depth_to_width",
 				depth_to_width, thr.cnc_max_depth_to_width,
 				"part z-extent / min XY-extent is %.2f (limit %.2f; z %.1f mm, min XY %.1f mm); reduce pocket depth, widen the opening, or allow stepped/ball-nose tool access",

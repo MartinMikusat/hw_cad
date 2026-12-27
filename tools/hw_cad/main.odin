@@ -199,7 +199,7 @@ cmd_dfm :: proc(args: []string) -> int {
 				fmt.eprintln("error: --process needs a value")
 				return 2
 			}
-			switch args[i + 1] {
+			switch strings.to_lower(args[i + 1], context.temp_allocator) {
 			case "printing": proc_kind = .Printing
 			case "molding":  proc_kind = .Molding
 			case "cnc":      proc_kind = .CNC
@@ -242,8 +242,8 @@ cmd_dfm :: proc(args: []string) -> int {
 				return 2
 			}
 			n, nok := strconv.parse_int(args[i + 1])
-			if !nok || n <= 0 {
-				fmt.eprintln("error: --cavities must be a positive integer:", args[i + 1])
+			if !nok || n <= 0 || n > dfm.DFM_CLAMP_MAX_CAVITIES {
+				fmt.eprintln("error: --cavities must be an integer in 1..4096:", args[i + 1])
 				return 2
 			}
 			cavities = n
@@ -266,6 +266,10 @@ cmd_dfm :: proc(args: []string) -> int {
 			fmt.eprintln("error: unknown dfm option:", args[i])
 			return 2
 		}
+	}
+	if !use_v2 && (has_resin || has_tech || has_cavities || has_nozzle) {
+		fmt.eprintln("error: --resin, --tech, --cavities, and --nozzle require --v2")
+		return 2
 	}
 	t0 := time.now()
 	m, msg, ok := cli_load_mesh_any(path)
@@ -297,8 +301,8 @@ cmd_dfm :: proc(args: []string) -> int {
 		rep := dfm.check_v2(&m, &b, proc_kind, thick, v1_metrics, cfg)
 		defer dfm.v2_report_destroy(&rep)
 		ms := time.duration_milliseconds(time.since(t0))
-		fmt.printf("DFM v2 [%v] %s: ok=%v process=%v clamp_tons=%.2f clamp_kn=%.1f pull_axis=(%.0f,%.0f,%.0f) undercut_mm2=%.2f cnc_setups=%d warp_diag_mm=%.2f wall_transition=%.2f elapsed=%.2f ms\n",
-			rep.process, path, rep.ok, rep.process, rep.est_clamp_tons, rep.est_clamp_kn,
+		fmt.printf("DFM v2 [%v] %s: ok=%v tris=%d wt=%v clamp_tons=%.2f clamp_kn=%.1f pull_axis=(%.0f,%.0f,%.0f) undercut_mm2=%.2f cnc_setups=%d warp_diag_mm=%.2f wall_transition=%.2f elapsed=%.2f ms\n",
+			rep.process, path, rep.ok, m.tri_count, m.watertight, rep.est_clamp_tons, rep.est_clamp_kn,
 			rep.pull.best_axis[0], rep.pull.best_axis[1], rep.pull.best_axis[2],
 			rep.pull.best_undercut_area_mm2, rep.cnc_setups_needed,
 			rep.warp_diag_xy_mm, rep.wall_transition_ratio, ms)
@@ -947,6 +951,7 @@ cli_load_mesh_any :: proc(path: string) -> (m: mesh.Tri_Mesh, msg: string, ok: b
 		if !ok_m {
 			return {}, "STEP produced 0 triangles", false
 		}
+		tm.watertight = mesh.mesh_check_watertight(&tm)
 		return tm, "", true
 	}
 	return mesh.stl_load_file(path, context.allocator, true)

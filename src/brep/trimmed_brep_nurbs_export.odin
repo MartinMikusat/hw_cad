@@ -16,26 +16,34 @@ tbnx_finite :: proc(x: f64) -> bool {
 }
 
 @(private = "file")
-tbnx_compress_knots :: proc(knots: []f64, mults: ^[dynamic]int, uniq: ^[dynamic]f64) {
+tbnx_compress_knots :: proc(knots: []f64, max_mult: int, mults: ^[dynamic]int, uniq: ^[dynamic]f64) -> bool {
 	if len(knots) == 0 {
-		return
+		return false
 	}
 	span := math.abs(knots[len(knots) - 1] - knots[0])
-	tol := max(1e-12, span * 1e-12)
+	// Match step_ap242_write_real's %.9g print quantum so distinct knots never print identically.
+	tol := max(1e-9, span * 1e-9)
 	cur := knots[0]
 	count := 1
 	for i := 1; i < len(knots); i += 1 {
-		if math.abs(knots[i] - knots[i - 1]) <= tol {
+		if math.abs(knots[i] - cur) <= tol {
 			count += 1
 		} else {
+			if count > max_mult {
+				return false
+			}
 			append(uniq, cur)
 			append(mults, count)
 			cur = knots[i]
 			count = 1
 		}
 	}
+	if count > max_mult {
+		return false
+	}
 	append(uniq, cur)
 	append(mults, count)
+	return true
 }
 
 @(private = "file")
@@ -167,8 +175,10 @@ export_nurbs_patch_step :: proc(
 	u_uniq := make([dynamic]f64, 0, min(len(surf.knots_u), 16), context.temp_allocator)
 	v_mults := make([dynamic]int, 0, min(len(surf.knots_v), 16), context.temp_allocator)
 	v_uniq := make([dynamic]f64, 0, min(len(surf.knots_v), 16), context.temp_allocator)
-	tbnx_compress_knots(surf.knots_u, &u_mults, &u_uniq)
-	tbnx_compress_knots(surf.knots_v, &v_mults, &v_uniq)
+	if !tbnx_compress_knots(surf.knots_u, surf.deg_u + 1, &u_mults, &u_uniq) ||
+	   !tbnx_compress_knots(surf.knots_v, surf.deg_v + 1, &v_mults, &v_uniq) {
+		return "", false
+	}
 
 	// Evaluate and validate the four patch corners before allocating the output builder.
 	u0 := surf.knots_u[surf.deg_u]

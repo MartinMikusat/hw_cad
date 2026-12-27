@@ -607,7 +607,8 @@ tessellate_curved_analytic_face :: proc(
 
 	// Special case 2: Closed full-turn cylinder/cone/sphere/torus band bounded by two parallel constant-v loops
 	// (no seam edge, so each loop collapses to a flat horizontal line in (u, v)).
-	if len(uv_loops) == 2 && (s.kind == .Cylinder || s.kind == .Cone || s.kind == .Sphere || s.kind == .Torus) {
+	if len(uv_loops) == 2 && len(uv_loops[0]) > 0 && len(uv_loops[1]) > 0 &&
+	   (s.kind == .Cylinder || s.kind == .Cone || s.kind == .Sphere || s.kind == .Torus) {
 		v0_min, v0_max := uv_loops[0][0][1], uv_loops[0][0][1]
 		v1_min, v1_max := uv_loops[1][0][1], uv_loops[1][0][1]
 		for uv in uv_loops[0] {
@@ -1027,13 +1028,14 @@ try_trim_bspline_face :: proc(
 	}
 	verts, norms, tris, ok := nurbs.trimmed_surface_tessellate(&ts, nu, nv, context.temp_allocator)
 	if !ok || len(tris) == 0 { return false }
+	out_before := len(out)
 	for tri in tris {
 		a, b, c := tri[0], tri[1], tri[2]
 		normal := norms[a] + norms[b] + norms[c]
 		if !rf.same_sense { normal = -normal }
 		append_oriented_tri(out, verts[a], verts[b], verts[c], normal)
 	}
-	return true
+	return len(out) > out_before
 }
 
 tessellate_bspline_face :: proc(
@@ -1111,7 +1113,10 @@ tessellate_special_step_surface :: proc(
 		// M3: a complex entity carries no type_name, so the real surface type lives in the part
 		// list (same pattern as curves.odin). Promote the special part to a plain entity view.
 		found_part := false
-		for part in f.complex_parts[surf_ent.parts.offset:surf_ent.parts.offset + surf_ent.parts.count] {
+		p_lo := int(surf_ent.parts.offset)
+		p_hi := p_lo + int(surf_ent.parts.count)
+		if p_lo < 0 || p_hi > len(f.complex_parts) || p_hi < p_lo { return false, .Plane, false }
+		for part in f.complex_parts[p_lo:p_hi] {
 			switch part.type_name {
 			case "OFFSET_SURFACE", "SURFACE_OF_LINEAR_EXTRUSION", "SURFACE_OF_REVOLUTION":
 				surf = p21.Entity{
@@ -1145,7 +1150,7 @@ tessellate_special_step_surface :: proc(
 			dist = f64(vals[2].int_val) * length_scale_mm
 			dist_ok = true
 		case .Typed:
-			if vals[2].list.count >= 1 {
+			if vals[2].list.count >= 1 && int(vals[2].list.offset) < len(pa.values) {
 				inner := pa.values[vals[2].list.offset]
 				#partial switch inner.kind {
 				case .Real:
@@ -1200,7 +1205,10 @@ tessellate_special_step_surface :: proc(
 		vec_args := vec_ent.args_raw
 		if vec_ent.is_complex {
 			found_vec := false
-			for part in f.complex_parts[vec_ent.parts.offset:vec_ent.parts.offset + vec_ent.parts.count] {
+			vp_lo := int(vec_ent.parts.offset)
+			vp_hi := vp_lo + int(vec_ent.parts.count)
+			if vp_lo < 0 || vp_hi > len(f.complex_parts) || vp_hi < vp_lo { return false, .Plane, false }
+			for part in f.complex_parts[vp_lo:vp_hi] {
 				if part.type_name == "VECTOR" {
 					vec_args = part.args_raw
 					found_vec = true
@@ -1226,7 +1234,7 @@ tessellate_special_step_surface :: proc(
 			mag = f64(vvals[2].int_val) * length_scale_mm
 			mag_ok = true
 		case .Typed:
-			if vvals[2].list.count >= 1 {
+			if vvals[2].list.count >= 1 && int(vvals[2].list.offset) < len(vpa.values) {
 				inner := vpa.values[vvals[2].list.offset]
 				#partial switch inner.kind {
 				case .Real:
