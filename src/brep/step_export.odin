@@ -47,8 +47,8 @@ STEP_AP242_MIN_NORMAL_LEN2 :: 1e-24
 STEP_AP242_PLANE_DIST_QUANTUM :: 1e6
 
 // Conservative bytes of DATA text one surviving facet contributes (POLY_LOOP + FACE_OUTER_BOUND +
-// FACE_SURFACE + the scan of the emitted references). Only used to pre-size the document builder.
-STEP_AP242_BYTES_PER_FACET :: 130
+// FACE_SURFACE with 7-digit ids). Only used to pre-size the document builder.
+STEP_AP242_BYTES_PER_FACET :: 156
 
 // Plane dedup key: unit normal entity id plus the plane's quantized signed distance to the origin.
 Step_AP242_Plane_Key :: struct {
@@ -343,7 +343,7 @@ step_ap242_perpendicular :: proc(n: [3]f64) -> [3]f64 {
 	return step_ap242_unit(cross)
 }
 
-// Quantized direction key for DIRECTION dedup (1e-6 rad resolution).
+// Quantized direction key for DIRECTION dedup (1e-6 rad resolution matching f32 vertex precision).
 step_ap242_dir_key :: proc(n: [3]f64) -> [3]i32 {
 	return {i32(math.round(n[0] * 1e6)), i32(math.round(n[1] * 1e6)), i32(math.round(n[2] * 1e6))}
 }
@@ -607,8 +607,8 @@ export_step_ap242_faceted :: proc(
 	// bounds-checked before the multiply so a corrupt vertex/index count cannot overflow int and
 	// request a nonsense (or negative) capacity.
 	capacity := 512
-	if vertex_count > 0 && vertex_count <= (max(int) - capacity) / 64 {
-		capacity += vertex_count * 64
+	if vertex_count > 0 && vertex_count <= (max(int) - capacity) / 100 {
+		capacity += vertex_count * 100
 	}
 	if tri_count > 0 && tri_count <= (max(int) - capacity) / STEP_AP242_BYTES_PER_FACET {
 		capacity += tri_count * STEP_AP242_BYTES_PER_FACET
@@ -626,7 +626,7 @@ export_step_ap242_faceted :: proc(
 	// non-manifold input simply grows once. The overflow guard keeps a corrupt tri_count from
 	// wrapping the capacity negative.
 	edge_cap := 16
-	if tri_count > 0 && tri_count <= (max(int) - edge_cap) / 3 * 2 {
+	if tri_count > 0 && tri_count <= (max(int) - 2) / 3 {
 		edge_cap = max(16, tri_count * 3 / 2 + 1)
 	}
 	edges := make(map[Step_AP242_Edge_Key]Step_AP242_Edge_Stat, 0, edge_cap, allocator)
@@ -936,5 +936,16 @@ write_step_ap242_file :: proc(path: string, m: ^mesh.Tri_Mesh, part_name := "hw_
 	if len(txt) == 0 {
 		return false
 	}
-	return os.write_entire_file_from_string(path, txt) == nil
+	// Atomic temp-then-rename write so a crash or ENOSPC never leaves a truncated .step file.
+	tmp_path := strings.concatenate({path, ".tmp"}, context.temp_allocator)
+	defer delete(tmp_path, context.temp_allocator)
+	if os.write_entire_file_from_string(tmp_path, txt) != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	if os.rename(tmp_path, path) != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	return true
 }

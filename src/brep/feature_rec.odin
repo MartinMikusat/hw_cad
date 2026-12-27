@@ -443,7 +443,7 @@ rec_fit_region :: proc(ctx: ^Rec_Ctx, tris: []i32) -> (best: Rec_Fit, ok: bool) 
 		base := int(tid) * 3
 		for k in 0 ..< 3 {
 			if np >= len(ctx.pts) {
-				break
+				return best, false
 			}
 			oi := ctx.m.idx[base + k]
 			if oi >= u32(vc) {
@@ -654,10 +654,13 @@ recognize_mesh_features :: proc(
 				continue
 			}
 			i := int(oi)
-			// Reject coordinates whose micron key would wrap i32: an out-of-range
-			// corner simply stays unwelded instead of aliasing a distant vertex.
+			// Reject non-finite coordinates and coordinates whose micron key would wrap i32:
+			// otherwise abs(NaN) > limit evaluates false and i32(NaN) welds to {0, 0, 0}.
 			pv := [3]f64{f64(m.vx[i]), f64(m.vy[i]), f64(m.vz[i])}
-			if math.abs(pv[0]) > REC_WELD_MAX_MM || math.abs(pv[1]) > REC_WELD_MAX_MM || math.abs(pv[2]) > REC_WELD_MAX_MM {
+			if math.is_nan(pv[0]) || math.is_inf(pv[0], 0) ||
+			   math.is_nan(pv[1]) || math.is_inf(pv[1], 0) ||
+			   math.is_nan(pv[2]) || math.is_inf(pv[2], 0) ||
+			   math.abs(pv[0]) > REC_WELD_MAX_MM || math.abs(pv[1]) > REC_WELD_MAX_MM || math.abs(pv[2]) > REC_WELD_MAX_MM {
 				weld[slot] = REC_NO_WELD
 				continue
 			}
@@ -712,6 +715,8 @@ recognize_mesh_features :: proc(
 			}
 		}
 	}
+	// Unmatched edges remaining after pairing indicate an open shell: volume sign is meaningless then.
+	mesh_is_closed := len(edges) == 0 && tc > 0
 	// Adjacency is fully materialized now; drop the half-edge table so the flood
 	// fills and fits run with only the per-triangle arrays resident.
 	delete(edges)
@@ -762,10 +767,10 @@ recognize_mesh_features :: proc(
 				if region[nt] >= 0 || !(areas[nt] > 0) {
 					continue
 				}
-				if rec_dot(nrm[t], nrm[nt]) < cos_planar {
+				if !(rec_dot(plane_n[rid], nrm[nt]) >= cos_planar) {
 					continue
 				}
-				if math.abs(rec_dot(plane_n[rid], cen[nt]) - plane_d[rid]) > REC_COPLANAR_TOL_MM {
+				if !(math.abs(rec_dot(plane_n[rid], cen[nt]) - plane_d[rid]) <= REC_COPLANAR_TOL_MM) {
 					continue
 				}
 				region[nt] = rid
@@ -809,7 +814,7 @@ recognize_mesh_features :: proc(
 				if smooth[nt] >= 0 || !(areas[nt] > 0) {
 					continue
 				}
-				if rec_dot(nrm[t], nrm[nt]) < cos_smooth {
+				if !(rec_dot(nrm[t], nrm[nt]) >= cos_smooth) {
 					continue
 				}
 				smooth[nt] = sid
@@ -944,14 +949,11 @@ recognize_mesh_features :: proc(
 	}
 
 	// --- cylindrical features, hole vs boss from the normal/radial sign
-	// The winding only means something for a closed volume: on an open sheet shell
-	// the signed volume is arbitrary, so fall back to the outward default instead of
-	// flipping every hole into a boss at random.
+	// The winding only means something for a closed volume: use the exact edge-closure check from
+	// the adjacency table so open shells never flip holes into bosses on arbitrary tetrahedron sums.
 	sign_of_volume := 1.0
-	if m.surface_area_mm2 > 0 && math.abs(m.volume_mm3) > 1.0e-6 * math.pow(m.surface_area_mm2, 1.5) {
-		if m.volume_mm3 < 0 {
-			sign_of_volume = -1.0 // inward-wound mesh: flip the inward/outward test
-		}
+	if mesh_is_closed && m.volume_mm3 < 0 {
+		sign_of_volume = -1.0 // inward-wound closed mesh: flip the inward/outward test
 	}
 	for sid in 0 ..< smooth_count {
 		if !cyl_ok[sid] {
