@@ -52,7 +52,16 @@ export_tbrep_solid_step :: proc(s: ^TBRep_Solid, allocator := context.allocator)
 	defer mem.dynamic_arena_destroy(&arena)
 	scratch := mem.dynamic_arena_allocator(&arena)
 
-	sb := strings.builder_make_len_cap(0, TBREP_STEP_BYTES, allocator)
+	// Size the builder from face/loop complexity so large solids avoid repeated
+	// reallocations while tiny solids stay compact.
+	total_corners := 0
+	for &face in s.faces {
+		for lp in face.loops {
+			total_corners += len(lp.uv_pts)
+		}
+	}
+	init_cap := max(4096, 1024 + len(s.faces)*512 + total_corners*320)
+	sb := strings.builder_make_len_cap(0, init_cap, allocator)
 	next_id := u32(0)
 	if !tbrep_step_begin_document(&sb, name, &next_id) {
 		strings.builder_destroy(&sb)
@@ -151,7 +160,8 @@ tbrep_step_emit_plane_face :: proc(
 	if !r_ok {
 		return 0, false
 	}
-	if _, y_ok := tbrep_step_unit(frame.y_dir); !y_ok {
+	y_unit, y_ok := tbrep_step_unit(frame.y_dir)
+	if !y_ok {
 		return 0, false
 	}
 
@@ -175,8 +185,8 @@ tbrep_step_emit_plane_face :: proc(
 			sb,
 			next_id,
 			frame.origin,
-			frame.x_dir,
-			frame.y_dir,
+			ref,
+			y_unit,
 			&face.loops[outer_index],
 			scratch,
 		)
@@ -193,8 +203,8 @@ tbrep_step_emit_plane_face :: proc(
 			sb,
 			next_id,
 			frame.origin,
-			frame.x_dir,
-			frame.y_dir,
+			ref,
+			y_unit,
 			&face.loops[i],
 			scratch,
 		)
@@ -228,6 +238,11 @@ tbrep_step_emit_planar_loop :: proc(
 	}
 	pts := make([dynamic][3]f64, 0, len(loop.uv_pts), scratch)
 	defer delete(pts)
+	uv_clean := make([dynamic][2]f64, 0, len(loop.uv_pts), scratch)
+	defer delete(uv_clean)
+	// Scale dedupe epsilon to printed %.9g resolution so near-identical corners
+	// do not survive dedupe and then serialize as zero-length LINE edges.
+	max_coord := max(math.abs(origin[0]), max(math.abs(origin[1]), math.abs(origin[2])))
 	for uv in loop.uv_pts {
 		if !tbrep_step_finite2(uv) {
 			return 0, false
@@ -240,15 +255,39 @@ tbrep_step_emit_planar_loop :: proc(
 		if !tbrep_step_finite3(p) {
 			return 0, false
 		}
-		if len(pts) > 0 && tbrep_step_same_point(pts[len(pts) - 1], p) {
-			continue
+		max_coord = max(max_coord, max(math.abs(p[0]), max(math.abs(p[1]), math.abs(p[2]))))
+		dup_eps := max(TBREP_STEP_DUP_EPS, 1.0e-7 * max_coord)
+		if len(pts) > 0 {
+			prev := pts[len(pts) - 1]
+			dx, dy, dz := p[0] - prev[0], p[1] - prev[1], p[2] - prev[2]
+			if dx*dx + dy*dy + dz*dz <= dup_eps*dup_eps {
+				continue
+			}
 		}
 		append(&pts, p)
+		append(&uv_clean, uv)
 	}
-	for len(pts) > 1 && tbrep_step_same_point(pts[0], pts[len(pts) - 1]) {
-		pop(&pts)
+	dup_eps := max(TBREP_STEP_DUP_EPS, 1.0e-7 * max_coord)
+	for len(pts) > 1 {
+		a, b := pts[0], pts[len(pts) - 1]
+		dx, dy, dz := a[0] - b[0], a[1] - b[1], a[2] - b[2]
+		if dx*dx + dy*dy + dz*dz <= dup_eps*dup_eps {
+			pop(&pts)
+			pop(&uv_clean)
+		} else {
+			break
+		}
 	}
 	if len(pts) < 3 {
+		return 0, false
+	}
+	// Reject collinear / zero-area loops so invalid degenerate faces fail closed.
+	twice_area := 0.0
+	for i in 0 ..< len(uv_clean) {
+		j := (i + 1) % len(uv_clean)
+		twice_area += uv_clean[i][0]*uv_clean[j][1] - uv_clean[j][0]*uv_clean[i][1]
+	}
+	if math.abs(twice_area) <= dup_eps*dup_eps {
 		return 0, false
 	}
 
@@ -291,6 +330,11 @@ tbrep_step_emit_cylinder_face :: proc(
 	}
 	ref, r_ok := tbrep_step_ortho_unit(surf.frame.x_dir, axis)
 	if !r_ok {
+		return 0, false
+	}
+	// Refuse cylinders with inner/hole trim loops: this writer only emits the
+	// unperforated seam-slit cylinder surface.
+	if len(face.loops) != 1 || !face.loops[0].is_outer {
 		return 0, false
 	}
 	u_span := face.u_max - face.u_min
@@ -367,6 +411,19 @@ tbrep_step_emit_sphere_face :: proc(
 	center := surf.frame.origin
 	radius := surf.radius
 	if !tbrep_step_finite3(center) || !tbrep_step_positive(radius) {
+		return 0, false
+	}
+	// Refuse partial/trimmed spheres: the seam-slit writer always emits a full ball.
+	u_span := face.u_max - face.u_min
+	if !tbrep_step_finite(u_span) || math.abs(u_span - TBREP_STEP_TWO_PI) > TBREP_STEP_U_SPAN_TOL {
+		return 0, false
+	}
+	if !tbrep_step_finite(face.v_min) || !tbrep_step_finite(face.v_max) ||
+	   math.abs(face.v_min + math.PI*0.5) > TBREP_STEP_U_SPAN_TOL ||
+	   math.abs(face.v_max - math.PI*0.5) > TBREP_STEP_U_SPAN_TOL {
+		return 0, false
+	}
+	if len(face.loops) > 1 || (len(face.loops) == 1 && !face.loops[0].is_outer) {
 		return 0, false
 	}
 	axis, a_ok := tbrep_step_unit(surf.frame.z_dir)

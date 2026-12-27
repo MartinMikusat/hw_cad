@@ -55,6 +55,24 @@ nbb_clone_uv_ring :: proc(src: [][2]f64, alloc: mem.Allocator) -> [][2]f64 {
 	return dst
 }
 
+@(private = "file")
+nbb_knots_sane :: proc(knots: []f64) -> bool {
+	if len(knots) == 0 {
+		return false
+	}
+	prev := knots[0]
+	if !nbb_finite(prev) {
+		return false
+	}
+	for k in knots[1:] {
+		if !nbb_finite(k) || k < prev {
+			return false
+		}
+		prev = k
+	}
+	return true
+}
+
 // Structural validation shared by the add / tessellate entry points. Rejects
 // nil-sized control nets, malformed knot vectors, non-positive rational weights
 // and non-finite geometry instead of letting a downstream kernel trip on it.
@@ -64,7 +82,7 @@ nbb_surface_valid :: proc(surf: ^nurbs.Surface) -> bool {
 		return false
 	}
 	du, dv := surf.deg_u, surf.deg_v
-	if du < 0 || dv < 0 {
+	if du < 0 || dv < 0 || du > nurbs.MAX_DEGREE || dv > nurbs.MAX_DEGREE {
 		return false
 	}
 	nu, nv := surf.nu, surf.nv
@@ -77,21 +95,14 @@ nbb_surface_valid :: proc(surf: ^nurbs.Surface) -> bool {
 	if len(surf.knots_u) != nu + du + 1 || len(surf.knots_v) != nv + dv + 1 {
 		return false
 	}
+	if !nbb_knots_sane(surf.knots_u) || !nbb_knots_sane(surf.knots_v) {
+		return false
+	}
 	if len(surf.weights) > 0 && len(surf.weights) != nu * nv {
 		return false
 	}
 	for p in surf.ctrl {
 		if !nbb_finite3(p) {
-			return false
-		}
-	}
-	for k in surf.knots_u {
-		if !nbb_finite(k) {
-			return false
-		}
-	}
-	for k in surf.knots_v {
-		if !nbb_finite(k) {
 			return false
 		}
 	}
@@ -143,20 +154,36 @@ nbb_point_in_ring :: proc(ring: [][2]f64, p: [2]f64) -> bool {
 }
 
 // A UV point is retained when it lies inside some outer loop and outside every
-// hole loop; a face without outer loops keeps nothing.
+// hole loop; a face without outer loops keeps nothing. Precomputed loop bboxes
+// skip ray-casting for loops far from `uv`.
 @(private = "file")
-nbb_uv_in_trim :: proc(loops: []TBRep_Loop, uv: [2]f64) -> bool {
+nbb_uv_in_trim_bbox :: proc(loops: []TBRep_Loop, bboxes: [][4]f64, uv: [2]f64) -> bool {
 	in_outer := false
-	for lp in loops {
-		if lp.is_outer && nbb_point_in_ring(lp.uv_pts, uv) {
+	for lp, i in loops {
+		if !lp.is_outer {
+			continue
+		}
+		bb := bboxes[i]
+		if uv[0] < bb[0] || uv[0] > bb[1] || uv[1] < bb[2] || uv[1] > bb[3] {
+			continue
+		}
+		if nbb_point_in_ring(lp.uv_pts, uv) {
 			in_outer = true
+			break
 		}
 	}
 	if !in_outer {
 		return false
 	}
-	for lp in loops {
-		if !lp.is_outer && nbb_point_in_ring(lp.uv_pts, uv) {
+	for lp, i in loops {
+		if lp.is_outer {
+			continue
+		}
+		bb := bboxes[i]
+		if uv[0] < bb[0] || uv[0] > bb[1] || uv[1] < bb[2] || uv[1] > bb[3] {
+			continue
+		}
+		if nbb_point_in_ring(lp.uv_pts, uv) {
 			return false
 		}
 	}
@@ -235,21 +262,26 @@ tbrep_add_nurbs_face :: proc(
 		}
 	}
 
-	// Parameter bounds: from the trim loop when given, otherwise the full knot domain.
-	u_min, u_max, v_min, v_max: f64
+	// Parameter bounds: always intersect trim loop bounds with the active knot
+	// domain so out-of-domain parameters cannot silently clamp and pancake.
+	du0, du1, dok_u := nbb_knot_domain(surf.knots_u, surf.deg_u)
+	dv0, dv1, dok_v := nbb_knot_domain(surf.knots_v, surf.deg_v)
+	if !dok_u || !dok_v {
+		return false
+	}
+	u_min, u_max, v_min, v_max := du0, du1, dv0, dv1
 	if len(outer_uv) > 0 {
 		bu0, bu1, bv0, bv1, bok := nbb_uv_bounds(outer_uv)
 		if !bok {
 			return false
 		}
-		u_min, u_max, v_min, v_max = bu0, bu1, bv0, bv1
-	} else {
-		du0, du1, dok_u := nbb_knot_domain(surf.knots_u, surf.deg_u)
-		dv0, dv1, dok_v := nbb_knot_domain(surf.knots_v, surf.deg_v)
-		if !dok_u || !dok_v {
+		u_min = max(bu0, du0)
+		u_max = min(bu1, du1)
+		v_min = max(bv0, dv0)
+		v_max = min(bv1, dv1)
+		if !(u_max > u_min) || !(v_max > v_min) {
 			return false
 		}
-		u_min, u_max, v_min, v_max = du0, du1, dv0, dv1
 	}
 
 	// Deep clone: the clone owns its slices under `alloc` and records `alloc`, which
@@ -276,19 +308,25 @@ tbrep_add_nurbs_face :: proc(
 		return false
 	}
 
+	// Resolve face_id before loop ids so faces using the default id=0 get unique
+	// deterministic loop provenance.
+	face_id := id
+	if face_id == 0 {
+		face_id = ir.Entity_Id(ir.hash64_mix(u64(len(s.faces)) ~ ir.hash64_string(s.name)))
+	}
+
 	outer_src := outer_uv
-	implicit := make([][2]f64, 4, alloc)
+	implicit_buf: [4][2]f64
 	if len(outer_uv) == 0 {
 		// Implicit rectangular loop, CCW in (u, v).
-		implicit[0] = [2]f64{u_min, v_min}
-		implicit[1] = [2]f64{u_max, v_min}
-		implicit[2] = [2]f64{u_max, v_max}
-		implicit[3] = [2]f64{u_min, v_max}
-		outer_src = implicit[:]
+		implicit_buf[0] = [2]f64{u_min, v_min}
+		implicit_buf[1] = [2]f64{u_max, v_min}
+		implicit_buf[2] = [2]f64{u_max, v_max}
+		implicit_buf[3] = [2]f64{u_min, v_max}
+		outer_src = implicit_buf[:]
 	}
 	outer_copy := nbb_clone_uv_ring(outer_src, alloc)
 	if outer_copy == nil {
-		delete(implicit, alloc)
 		delete(loops, alloc)
 		nurbs.surface_destroy(&clone)
 		return false
@@ -296,7 +334,7 @@ tbrep_add_nurbs_face :: proc(
 	loops[0] = TBRep_Loop{
 		uv_pts    = outer_copy,
 		is_outer  = true,
-		entity_id = ir.Entity_Id(ir.hash64_mix(u64(id) ~ 0x101)),
+		entity_id = ir.Entity_Id(ir.hash64_mix(u64(face_id) ~ 0x101)),
 	}
 	for h, hi in hole_uvs {
 		hcopy := nbb_clone_uv_ring(h, alloc)
@@ -305,17 +343,15 @@ tbrep_add_nurbs_face :: proc(
 				delete(loops[k].uv_pts, alloc)
 			}
 			delete(loops, alloc)
-			delete(implicit, alloc)
 			nurbs.surface_destroy(&clone)
 			return false
 		}
 		loops[1 + hi] = TBRep_Loop{
 			uv_pts    = hcopy,
 			is_outer  = false,
-			entity_id = ir.Entity_Id(ir.hash64_mix(u64(id) ~ u64(0x200 + hi))),
+			entity_id = ir.Entity_Id(ir.hash64_mix(u64(face_id) ~ u64(0x200 + hi))),
 		}
 	}
-	delete(implicit, alloc) // outer_copy is the durable owner of the implicit ring
 
 	if cap(s.nurbs_surfaces) == 0 {
 		s.nurbs_surfaces = make([dynamic]nurbs.Surface, 0, 4, alloc)
@@ -323,10 +359,6 @@ tbrep_add_nurbs_face :: proc(
 	nurbs_index := len(s.nurbs_surfaces)
 	append(&s.nurbs_surfaces, clone)
 
-	face_id := id
-	if face_id == 0 {
-		face_id = ir.Entity_Id(ir.hash64_mix(u64(len(s.faces)) ~ ir.hash64_string(s.name)))
-	}
 	if cap(s.faces) == 0 {
 		s.faces = make([dynamic]TBRep_Face, 0, 8, alloc)
 	}
@@ -403,19 +435,39 @@ tbrep_tessellate_nurbs_face :: proc(
 	for j in 0 ..< nv {
 		grid_v[j] = face.v_min + dv_step * f64(j)
 	}
+	// Snap final grid coordinates to exact domain bounds (avoids ULP overshoot).
+	grid_u[nu - 1] = face.u_max
+	grid_v[nv - 1] = face.v_max
 
+	// `nbb_surface_valid` already verified degree <= MAX_DEGREE, lengths and knot
+	// monotonicity, so the unchecked kernel skips redundant per-sample scans.
 	for i in 0 ..< nu {
 		for j in 0 ..< nv {
-			smp, err := nurbs.surface_eval_sample(surf, grid_u[i], grid_v[j])
-			if err != .None {
-				return nil, false
-			}
+			smp, err := nurbs.surface_eval_sample_unchecked(surf, grid_u[i], grid_v[j])
 			k := i * nv + j
-			if nbb_finite3(smp.pos) {
+			if err == .None && nbb_finite3(smp.pos) {
 				pts[k] = smp.pos
 				live[k] = true
 			}
 		}
+	}
+
+	// Precompute per-loop UV bounding boxes once before scanning cells.
+	loop_bboxes := make([][4]f64, len(face.loops), context.temp_allocator)
+	for lp, li in face.loops {
+		if len(lp.uv_pts) == 0 {
+			loop_bboxes[li] = {1, 0, 1, 0}
+			continue
+		}
+		bu0, bu1 := lp.uv_pts[0][0], lp.uv_pts[0][0]
+		bv0, bv1 := lp.uv_pts[0][1], lp.uv_pts[0][1]
+		for p in lp.uv_pts[1:] {
+			bu0 = min(bu0, p[0])
+			bu1 = max(bu1, p[0])
+			bv0 = min(bv0, p[1])
+			bv1 = max(bv1, p[1])
+		}
+		loop_bboxes[li] = {bu0, bu1, bv0, bv1}
 	}
 
 	out := make([dynamic][3][3]f32, 0, u_segs * v_segs * 2, allocator)
@@ -425,7 +477,7 @@ tbrep_tessellate_nurbs_face :: proc(
 	for i in 0 ..< u_segs {
 		for j in 0 ..< v_segs {
 			cuv := [2]f64{(grid_u[i] + grid_u[i + 1]) * 0.5, (grid_v[j] + grid_v[j + 1]) * 0.5}
-			if !nbb_uv_in_trim(face.loops, cuv) {
+			if !nbb_uv_in_trim_bbox(face.loops, loop_bboxes, cuv) {
 				continue
 			}
 			k00 := i * nv + j
@@ -439,12 +491,13 @@ tbrep_tessellate_nurbs_face :: proc(
 			p10 := nbb_to_f32_3(pts[k10])
 			p01 := nbb_to_f32_3(pts[k01])
 			p11 := nbb_to_f32_3(pts[k11])
-			if face.same_sense {
-				append(&out, [3][3]f32{p00, p10, p11})
-				append(&out, [3][3]f32{p00, p11, p01})
-			} else {
-				append(&out, [3][3]f32{p00, p11, p10})
-				append(&out, [3][3]f32{p00, p01, p11})
+			t0 := [3][3]f32{p00, p10, p11} if face.same_sense else [3][3]f32{p00, p11, p10}
+			t1 := [3][3]f32{p00, p11, p01} if face.same_sense else [3][3]f32{p00, p01, p11}
+			if nbb_tri_area2(t0) > 1e-24 {
+				append(&out, t0)
+			}
+			if nbb_tri_area2(t1) > 1e-24 {
+				append(&out, t1)
 			}
 		}
 	}
@@ -453,6 +506,20 @@ tbrep_tessellate_nurbs_face :: proc(
 		return nil, false
 	}
 	return out[:], true
+}
+
+@(private = "file")
+nbb_tri_area2 :: proc(t: [3][3]f32) -> f64 {
+	e1x := f64(t[1][0] - t[0][0])
+	e1y := f64(t[1][1] - t[0][1])
+	e1z := f64(t[1][2] - t[0][2])
+	e2x := f64(t[2][0] - t[0][0])
+	e2y := f64(t[2][1] - t[0][1])
+	e2z := f64(t[2][2] - t[0][2])
+	cx := e1y*e2z - e1z*e2y
+	cy := e1z*e2x - e1x*e2z
+	cz := e1x*e2y - e1y*e2x
+	return cx*cx + cy*cy + cz*cz
 }
 
 @(private = "file")

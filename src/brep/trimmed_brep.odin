@@ -184,11 +184,16 @@ tbrep_add_plane_face :: proc(
 		}
 	}
 
+	face_id := id
+	if face_id == 0 {
+		face_id = ir.Entity_Id(ir.hash64_mix(u64(len(s.faces)) ~ ir.hash64_string(s.name)))
+	}
+
 	alloc := s.allocator
 	loops := make([]TBRep_Loop, 1 + len(hole_uvs), alloc)
 	outer_copy := make([][2]f64, len(outer_uv), alloc)
 	copy(outer_copy, outer_uv)
-	loops[0] = TBRep_Loop{uv_pts = outer_copy, is_outer = true, entity_id = ir.Entity_Id(ir.hash64_mix(u64(id) ~ 0x101))}
+	loops[0] = TBRep_Loop{uv_pts = outer_copy, is_outer = true, entity_id = ir.Entity_Id(ir.hash64_mix(u64(face_id) ~ 0x101))}
 
 	u_min, u_max := outer_uv[0][0], outer_uv[0][0]
 	v_min, v_max := outer_uv[0][1], outer_uv[0][1]
@@ -204,14 +209,10 @@ tbrep_add_plane_face :: proc(
 		loops[1 + hi] = TBRep_Loop{
 			uv_pts    = hcopy,
 			is_outer  = false,
-			entity_id = ir.Entity_Id(ir.hash64_mix(u64(id) ~ u64(0x200 + hi))),
+			entity_id = ir.Entity_Id(ir.hash64_mix(u64(face_id) ~ u64(0x200 + hi))),
 		}
 	}
 
-	face_id := id
-	if face_id == 0 {
-		face_id = ir.Entity_Id(ir.hash64_mix(u64(len(s.faces)) ~ ir.hash64_string(s.name)))
-	}
 	append(&s.faces, TBRep_Face{
 		id          = face_id,
 		surf_kind   = .Analytic,
@@ -255,12 +256,12 @@ tbrep_add_cylinder_face :: proc(
 	rect[1] = {u_span, 0}
 	rect[2] = {u_span, height}
 	rect[3] = {0, height}
-	loops := make([]TBRep_Loop, 1, alloc)
-	loops[0] = TBRep_Loop{uv_pts = rect, is_outer = true, entity_id = ir.Entity_Id(ir.hash64_mix(u64(id) ~ 0x301))}
 	face_id := id
 	if face_id == 0 {
 		face_id = ir.Entity_Id(ir.hash64_mix(u64(len(s.faces)) ~ ir.hash64_string(s.name)))
 	}
+	loops := make([]TBRep_Loop, 1, alloc)
+	loops[0] = TBRep_Loop{uv_pts = rect, is_outer = true, entity_id = ir.Entity_Id(ir.hash64_mix(u64(face_id) ~ 0x301))}
 	append(&s.faces, TBRep_Face{
 		id          = face_id,
 		surf_kind   = .Analytic,
@@ -298,12 +299,12 @@ tbrep_add_sphere_face :: proc(
 	rect[1] = {2.0 * math.PI, -math.PI * 0.5}
 	rect[2] = {2.0 * math.PI, math.PI * 0.5}
 	rect[3] = {0, math.PI * 0.5}
-	loops := make([]TBRep_Loop, 1, alloc)
-	loops[0] = TBRep_Loop{uv_pts = rect, is_outer = true, entity_id = ir.Entity_Id(ir.hash64_mix(u64(id) ~ 0x401))}
 	face_id := id
 	if face_id == 0 {
 		face_id = ir.Entity_Id(ir.hash64_mix(u64(len(s.faces)) ~ ir.hash64_string(s.name)))
 	}
+	loops := make([]TBRep_Loop, 1, alloc)
+	loops[0] = TBRep_Loop{uv_pts = rect, is_outer = true, entity_id = ir.Entity_Id(ir.hash64_mix(u64(face_id) ~ 0x401))}
 	append(&s.faces, TBRep_Face{
 		id          = face_id,
 		surf_kind   = .Analytic,
@@ -426,13 +427,19 @@ tbrep_orient_append :: proc(out: ^[dynamic][3][3]f32, a, b, c, target_n: [3]f64)
 	e1 := [3]f64{b[0] - a[0], b[1] - a[1], b[2] - a[2]}
 	e2 := [3]f64{c[0] - a[0], c[1] - a[1], c[2] - a[2]}
 	n := tbrep_cross3(e1, e2)
-	if tbrep_dot3(n, n) <= 1e-24 {
+	n2 := tbrep_dot3(n, n)
+	if n2 <= 1e-24 {
+		return
+	}
+	dn := tbrep_dot3(n, target_n)
+	// Reject sliver triangles whose normal is rounding-noise dominated.
+	if math.abs(dn) <= 1e-12*math.sqrt(n2) {
 		return
 	}
 	v0 := [3]f32{f32(a[0]), f32(a[1]), f32(a[2])}
 	v1 := [3]f32{f32(b[0]), f32(b[1]), f32(b[2])}
 	v2 := [3]f32{f32(c[0]), f32(c[1]), f32(c[2])}
-	if tbrep_dot3(n, target_n) < 0 {
+	if dn < 0 {
 		append(out, [3][3]f32{v0, v2, v1})
 	} else {
 		append(out, [3][3]f32{v0, v1, v2})
@@ -550,11 +557,17 @@ tbrep_cut_plane :: proc(
 
 	// Cut plane basis for synthesizing cap face.
 	ref := [3]f64{1, 0, 0} if math.abs(n[0]) < 0.9 else [3]f64{0, 1, 0}
-	cap_x, _ := tbrep_norm3(tbrep_cross3(ref, n))
+	cap_x, cap_ok := tbrep_norm3(tbrep_cross3(ref, n))
+	if !cap_ok {
+		tbrep_destroy(&out)
+		return {}, false
+	}
 	cap_n := [3]f64{-n[0], -n[1], -n[2]} // outward normal points out of kept half
 	cap_y := tbrep_cross3(cap_n, cap_x)
 
 	cut_pts := make([dynamic][3]f64, 0, 16, context.temp_allocator)
+	defer delete(cut_pts)
+	has_coplanar_cap := false
 
 	for &f in s.faces {
 		if f.surf_kind != .Analytic || f.analytic.kind != .Plane || len(f.loops) == 0 {
@@ -578,15 +591,23 @@ tbrep_cut_plane :: proc(
 				return {}, false
 			}
 			holes := make([][][2]f64, len(f.loops) - 1, context.temp_allocator)
+			defer delete(holes, context.temp_allocator)
 			for hi in 1 ..< len(f.loops) {
 				holes[hi - 1] = f.loops[hi].uv_pts
 			}
-			tbrep_add_plane_face(&out, fr.origin, fr.x_dir, fr.z_dir, f.loops[0].uv_pts, holes, f.same_sense, f.id)
+			if !tbrep_add_plane_face(&out, fr.origin, fr.x_dir, fr.z_dir, f.loops[0].uv_pts, holes, f.same_sense, f.id) {
+				tbrep_destroy(&out)
+				return {}, false
+			}
 			continue
 		}
 		fr := f.analytic.frame
 		ring := f.loops[0].uv_pts
 		clipped := make([dynamic][2]f64, 0, len(ring) + 2, context.temp_allocator)
+		defer delete(clipped)
+		face_cuts := make([dynamic][3]f64, 0, 4, context.temp_allocator)
+		defer delete(face_cuts)
+		all_on_plane := true
 		for i in 0 ..< len(ring) {
 			j := (i + 1) % len(ring)
 			a2, b2 := ring[i], ring[j]
@@ -594,25 +615,32 @@ tbrep_cut_plane :: proc(
 			b3 := fr.origin + b2[0] * fr.x_dir + b2[1] * fr.y_dir
 			da := tbrep_dot3(a3 - origin, n)
 			db := tbrep_dot3(b3 - origin, n)
+			if math.abs(da) > 1e-9 {
+				all_on_plane = false
+			}
 			in_a := da >= -1e-9
 			in_b := db >= -1e-9
 			if in_a {
 				append(&clipped, a2)
 				if math.abs(da) <= 1e-9 {
-					append(&cut_pts, a3)
+					append(&face_cuts, a3)
 				}
 			}
 			if in_a != in_b {
-				tt := da / (da - db)
-				p2 := [2]f64{a2[0] + tt * (b2[0] - a2[0]), a2[1] + tt * (b2[1] - a2[1])}
-				p3 := a3 + tt * (b3 - a3)
-				append(&clipped, p2)
-				append(&cut_pts, p3)
+				denom := da - db
+				if math.abs(denom) > 1e-12 {
+					tt := clamp(da / denom, 0.0, 1.0)
+					p2 := [2]f64{a2[0] + tt * (b2[0] - a2[0]), a2[1] + tt * (b2[1] - a2[1])}
+					p3 := a3 + tt * (b3 - a3)
+					append(&clipped, p2)
+					append(&face_cuts, p3)
+				}
 			}
 		}
 		// Deduplicate consecutive identical points so a face grazing the cut plane along
 		// a single edge does not survive as a degenerate zero-area face.
 		dedup := make([dynamic][2]f64, 0, len(clipped), context.temp_allocator)
+		defer delete(dedup)
 		for p in clipped {
 			if len(dedup) > 0 {
 				du := p[0] - dedup[len(dedup) - 1][0]
@@ -633,12 +661,29 @@ tbrep_cut_plane :: proc(
 			}
 		}
 		if len(dedup) >= 3 {
-			tbrep_add_plane_face(&out, fr.origin, fr.x_dir, fr.z_dir, dedup[:], nil, f.same_sense, f.id)
+			if !tbrep_add_plane_face(&out, fr.origin, fr.x_dir, fr.z_dir, dedup[:], nil, f.same_sense, f.id) {
+				tbrep_destroy(&out)
+				return {}, false
+			}
+			// Only contribute cap vertices from surviving non-coplanar faces so a
+			// coincident face or dropped grazing sliver never corrupts the cap.
+			if all_on_plane {
+				sign := 1.0 if f.same_sense else -1.0
+				face_n := [3]f64{fr.z_dir[0] * sign, fr.z_dir[1] * sign, fr.z_dir[2] * sign}
+				if tbrep_dot3(face_n, cap_n) > 1.0 - 1e-6 {
+					has_coplanar_cap = true
+				}
+			} else {
+				for p3 in face_cuts {
+					append(&cut_pts, p3)
+				}
+			}
 		}
 	}
 
 	// Deduplicate cut-plane intersection points and order CCW around centroid for convex cap.
 	uniq := make([dynamic][2]f64, 0, len(cut_pts), context.temp_allocator)
+	defer delete(uniq)
 	for p3 in cut_pts {
 		rel := p3 - origin
 		u := tbrep_dot3(rel, cap_x)
@@ -655,7 +700,7 @@ tbrep_cut_plane :: proc(
 			append(&uniq, [2]f64{u, v})
 		}
 	}
-	if len(uniq) >= 3 {
+	if !has_coplanar_cap && len(uniq) >= 3 {
 		cu, cv := 0.0, 0.0
 		for q in uniq {
 			cu += q[0]
@@ -663,18 +708,31 @@ tbrep_cut_plane :: proc(
 		}
 		cu /= f64(len(uniq))
 		cv /= f64(len(uniq))
-		// Insertion sort by polar angle around centroid (small cap vertex counts).
+		// Precompute polar angles once instead of calling atan2 per comparison.
+		angles := make([]f64, len(uniq), context.temp_allocator)
+		defer delete(angles, context.temp_allocator)
+		for q, i in uniq {
+			angles[i] = math.atan2(q[1] - cv, q[0] - cu)
+		}
 		for i := 1; i < len(uniq); i += 1 {
 			key := uniq[i]
-			ka := math.atan2(key[1] - cv, key[0] - cu)
+			ka := angles[i]
 			j := i - 1
-			for j >= 0 && math.atan2(uniq[j][1] - cv, uniq[j][0] - cu) > ka {
+			for j >= 0 && angles[j] > ka {
 				uniq[j + 1] = uniq[j]
+				angles[j + 1] = angles[j]
 				j -= 1
 			}
 			uniq[j + 1] = key
+			angles[j + 1] = ka
 		}
-		tbrep_add_plane_face(&out, origin, cap_x, cap_n, uniq[:], nil, true, ir.Entity_Id(ir.hash64_string("cut_cap")))
+		cap_seed := ir.hash64_string("cut_cap") ~ ir.hash64_string(s.name) ~ u64(len(out.faces))
+		cap_seed = ir.hash64_mix(cap_seed ~ transmute(u64)origin[0] ~ transmute(u64)origin[1] ~ transmute(u64)origin[2])
+		cap_seed = ir.hash64_mix(cap_seed ~ transmute(u64)cap_n[0] ~ transmute(u64)cap_n[1] ~ transmute(u64)cap_n[2])
+		if !tbrep_add_plane_face(&out, origin, cap_x, cap_n, uniq[:], nil, true, ir.Entity_Id(cap_seed)) {
+			tbrep_destroy(&out)
+			return {}, false
+		}
 	}
 	if len(out.faces) == 0 {
 		tbrep_destroy(&out)
