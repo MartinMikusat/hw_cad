@@ -14,6 +14,7 @@ import "hwcad:mcp"
 import "hwcad:mesh"
 import "hwcad:nurbs"
 import "hwcad:render"
+import "hwcad:sketch2d"
 import "hwcad:step_brep"
 import p21 "hwcad:step_p21"
 
@@ -29,6 +30,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad step-to-stl <in.step> <out.stl> [--res N]")
 	fmt.println("  hw_cad nurbs-info <file.step>")
 	fmt.println("  hw_cad asm-tree <file.step> [--limit N]")
+	fmt.println("  hw_cad pmi <file.step>")
 	fmt.println("  hw_cad eval <in.hwcad> [--stl out.stl] [--obj out.obj] [--glb out.glb] [--3mf out.3mf] [--step out.step] [--svg out.svg] [--hwcb out.hwcb]")
 	fmt.println("  hw_cad export-step <in.stl> <out.step> [--name PART]")
 	fmt.println("  hw_cad export-glb <in.stl|in.obj> <out.glb> [--flat]")
@@ -38,6 +40,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad repair <in.stl|in.obj> [out.stl]")
 	fmt.println("  hw_cad mass <in.stl|in.obj> [--material pla|petg|abs|pa12|al6061|steel|brass|ti]")
 	fmt.println("  hw_cad drawing <in.stl|in.obj> <out.svg> [--title T] [--part P]")
+	fmt.println("  hw_cad slice <in.stl|in.obj> --z MM [--dxf out.dxf] | --layer-height MM")
 	fmt.println("  hw_cad interference <a.stl> <b.stl> [--dx N] [--dy N] [--dz N]")
 	fmt.println("  hw_cad snapshot <file.stl> <out.png> [--width N] [--height N] [--mode studio|normal|overhang] [--az DEG] [--el DEG]")
 	fmt.println("  hw_cad convert <in.hwcad|in.hwcb> <out.hwcb|out.hwcad>")
@@ -483,6 +486,32 @@ cmd_nurbs_info :: proc(args: []string) -> int {
 	return 0
 }
 
+cmd_pmi :: proc(args: []string) -> int {
+	if len(args) < 1 { fmt.eprintln("usage: hw_cad pmi <file.step>"); return 2 }
+	data, err := os.read_entire_file_from_path(args[0], context.allocator)
+	if err != nil { fmt.eprintln("error: read failed:", err); return 1 }
+	defer delete(data)
+	f: p21.File
+	perr := p21.parse(data, &f)
+	if perr.message != "" { fmt.eprintf("error: line %d: %s\n", perr.line, perr.message); return 1 }
+	defer p21.file_destroy(&f)
+	sum := step_brep.summarize(&f)
+	ps := step_brep.extract_pmi_summary(&f, sum.length_scale_mm)
+	defer step_brep.pmi_summary_destroy(&ps)
+	fmt.printf("PMI: %s (scale_mm=%g)\n", args[0], sum.length_scale_mm)
+	fmt.printf("  total=%d gdt=%d dim=%d datums=%d tightest_mm=%.4f\n",
+		len(ps.entries), ps.gdt_count, ps.dim_count, ps.datum_count, ps.tightest_mm)
+	for i := 0; i < len(ps.entries) && i < 12; i += 1 {
+		e := ps.entries[i]
+		if e.has_value {
+			fmt.printf("  #%d %v %q = %.4f mm\n", e.entity_id, e.kind, e.name, e.value_mm)
+		} else {
+			fmt.printf("  #%d %v %q\n", e.entity_id, e.kind, e.name)
+		}
+	}
+	return 0
+}
+
 cmd_asm_tree :: proc(args: []string) -> int {
 	if len(args) < 1 { fmt.eprintln("usage: hw_cad asm-tree <file.step> [--limit N]"); return 2 }
 	limit := 50
@@ -503,6 +532,57 @@ cmd_asm_tree :: proc(args: []string) -> int {
 	fmt.printf("Assembly occurrences: %d (showing up to %d)\n", len(insts), limit)
 	for i := 0; i < len(insts) && i < limit; i += 1 {
 		fmt.printf("  #%d %q relating=#%d related=#%d\n", insts[i].occ_id, insts[i].name, insts[i].relating_pd, insts[i].related_pd)
+	}
+	return 0
+}
+
+cmd_slice :: proc(args: []string) -> int {
+	if len(args) < 1 { fmt.eprintln("usage: hw_cad slice <in.stl|in.obj> --z MM [--dxf out.dxf] | --layer-height MM"); return 2 }
+	has_z := false
+	z_mm := 0.0
+	layer_h := 0.0
+	dxf_out := ""
+	for i := 1; i + 1 < len(args); i += 1 {
+		switch args[i] {
+		case "--z":            z_mm, _ = strconv.parse_f64(args[i + 1]); has_z = true; i += 1
+		case "--layer-height": layer_h, _ = strconv.parse_f64(args[i + 1]); i += 1
+		case "--dxf":          dxf_out = args[i + 1]; i += 1
+		}
+	}
+	lower := strings.to_lower(args[0], context.temp_allocator)
+	m: mesh.Tri_Mesh
+	msg: string
+	ok: bool
+	if strings.has_suffix(lower, ".obj") {
+		m, msg, ok = mesh.obj_load_file(args[0], context.allocator, false)
+	} else {
+		m, msg, ok = mesh.stl_load_file(args[0], context.allocator, false)
+	}
+	if !ok { fmt.eprintln("error:", msg); return 1 }
+	defer mesh.mesh_destroy(&m)
+	if layer_h > 0 {
+		layers := brep.slice_stack_z(&m, layer_h)
+		defer {
+			for &sr in layers { brep.slice_result_destroy(&sr) }
+			delete(layers)
+		}
+		max_area := 0.0
+		for &sr in layers {
+			if sr.area_mm2 > max_area { max_area = sr.area_mm2 }
+		}
+		fmt.printf("slice-stack: %s -> %d layers at %.3f mm (max_area=%.2f mm^2)\n", args[0], len(layers), layer_h, max_area)
+		return 0
+	}
+	if !has_z { z_mm = f64(m.bounds_min[2] + m.bounds_max[2]) * 0.5 }
+	sr, sok := brep.slice_mesh_z(&m, z_mm)
+	if !sok { fmt.eprintln("error: plane did not intersect mesh"); return 1 }
+	defer brep.slice_result_destroy(&sr)
+	fmt.printf("slice: %s at z=%.3f mm -> %d loops, area=%.3f mm^2\n", args[0], z_mm, len(sr.loops), sr.area_mm2)
+	if len(dxf_out) > 0 {
+		dxf := sketch2d.export_dxf_ascii(sr.loops, "SLICE", true)
+		defer delete(dxf)
+		if werr := os.write_entire_file_from_string(dxf_out, dxf); werr != nil { fmt.eprintln("error:", werr); return 1 }
+		fmt.printf("  wrote DXF: %s\n", dxf_out)
 	}
 	return 0
 }
@@ -818,6 +898,8 @@ main :: proc() {
 		code = cmd_nurbs_info(os.args[2:])
 	case "asm-tree":
 		code = cmd_asm_tree(os.args[2:])
+	case "pmi":
+		code = cmd_pmi(os.args[2:])
 	case "eval":
 		code = cmd_eval(os.args[2:])
 	case "export-step":
@@ -836,6 +918,8 @@ main :: proc() {
 		code = cmd_mass(os.args[2:])
 	case "drawing":
 		code = cmd_drawing(os.args[2:])
+	case "slice":
+		code = cmd_slice(os.args[2:])
 	case "interference":
 		code = cmd_interference(os.args[2:])
 	case "mcp":
