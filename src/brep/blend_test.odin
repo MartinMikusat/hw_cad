@@ -135,15 +135,69 @@ test_blend_chamfer :: proc(t: ^testing.T) {
 	doc: ir.Document
 	ir.document_init(&doc, "bevel")
 	defer ir.document_destroy(&doc)
-	m, mesh_err := make_box_all_edges_chamfer_mesh(&doc, "chamfer", 2, 3, 4, 0.25, {-2, 1, 3})
+	origin, size, setback := [3]f64{-2, 1, 3}, [3]f64{2, 3, 4}, 0.25
+	m, mesh_err := make_box_all_edges_chamfer_mesh(&doc, "chamfer", size[0], size[1], size[2], setback, origin)
 	defer mesh.mesh_destroy(&m)
 	testing.expect_value(t, mesh_err.kind, ir.Error_Kind.None)
-	testing.expect_value(t, len(m.vx), 24)
-	testing.expect_value(t, m.tri_count, 44)
+	// Three axis poles per corner plus one triple point, three bevel strips and
+	// three corner triangles: 8*(3 + 3) + 12*2 + 6*2 = 60 triangles.
+	testing.expect_value(t, len(m.vx), 32)
+	testing.expect_value(t, m.tri_count, 60)
 	testing.expect(t, mesh.mesh_check_watertight(&m))
-	mp := box_all_edges_chamfer_mass_props(2, 3, 4, 0.25)
+
+	// Independent analytic chamfer solid: core, six slabs, twelve quarter
+	// prisms of cross-section setback^2/2 and eight corner regions of
+	// setback^3/4 bounded by the three bevel planes.
+	x, y, z, r := size[0] - 2*setback, size[1] - 2*setback, size[2] - 2*setback, setback
+	want_volume := x*y*z + 2*r*(x*y + y*z + z*x) + 2*r*r*(x + y + z) + 2*r*r*r
+	want_area := 2*(x*y + y*z + z*x) + math.sqrt(2.0)*r*4*(x + y + z) + 6*math.sqrt(2.0)*r*r
+	mp := box_all_edges_chamfer_mass_props(size[0], size[1], size[2], setback, origin)
+	testing.expect(t, math.abs(mp.volume_mm3 - want_volume) < 1e-12)
+	testing.expect(t, math.abs(mp.surface_area_mm2 - want_area) < 1e-12)
+	testing.expect(t, math.abs(want_volume - 22.96875) < 1e-12)
+	for v, i in mp.centroid {
+		testing.expect(t, math.abs(v - (origin[i] + size[i]/2)) < 1e-12)
+		testing.expect(t, mp.bmin[i] == origin[i] && mp.bmax[i] == origin[i] + size[i])
+	}
 	testing.expect(t, math.abs(m.volume_mm3 - mp.volume_mm3) < 1e-12)
 	testing.expect(t, math.abs(m.surface_area_mm2 - mp.surface_area_mm2) < 1e-12)
+
+	// The bevel planes of a corner are d_a + d_b = r from the outer box corner,
+	// so their triple point lies exactly r/2 inside every adjacent face and each
+	// of the twelve half-spaces is touched with zero signed error.
+	box := Box_Fillet_Solid{origin, size, setback}
+	for corner in 0 ..< 8 {
+		sign := [3]f64{blend_sign(corner, 0), blend_sign(corner, 1), blend_sign(corner, 2)}
+		apex := blend_center(box, corner) + sign*(setback*0.5)
+		depth: [3]f64
+		for axis in 0 ..< 3 {
+			face := origin[axis] + (size[axis] if sign[axis] > 0 else 0.0)
+			depth[axis] = sign[axis]*(face - apex[axis])
+			testing.expect(t, math.abs(depth[axis] - setback/2) < 1e-12)
+		}
+		for pair in 0 ..< 3 {
+			testing.expect(t, math.abs(depth[pair] + depth[(pair + 1)%3] - setback) < 1e-12)
+		}
+		found := false
+		for i in 0 ..< len(m.vx) {
+			if math.abs(f64(m.vx[i]) - apex[0]) < 1e-6 && math.abs(f64(m.vy[i]) - apex[1]) < 1e-6 &&
+			   math.abs(f64(m.vz[i]) - apex[2]) < 1e-6 {
+				found = true
+				break
+			}
+		}
+		testing.expect(t, found, "chamfer corner triple point must be a mesh vertex")
+	}
+
+	// A circular blend has one radius, so an asymmetric pair must be rejected.
+	circular, circular_err := blend_patch({}, {0, 0, 1}, {1, 0, 0}, {0, 1, 0}, 1, 2, 4, true, context.allocator)
+	nurbs.surface_destroy(&circular)
+	testing.expect_value(t, circular_err.kind, ir.Error_Kind.Param_Out_Of_Range)
+	testing.expect_value(t, circular_err.measured, 1.0)
+	testing.expect_value(t, circular_err.limit, 2.0)
+	asymmetric, asymmetric_err := blend_patch({}, {0, 0, 1}, {1, 0, 0}, {0, 1, 0}, 1, 2, 4, false, context.allocator)
+	nurbs.surface_destroy(&asymmetric)
+	testing.expect_value(t, asymmetric_err.kind, ir.Error_Kind.None)
 }
 
 @(test)
@@ -167,4 +221,15 @@ test_blend_invalid_parameters :: proc(t: ^testing.T) {
 		nurbs.surface_destroy(&s)
 		testing.expect_value(t, err.kind, ir.Error_Kind.Param_Out_Of_Range)
 	}
+	// Mass properties validate themselves and report a zero value rather than
+	// silently integrating negative slabs for an impossible radius.
+	for r in ([3]f64{-1, 1, 1.5}) {
+		testing.expect_value(t, box_all_edges_fillet_mass_props(2, 2, 2, r), Mass_Props{})
+		testing.expect_value(t, box_all_edges_chamfer_mass_props(2, 2, 2, r), Mass_Props{})
+	}
+	testing.expect_value(t, box_all_edges_fillet_mass_props(0, 2, 2, 0.1), Mass_Props{})
+	placed := box_all_edges_fillet_mass_props(2, 2, 2, 0.2, {1, 2, 3})
+	testing.expect_value(t, placed.bmin, [3]f64{1, 2, 3})
+	testing.expect_value(t, placed.bmax, [3]f64{3, 4, 5})
+	testing.expect_value(t, placed.centroid, [3]f64{2, 3, 4})
 }

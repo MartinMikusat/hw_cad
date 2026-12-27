@@ -12,6 +12,14 @@ import p21 "hwcad:step_p21"
 //       round-trips through hwcad:step_p21 with zero leaked allocations.
 // Wiring: Exercises step_export.export_step_ap242_faceted over primitives.solid_tessellate meshes.
 
+// Expected escaping of the test part name "Ø'\\😀" (ISO 10303-21 6.4.3): U+00D8 -> \X2\00D8\X0\,
+// apostrophe -> '', backslash -> \\, U+1F600 -> one \X2\...\X0\ holding the surrogate pair
+// D83D DE00. Constants so the expectations are built at compile time (no runtime string +).
+STEP_EXPORT_TEST_ESCAPED_NAME :: "\\X2\\00D8\\X0\\''\\\\\\X2\\D83DDE00\\X0\\"
+STEP_EXPORT_TEST_FILE_NAME :: "FILE_NAME('" + STEP_EXPORT_TEST_ESCAPED_NAME + ".step',"
+STEP_EXPORT_TEST_SHAPE_REP :: "SHAPE_REPRESENTATION('" + STEP_EXPORT_TEST_ESCAPED_NAME + "',"
+STEP_EXPORT_TEST_PRODUCT :: "PRODUCT('" + STEP_EXPORT_TEST_ESCAPED_NAME + "','" + STEP_EXPORT_TEST_ESCAPED_NAME + "',(#3));"
+
 step_export_check_tracker :: proc(t: ^testing.T, tracker: ^mem.Tracking_Allocator) {
 	testing.expect_value(t, len(tracker.allocation_map), 0)
 	testing.expect_value(t, len(tracker.bad_free_array), 0)
@@ -62,6 +70,11 @@ test_step_ap242_faceted_export_roundtrip :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(txt, "SI_UNIT(.MILLI.,.METRE.)"), "missing millimetre unit context")
 	testing.expect(t, strings.contains(txt, "SHAPE_DEFINITION_REPRESENTATION"), "missing representation link")
 	testing.expect(t, strings.contains(txt, "END-ISO-10303-21;"), "missing Part 21 epilogue")
+	// HEADER regressions: the ".step" extension must sit inside the escaped string literal, and
+	// PRODUCT must carry exactly three arguments (id, name, frame_of_reference).
+	testing.expect(t, strings.contains(txt, "FILE_NAME('hw_cad_box.step',"), "FILE_NAME must quote name plus .step extension")
+	testing.expect(t, strings.contains(txt, "PRODUCT('hw_cad_box','hw_cad_box',(#3));"), "PRODUCT must carry exactly three arguments")
+	testing.expect(t, !strings.contains(txt, "FILE_NAME('hw_cad_box,'.step"), "extension must not leak outside the quoted FILE_NAME")
 
 	f: p21.File
 	perr := p21.parse(transmute([]byte)txt, &f)
@@ -89,8 +102,17 @@ test_step_ap242_faceted_export_empty_mesh :: proc(t: ^testing.T) {
 	txt := export_step_ap242_faceted(&m, "empty", alloc)
 	defer delete(txt, alloc)
 
-	testing.expect(t, strings.contains(txt, "FACETED_BREP"), "empty mesh must still emit a brep shell")
+	// An empty mesh cannot back a shell: CLOSED_SHELL('',()) / FACETED_BREP over an empty shell is
+	// schema-invalid, so the document must stay product/context-only.
+	testing.expect(t, !strings.contains(txt, "FACETED_BREP"), "empty mesh must not emit a FACETED_BREP")
+	testing.expect(t, !strings.contains(txt, "CLOSED_SHELL"), "empty mesh must not emit a CLOSED_SHELL")
+	testing.expect(t, !strings.contains(txt, "OPEN_SHELL"), "empty mesh must not emit an OPEN_SHELL")
 	testing.expect(t, !strings.contains(txt, "POLY_LOOP"), "empty mesh must not emit facets")
+	testing.expect(t, strings.contains(txt, "FILE_NAME('empty.step',"), "empty document must still carry a quoted FILE_NAME")
+	testing.expect(t, strings.contains(txt, "PRODUCT_DEFINITION_SHAPE"), "empty document must keep the product preamble")
+	testing.expect(t, strings.contains(txt, "SHAPE_REPRESENTATION"), "empty document must keep a shape representation")
+	testing.expect(t, strings.contains(txt, "SHAPE_DEFINITION_REPRESENTATION"), "empty document must link product and representation")
+	testing.expect(t, strings.contains(txt, "END-ISO-10303-21;"), "empty document must be terminated")
 
 	f: p21.File
 	perr := p21.parse(transmute([]byte)txt, &f)
@@ -98,6 +120,10 @@ test_step_ap242_faceted_export_empty_mesh :: proc(t: ^testing.T) {
 	testing.expect_value(t, perr.message, "")
 	testing.expect_value(t, f.schema, p21.Schema_Kind.AP242)
 	testing.expect_value(t, step_export_count_type(&f, "POLY_LOOP"), 0)
+	testing.expect_value(t, step_export_count_type(&f, "FACETED_BREP"), 0)
+	testing.expect_value(t, step_export_count_type(&f, "CLOSED_SHELL"), 0)
+	// Exactly one placeholder geometric item keeps SHAPE_REPRESENTATION's item set non-empty.
+	testing.expect_value(t, step_export_count_type(&f, "CARTESIAN_POINT"), 1)
 }
 
 @(test)
@@ -135,4 +161,108 @@ test_step_ap242_faceted_export_dedupes_and_skips_degenerates :: proc(t: ^testing
 	testing.expect_value(t, step_export_count_type(&f, "VERTEX_POINT"), 3)
 	// Coincident facets share the same plane placement.
 	testing.expect_value(t, step_export_count_type(&f, "PLANE"), 1)
+	// Two coincident facets are neither watertight nor consistently wound, so the topology must
+	// degrade to OPEN_SHELL + SHELL_BASED_SURFACE_MODEL instead of a schema-invalid FACETED_BREP.
+	testing.expect_value(t, step_export_count_type(&f, "OPEN_SHELL"), 1)
+	testing.expect_value(t, step_export_count_type(&f, "CLOSED_SHELL"), 0)
+	testing.expect_value(t, step_export_count_type(&f, "FACETED_BREP"), 0)
+	testing.expect_value(t, step_export_count_type(&f, "SHELL_BASED_SURFACE_MODEL"), 1)
+}
+
+@(test)
+test_step_ap242_faceted_export_escapes_strings :: proc(t: ^testing.T) {
+	xs := [3]f32{0, 1, 0}
+	ys := [3]f32{0, 0, 1}
+	zs := [3]f32{0, 0, 0}
+	idx := [3]u32{0, 1, 2}
+	m := mesh.Tri_Mesh{vx = xs[:], vy = ys[:], vz = zs[:], idx = idx[:], tri_count = 1}
+
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	defer step_export_check_tracker(t, &tracker)
+	alloc := mem.tracking_allocator(&tracker)
+
+	// U+00D8 (BMP), apostrophe, backslash, U+1F600 (astral -> UTF-16 surrogate pair).
+	name := "Ø'\\😀"
+	txt := export_step_ap242_faceted(&m, name, alloc)
+	defer delete(txt, alloc)
+
+	testing.expect(t, strings.contains(txt, STEP_EXPORT_TEST_FILE_NAME), "FILE_NAME must escape apostrophe, backslash and non-ASCII")
+	testing.expect(t, strings.contains(txt, STEP_EXPORT_TEST_SHAPE_REP), "SHAPE_REPRESENTATION must use the same escaping")
+	testing.expect(t, strings.contains(txt, STEP_EXPORT_TEST_PRODUCT), "PRODUCT must carry exactly three arguments")
+	// No raw non-ASCII byte may leak into the document, and backslashes must be doubled.
+	testing.expect(t, !strings.contains(txt, "Ø"), "non-ASCII runes must be \\X2\\ escaped")
+	testing.expect(t, !strings.contains(txt, "'\\😀'"), "raw astral rune must not survive")
+	testing.expect(t, strings.contains(txt, "\\\\\\X2\\"), "backslash must be doubled before an escape directive")
+
+	f: p21.File
+	perr := p21.parse(transmute([]byte)txt, &f)
+	defer p21.file_destroy(&f)
+	testing.expect_value(t, perr.message, "")
+	testing.expect_value(t, f.schema, p21.Schema_Kind.AP242)
+}
+
+@(test)
+test_step_ap242_faceted_export_real_formatting :: proc(t: ^testing.T) {
+	neg_zero := -f32(0)
+	xs := [6]f32{0, 1, 0, 0, 2, 0}
+	ys := [6]f32{0, 0, 1, 0, 0, 2}
+	zs := [6]f32{0, 0, 0, neg_zero, 0, 1e-12}
+	idx := [6]u32{0, 1, 2, 3, 4, 5}
+	m := mesh.Tri_Mesh{vx = xs[:], vy = ys[:], vz = zs[:], idx = idx[:], tri_count = 2}
+
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	defer step_export_check_tracker(t, &tracker)
+	alloc := mem.tracking_allocator(&tracker)
+
+	txt := export_step_ap242_faceted(&m, "reals", alloc)
+	defer delete(txt, alloc)
+
+	// %.9g + explicit decimal point: tiny magnitudes keep their exponent instead of collapsing to
+	// a fixed-point zero, and every REAL stays grammatically legal.
+	testing.expect(t, strings.contains(txt, "9.99999996E-13") || strings.contains(txt, "1.0E-12"), "tiny coordinate must keep its exponent")
+	testing.expect(t, !strings.contains(txt, "0.000000000"), "tiny coordinates must not collapse to 0.000000000")
+	testing.expect(t, !strings.contains(txt, "1e-"), "exponent marker must be an uppercase E")
+
+	f: p21.File
+	perr := p21.parse(transmute([]byte)txt, &f)
+	defer p21.file_destroy(&f)
+	testing.expect_value(t, perr.message, "")
+	// (0,0,-0.0) and (0,0,+0.0) are the same position: 5 unique vertices, not 6.
+	testing.expect_value(t, step_export_count_type(&f, "VERTEX_POINT"), 5)
+	// ... and the two facets are coplanar (normal +z, distance 0), so they share one PLANE.
+	testing.expect_value(t, step_export_count_type(&f, "PLANE"), 1)
+	testing.expect_value(t, step_export_count_type(&f, "POLY_LOOP"), 2)
+}
+
+@(test)
+test_step_ap242_coplanar_facets_share_plane :: proc(t: ^testing.T) {
+	// Two triangles on the tilted plane x + 2y + 3z = 0, reached through different vertex
+	// arithmetic. Their computed plane distances differ only in the last bits, so the quantized
+	// dedup key must still collapse them onto a single PLANE.
+	xs := [6]f32{0, 2, 3, 1.9, 5, 4}
+	ys := [6]f32{0, -1, 0, -0.5, -1, 1}
+	zs := [6]f32{0, 0, -1, -0.3, -1, -2}
+	idx := [6]u32{0, 1, 2, 3, 4, 5}
+	m := mesh.Tri_Mesh{vx = xs[:], vy = ys[:], vz = zs[:], idx = idx[:], tri_count = 2}
+
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	defer step_export_check_tracker(t, &tracker)
+	alloc := mem.tracking_allocator(&tracker)
+
+	txt := export_step_ap242_faceted(&m, "coplanar", alloc)
+	defer delete(txt, alloc)
+
+	f: p21.File
+	perr := p21.parse(transmute([]byte)txt, &f)
+	defer p21.file_destroy(&f)
+	testing.expect_value(t, perr.message, "")
+	testing.expect_value(t, step_export_count_type(&f, "POLY_LOOP"), 2)
+	testing.expect_value(t, step_export_count_type(&f, "PLANE"), 1)
+	// Two disconnected facets are an open shell, not a FACETED_BREP.
+	testing.expect_value(t, step_export_count_type(&f, "OPEN_SHELL"), 1)
+	testing.expect_value(t, step_export_count_type(&f, "SHELL_BASED_SURFACE_MODEL"), 1)
+	testing.expect_value(t, step_export_count_type(&f, "FACETED_BREP"), 0)
 }

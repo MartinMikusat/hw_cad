@@ -42,6 +42,109 @@ test_csg_coplanar_boxes :: proc(t: ^testing.T) {
 	}
 }
 
+// Regression: a millimetre-scale part authored far from the origin must still close.
+// There the f32 grid is ~8 um wide, so the caller's 1e-7 tolerance is unimplementable.
+@(test)
+test_csg_large_offset_coplanar_boxes :: proc(t: ^testing.T) {
+	doc: ir.Document
+	ir.document_init(&doc, "far offset")
+	defer ir.document_destroy(&doc)
+	a := csg_test_box(t, &doc, "left")
+	defer mesh.mesh_destroy(&a)
+	b := csg_test_box(t, &doc, "right")
+	defer mesh.mesh_destroy(&b)
+	offset := [3]f32{100000, -50000, 25000}
+	csg_translate_mesh(&a, offset)
+	csg_translate_mesh(&b, offset)
+	csg_translate_mesh(&b, {5, 0, 0})
+
+	cases := [2]struct {
+		op:     CSG_Op,
+		volume: f64,
+	}{
+		{.Union, 1500},
+		{.Subtract, 500},
+	}
+	for item in cases {
+		result, err := csg_boolean_mesh(&a, &b, item.op)
+		defer mesh.mesh_destroy(&result)
+		testing.expect_value(t, err.kind, ir.Error_Kind.None)
+		testing.expect(t, result.watertight)
+		testing.expectf(
+			t,
+			math.abs(result.volume_mm3 - item.volume) < item.volume * 0.02,
+			"far offset volume: got %v want %v",
+			result.volume_mm3,
+			item.volume,
+		)
+	}
+}
+
+// Regression: one bad triangle must not void the whole operand, and an operand that is
+// entirely degenerate must still be reported as invalid.
+@(test)
+test_csg_degenerate_triangle_operand :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	m := mesh.Tri_Mesh{
+		vx        = []f32{0, 10, 0, 5, 5, 6},
+		vy        = []f32{0, 0, 10, 5, 5, 5},
+		vz        = []f32{0, 0, 0, 5, 5, 5},
+		idx       = []u32{0, 1, 2, 3, 4, 5},
+		tri_count = 2,
+	}
+	defer {
+		delete(m.vx)
+		delete(m.vy)
+		delete(m.vz)
+		delete(m.idx)
+	}
+	// The second triangle is a zero-area sliver and is dropped on its own.
+	testing.expect_value(t, len(csg_input(&m, context.temp_allocator)), 1)
+
+	only_slivers := mesh.Tri_Mesh{
+		vx        = []f32{5, 5, 6},
+		vy        = []f32{5, 5, 5},
+		vz        = []f32{5, 5, 5},
+		idx       = []u32{0, 1, 2},
+		tri_count = 1,
+	}
+	defer {
+		delete(only_slivers.vx)
+		delete(only_slivers.vy)
+		delete(only_slivers.vz)
+		delete(only_slivers.idx)
+	}
+	testing.expect_value(t, len(csg_input(&only_slivers, context.temp_allocator)), 0)
+
+	doc: ir.Document
+	ir.document_init(&doc, "degenerate operand")
+	defer ir.document_destroy(&doc)
+	box := csg_test_box(t, &doc, "box")
+	defer mesh.mesh_destroy(&box)
+	bad, err := csg_boolean_mesh(&only_slivers, &box, .Union)
+	defer mesh.mesh_destroy(&bad)
+	testing.expect_value(t, err.kind, ir.Error_Kind.Topology_Invalid)
+}
+
+// Regression: recording provenance without a document is a typed error, not a crash.
+@(test)
+test_csg_nil_document :: proc(t: ^testing.T) {
+	doc: ir.Document
+	ir.document_init(&doc, "nil document")
+	defer ir.document_destroy(&doc)
+	a := csg_test_box(t, &doc, "left")
+	defer mesh.mesh_destroy(&a)
+	b := csg_test_box(t, &doc, "right")
+	defer mesh.mesh_destroy(&b)
+	csg_translate_mesh(&b, {5, 0, 0})
+	result, fid, err := csg_boolean_with_provenance(nil, "no document", &a, &b, .Union)
+	defer mesh.mesh_destroy(&result)
+	testing.expect_value(t, err.kind, ir.Error_Kind.Param_Out_Of_Range)
+	testing.expect_value(t, fid, ir.Feature_Id(0))
+	testing.expect_value(t, result.tri_count, 0)
+	testing.expect_value(t, len(doc.features), 2)
+}
+
 @(test)
 test_csg_through_hole :: proc(t: ^testing.T) {
 	doc: ir.Document

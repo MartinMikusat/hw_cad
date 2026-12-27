@@ -14,6 +14,10 @@ section_test_circle :: proc(radius: f64, count: int) -> [][2]f64 {
 	return loop
 }
 
+section_test_point :: proc(m: mesh.Tri_Mesh, k: int) -> [3]f64 {
+	return {f64(m.vx[k]), f64(m.vy[k]), f64(m.vz[k])}
+}
+
 @(test)
 test_loft_rectangle :: proc(t: ^testing.T) {
 	doc: ir.Document
@@ -132,6 +136,89 @@ test_sweep_inflection :: proc(t: ^testing.T) {
 		}
 		prev = r
 	}
+}
+
+@(test)
+test_loft_equal_count_uneven_spacing :: proc(t: ^testing.T) {
+	doc: ir.Document
+	ir.document_init(&doc, "uneven spacing")
+	defer ir.document_destroy(&doc)
+	// Equal vertex counts with the extra samples at different places on the same
+	// edge: both sections must keep their own corners instead of one of them being
+	// re-parameterized uniformly, so the walls stay untwisted and the prism holds.
+	bottom := [][2]f64{{0, 0}, {4, 0}, {8, 0}, {20, 0}, {20, 10}, {0, 10}}
+	top := [][2]f64{{0, 0}, {12, 0}, {16, 0}, {20, 0}, {20, 10}, {0, 10}}
+	m, _, err := loft_profiles_mesh(&doc, "uneven spacing", [][][2]f64{bottom, top}, []f64{0, 5})
+	defer mesh.mesh_destroy(&m)
+	testing.expect_value(t, err.kind, ir.Error_Kind.None)
+	if err.kind != .None {
+		return
+	}
+	testing.expect(t, m.watertight)
+	testing.expect_value(t, len(m.vx), 12)
+	// Both sections enclose the same 20 x 10 rectangle (200 mm^2), height 5 -> 1000 mm^3.
+	testing.expect(t, math.abs(m.volume_mm3 - 1000) < 3)
+	// Every wall quad must stay planar in one side plane of that square. A twisted
+	// vertex correspondence would skew it even though the footprint is identical.
+	for j in 0 ..< 6 {
+		next := j + 1
+		if next == 6 {
+			next = 0
+		}
+		a := section_test_point(m, j)
+		b := section_test_point(m, 6+j)
+		c := section_test_point(m, 6+next)
+		d := section_test_point(m, next)
+		nrm := csg_cross(b - a, c - a)
+		nl := math.sqrt(csg_dot(nrm, nrm))
+		testing.expect(t, nl > 1e-6 && math.abs(csg_dot(nrm, d - a)) / nl < 1e-3)
+	}
+}
+
+@(test)
+test_sweep_closed_sharp_path :: proc(t: ^testing.T) {
+	doc: ir.Document
+	ir.document_init(&doc, "sharp")
+	defer ir.document_destroy(&doc)
+	// A square loop chamfered at each corner: two nearby stations per 45 degree
+	// turn, which is where the transported frame is closest to degenerate.
+	path := [][3]f64{
+		{0, 2, 0},
+		{2, 0, 0},
+		{18, 0, 0},
+		{20, 2, 0},
+		{20, 18, 0},
+		{18, 20, 0},
+		{2, 20, 0},
+		{0, 18, 0},
+	}
+	m, fid, err := sweep_profile_along_path_mesh(&doc, "sharp", section_test_circle(2, 16), path, true)
+	defer mesh.mesh_destroy(&m)
+	testing.expect_value(t, err.kind, ir.Error_Kind.None)
+	if err.kind != .None {
+		return
+	}
+	testing.expect(t, m.watertight)
+	testing.expect(t, fid != 0)
+	testing.expect_value(t, len(m.vx), len(path) * 16)
+	// A finite, unit and perpendicular frame keeps every ring at the profile radius.
+	for origin, i in path {
+		for j in 0 ..< 16 {
+			k := i * 16 + j
+			d := [3]f64{f64(m.vx[k]), f64(m.vy[k]), f64(m.vz[k])} - origin
+			testing.expect(t, math.abs(math.sqrt(csg_dot(d, d)) - 2) < 1e-3)
+		}
+	}
+	perimeter: f64
+	for p, i in path {
+		q := path[(i+1) % len(path)]
+		d := q - p
+		perimeter += math.sqrt(csg_dot(d, d))
+	}
+	// 16-gon area (16*0.5*r^2*sin(pi/8)) tilted by half the 45-degree corner turn (cos(22.5 deg))
+	// gives the true swept volume at these mitered stations.
+	expected := 16.0 * 0.5 * 4.0 * math.sin(math.PI / 8.0) * math.cos(math.PI / 8.0) * perimeter
+	testing.expectf(t, math.abs(m.volume_mm3 - expected) < expected * 0.02, "got volume %.3f, expected %.3f", m.volume_mm3, expected)
 }
 
 @(test)

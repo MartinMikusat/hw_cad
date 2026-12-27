@@ -56,18 +56,26 @@ blend_patch :: proc(
 	if !blend_positive(d1) || !blend_positive(d2) || !blend_positive(length) {
 		return {}, {kind = .Param_Out_Of_Range, message = "Use finite positive blend distances and edge length"}
 	}
+	if circular && d1 != d2 {
+		return {}, {kind = .Param_Out_Of_Range, measured = d1, limit = d2,
+		            message = "Use one radius for a circular blend; call the chamfer builder for symmetric or asymmetric setbacks"}
+	}
 	axis, a, b := blend_unit(axis_dir), blend_unit(n1), blend_unit(n2)
 	c := blend_dot(a, b)
 	t1, t2 := a*c - b, b*c - a
 	sine := math.sqrt(blend_dot(t1, t1))
 	EPS :: 1e-12
+	// A near-parallel or near-antiparallel pair is a flat or folded corner,
+	// not a blend, so the dihedral guard is far looser than the unit tolerance.
+	MIN_SINE :: 1e-6
+	MIN_WEIGHT :: 1e-6
 	if !(blend_dot(axis, axis) > 0 && blend_dot(a, a) > 0 && blend_dot(b, b) > 0 &&
-	     sine > EPS && math.abs(blend_dot(axis, a)) < EPS && math.abs(blend_dot(axis, b)) < EPS) {
+	     sine > MIN_SINE && math.abs(blend_dot(axis, a)) < EPS && math.abs(blend_dot(axis, b)) < EPS) {
 		return {}, {kind = .Param_Out_Of_Range, message = "Use independent plane normals perpendicular to the blend axis"}
 	}
 
 	nu := 3 if circular else 2
-	p0, p1 := origin + t1*(d1/sine), origin + t2*(d2/sine)
+	p0, p1: [3]f64
 	weight := 1.0
 	if circular {
 		// Intersect the inward offset planes, then project back onto each plane.
@@ -76,6 +84,14 @@ blend_patch :: proc(
 		center := origin - bisector*(2*d1/den)
 		p0, p1 = center + a*d1, center + b*d1
 		weight = 0.5 * math.sqrt(den)
+	} else {
+		// Both endpoint tangents intersect on the original edge, so the
+		// conical section needs its two rail points and unit middle weight.
+		p0, p1 = origin + t1*(d1/sine), origin + t2*(d2/sine)
+	}
+	if !(weight > MIN_WEIGHT) {
+		return {}, {kind = .Param_Out_Of_Range, measured = weight, limit = MIN_WEIGHT,
+		            message = "Use plane normals that meet at a dihedral angle wide enough to blend"}
 	}
 	surf = nurbs.Surface{
 		deg_u = nu - 1, deg_v = 1, nu = nu, nv = 2,
@@ -159,11 +175,24 @@ make_box_all_edges_fillet :: proc(
 	s.bmin, s.bmax = origin, origin + box.size
 	ir.document_record_provenance(doc, fid, .Created, .Body, s.body_id, nil, ir.ROLE_BODY)
 
+	// 24 vertices, 48 edges and 26 faces with no per-feature heap growth.
+	reserve(&s.vertices, 24)
+	reserve(&s.edges, 48)
+	reserve(&s.surfaces, 26)
+	reserve(&s.faces, 26)
+	centers: [8][3]f64
+	signs: [8][3]f64
 	for corner in 0 ..< 8 {
-		center := blend_center(box, corner)
+		centers[corner] = blend_center(box, corner)
 		for axis in 0 ..< 3 {
-			p := center
-			p[axis] += radius * blend_sign(corner, axis)
+			signs[corner][axis] = blend_sign(corner, axis)
+		}
+	}
+
+	for corner in 0 ..< 8 {
+		for axis in 0 ..< 3 {
+			p := centers[corner]
+			p[axis] += radius * signs[corner][axis]
 			id := ir.derive_entity_id(fid, ir.ROLE_NONE, 1, u32(3*corner + axis))
 			append(&s.vertices, Vertex{id = id, pos = p})
 			ir.document_record_provenance(doc, fid, .Created, .Vertex, id)
@@ -173,7 +202,7 @@ make_box_all_edges_fillet :: proc(
 		for side in 0 ..< 2 {
 			corner := side << uint(axis)
 			normal: [3]f64
-			normal[axis] = blend_sign(corner, axis)
+			normal[axis] = signs[corner][axis]
 			role := ir.ROLE_SIDE_WALL
 			if axis == 2 {
 				role = ir.ROLE_CAP_START if side == 0 else ir.ROLE_CAP_END
@@ -187,11 +216,11 @@ make_box_all_edges_fillet :: proc(
 		dir[axis] = 1
 		a, b := (axis + 1)%3, (axis + 2)%3
 		for lo in 0 ..< 8 {
-			if blend_sign(lo, axis) > 0 {
+			if signs[lo][axis] > 0 {
 				continue
 			}
 			hi := lo | (1 << uint(axis))
-			blend_face(doc, &s, {kind = .Cylinder, origin = blend_center(box, lo), z_dir = dir,
+			blend_face(doc, &s, {kind = .Cylinder, origin = centers[lo], z_dir = dir,
 			                     radius = radius, height = box.size[axis] - 2*radius}, ir.ROLE_FILLET_BLEND)
 			// Two generators and two circular ends per quarter cylinder.
 			blend_edge(doc, &s, 3*lo + a, 3*hi + a)
@@ -201,27 +230,38 @@ make_box_all_edges_fillet :: proc(
 		}
 	}
 	for corner in 0 ..< 8 {
-		blend_face(doc, &s, {kind = .Sphere, origin = blend_center(box, corner),
+		blend_face(doc, &s, {kind = .Sphere, origin = centers[corner],
 		                     z_dir = {0, 0, 1}, radius = radius}, ir.ROLE_FILLET_BLEND)
 	}
 	return s, {}
 }
 
-box_all_edges_fillet_mass_props :: proc(sx, sy, sz, radius: f64) -> Mass_Props {
-	return blend_mass_props(sx, sy, sz, radius, true)
+box_all_edges_fillet_mass_props :: proc(
+	sx, sy, sz, radius: f64, origin := [3]f64{0, 0, 0},
+) -> Mass_Props {
+	return blend_mass_props(Box_Fillet_Solid{origin, {sx, sy, sz}, radius}, true)
 }
 
-box_all_edges_chamfer_mass_props :: proc(sx, sy, sz, setback: f64) -> Mass_Props {
-	return blend_mass_props(sx, sy, sz, setback, false)
+box_all_edges_chamfer_mass_props :: proc(
+	sx, sy, sz, setback: f64, origin := [3]f64{0, 0, 0},
+) -> Mass_Props {
+	return blend_mass_props(Box_Fillet_Solid{origin, {sx, sy, sz}, setback}, false)
 }
 
 // Add six face slabs, twelve edge prisms and eight corner regions to the core.
-blend_mass_props :: proc(sx, sy, sz, r: f64, circular: bool) -> Mass_Props {
+// The corner terms follow from the local corner solid: a quarter ball of
+// volume pi*r^3/6 (fillet) or the region under the three bevel planes
+// u + v <= r with volume r^3/4 (chamfer).
+blend_mass_props :: proc(box: Box_Fillet_Solid, circular: bool) -> Mass_Props {
+	if !blend_box_valid(box) {
+		return {}
+	}
+	sx, sy, sz, r := box.size[0], box.size[1], box.size[2], box.radius
 	x, y, z := sx - 2*r, sy - 2*r, sz - 2*r
 	planes := 2*(x*y + y*z + z*x)
 	edges := 4*(x + y + z)
 	mp := Mass_Props{
-		centroid = {sx/2, sy/2, sz/2}, bmax = {sx, sy, sz},
+		centroid = box.origin + box.size*0.5, bmin = box.origin, bmax = box.origin + box.size,
 		face_count = 26, edge_count = 48, vertex_count = 24, euler_chi = 2,
 		volume_mm3 = x*y*z + planes*r, surface_area_mm2 = planes,
 	}
@@ -229,8 +269,9 @@ blend_mass_props :: proc(sx, sy, sz, r: f64, circular: bool) -> Mass_Props {
 		mp.volume_mm3 += math.PI*r*r*(edges/4 + 4*r/3)
 		mp.surface_area_mm2 += math.PI*r*(edges/2 + 4*r)
 	} else {
-		mp.volume_mm3 += r*r*(edges/2 + 4*r/3)
-		mp.surface_area_mm2 += math.sqrt(2.0)*r*edges + 4*math.sqrt(3.0)*r*r
+		// Eight corners of r^3/4 and three sqrt(2)/4*r^2 bevel triangles each.
+		mp.volume_mm3 += r*r*(edges/2 + 2*r)
+		mp.surface_area_mm2 += math.sqrt(2.0)*r*edges + 6*math.sqrt(2.0)*r*r
 	}
 	return mp
 }
@@ -257,6 +298,13 @@ blend_rim :: proc(n, corner, axis, step: int) -> u32 {
 	return blend_index(n, corner, coords[0], coords[1])
 }
 
+// The pole of a corner along one axis is the lattice point n steps along it.
+blend_pole :: proc(n, corner, axis: int) -> u32 {
+	x := n if axis == 0 else 0
+	y := n if axis == 1 else 0
+	return blend_index(n, corner, x, y)
+}
+
 blend_triangle :: proc(m: ^mesh.Tri_Mesh, a, b, c: u32, flip: bool) {
 	i := 3*m.tri_count
 	m.idx[i] = a
@@ -278,8 +326,15 @@ box_all_edges_fillet_mesh :: proc(
 		return {}
 	}
 	n := max(1, arc_segs)
-	vc := 4*(n + 1)*(n + 2)
-	tc := 8*n*n + 24*n + 12
+	// One chord per quadrant is a flat bevel. Its three bevel planes meet at the
+	// triple point center + (r/2)*sign, which lies off the chord plane through
+	// the three poles, so a bevel corner needs one apex vertex and three
+	// triangles instead of the single recessed pole triangle.
+	bevel := n == 1
+	corner_tris := 3 if bevel else n*n
+	stride := (n + 1)*(n + 2)/2
+	vc := 8*stride + (8 if bevel else 0)
+	tc := 8*corner_tris + 24*n + 12
 	m := mesh.Tri_Mesh{
 		vx = make([]f32, vc, allocator), vy = make([]f32, vc, allocator),
 		vz = make([]f32, vc, allocator), idx = make([]u32, 3*tc, allocator),
@@ -292,9 +347,17 @@ box_all_edges_fillet_mesh :: proc(
 	for i in 0 ..= n {
 		sines[i] = math.sin(math.PI*0.5*f64(i)/f64(n))
 	}
+	centers: [8][3]f64
+	signs: [8][3]f64
 	for corner in 0 ..< 8 {
-		center := blend_center(box, corner)
-		sign := [3]f64{blend_sign(corner, 0), blend_sign(corner, 1), blend_sign(corner, 2)}
+		centers[corner] = blend_center(box, corner)
+		for axis in 0 ..< 3 {
+			signs[corner][axis] = blend_sign(corner, axis)
+		}
+	}
+	for corner in 0 ..< 8 {
+		center := centers[corner]
+		sign := signs[corner]
 		flip := sign[0]*sign[1]*sign[2] < 0
 		for x in 0 ..= n {
 			for y in 0 ..= n - x {
@@ -302,24 +365,36 @@ box_all_edges_fillet_mesh :: proc(
 				v := [3]f64{sines[x], sines[y], sines[n - x - y]}
 				p := center + sign*v*(radius/math.sqrt(blend_dot(v, v)))
 				m.vx[i], m.vy[i], m.vz[i] = f32(p[0]), f32(p[1]), f32(p[2])
-				if x + y < n {
-					j := blend_index(n, corner, x + 1, y)
-					blend_triangle(&m, i, j, i + 1, flip)
-					if x + y + 1 < n {
-						blend_triangle(&m, j, j + 1, i + 1, flip)
-					}
+				if bevel || x + y >= n {
+					continue
 				}
+				j := blend_index(n, corner, x + 1, y)
+				blend_triangle(&m, i, j, i + 1, flip)
+				if x + y + 1 < n {
+					blend_triangle(&m, j, j + 1, i + 1, flip)
+				}
+			}
+		}
+		if bevel {
+			// All three bevel planes pass through the apex: the local planes are
+			// (r - u) + (r - v) = r, so u = v = w = r/2 measured from center.
+			apex := u32(8*stride + corner)
+			p := center + sign*(radius*0.5)
+			m.vx[apex], m.vy[apex], m.vz[apex] = f32(p[0]), f32(p[1]), f32(p[2])
+			for pair in 0 ..< 3 {
+				blend_triangle(&m, apex, blend_pole(n, corner, pair),
+				               blend_pole(n, corner, (pair + 1)%3), flip)
 			}
 		}
 	}
 	for axis in 0 ..< 3 {
 		a, b := (axis + 1)%3, (axis + 2)%3
 		for lo in 0 ..< 8 {
-			if blend_sign(lo, axis) > 0 {
+			if signs[lo][axis] > 0 {
 				continue
 			}
 			hi := lo | (1 << uint(axis))
-			flip := blend_sign(lo, a)*blend_sign(lo, b) < 0
+			flip := signs[lo][a]*signs[lo][b] < 0
 			for i in 0 ..< n {
 				blend_quad(&m, blend_rim(n, lo, axis, i), blend_rim(n, lo, axis, i + 1),
 				           blend_rim(n, hi, axis, i + 1), blend_rim(n, hi, axis, i), flip)
@@ -334,7 +409,10 @@ box_all_edges_fillet_mesh :: proc(
 		}
 	}
 	mesh.mesh_compute_derived(&m)
-	mesh.mesh_check_watertight(&m)
+	if !mesh.mesh_check_watertight(&m) {
+		mesh.mesh_destroy(&m)
+		return {}
+	}
 	return m
 }
 
@@ -347,7 +425,8 @@ make_box_all_edges_chamfer_mesh :: proc(
 		return {}, {kind = .Param_Out_Of_Range, measured = setback, limit = min(sx, sy, sz)/2,
 		            message = "Use finite box dimensions and a positive setback below half the smallest dimension"}
 	}
-	// A single chord per quadrant gives a bevel and a single triangle per corner.
+	// One chord per quadrant gives a bevel strip; each corner closes with the
+	// three triangles between its apex triple point and the axis poles.
 	m = box_all_edges_fillet_mesh(sx, sy, sz, setback, origin, 1, allocator)
 	if !profile_mesh_valid(&m) {
 		mesh.mesh_destroy(&m)

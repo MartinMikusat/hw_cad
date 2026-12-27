@@ -1,5 +1,6 @@
 package brep
 
+import "core:fmt"
 import "core:math"
 import ir "hwcad:ir"
 import "hwcad:mesh"
@@ -85,7 +86,11 @@ section_cap :: proc(ring: poly.Path64, scale: i64, dst: []u32, base: u32, revers
 			continue
 		}
 		found := false
-		for tri, j in tris {
+		// Index the scan explicitly: splitting a triangle grows `tris`, which
+		// invalidates a value-range over it. Keep the pre-split scan bound.
+		scan := len(tris)
+		for j := 0; j < scan; j += 1 {
+			tri := tris[j]
 			for k in 0 ..< 3 {
 				if tri[k] != a || tri[(k+1)%3] != b {
 					continue
@@ -119,7 +124,11 @@ section_cap :: proc(ring: poly.Path64, scale: i64, dst: []u32, base: u32, revers
 section_mesh :: proc(
 	vertices: [][3]f32, first, last: poly.Path64, scale: i64, closed: bool, allocator := context.allocator,
 ) -> (m: mesh.Tri_Mesh, ok: bool) {
-	n, count := len(first), len(vertices)
+	count, n := len(vertices), len(first)
+	// Every ring must be the same length, otherwise the wall strides below alias.
+	if n < 3 || count < n || count % n != 0 {
+		return {}, false
+	}
 	spans := count / n if closed else count / n - 1
 	cap_size := 0 if closed else 3 * (n - 2)
 	m.allocator = allocator
@@ -133,13 +142,24 @@ section_mesh :: proc(
 	}
 	k := 2 * cap_size
 	for s in 0 ..< spans {
+		row := s * n
+		a, b := row, row + 1
 		for j in 0 ..< n {
-			a := s*n + j
-			b := s*n + (j+1)%n
-			c, d := (b+n)%count, (a+n)%count
+			if j == n - 1 {
+				b = row
+			}
+			c, d := b + n, a + n
+			if c >= count {
+				c -= count
+			}
+			if d >= count {
+				d -= count
+			}
 			m.idx[k], m.idx[k+1], m.idx[k+2] = u32(a), u32(b), u32(c)
 			m.idx[k+3], m.idx[k+4], m.idx[k+5] = u32(a), u32(c), u32(d)
 			k += 6
+			a = b
+			b += 1
 		}
 	}
 	m.vx = make([]f32, count, allocator)
@@ -157,7 +177,8 @@ section_mesh :: proc(
 		}
 		m.volume_mm3 = -m.volume_mm3
 	}
-	if math.is_inf(m.volume_mm3, 0) || !mesh.mesh_check_watertight(&m) || !profile_mesh_valid(&m) {
+	if math.is_nan(m.volume_mm3) || math.is_inf(m.volume_mm3, 0) ||
+	   !mesh.mesh_check_watertight(&m) || !profile_mesh_valid(&m) {
 		mesh.mesh_destroy(&m)
 		return {}, false
 	}
@@ -165,28 +186,59 @@ section_mesh :: proc(
 }
 
 loft_resample :: proc(ring: poly.Path64, n: int, scale: i64) -> poly.Path64 {
-	// Keep existing corners when no subdivision is needed.
-	if len(ring) == n {
+	// Emit every original corner and add only the missing samples, spread across
+	// edges by length, so sized and resampled sections share one parameter grid.
+	// Short-circuiting on `len(ring) == n` would leave a clustered ring on a
+	// different parameterization than its resampled neighbours and twist the loft.
+	m := len(ring)
+	if m < 3 || n <= m || scale <= 0 {
 		return ring
 	}
-	lengths := make([]f64, len(ring)+1, context.temp_allocator)
+	lengths := make([]f64, m+1, context.temp_allocator)
 	for a, i in ring {
-		b := ring[(i+1)%len(ring)]
+		b := ring[(i+1)%m]
 		x, y := f64(b.x-a.x), f64(b.y-a.y)
 		lengths[i+1] = lengths[i] + math.sqrt(x*x + y*y)
 	}
-	points := make([][2]f64, n, context.temp_allocator)
-	edge := 0
-	for i in 0 ..< n {
-		d := lengths[len(ring)] * f64(i) / f64(n)
-		for edge+1 < len(ring) && lengths[edge+1] <= d {
-			edge += 1
-		}
-		a, b := ring[edge], ring[(edge+1)%len(ring)]
-		t := (d - lengths[edge]) / (lengths[edge+1] - lengths[edge])
-		points[i] = {(f64(a.x) + t*f64(b.x-a.x))/f64(scale), (f64(a.y) + t*f64(b.y-a.y))/f64(scale)}
+	total := lengths[m]
+	if !(total > 0) || math.is_nan(total) || math.is_inf(total, 0) {
+		return ring
 	}
-	return section_profile(points, scale)
+	extra := n - m
+	per_edge := make([]int, m, context.temp_allocator)
+	acc: f64
+	placed := 0
+	for i in 0 ..< m {
+		acc += f64(extra) * (lengths[i+1] - lengths[i]) / total
+		stop := int(math.round(acc))
+		per_edge[i] = stop - placed
+		placed = stop
+	}
+	points := make([][2]f64, n, context.temp_allocator)
+	at := 0
+	for i in 0 ..< m {
+		points[at] = {f64(ring[i].x) / f64(scale), f64(ring[i].y) / f64(scale)}
+		at += 1
+		a, b := ring[i], ring[(i+1)%m]
+		adds := per_edge[i]
+		for k in 0 ..< adds {
+			t := f64(k+1) / f64(adds+1)
+			x := f64(a.x) + t * f64(b.x-a.x)
+			y := f64(a.y) + t * f64(b.y-a.y)
+			points[at] = {x / f64(scale), y / f64(scale)}
+			at += 1
+		}
+	}
+	resampled := section_profile(points, scale)
+	if len(resampled) == n {
+		return resampled
+	}
+	// Snapping merged samples; keep the exact grid samples so the count still matches.
+	out := make(poly.Path64, n, context.temp_allocator)
+	for p, i in points {
+		out[i] = {x = sketch2d.mm_to_grid(p[0], scale), y = sketch2d.mm_to_grid(p[1], scale)}
+	}
+	return out
 }
 
 loft_align :: proc(prev, ring: poly.Path64) -> poly.Path64 {
@@ -194,18 +246,28 @@ loft_align :: proc(prev, ring: poly.Path64) -> poly.Path64 {
 	best, cost := 0, f64(0)
 	for shift in 0 ..< n {
 		sum: f64
-		for a, i in prev {
-			b := ring[(i+shift)%n]
+		j := shift
+		for a in prev {
+			b := ring[j]
 			x, y := f64(a.x-b.x), f64(a.y-b.y)
 			sum += x*x + y*y
+			j += 1
+			if j == n {
+				j = 0
+			}
 		}
 		if shift == 0 || sum < cost {
 			best, cost = shift, sum
 		}
 	}
 	result := make(poly.Path64, n, context.temp_allocator)
+	j := best
 	for i in 0 ..< n {
-		result[i] = ring[(i+best)%n]
+		result[i] = ring[j]
+		j += 1
+		if j == n {
+			j = 0
+		}
 	}
 	return result
 }
@@ -237,6 +299,9 @@ loft_profiles_mesh :: proc(
 		}
 		if len(ring) < 3 {
 			return {}, 0, {kind = .Sketch_Open_Profile, message = "use loft sections with three distinct points and nonzero area on the grid"}
+		}
+		if len(ring) != n {
+			return {}, 0, {kind = .Topology_Invalid, message = "loft sections must resample to a shared vertex count, check for zero-length or duplicated section edges"}
 		}
 		if i == 0 {
 			first = ring
@@ -274,12 +339,26 @@ rmf_reflect :: proc(v, normal: [3]f64) -> [3]f64 {
 	return v - normal * (2 * csg_dot(v, normal) / d)
 }
 
+rmf_finite :: proc(v: [3]f64) -> bool {
+	for x in v {
+		if math.is_nan(x) || math.is_inf(x, 0) {
+			return false
+		}
+	}
+	return csg_dot(v, v) > 1e-18
+}
+
 // Wang et al. double reflection. The chord reflects both the old tangent
 // and reference axis. The second plane maps the reflected tangent onto t1.
 rmf_transport :: proc(axis, t0, t1, chord: [3]f64) -> [3]f64 {
 	reflected := rmf_reflect(axis, chord)
 	next := rmf_reflect(reflected, t1 - rmf_reflect(t0, chord))
-	return rmf_unit(next - t1 * csg_dot(next, t1))
+	perp := next - t1 * csg_dot(next, t1)
+	// A near-cancelling reflection leaves a tiny vector whose direction is noise.
+	if !rmf_finite(perp) || csg_dot(perp, perp) < 1e-18 {
+		perp = axis - t1 * csg_dot(axis, t1)
+	}
+	return rmf_unit(perp)
 }
 
 sweep_profile_along_path_mesh :: proc(
@@ -299,11 +378,12 @@ sweep_profile_along_path_mesh :: proc(
 	dist := make([]f64, segments+1, context.temp_allocator)
 	for i in 0 ..< segments {
 		chord := path_3d[(i+1)%count] - path_3d[i]
-		dirs[i] = rmf_unit(chord)
-		if dirs[i] == ([3]f64{}) {
+		length := math.sqrt(csg_dot(chord, chord))
+		if !(length > 0) || math.is_nan(length) || math.is_inf(length, 0) {
 			return {}, 0, {kind = .Param_Out_Of_Range, message = "use finite, distinct consecutive sweep stations and omit a repeated closing point"}
 		}
-		dist[i+1] = dist[i] + math.sqrt(csg_dot(chord, chord))
+		dirs[i] = chord / length
+		dist[i+1] = dist[i] + length
 	}
 	tangents := make([][3]f64, count, context.temp_allocator)
 	axes := make([][3]f64, count, context.temp_allocator)
@@ -327,22 +407,37 @@ sweep_profile_along_path_mesh :: proc(
 		} else {
 			axes[i] = rmf_transport(axes[i-1], tangents[i-1], tangents[i], path_3d[i] - path_3d[i-1])
 		}
+		if !rmf_finite(axes[i]) {
+			return {}, 0, {kind = .Topology_Invalid, message = fmt.tprintf("sweep frame is degenerate at station %d, widen the path turning radius there", i)}
+		}
 	}
 	// Spread the signed closure correction over arc length, including the last span.
 	correction: f64
 	if closed_path {
 		last := count - 1
 		end_axis := rmf_transport(axes[last], tangents[last], tangents[0], path_3d[0] - path_3d[last])
+		if !rmf_finite(end_axis) {
+			return {}, 0, {kind = .Topology_Invalid, message = "close the sweep path without folding its transported frame back onto itself"}
+		}
+		// `rmf_transport` returns a unit axis perpendicular to `tangents[0]`, so this
+		// signed angle is the exact seam mismatch modulo one full turn.
 		correction = math.atan2(csg_dot(tangents[0], csg_cross(end_axis, axes[0])), csg_dot(end_axis, axes[0]))
 	}
 	n := len(ring)
+	// Profile offsets in mm are station-invariant; grid_to_mm divides, so hoist it.
+	px := make([]f64, n, context.temp_allocator)
+	py := make([]f64, n, context.temp_allocator)
+	for p, j in ring {
+		px[j], py[j] = sketch2d.grid_to_mm(p.x, scale), sketch2d.grid_to_mm(p.y, scale)
+	}
 	vertices := make([][3]f32, n*count, context.temp_allocator)
+	dist_scale := 1 / dist[segments]
 	for origin, i in path_3d {
-		angle := correction * dist[i] / dist[segments]
+		angle := correction * dist[i] * dist_scale
 		u := axes[i] * math.cos(angle) + csg_cross(tangents[i], axes[i]) * math.sin(angle)
 		v := csg_cross(tangents[i], u)
-		for p, j in ring {
-			q := origin + u * sketch2d.grid_to_mm(p.x, scale) + v * sketch2d.grid_to_mm(p.y, scale)
+		for j in 0 ..< n {
+			q := origin + u * px[j] + v * py[j]
 			vertices[i*n+j] = {f32(q[0]), f32(q[1]), f32(q[2])}
 		}
 	}

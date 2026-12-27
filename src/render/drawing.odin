@@ -6,7 +6,7 @@ import "core:os"
 import "core:strings"
 import "hwcad:mesh"
 
-// Role: Third-angle orthographic SVG sheets with midpoint hidden-line removal.
+// Role: Third-angle orthographic SVG sheets with multi-sample hidden-line removal.
 // Wiring: Uses the same derived mesh, BVH and vector helpers as snapshot.odin.
 
 Drawing_View :: enum u8 {
@@ -58,7 +58,19 @@ drawing_edges :: proc(m: ^mesh.Tri_Mesh, span: f32) -> [dynamic]Drawing_Edge {
 	edges := make([dynamic]Drawing_Edge, 0, 2 * m.tri_count, temp)
 	// Use a micron grid as in mesh_check_watertight. Rebase large coordinates
 	// and widen the grid when necessary to stay within the signed key range.
-	inv := min(1000.0, 2.0e9 / max(f64(span), 1.0))
+	// A zero span (micro part) must not divide by zero.
+	inv := min(1000.0, 2.0e9 / max(f64(span), 1e-9))
+	// Quantize each vertex exactly once; the triangle loop only reuses the keys.
+	qkey := make([][3]i32, len(m.vx), temp)
+	defer delete(qkey)
+	for i in 0..<len(m.vx) {
+		p := [3]f32{m.vx[i], m.vy[i], m.vz[i]}
+		key: [3]i32
+		for axis in 0..<3 {
+			key[axis] = i32(math.round((f64(p[axis]) - f64(m.bounds_min[axis])) * inv))
+		}
+		qkey[i] = key
+	}
 	for t in 0..<m.tri_count {
 		if m.tri_area[t] <= 0 {
 			continue
@@ -66,11 +78,7 @@ drawing_edges :: proc(m: ^mesh.Tri_Mesh, span: f32) -> [dynamic]Drawing_Edge {
 		ids: [3]u32
 		for k in 0..<3 {
 			i := m.idx[3 * t + k]
-			p := [3]f32{m.vx[i], m.vy[i], m.vz[i]}
-			key: [3]i32
-			for axis in 0..<3 {
-				key[axis] = i32(math.round((f64(p[axis]) - f64(m.bounds_min[axis])) * inv))
-			}
+			key := qkey[i]
 			id, found := weld[key]
 			if !found {
 				id = i
@@ -129,6 +137,49 @@ drawing_dimension :: proc(sb: ^strings.Builder, x, y, length, mm: f64, angle: in
 	fmt.sbprintf(sb, `<text x="%.3f" y="9.5" text-anchor="middle" fill="#475569">%.1f</text></g>`, length * 0.5, mm)
 }
 
+// Shortest projected edge worth drawing, in viewBox units. Sub-pixel slivers
+// only add noise and SVG bytes.
+DRAWING_MIN_EDGE_PX :: 0.05
+
+drawing_finite2 :: proc(v: [2]f64) -> bool {
+	return !(math.is_nan(v[0]) || math.is_inf(v[0], 0) || math.is_nan(v[1]) || math.is_inf(v[1], 0))
+}
+
+// A mesh with NaN/Inf bounds cannot be projected: the sheet stays valid but empty.
+drawing_bounds_finite :: proc(m: ^mesh.Tri_Mesh) -> bool {
+	for k in 0..<3 {
+		lo, hi := f64(m.bounds_min[k]), f64(m.bounds_max[k])
+		if math.is_nan(lo) || math.is_inf(lo, 0) || math.is_nan(hi) || math.is_inf(hi, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// The top view looks along exactly +Z, so the axis-aligned fast path applies;
+// every other view keeps the generic ray test (same default max_t).
+drawing_occluded :: proc(b: ^mesh.BVH, m: ^mesh.Tri_Mesh, view: Drawing_View, p, eye: [3]f32) -> bool {
+	if view == .Top {
+		return mesh.bvh_ray_occluded_z(b, m, p, 1.0)
+	}
+	return mesh.bvh_ray_occluded(b, m, p, eye)
+}
+
+drawing_push_segment :: proc(
+	segments: ^[dynamic]Drawing_Segment,
+	a, delta: [2]f64,
+	t0, t1: f64,
+	hidden, show_hidden: bool,
+) {
+	if !(t1 > t0) {
+		return
+	}
+	if hidden && !show_hidden {
+		return
+	}
+	append(segments, Drawing_Segment{a + delta * t0, a + delta * t1, hidden})
+}
+
 drawing_view :: proc(
 	sb: ^strings.Builder,
 	m: ^mesh.Tri_Mesh,
@@ -156,32 +207,57 @@ drawing_view :: proc(
 	origin := [2]f64{x + w * 0.5 - 4, y + h * 0.5 - 2}
 	fmt.sbprintf(sb, `<g id="%s"><text x="%.3f" y="%.3f" font-weight="700" letter-spacing="0.5">%s</text>`, label, x + 5, y + 7, label)
 	clear(segments)
-	for edge in edges {
+	for &edge in edges {
 		if len(segments^) >= opts.max_edges {
 			break
 		}
 		if edge.faces == 2 {
 			sharp := f64(v3_dot(edge.n0, edge.n1)) < crease_cos
-			silhouette := v3_dot(edge.n0, eye) * v3_dot(edge.n1, eye) < 0
+			// Edge-on silhouette: the two faces fall on opposite sides of the eye plane.
+			silhouette := v3_dot(edge.n0, eye) * v3_dot(edge.n1, eye) <= 0.0
 			if !sharp && !silhouette {
 				continue
 			}
 		}
 		a := origin + drawing_project(edge.a - center, right, up) * scale
 		z := origin + drawing_project(edge.b - center, right, up) * scale
-		if a == z {
+		if !drawing_finite2(a) || !drawing_finite2(z) {
 			continue
 		}
-		mid := edge.a + (edge.b - edge.a) * 0.5
-		hidden := mesh.bvh_ray_occluded(b, m, mid + eye * eps, eye)
-		if !hidden || opts.show_hidden {
-			append(segments, Drawing_Segment{a, z, hidden})
+		delta := z - a
+		proj_len := math.sqrt(delta[0] * delta[0] + delta[1] * delta[1])
+		if !(proj_len >= DRAWING_MIN_EDGE_PX) {
+			continue
 		}
+		// Sample the edge in k intervals (denser on longer edges) and merge runs
+		// of equal visibility, so a partially hidden edge emits one <line> per
+		// contiguous visible/hidden stretch instead of a single midpoint verdict.
+		k := clamp(int(proj_len / 2.0), 2, 8)
+		dir3 := edge.b - edge.a
+		run_start := f64(0)
+		run_hidden := false
+		for i in 0..<k {
+			t := (f64(i) + 0.5) / f64(k)
+			hidden := drawing_occluded(b, m, view, edge.a + dir3 * f32(t) + eye * eps, eye)
+			if i == 0 {
+				run_hidden = hidden
+				continue
+			}
+			if hidden == run_hidden {
+				continue
+			}
+			boundary := f64(i) / f64(k)
+			drawing_push_segment(segments, a, delta, run_start, boundary, run_hidden, opts.show_hidden)
+			run_start = boundary
+			run_hidden = hidden
+		}
+		drawing_push_segment(segments, a, delta, run_start, 1.0, run_hidden, opts.show_hidden)
 	}
 
 	// Visible outlines cover coincident hidden lines.
+	buf: [128]u8
 	for pass in 0..<2 {
-		for seg in segments^ {
+		for &seg in segments^ {
 			if seg.hidden != (pass == 0) {
 				continue
 			}
@@ -190,13 +266,18 @@ drawing_view :: proc(
 			} else {
 				strings.write_string(sb, `<line stroke="#111827" stroke-width="0.35"`)
 			}
-			fmt.sbprintf(sb, ` x1="%.3f" y1="%.3f" x2="%.3f" y2="%.3f"/>` + "\n", seg.a[0], seg.a[1], seg.b[0], seg.b[1])
+			strings.write_string(sb, fmt.bprintf(buf[:], ` x1="%.3f" y1="%.3f" x2="%.3f" y2="%.3f"/>` + "\n", seg.a[0], seg.a[1], seg.b[0], seg.b[1]))
 		}
 	}
-	if view != .Iso && width > 0 && height > 0 {
+	// Guard each extent separately: a zero-height plate still gets its width.
+	if view != .Iso {
 		bottom := origin[1] + height * scale * 0.5
-		drawing_dimension(sb, origin[0] - width * scale * 0.5, bottom, width * scale, width, 0)
-		drawing_dimension(sb, origin[0] + width * scale * 0.5, bottom, height * scale, height, -90)
+		if width > 0 {
+			drawing_dimension(sb, origin[0] - width * scale * 0.5, bottom, width * scale, width, 0)
+		}
+		if height > 0 {
+			drawing_dimension(sb, origin[0] + width * scale * 0.5, bottom, height * scale, height, -90)
+		}
 	}
 	strings.write_string(sb, "</g>\n")
 }
@@ -211,14 +292,15 @@ drawing_text :: proc(sb: ^strings.Builder, value: string) {
 		case '>':
 			strings.write_string(sb, "&gt;")
 		case:
-			if ch >= ' ' && ch != 0xfffe && ch != 0xffff {
+			// Drop C0 controls and XML noncharacters (*FFFE / *FFFF in any plane).
+			if ch >= ' ' && ch <= 0x10FFFF && (ch & 0xFFFF) < 0xFFFE {
 				strings.write_rune(sb, ch)
 			}
 		}
 	}
 }
 
-drawing_title_block :: proc(sb: ^strings.Builder, m: ^mesh.Tri_Mesh, opts: Drawing_Options, y, w: f64) {
+drawing_title_block :: proc(sb: ^strings.Builder, m: ^mesh.Tri_Mesh, opts: Drawing_Options, y, w, ortho_scale: f64) {
 	size := m.bounds_max - m.bounds_min
 	status := "YES" if m.watertight else "NO"
 	fmt.sbprintf(sb, `<g transform="translate(6 %.3f)">`, y)
@@ -229,7 +311,7 @@ drawing_title_block :: proc(sb: ^strings.Builder, m: ^mesh.Tri_Mesh, opts: Drawi
 	drawing_text(sb, opts.part_number)
 	strings.write_string(sb, "</text>")
 	x := w * 0.35 + 4
-	fmt.sbprintf(sb, `<text x="%.3f" y="8">UNITS: MM</text><text x="%.3f" y="21">SCALE: AUTO</text>`, x, x)
+	fmt.sbprintf(sb, `<text x="%.3f" y="8">UNITS: MM</text><text x="%.3f" y="21">SCALE: %.2fx</text>`, x, x, ortho_scale)
 	x = w * 0.52 + 4
 	fmt.sbprintf(sb, `<text x="%.3f" y="8">TRIANGLES: %d</text><text x="%.3f" y="21">WATERTIGHT: %s</text>`, x, m.tri_count, x, status)
 	x = w * 0.73 + 4
@@ -254,25 +336,48 @@ render_engineering_drawing_svg :: proc(
 	span := max(size[0], size[1], size[2])
 	scale := min((cw - 30) / max(f64(size[0]), f64(size[1]), 1e-9), (ch - 28) / max(f64(size[1]), f64(size[2]), 1e-9))
 	crease_cos := math.cos(clamp(opts.crease_deg, 0.0, 180.0) * math.PI / 180.0)
-	eps := max(span * 1e-5, f32(1e-6))
-	edges := drawing_edges(m, span)
-	defer delete(edges)
-	segments := make([dynamic]Drawing_Segment, 0, clamp(opts.max_edges, 0, len(edges)), context.temp_allocator)
-	defer delete(segments)
+	// Scale the offset from the thinnest positive extent so thin walls are not
+	// punched through by the ray start point.
+	sz := [3]f64{f64(size[0]), f64(size[1]), f64(size[2])}
+	span_f := max(sz[0], sz[1], sz[2])
+	min_pos := max(min(sz[0], min(sz[1], sz[2])), 0.0)
+	thinnest := span_f
+	if min_pos > 0 {
+		thinnest = min_pos
+	}
+	eps := f32(max(min(span_f, thinnest) * 1e-4, 1e-6))
+	// A non-finite bounding box cannot be projected or quantized; emit an empty
+	// but structurally valid sheet instead of corrupt geometry.
+	bounds_ok := drawing_bounds_finite(m)
+	edges: [dynamic]Drawing_Edge
+	segments: [dynamic]Drawing_Segment
+	if bounds_ok {
+		edges = drawing_edges(m, span)
+		segments = make([dynamic]Drawing_Segment, 0, clamp(opts.max_edges, 0, len(edges)), context.temp_allocator)
+	}
 	sb := strings.builder_make_len_cap(0, 8192, allocator)
-	defer strings.builder_destroy(&sb)
 	fmt.sbprintf(&sb, `<svg xmlns="http://www.w3.org/2000/svg" width="%.3fmm" height="%.3fmm" viewBox="0 0 %.3f %.3f" font-family="Helvetica,Arial,sans-serif" font-size="3" fill="#111827">`, width, height, w, h)
 	strings.write_string(&sb, `<rect width="100%" height="100%" fill="white"/>`)
 	fmt.sbprintf(&sb, `<rect x="6" y="6" width="%.3f" height="%.3f" stroke="#111827" stroke-width="0.35" fill="none"/>`, w - 12, h - 12)
-	fmt.sbprintf(&sb, `<path stroke="#cbd5e1" stroke-width="0.15" d="M%.3f 6v%.3f M6 %.3fh%.3f"/>`, w * 0.5, ch * 2, 6 + ch, cw * 2)
-	views := [4]Drawing_View{.Top, .Iso, .Front, .Right}
-	for view, i in views {
-		x, y := 6 + f64(i % 2) * cw, 6 + f64(i / 2) * ch
-		drawing_view(&sb, m, b, edges[:], &segments, opts, view, x, y, cw, ch, scale, crease_cos, eps)
+	fmt.sbprintf(&sb, `<path fill="none" stroke="#cbd5e1" stroke-width="0.15" d="M%.3f 6v%.3f M6 %.3fh%.3f"/>`, w * 0.5, ch * 2, 6 + ch, cw * 2)
+	if bounds_ok {
+		views := [4]Drawing_View{.Top, .Iso, .Front, .Right}
+		for view, i in views {
+			x, y := 6 + f64(i % 2) * cw, 6 + f64(i / 2) * ch
+			drawing_view(&sb, m, b, edges[:], &segments, opts, view, x, y, cw, ch, scale, crease_cos, eps)
+		}
+		drawing_title_block(&sb, m, opts, h - 32, w - 12, scale)
+	} else {
+		fmt.sbprintf(&sb, `<text x="%.3f" y="%.3f" fill="#b91c1c">INVALID GEOMETRY: mesh bounds are not finite</text>`, 10.0, h * 0.5)
 	}
-	drawing_title_block(&sb, m, opts, h - 32, w - 12)
 	strings.write_string(&sb, "</svg>\n")
-	return strings.clone(strings.to_string(sb), allocator)
+	// Drop the temp-scoped scratch before handing the builder's buffer to the
+	// caller: no clone, no builder_destroy.
+	if bounds_ok {
+		delete(edges)
+		delete(segments)
+	}
+	return strings.to_string(sb)
 }
 
 write_engineering_drawing_svg :: proc(
