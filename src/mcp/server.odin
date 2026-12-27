@@ -101,6 +101,15 @@ ASSEMBLY_MAX_LIMIT     :: 10_000
 GEAR_MIN_TEETH :: 3
 GEAR_MAX_TEETH :: 4096
 
+// NURBS skin bounds: 16 sections of at most 32 points keeps the collocation system at 512 rows
+// before the kernel's own SKIN_MAX_NU / SKIN_MAX_CTRL guards are ever reached, and the 3 degree
+// ceiling holds both directions inside the cubic range the skin refiner can elevate.
+MCP_SKIN_MIN_SECTIONS :: 2
+MCP_SKIN_MAX_SECTIONS :: 16
+MCP_SKIN_MIN_POINTS   :: 2
+MCP_SKIN_MAX_POINTS   :: 32
+MCP_SKIN_MAX_DEGREE   :: 3
+
 // Kinematics (cad_fk / cad_urdf_export) link budget: one incoming joint per link keeps the
 // FK solve and the URDF write bounded.
 KIN_MAX_LINKS :: 64
@@ -654,104 +663,168 @@ step_unit_scale :: proc(f: ^p21.File) -> (scale_mm: f64, msg: string) {
 	return scale_mm, ""
 }
 
+// Builds one clamped uniform B-spline passing through `pts`: degree p = min(degree, points - 1),
+// knots 0..p clamped at 0, interior knots (i - p) / (n - p), and the last p + 1 knots clamped at 1.
+// The returned curve owns both buffers, so the caller must release it with nurbs.curve_destroy.
+mcp_skin_curve :: proc(pts: [][3]f64, degree: int, allocator := context.temp_allocator) -> nurbs.Curve {
+	n := len(pts)
+	p := min(degree, n - 1)
+	if p < 1 {
+		p = 1
+	}
+	c := nurbs.Curve{
+		degree    = p,
+		knots     = make([]f64, n + p + 1, allocator),
+		ctrl      = make([][3]f64, n, allocator),
+		allocator = allocator,
+	}
+	copy(c.ctrl, pts)
+	seg := n - p
+	for i in 0 ..< len(c.knots) {
+		if i <= p {
+			c.knots[i] = 0
+		} else if i >= n {
+			c.knots[i] = 1
+		} else {
+			c.knots[i] = f64(i - p) / f64(seg)
+		}
+	}
+	return c
+}
+
+// Writes a bracketed, comma-separated JSON number array for hand-built payloads; non-finite values
+// degrade to `null` through json_f64_6 so the reply always parses.
+mcp_write_f64_array :: proc(sb: ^strings.Builder, vals: []f64) {
+	strings.write_byte(sb, '[')
+	for v, i in vals {
+		if i > 0 {
+			strings.write_byte(sb, ',')
+		}
+		strings.write_string(sb, json_f64_6(v))
+	}
+	strings.write_byte(sb, ']')
+}
+
 tools_list_json :: proc(allocator := context.temp_allocator) -> string {
-	_ = allocator
-	return `{"tools":[` +
-		`{"name":"cad_batch_dfm","description":"Run all four native DFM processes (printing, molding, cnc, sheet) on one STL mesh in a single shared-thickness pass and return JSON finding counts plus max severity per process.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STL file"}},"required":["path"]}},` +
-		`{"name":"cad_nurbs_info","description":"Parse a STEP file and report B-spline surface and curve counts, extraction success and failure counts, degree histogram, max degree, and rational counts.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP (.step/.stp) file"}},"required":["path"]}},` +
-		`{"name":"cad_assembly_tree","description":"Parse a STEP file and list NEXT_ASSEMBLY_USAGE_OCCURRENCE assembly occurrences with resolved product names.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP (.step/.stp) file"},"limit":{"type":"integer","description":"Max occurrences to report (default 100)"}},"required":["path"]}},` +
-		`{"name":"cad_csg","description":"Run a deterministic 3D f64 BSP CSG boolean (union, subtract, intersect) on two STL meshes and write the resulting STL.","inputSchema":{"type":"object","properties":{"op":{"type":"string","description":"union | subtract | intersect"},"path_a":{"type":"string","description":"First STL path"},"path_b":{"type":"string","description":"Second STL path"},"out":{"type":"string","description":"Output STL path"}},"required":["op","path_a","path_b","out"]}},` +
-		`{"name":"cad_export_step","description":"Export an STL mesh as an ISO 10303-21 STEP AP242 FACETED_BREP file.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL path"},"out":{"type":"string","description":"Output STEP path"},"name":{"type":"string","description":"Optional part name"}},"required":["path","out"]}},` +
-		`{"name":"cad_mass","description":"Compute exact origin-shifted 3D volume, surface area, centroid, inertia tensor, mass, and estimated material cost for an STL or OBJ mesh.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL or OBJ path"},"material":{"type":"string","description":"pla | petg | abs | pa12 | al6061 | steel | brass | ti"}},"required":["path"]}},` +
-		`{"name":"cad_repair","description":"Analyze welded mesh topology (V, E, F, Euler chi, boundary/non-manifold edges, components) and optionally write a welded outward-wound STL.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL or OBJ path"},"out":{"type":"string","description":"Optional output repaired STL path"}},"required":["path"]}},` +
-		`{"name":"cad_drawing","description":"Generate a 4-view third-angle orthographic hidden-line SVG engineering drawing (FRONT/TOP/RIGHT/ISO) with BVH occlusion and title block.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL or OBJ path"},"out":{"type":"string","description":"Output SVG path"},"title":{"type":"string","description":"Sheet title"},"part_number":{"type":"string","description":"Part number"}},"required":["path","out"]}},` +
-		`{"name":"cad_gear","description":"Generate a watertight parametric ISO involute spur gear as binary STL.","inputSchema":{"type":"object","properties":{"teeth":{"type":"integer","description":"Tooth count (Z)"},"module_mm":{"type":"number","description":"Gear module in mm"},"width_mm":{"type":"number","description":"Face width in mm"},"bore_radius_mm":{"type":"number","description":"Optional center bore radius in mm"},"out":{"type":"string","description":"Output STL path"}},"required":["teeth","module_mm","width_mm","out"]}},` +
-		`{"name":"cad_info","description":"Inspect a STEP (.step/.stp) or STL (.stl) file and return schema, entity/face counts, bounds, volume, and watertightness.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP or STL file"}},"required":["path"]}},` +
-		`{"name":"cad_dfm","description":"Run native DFM checks (printing, molding, cnc, sheet) on an STL mesh using SoA BVH ray-casting.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STL file"},"process":{"type":"string","description":"printing | molding | cnc | sheet"}},"required":["path"]}},` +
-		`{"name":"cad_interference","description":"Check two STL meshes for exact triangle-triangle interference using dual-BVH SAT traversal.","inputSchema":{"type":"object","properties":{"path_a":{"type":"string","description":"First STL path"},"path_b":{"type":"string","description":"Second STL path"},"dx":{"type":"number","description":"Optional X offset for mesh B (mm)"},"dy":{"type":"number","description":"Optional Y offset for mesh B (mm)"},"dz":{"type":"number","description":"Optional Z offset for mesh B (mm)"}},"required":["path_a","path_b"]}},` +
-		`{"name":"cad_snapshot","description":"Render a headless BVH ray-traced PNG snapshot of an STL mesh (studio, normal, or overhang heatmap mode).","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL path"},"out":{"type":"string","description":"Output PNG path"},"width":{"type":"integer","description":"Image width (default 640)"},"height":{"type":"integer","description":"Image height (default 480)"},"mode":{"type":"string","description":"studio | normal | overhang"}},"required":["path","out"]}},` +
-		`{"name":"cad_primitive","description":"Generate a watertight analytic B-rep primitive (box, cylinder, sphere, torus) as binary STL and report exact vs mesh mass properties.","inputSchema":{"type":"object","properties":{"kind":{"type":"string","description":"box | cylinder | sphere | torus"},"out":{"type":"string","description":"Output STL path"},"a":{"type":"number","description":"sx / radius / R"},"b":{"type":"number","description":"sy / height / r"},"c":{"type":"number","description":"sz (box only)"}},"required":["kind","out","a"]}},` +
-		`{"name":"cad_pmi","description":"Extract STEP AP203/AP214/AP242 GD&T, datum, and dimensional PMI: counts plus the tightest tolerance and sample entries scaled to mm.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP (.step/.stp) file"}},"required":["path"]}},` +
-		`{"name":"cad_slice","description":"Slice an STL mesh with a Z plane, report loop count and section area, and optionally write the section as an ASCII DXF.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL path"},"z_mm":{"type":"number","description":"Slice plane height in mm (default: mid-Z of the mesh bounds)"},"dxf_out":{"type":"string","description":"Optional output DXF path"}},"required":["path"]}},` +
-		`{"name":"cad_export_3mf","description":"Export an STL mesh as a 3MF archive (OPC package with 3D model part).","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL path"},"out":{"type":"string","description":"Output 3MF path"},"name":{"type":"string","description":"Optional part name"}},"required":["path","out"]}},` +
-		`{"name":"cad_export_glb","description":"Export an STL mesh as a glTF 2.0 binary GLB with optional smooth (crease-angle) normals.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL path"},"out":{"type":"string","description":"Output GLB path"},"smooth":{"type":"boolean","description":"Smooth normals with a 45 degree crease angle (default true)"}},"required":["path","out"]}},` +
-	`{"name":"cad_voxelize","description":"Voxelize a solid STL or OBJ mesh through its BVH, optionally estimate vertical FDM support volume, and optionally write the voxel surface as STL.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL or OBJ path"},"pitch_mm":{"type":"number","description":"Voxel pitch in mm (default 1.0, must be > 0)"},"max_dim":{"type":"integer","description":"Max cells per axis, clamped to 4..256 (default 64)"},"include_supports":{"type":"boolean","description":"Also mark and export vertical FDM support cells (default false)"},"out_path":{"type":"string","description":"Optional output voxel-surface STL path"}},"required":["path"]}},` +
-	`{"name":"cad_thread","description":"Generate a watertight ISO 68-1 metric threaded shaft solid (helical thread, flat crest/root) and report triangle count and volume.","inputSchema":{"type":"object","properties":{"major_d_mm":{"type":"number","description":"Thread major diameter in mm (> 0)"},"pitch_mm":{"type":"number","description":"Thread pitch in mm (> 0 and < half the major diameter)"},"length_mm":{"type":"number","description":"Shaft length in mm (>= one full pitch)"},"segs_per_turn":{"type":"integer","description":"Helix segments per turn, clamped to 12..128 (default 32)"},"out_path":{"type":"string","description":"Optional output STL path"}},"required":["major_d_mm","pitch_mm","length_mm"]}},` +
-	`{"name":"cad_eval","description":"Parse inline .hwcad text or a .hwcad file, evaluate the parametric document, merge the live bodies, and optionally export the merged mesh as STL, GLB, or 3MF.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .hwcad document text"},"path":{"type":"string","description":"Path to a .hwcad file"},"out_stl":{"type":"string","description":"Optional output STL path"},"out_glb":{"type":"string","description":"Optional output GLB path"},"out_3mf":{"type":"string","description":"Optional output 3MF path"}},"required":[]}},` +
-		`{"name":"cad_simplify","description":"Deterministic LOD simplification of an STL, OBJ, or 3MF mesh by spatial vertex clustering, either to a target triangle count or a fixed cluster cell size, with optional STL export.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL, OBJ, or 3MF path"},"target_tris":{"type":"integer","description":"Target triangle count (> 0; default is a quarter of the source count, at least 100)"},"cell_mm":{"type":"number","description":"Cluster cell size in mm (> 0); when given it overrides target_tris"},"out_path":{"type":"string","description":"Optional output STL path"}},"required":["path"]}},` +
-		`{"name":"cad_print_est","description":"Slice a mesh and report FDM material and time estimates: layer count, perimeter and infill length, travel, extruded volume, filament length and mass, and print time, plus an optional RepRap-flavoured G-code program.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL, OBJ, or 3MF path"},"layer_height_mm":{"type":"number","description":"Layer height in mm (default 0.2)"},"infill_ratio":{"type":"number","description":"Infill ratio 0..1 (default 0.2)"},"perimeters":{"type":"integer","description":"Wall perimeters per layer (default 2)"},"out_gcode":{"type":"string","description":"Optional output .gcode path"}},"required":["path"]}},` +
-		`{"name":"cad_he_validate","description":"Import a mesh into the half-edge B-rep topology kernel and validate it: vertex, edge, face, and half-edge counts, Euler characteristic, genus hint, boundary and non-manifold edges, twin mismatches, and broken loops.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL, OBJ, or 3MF path"}},"required":["path"]}},` +
-		`{"name":"cad_dxf_extrude","description":"Load closed 2D loops from an AutoCAD ASCII DXF file, extrude them into one watertight solid through hw_polygon booleans, and write the result as binary STL.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input DXF (.dxf) path"},"height_mm":{"type":"number","description":"Extrusion height in mm (> 0)"},"out_path":{"type":"string","description":"Output binary STL path"}},"required":["path","height_mm","out_path"]}},` +
-		`{"name":"cad_fillet_boss","description":"Generate a watertight revolved boss whose base carries a concave cylinder-plane fillet rail as binary STL, reporting the mesh and the exact analytic fillet volume.","inputSchema":{"type":"object","properties":{"r_cyl":{"type":"number","description":"Cylinder radius in mm (> 0)"},"h_cyl":{"type":"number","description":"Boss height in mm (> 0 and greater than r_blend)"},"r_blend":{"type":"number","description":"Base fillet radius in mm (> 0 and < h_cyl)"},"out_path":{"type":"string","description":"Output binary STL path"}},"required":["r_cyl","h_cyl","r_blend","out_path"]}},` +
-		`{"name":"cad_convert_mesh","description":"Load a mesh from STL, OBJ, or 3MF and re-export it as STL, OBJ, GLB, 3MF, or ISO 10303-21 STEP AP242 faceted B-rep.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},"out_path":{"type":"string","description":"Output .stl, .obj, .glb, .3mf, .step, or .stp path"},"name":{"type":"string","description":"Optional part name for formats that carry one (default hw_cad_part)"}},"required":["path","out_path"]}},` +
-		`{"name":"cad_bom","description":"Parse a STEP assembly and aggregate its NEXT_ASSEMBLY_USAGE_OCCURRENCE links into a deterministic part-to-quantity Bill of Materials, returned as a Markdown or RFC-4180 CSV table.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP (.step/.stp) file"},"format":{"type":"string","description":"md | csv (default md)"}},"required":["path"]}},` +
-		`{"name":"cad_dfm_gpu","description":"Classify mesh triangle normals on the Metal GPU and report overhang, zero-draft, and bed-contact triangle counts plus their areas and the GPU kernel time.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"}},"required":["path"]}},` +
-		`{"name":"cad_gyroid","description":"Generate a box-clipped TPMS gyroid shell lattice as watertight binary STL through marching tetrahedra and report triangle count and volume.","inputSchema":{"type":"object","properties":{"size_mm":{"type":"number","description":"Cube edge length in mm (> 0)"},"cell_mm":{"type":"number","description":"Gyroid unit cell length in mm (> 0)"},"wall_mm":{"type":"number","description":"Shell wall thickness in mm (> 0)"},"res":{"type":"integer","description":"Samples per axis, clamped to 8..72 (default 32)"},"out_path":{"type":"string","description":"Output binary STL path"}},"required":["size_mm","cell_mm","wall_mm","out_path"]}},` +
-		`{"name":"cad_spring","description":"Generate a watertight helical compression spring as binary STL (circular wire swept along the exact helix with flat end caps) and report triangle count and volume.","inputSchema":{"type":"object","properties":{"mean_r":{"type":"number","description":"Coil mean-line radius in mm (> wire_r)"},"wire_r":{"type":"number","description":"Wire cross-section radius in mm (> 0)"},"pitch":{"type":"number","description":"Axial pitch in mm (> 2 * wire_r)"},"turns":{"type":"number","description":"Active coil count (> 0)"},"segs":{"type":"integer","description":"Helix segments per turn, clamped to 12..256 (default 32)"},"wire_segs":{"type":"integer","description":"Wire cross-section segments, clamped to 8..128 (default 16)"},"out_path":{"type":"string","description":"Output binary STL path"}},"required":["mean_r","wire_r","pitch","turns","out_path"]}},` +
-		`{"name":"cad_fastener","description":"Generate a watertight ISO 4032 hex nut, ISO 7089 flat washer, or ISO 4017 hex head prism as binary STL and report triangle count and volume.","inputSchema":{"type":"object","properties":{"size":{"type":"string","description":"ISO metric size: M3, M4, M5, M6, M8, M10, M12, or M16"},"kind":{"type":"string","description":"nut | washer | head"},"out_path":{"type":"string","description":"Output binary STL path"}},"required":["size","kind","out_path"]}},` +
-		`{"name":"cad_orient","description":"Compute the PCA oriented bounding box of an STL, OBJ, or 3MF mesh and score its six canonical FDM build orientations, reporting bed contact area, overhang area, support height, score, and the best up axis.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},"overhang_deg":{"type":"number","description":"Overhang threshold in degrees off vertical, clamped to 5..85 (default 45)"}},"required":["path"]}},` +
-		`{"name":"cad_deviation","description":"Measure the sampled symmetric Hausdorff deviation between two meshes through dual-BVH nearest-point queries and report max, per-direction max, RMS, and mean distance in mm.","inputSchema":{"type":"object","properties":{"path_a":{"type":"string","description":"First .stl, .obj, or .3mf path"},"path_b":{"type":"string","description":"Second .stl, .obj, or .3mf path"},"samples":{"type":"integer","description":"Samples per direction, clamped to 16..16384 (default 2048)"}},"required":["path_a","path_b"]}},` +
-		`{"name":"cad_sheet_bend","description":"Compute the analytic sheet-metal bend allowance, outside setback, and bend deduction of one bend from thickness, inner radius, bend angle, and K-factor.","inputSchema":{"type":"object","properties":{"thickness_mm":{"type":"number","description":"Sheet thickness in mm (> 0)"},"inner_radius_mm":{"type":"number","description":"Inner bend radius in mm (> 0)"},"bend_angle_deg":{"type":"number","description":"Bend angle in degrees, strictly between 0 and 180"},"k_factor":{"type":"number","description":"Neutral-axis K-factor in (0, 1] (default 0.40)"}},"required":["thickness_mm","inner_radius_mm","bend_angle_deg"]}},` +
-		`{"name":"cad_sheet_bracket","description":"Generate a watertight 90 degree sheet-metal L-bracket solid as binary STL, optionally write its flat-pattern CUT/BEND DXF, and report triangle count, volume, and flat-pattern size.","inputSchema":{"type":"object","properties":{"width_mm":{"type":"number","description":"Bracket width in mm (> 0)"},"leg_a_mm":{"type":"number","description":"First leg length in mm (> outside radius)"},"leg_b_mm":{"type":"number","description":"Second leg length in mm (> outside radius)"},"thickness_mm":{"type":"number","description":"Sheet thickness in mm (> 0)"},"inner_radius_mm":{"type":"number","description":"Inner bend radius in mm (> 0)"},"k_factor":{"type":"number","description":"Neutral-axis K-factor in (0, 1] (default 0.40)"},"out_stl":{"type":"string","description":"Output binary STL path"},"out_dxf":{"type":"string","description":"Optional flat-pattern DXF output path"}},"required":["width_mm","leg_a_mm","leg_b_mm","thickness_mm","inner_radius_mm","out_stl"]}},` +
-		`{"name":"cad_section_svg","description":"Slice an STL, OBJ, or 3MF mesh with a Z plane and write a Swiss-Grid 2D cross-section SVG sheet with ANSI 31 hatching, metric grid ticks, overall dimensions, and a title block, returning the loop count and section area.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},"out_svg":{"type":"string","description":"Output SVG path"},"z_mm":{"type":"number","description":"Slice plane height in mm (default: mid-Z of the mesh bounds)"},"title":{"type":"string","description":"Sheet title (default Cross-Section)"},"dark_theme":{"type":"boolean","description":"Swiss Grid dark theme (default true)"}},"required":["path","out_svg"]}},` +
-		`{"name":"cad_nurbs_primitive","description":"Build the exact rational NURBS surface of a sphere, cylinder, cone, or torus on a unit parameter domain and return its degrees, control net size, knot vectors, and rationality.","inputSchema":{"type":"object","properties":{"kind":{"type":"string","description":"sphere | cylinder | cone | torus"},"radius_mm":{"type":"number","description":"Sphere, cylinder, or torus mean radius in mm (> 0)"},"height_mm":{"type":"number","description":"Cylinder or cone height in mm (default 10)"},"minor_r_mm":{"type":"number","description":"Torus tube radius in mm (default radius_mm * 0.25)"},"half_angle_deg":{"type":"number","description":"Cone half angle in degrees (default 25, strictly between 0 and 90)"}},"required":["kind","radius_mm"]}},` +
-		`{"name":"cad_fk","description":"Solve forward kinematics for an ordered link/joint graph and report each link world pose as a position in mm plus a row-major 4x4 transform.","inputSchema":{"type":"object","properties":{"num_links":{"type":"integer","description":"Link count, 1..64 (exactly one incoming joint per link)"},"joints":{"type":"array","description":"Joint objects: name, kind (fixed|revolute|prismatic|cylindrical), parent_idx (-1 for world), child_idx, optional origin [x,y,z] mm, axis [x,y,z], angle_rad, offset_mm, limit_min, limit_max"}},"required":["num_links","joints"]}},` +
-		`{"name":"cad_urdf_export","description":"Export a link/joint graph as URDF XML, report its byte size, and optionally write it to a .urdf file.","inputSchema":{"type":"object","properties":{"robot_name":{"type":"string","description":"Robot name carried by the URDF robot element"},"link_names":{"type":"array","description":"Ordered link names, 1..64 entries"},"joints":{"type":"array","description":"Joint objects: name, kind (fixed|revolute|prismatic|cylindrical), parent_idx (-1 for world), child_idx, optional origin, axis, angle_rad, offset_mm, limit_min, limit_max"},"out_urdf":{"type":"string","description":"Optional output .urdf path"}},"required":["robot_name","link_names","joints"]}},` +
-		`{"name":"cad_ik","description":"Solve damped-least-squares position IK for one link of an ordered joint chain and report convergence, iterations, residual in mm, and the solved per-joint values.","inputSchema":{"type":"object","properties":{"num_links":{"type":"integer","description":"Link count, 1..64 (exactly one incoming joint per link)"},"joints":{"type":"array","description":"Joint objects: name, kind (fixed|revolute|prismatic|cylindrical), parent_idx (-1 for world), child_idx, optional origin [x,y,z] mm, axis [x,y,z], angle_rad, offset_mm, limit_min, limit_max"},"target_link_idx":{"type":"integer","description":"Link whose world position is driven to target_pos_mm, 0..num_links-1"},"target_pos_mm":{"type":"array","description":"Target world position [x, y, z] in mm"},"max_iters":{"type":"integer","description":"Solver iteration cap (default 128)"},"pos_tol_mm":{"type":"number","description":"Position tolerance in mm (default 1e-3)"},"damping":{"type":"number","description":"Levenberg-Marquardt damping lambda (default 1.0)"}},"required":["num_links","joints","target_link_idx","target_pos_mm"]}},` +
-		`{"name":"cad_chain_collision","description":"Pose every link mesh through forward kinematics and report the link pairs whose triangles actually clash, using an AABB broad phase and exact dual-BVH triangle SAT.","inputSchema":{"type":"object","properties":{"link_paths":{"type":"array","description":"1..64 link mesh paths (.stl|.obj|.3mf); an empty string marks a link with no mesh"},"joints":{"type":"array","description":"Joint objects: one incoming joint per link, same schema as cad_fk; an empty string link path marks a link with no geometry"},"ignore_adjacent":{"type":"boolean","description":"Skip link pairs joined by a joint (default true)"}},"required":["link_paths","joints"]}},` +
-		`{"name":"cad_bolt_plate",` +
-		`"description":"Generate a watertight bolt-circle mounting plate (optional filleted corners and center bore) as binary STL and report triangle count, watertightness, volume, and surface area.",` +
-		`"inputSchema":{"type":"object","properties":{` +
-		`"outer_w_mm":{"type":"number","description":"Plate width in mm (> 0)"},` +
-		`"outer_h_mm":{"type":"number","description":"Plate height in mm (> 0)"},` +
-		`"thickness_mm":{"type":"number","description":"Plate thickness in mm (> 0)"},` +
-		`"bolt_circle_r_mm":{"type":"number","description":"Bolt-circle radius in mm (> 0)"},` +
-		`"hole_count":{"type":"integer","description":"Bolt holes on the circle, 0..64"},` +
-		`"hole_r_mm":{"type":"number","description":"Bolt hole radius in mm (> 0)"},` +
-		`"corner_r_mm":{"type":"number","description":"Optional corner fillet radius in mm (default 0, clamped below half the short side)"},` +
-		`"center_bore_r_mm":{"type":"number","description":"Optional center bore radius in mm (default 0 = no bore)"},` +
-		`"start_angle_deg":{"type":"number","description":"Bolt-circle start angle in degrees (default 0)"},` +
-		`"segs":{"type":"integer","description":"Circle and corner segments, clamped to 8..128 (default 24)"},` +
-		`"out_stl":{"type":"string","description":"Output binary STL path"}},` +
-		`"required":["outer_w_mm","outer_h_mm","thickness_mm","bolt_circle_r_mm","hole_count","hole_r_mm","out_stl"]}},` +
-		`{"name":"cad_grid_plate",` +
-		`"description":"Generate a watertight rectangular mounting plate whose holes form a centered cols x rows grid as binary STL and report triangle count, watertightness, volume, and surface area.",` +
-		`"inputSchema":{"type":"object","properties":{` +
-		`"outer_w_mm":{"type":"number","description":"Plate width in mm (> 0)"},` +
-		`"outer_h_mm":{"type":"number","description":"Plate height in mm (> 0)"},` +
-		`"thickness_mm":{"type":"number","description":"Plate thickness in mm (> 0)"},` +
-		`"cols":{"type":"integer","description":"Hole columns, 1..32"},` +
-		`"rows":{"type":"integer","description":"Hole rows, 1..32"},` +
-		`"pitch_x_mm":{"type":"number","description":"Column pitch in mm (> 2 * hole_r_mm)"},` +
-		`"pitch_y_mm":{"type":"number","description":"Row pitch in mm (> 2 * hole_r_mm)"},` +
-		`"hole_r_mm":{"type":"number","description":"Hole radius in mm (> 0)"},` +
-		`"corner_r_mm":{"type":"number","description":"Optional corner fillet radius in mm (default 0, clamped below half the short side)"},` +
-		`"segs":{"type":"integer","description":"Circle and corner segments, clamped to 8..128 (default 24)"},` +
-		`"out_stl":{"type":"string","description":"Output binary STL path"}},` +
-		`"required":["outer_w_mm","outer_h_mm","thickness_mm","cols","rows","pitch_x_mm","pitch_y_mm","hole_r_mm","out_stl"]}},` +
-		`{"name":"cad_enclosure",` +
-		`"description":"Generate a watertight single-manifold electronics project enclosure base (optional rounded corners and four corner standoffs) as binary STL and report triangle count, watertightness, volume, and surface area.",` +
-		`"inputSchema":{"type":"object","properties":{` +
-		`"outer_w_mm":{"type":"number","description":"Outer X extent in mm (> 0)"},` +
-		`"outer_d_mm":{"type":"number","description":"Outer Y extent in mm (> 0)"},` +
-		`"outer_h_mm":{"type":"number","description":"Outer Z extent in mm (> floor_mm)"},` +
-		`"wall_mm":{"type":"number","description":"Side wall thickness in mm (> 0, with 2 * wall < outer_w and outer_d)"},` +
-		`"floor_mm":{"type":"number","description":"Bottom floor thickness in mm (> 0 and < outer_h_mm)"},` +
-		`"corner_r_mm":{"type":"number","description":"Optional outer corner radius in mm (default 0, clamped below half the short side)"},` +
-		`"standoff_r_mm":{"type":"number","description":"Optional corner standoff radius in mm (default 0 = no standoffs)"},` +
-		`"standoff_h_mm":{"type":"number","description":"Standoff height above the cavity floor in mm (default 0, must fit inside outer_h_mm - floor_mm)"},` +
-		`"standoff_bore_r_mm":{"type":"number","description":"Optional blind pilot bore radius in mm (default 0, must be strictly below standoff_r_mm)"},` +
-		`"standoff_inset_mm":{"type":"number","description":"Standoff inset from the inner wall edge in mm (default 0, must be >= standoff_r_mm)"},` +
-		`"segs":{"type":"integer","description":"Corner and circle segments, clamped to 8..128 (default 24)"},` +
-		`"out_stl":{"type":"string","description":"Output binary STL path"}},` +
-		`"required":["outer_w_mm","outer_d_mm","outer_h_mm","wall_mm","floor_mm","out_stl"]}},` +
-		`{"name":"cad_dfm_scorecard_svg",` +
-		`"description":"Run all four native DFM processes plus the v1 metric and wall-thickness passes on one mesh and write a Swiss-Grid DFM scorecard SVG sheet with per-process verdicts, thickness range, overhang, and bed contact.",` +
-		`"inputSchema":{"type":"object","properties":{` +
-		`"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},` +
-		`"out_svg":{"type":"string","description":"Output SVG path"}},` +
-		`"required":["path","out_svg"]}}` +
-	`]}`
+	parts := [?]string{
+		`{"tools":[`,
+		`{"name":"cad_batch_dfm","description":"Run all four native DFM processes (printing, molding, cnc, sheet) on one STL mesh in a single shared-thickness pass and return JSON finding counts plus max severity per process.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STL file"}},"required":["path"]}},`,
+		`{"name":"cad_nurbs_info","description":"Parse a STEP file and report B-spline surface and curve counts, extraction success and failure counts, degree histogram, max degree, and rational counts.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP (.step/.stp) file"}},"required":["path"]}},`,
+		`{"name":"cad_assembly_tree","description":"Parse a STEP file and list NEXT_ASSEMBLY_USAGE_OCCURRENCE assembly occurrences with resolved product names.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP (.step/.stp) file"},"limit":{"type":"integer","description":"Max occurrences to report (default 100)"}},"required":["path"]}},`,
+		`{"name":"cad_csg","description":"Run a deterministic 3D f64 BSP CSG boolean (union, subtract, intersect) on two STL meshes and write the resulting STL.","inputSchema":{"type":"object","properties":{"op":{"type":"string","description":"union | subtract | intersect"},"path_a":{"type":"string","description":"First STL path"},"path_b":{"type":"string","description":"Second STL path"},"out":{"type":"string","description":"Output STL path"}},"required":["op","path_a","path_b","out"]}},`,
+		`{"name":"cad_export_step","description":"Export an STL mesh as an ISO 10303-21 STEP AP242 FACETED_BREP file.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL path"},"out":{"type":"string","description":"Output STEP path"},"name":{"type":"string","description":"Optional part name"}},"required":["path","out"]}},`,
+		`{"name":"cad_mass","description":"Compute exact origin-shifted 3D volume, surface area, centroid, inertia tensor, mass, and estimated material cost for an STL or OBJ mesh.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL or OBJ path"},"material":{"type":"string","description":"pla | petg | abs | pa12 | al6061 | steel | brass | ti"}},"required":["path"]}},`,
+		`{"name":"cad_repair","description":"Analyze welded mesh topology (V, E, F, Euler chi, boundary/non-manifold edges, components) and optionally write a welded outward-wound STL.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL or OBJ path"},"out":{"type":"string","description":"Optional output repaired STL path"}},"required":["path"]}},`,
+		`{"name":"cad_drawing","description":"Generate a 4-view third-angle orthographic hidden-line SVG engineering drawing (FRONT/TOP/RIGHT/ISO) with BVH occlusion and title block.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL or OBJ path"},"out":{"type":"string","description":"Output SVG path"},"title":{"type":"string","description":"Sheet title"},"part_number":{"type":"string","description":"Part number"}},"required":["path","out"]}},`,
+		`{"name":"cad_gear","description":"Generate a watertight parametric ISO involute spur gear as binary STL.","inputSchema":{"type":"object","properties":{"teeth":{"type":"integer","description":"Tooth count (Z)"},"module_mm":{"type":"number","description":"Gear module in mm"},"width_mm":{"type":"number","description":"Face width in mm"},"bore_radius_mm":{"type":"number","description":"Optional center bore radius in mm"},"out":{"type":"string","description":"Output STL path"}},"required":["teeth","module_mm","width_mm","out"]}},`,
+		`{"name":"cad_info","description":"Inspect a STEP (.step/.stp) or STL (.stl) file and return schema, entity/face counts, bounds, volume, and watertightness.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP or STL file"}},"required":["path"]}},`,
+		`{"name":"cad_dfm","description":"Run native DFM checks (printing, molding, cnc, sheet) on an STL mesh using SoA BVH ray-casting.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STL file"},"process":{"type":"string","description":"printing | molding | cnc | sheet"}},"required":["path"]}},`,
+		`{"name":"cad_interference","description":"Check two STL meshes for exact triangle-triangle interference using dual-BVH SAT traversal.","inputSchema":{"type":"object","properties":{"path_a":{"type":"string","description":"First STL path"},"path_b":{"type":"string","description":"Second STL path"},"dx":{"type":"number","description":"Optional X offset for mesh B (mm)"},"dy":{"type":"number","description":"Optional Y offset for mesh B (mm)"},"dz":{"type":"number","description":"Optional Z offset for mesh B (mm)"}},"required":["path_a","path_b"]}},`,
+		`{"name":"cad_snapshot","description":"Render a headless BVH ray-traced PNG snapshot of an STL mesh (studio, normal, or overhang heatmap mode).","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL path"},"out":{"type":"string","description":"Output PNG path"},"width":{"type":"integer","description":"Image width (default 640)"},"height":{"type":"integer","description":"Image height (default 480)"},"mode":{"type":"string","description":"studio | normal | overhang"}},"required":["path","out"]}},`,
+		`{"name":"cad_primitive","description":"Generate a watertight analytic B-rep primitive (box, cylinder, sphere, torus) as binary STL and report exact vs mesh mass properties.","inputSchema":{"type":"object","properties":{"kind":{"type":"string","description":"box | cylinder | sphere | torus"},"out":{"type":"string","description":"Output STL path"},"a":{"type":"number","description":"sx / radius / R"},"b":{"type":"number","description":"sy / height / r"},"c":{"type":"number","description":"sz (box only)"}},"required":["kind","out","a"]}},`,
+		`{"name":"cad_pmi","description":"Extract STEP AP203/AP214/AP242 GD&T, datum, and dimensional PMI: counts plus the tightest tolerance and sample entries scaled to mm.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP (.step/.stp) file"}},"required":["path"]}},`,
+		`{"name":"cad_slice","description":"Slice an STL mesh with a Z plane, report loop count and section area, and optionally write the section as an ASCII DXF.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL path"},"z_mm":{"type":"number","description":"Slice plane height in mm (default: mid-Z of the mesh bounds)"},"dxf_out":{"type":"string","description":"Optional output DXF path"}},"required":["path"]}},`,
+		`{"name":"cad_export_3mf","description":"Export an STL mesh as a 3MF archive (OPC package with 3D model part).","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL path"},"out":{"type":"string","description":"Output 3MF path"},"name":{"type":"string","description":"Optional part name"}},"required":["path","out"]}},`,
+		`{"name":"cad_export_glb","description":"Export an STL mesh as a glTF 2.0 binary GLB with optional smooth (crease-angle) normals.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL path"},"out":{"type":"string","description":"Output GLB path"},"smooth":{"type":"boolean","description":"Smooth normals with a 45 degree crease angle (default true)"}},"required":["path","out"]}},`,
+	`{"name":"cad_voxelize","description":"Voxelize a solid STL or OBJ mesh through its BVH, optionally estimate vertical FDM support volume, and optionally write the voxel surface as STL.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL or OBJ path"},"pitch_mm":{"type":"number","description":"Voxel pitch in mm (default 1.0, must be > 0)"},"max_dim":{"type":"integer","description":"Max cells per axis, clamped to 4..256 (default 64)"},"include_supports":{"type":"boolean","description":"Also mark and export vertical FDM support cells (default false)"},"out_path":{"type":"string","description":"Optional output voxel-surface STL path"}},"required":["path"]}},`,
+	`{"name":"cad_thread","description":"Generate a watertight ISO 68-1 metric threaded shaft solid (helical thread, flat crest/root) and report triangle count and volume.","inputSchema":{"type":"object","properties":{"major_d_mm":{"type":"number","description":"Thread major diameter in mm (> 0)"},"pitch_mm":{"type":"number","description":"Thread pitch in mm (> 0 and < half the major diameter)"},"length_mm":{"type":"number","description":"Shaft length in mm (>= one full pitch)"},"segs_per_turn":{"type":"integer","description":"Helix segments per turn, clamped to 12..128 (default 32)"},"out_path":{"type":"string","description":"Optional output STL path"}},"required":["major_d_mm","pitch_mm","length_mm"]}},`,
+	`{"name":"cad_eval","description":"Parse inline .hwcad text or a .hwcad file, evaluate the parametric document, merge the live bodies, and optionally export the merged mesh as STL, GLB, or 3MF.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .hwcad document text"},"path":{"type":"string","description":"Path to a .hwcad file"},"out_stl":{"type":"string","description":"Optional output STL path"},"out_glb":{"type":"string","description":"Optional output GLB path"},"out_3mf":{"type":"string","description":"Optional output 3MF path"}},"required":[]}},`,
+		`{"name":"cad_simplify","description":"Deterministic LOD simplification of an STL, OBJ, or 3MF mesh by spatial vertex clustering, either to a target triangle count or a fixed cluster cell size, with optional STL export.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL, OBJ, or 3MF path"},"target_tris":{"type":"integer","description":"Target triangle count (> 0; default is a quarter of the source count, at least 100)"},"cell_mm":{"type":"number","description":"Cluster cell size in mm (> 0); when given it overrides target_tris"},"out_path":{"type":"string","description":"Optional output STL path"}},"required":["path"]}},`,
+		`{"name":"cad_print_est","description":"Slice a mesh and report FDM material and time estimates: layer count, perimeter and infill length, travel, extruded volume, filament length and mass, and print time, plus an optional RepRap-flavoured G-code program.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL, OBJ, or 3MF path"},"layer_height_mm":{"type":"number","description":"Layer height in mm (default 0.2)"},"infill_ratio":{"type":"number","description":"Infill ratio 0..1 (default 0.2)"},"perimeters":{"type":"integer","description":"Wall perimeters per layer (default 2)"},"out_gcode":{"type":"string","description":"Optional output .gcode path"}},"required":["path"]}},`,
+		`{"name":"cad_he_validate","description":"Import a mesh into the half-edge B-rep topology kernel and validate it: vertex, edge, face, and half-edge counts, Euler characteristic, genus hint, boundary and non-manifold edges, twin mismatches, and broken loops.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input STL, OBJ, or 3MF path"}},"required":["path"]}},`,
+		`{"name":"cad_dxf_extrude","description":"Load closed 2D loops from an AutoCAD ASCII DXF file, extrude them into one watertight solid through hw_polygon booleans, and write the result as binary STL.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input DXF (.dxf) path"},"height_mm":{"type":"number","description":"Extrusion height in mm (> 0)"},"out_path":{"type":"string","description":"Output binary STL path"}},"required":["path","height_mm","out_path"]}},`,
+		`{"name":"cad_fillet_boss","description":"Generate a watertight revolved boss whose base carries a concave cylinder-plane fillet rail as binary STL, reporting the mesh and the exact analytic fillet volume.","inputSchema":{"type":"object","properties":{"r_cyl":{"type":"number","description":"Cylinder radius in mm (> 0)"},"h_cyl":{"type":"number","description":"Boss height in mm (> 0 and greater than r_blend)"},"r_blend":{"type":"number","description":"Base fillet radius in mm (> 0 and < h_cyl)"},"out_path":{"type":"string","description":"Output binary STL path"}},"required":["r_cyl","h_cyl","r_blend","out_path"]}},`,
+		`{"name":"cad_convert_mesh","description":"Load a mesh from STL, OBJ, or 3MF and re-export it as STL, OBJ, GLB, 3MF, or ISO 10303-21 STEP AP242 faceted B-rep.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},"out_path":{"type":"string","description":"Output .stl, .obj, .glb, .3mf, .step, or .stp path"},"name":{"type":"string","description":"Optional part name for formats that carry one (default hw_cad_part)"}},"required":["path","out_path"]}},`,
+		`{"name":"cad_bom","description":"Parse a STEP assembly and aggregate its NEXT_ASSEMBLY_USAGE_OCCURRENCE links into a deterministic part-to-quantity Bill of Materials, returned as a Markdown or RFC-4180 CSV table.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to STEP (.step/.stp) file"},"format":{"type":"string","description":"md | csv (default md)"}},"required":["path"]}},`,
+		`{"name":"cad_dfm_gpu","description":"Classify mesh triangle normals on the Metal GPU and report overhang, zero-draft, and bed-contact triangle counts plus their areas and the GPU kernel time.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"}},"required":["path"]}},`,
+		`{"name":"cad_gyroid","description":"Generate a box-clipped TPMS gyroid shell lattice as watertight binary STL through marching tetrahedra and report triangle count and volume.","inputSchema":{"type":"object","properties":{"size_mm":{"type":"number","description":"Cube edge length in mm (> 0)"},"cell_mm":{"type":"number","description":"Gyroid unit cell length in mm (> 0)"},"wall_mm":{"type":"number","description":"Shell wall thickness in mm (> 0)"},"res":{"type":"integer","description":"Samples per axis, clamped to 8..72 (default 32)"},"out_path":{"type":"string","description":"Output binary STL path"}},"required":["size_mm","cell_mm","wall_mm","out_path"]}},`,
+		`{"name":"cad_spring","description":"Generate a watertight helical compression spring as binary STL (circular wire swept along the exact helix with flat end caps) and report triangle count and volume.","inputSchema":{"type":"object","properties":{"mean_r":{"type":"number","description":"Coil mean-line radius in mm (> wire_r)"},"wire_r":{"type":"number","description":"Wire cross-section radius in mm (> 0)"},"pitch":{"type":"number","description":"Axial pitch in mm (> 2 * wire_r)"},"turns":{"type":"number","description":"Active coil count (> 0)"},"segs":{"type":"integer","description":"Helix segments per turn, clamped to 12..256 (default 32)"},"wire_segs":{"type":"integer","description":"Wire cross-section segments, clamped to 8..128 (default 16)"},"out_path":{"type":"string","description":"Output binary STL path"}},"required":["mean_r","wire_r","pitch","turns","out_path"]}},`,
+		`{"name":"cad_fastener","description":"Generate a watertight ISO 4032 hex nut, ISO 7089 flat washer, or ISO 4017 hex head prism as binary STL and report triangle count and volume.","inputSchema":{"type":"object","properties":{"size":{"type":"string","description":"ISO metric size: M3, M4, M5, M6, M8, M10, M12, or M16"},"kind":{"type":"string","description":"nut | washer | head"},"out_path":{"type":"string","description":"Output binary STL path"}},"required":["size","kind","out_path"]}},`,
+		`{"name":"cad_orient","description":"Compute the PCA oriented bounding box of an STL, OBJ, or 3MF mesh and score its six canonical FDM build orientations, reporting bed contact area, overhang area, support height, score, and the best up axis.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},"overhang_deg":{"type":"number","description":"Overhang threshold in degrees off vertical, clamped to 5..85 (default 45)"}},"required":["path"]}},`,
+		`{"name":"cad_deviation","description":"Measure the sampled symmetric Hausdorff deviation between two meshes through dual-BVH nearest-point queries and report max, per-direction max, RMS, and mean distance in mm.","inputSchema":{"type":"object","properties":{"path_a":{"type":"string","description":"First .stl, .obj, or .3mf path"},"path_b":{"type":"string","description":"Second .stl, .obj, or .3mf path"},"samples":{"type":"integer","description":"Samples per direction, clamped to 16..16384 (default 2048)"}},"required":["path_a","path_b"]}},`,
+		`{"name":"cad_sheet_bend","description":"Compute the analytic sheet-metal bend allowance, outside setback, and bend deduction of one bend from thickness, inner radius, bend angle, and K-factor.","inputSchema":{"type":"object","properties":{"thickness_mm":{"type":"number","description":"Sheet thickness in mm (> 0)"},"inner_radius_mm":{"type":"number","description":"Inner bend radius in mm (> 0)"},"bend_angle_deg":{"type":"number","description":"Bend angle in degrees, strictly between 0 and 180"},"k_factor":{"type":"number","description":"Neutral-axis K-factor in (0, 1] (default 0.40)"}},"required":["thickness_mm","inner_radius_mm","bend_angle_deg"]}},`,
+		`{"name":"cad_sheet_bracket","description":"Generate a watertight 90 degree sheet-metal L-bracket solid as binary STL, optionally write its flat-pattern CUT/BEND DXF, and report triangle count, volume, and flat-pattern size.","inputSchema":{"type":"object","properties":{"width_mm":{"type":"number","description":"Bracket width in mm (> 0)"},"leg_a_mm":{"type":"number","description":"First leg length in mm (> outside radius)"},"leg_b_mm":{"type":"number","description":"Second leg length in mm (> outside radius)"},"thickness_mm":{"type":"number","description":"Sheet thickness in mm (> 0)"},"inner_radius_mm":{"type":"number","description":"Inner bend radius in mm (> 0)"},"k_factor":{"type":"number","description":"Neutral-axis K-factor in (0, 1] (default 0.40)"},"out_stl":{"type":"string","description":"Output binary STL path"},"out_dxf":{"type":"string","description":"Optional flat-pattern DXF output path"}},"required":["width_mm","leg_a_mm","leg_b_mm","thickness_mm","inner_radius_mm","out_stl"]}},`,
+		`{"name":"cad_section_svg","description":"Slice an STL, OBJ, or 3MF mesh with a Z plane and write a Swiss-Grid 2D cross-section SVG sheet with ANSI 31 hatching, metric grid ticks, overall dimensions, and a title block, returning the loop count and section area.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},"out_svg":{"type":"string","description":"Output SVG path"},"z_mm":{"type":"number","description":"Slice plane height in mm (default: mid-Z of the mesh bounds)"},"title":{"type":"string","description":"Sheet title (default Cross-Section)"},"dark_theme":{"type":"boolean","description":"Swiss Grid dark theme (default true)"}},"required":["path","out_svg"]}},`,
+		`{"name":"cad_nurbs_primitive","description":"Build the exact rational NURBS surface of a sphere, cylinder, cone, or torus on a unit parameter domain and return its degrees, control net size, knot vectors, and rationality.","inputSchema":{"type":"object","properties":{"kind":{"type":"string","description":"sphere | cylinder | cone | torus"},"radius_mm":{"type":"number","description":"Sphere, cylinder, or torus mean radius in mm (> 0)"},"height_mm":{"type":"number","description":"Cylinder or cone height in mm (default 10)"},"minor_r_mm":{"type":"number","description":"Torus tube radius in mm (default radius_mm * 0.25)"},"half_angle_deg":{"type":"number","description":"Cone half angle in degrees (default 25, strictly between 0 and 90)"}},"required":["kind","radius_mm"]}},`,
+		`{"name":"cad_fk","description":"Solve forward kinematics for an ordered link/joint graph and report each link world pose as a position in mm plus a row-major 4x4 transform.","inputSchema":{"type":"object","properties":{"num_links":{"type":"integer","description":"Link count, 1..64 (exactly one incoming joint per link)"},"joints":{"type":"array","description":"Joint objects: name, kind (fixed|revolute|prismatic|cylindrical), parent_idx (-1 for world), child_idx, optional origin [x,y,z] mm, axis [x,y,z], angle_rad, offset_mm, limit_min, limit_max"}},"required":["num_links","joints"]}},`,
+		`{"name":"cad_urdf_export","description":"Export a link/joint graph as URDF XML, report its byte size, and optionally write it to a .urdf file.","inputSchema":{"type":"object","properties":{"robot_name":{"type":"string","description":"Robot name carried by the URDF robot element"},"link_names":{"type":"array","description":"Ordered link names, 1..64 entries"},"joints":{"type":"array","description":"Joint objects: name, kind (fixed|revolute|prismatic|cylindrical), parent_idx (-1 for world), child_idx, optional origin, axis, angle_rad, offset_mm, limit_min, limit_max"},"out_urdf":{"type":"string","description":"Optional output .urdf path"}},"required":["robot_name","link_names","joints"]}},`,
+		`{"name":"cad_ik","description":"Solve damped-least-squares position IK for one link of an ordered joint chain and report convergence, iterations, residual in mm, and the solved per-joint values.","inputSchema":{"type":"object","properties":{"num_links":{"type":"integer","description":"Link count, 1..64 (exactly one incoming joint per link)"},"joints":{"type":"array","description":"Joint objects: name, kind (fixed|revolute|prismatic|cylindrical), parent_idx (-1 for world), child_idx, optional origin [x,y,z] mm, axis [x,y,z], angle_rad, offset_mm, limit_min, limit_max"},"target_link_idx":{"type":"integer","description":"Link whose world position is driven to target_pos_mm, 0..num_links-1"},"target_pos_mm":{"type":"array","description":"Target world position [x, y, z] in mm"},"max_iters":{"type":"integer","description":"Solver iteration cap (default 128)"},"pos_tol_mm":{"type":"number","description":"Position tolerance in mm (default 1e-3)"},"damping":{"type":"number","description":"Levenberg-Marquardt damping lambda (default 1.0)"}},"required":["num_links","joints","target_link_idx","target_pos_mm"]}},`,
+		`{"name":"cad_chain_collision","description":"Pose every link mesh through forward kinematics and report the link pairs whose triangles actually clash, using an AABB broad phase and exact dual-BVH triangle SAT.","inputSchema":{"type":"object","properties":{"link_paths":{"type":"array","description":"1..64 link mesh paths (.stl|.obj|.3mf); an empty string marks a link with no mesh"},"joints":{"type":"array","description":"Joint objects: one incoming joint per link, same schema as cad_fk; an empty string link path marks a link with no geometry"},"ignore_adjacent":{"type":"boolean","description":"Skip link pairs joined by a joint (default true)"}},"required":["link_paths","joints"]}},`,
+		`{"name":"cad_bolt_plate",`,
+		`"description":"Generate a watertight bolt-circle mounting plate (optional filleted corners and center bore) as binary STL and report triangle count, watertightness, volume, and surface area.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"outer_w_mm":{"type":"number","description":"Plate width in mm (> 0)"},`,
+		`"outer_h_mm":{"type":"number","description":"Plate height in mm (> 0)"},`,
+		`"thickness_mm":{"type":"number","description":"Plate thickness in mm (> 0)"},`,
+		`"bolt_circle_r_mm":{"type":"number","description":"Bolt-circle radius in mm (> 0)"},`,
+		`"hole_count":{"type":"integer","description":"Bolt holes on the circle, 0..64"},`,
+		`"hole_r_mm":{"type":"number","description":"Bolt hole radius in mm (> 0)"},`,
+		`"corner_r_mm":{"type":"number","description":"Optional corner fillet radius in mm (default 0, clamped below half the short side)"},`,
+		`"center_bore_r_mm":{"type":"number","description":"Optional center bore radius in mm (default 0 = no bore)"},`,
+		`"start_angle_deg":{"type":"number","description":"Bolt-circle start angle in degrees (default 0)"},`,
+		`"segs":{"type":"integer","description":"Circle and corner segments, clamped to 8..128 (default 24)"},`,
+		`"out_stl":{"type":"string","description":"Output binary STL path"}},`,
+		`"required":["outer_w_mm","outer_h_mm","thickness_mm","bolt_circle_r_mm","hole_count","hole_r_mm","out_stl"]}},`,
+		`{"name":"cad_grid_plate",`,
+		`"description":"Generate a watertight rectangular mounting plate whose holes form a centered cols x rows grid as binary STL and report triangle count, watertightness, volume, and surface area.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"outer_w_mm":{"type":"number","description":"Plate width in mm (> 0)"},`,
+		`"outer_h_mm":{"type":"number","description":"Plate height in mm (> 0)"},`,
+		`"thickness_mm":{"type":"number","description":"Plate thickness in mm (> 0)"},`,
+		`"cols":{"type":"integer","description":"Hole columns, 1..32"},`,
+		`"rows":{"type":"integer","description":"Hole rows, 1..32"},`,
+		`"pitch_x_mm":{"type":"number","description":"Column pitch in mm (> 2 * hole_r_mm)"},`,
+		`"pitch_y_mm":{"type":"number","description":"Row pitch in mm (> 2 * hole_r_mm)"},`,
+		`"hole_r_mm":{"type":"number","description":"Hole radius in mm (> 0)"},`,
+		`"corner_r_mm":{"type":"number","description":"Optional corner fillet radius in mm (default 0, clamped below half the short side)"},`,
+		`"segs":{"type":"integer","description":"Circle and corner segments, clamped to 8..128 (default 24)"},`,
+		`"out_stl":{"type":"string","description":"Output binary STL path"}},`,
+		`"required":["outer_w_mm","outer_h_mm","thickness_mm","cols","rows","pitch_x_mm","pitch_y_mm","hole_r_mm","out_stl"]}},`,
+		`{"name":"cad_enclosure",`,
+		`"description":"Generate a watertight single-manifold electronics project enclosure base (optional rounded corners and four corner standoffs) as binary STL and report triangle count, watertightness, volume, and surface area.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"outer_w_mm":{"type":"number","description":"Outer X extent in mm (> 0)"},`,
+		`"outer_d_mm":{"type":"number","description":"Outer Y extent in mm (> 0)"},`,
+		`"outer_h_mm":{"type":"number","description":"Outer Z extent in mm (> floor_mm)"},`,
+		`"wall_mm":{"type":"number","description":"Side wall thickness in mm (> 0, with 2 * wall < outer_w and outer_d)"},`,
+		`"floor_mm":{"type":"number","description":"Bottom floor thickness in mm (> 0 and < outer_h_mm)"},`,
+		`"corner_r_mm":{"type":"number","description":"Optional outer corner radius in mm (default 0, clamped below half the short side)"},`,
+		`"standoff_r_mm":{"type":"number","description":"Optional corner standoff radius in mm (default 0 = no standoffs)"},`,
+		`"standoff_h_mm":{"type":"number","description":"Standoff height above the cavity floor in mm (default 0, must fit inside outer_h_mm - floor_mm)"},`,
+		`"standoff_bore_r_mm":{"type":"number","description":"Optional blind pilot bore radius in mm (default 0, must be strictly below standoff_r_mm)"},`,
+		`"standoff_inset_mm":{"type":"number","description":"Standoff inset from the inner wall edge in mm (default 0, must be >= standoff_r_mm)"},`,
+		`"segs":{"type":"integer","description":"Corner and circle segments, clamped to 8..128 (default 24)"},`,
+		`"out_stl":{"type":"string","description":"Output binary STL path"}},`,
+		`"required":["outer_w_mm","outer_d_mm","outer_h_mm","wall_mm","floor_mm","out_stl"]}},`,
+		`{"name":"cad_dfm_scorecard_svg",`,
+		`"description":"Run all four native DFM processes plus the v1 metric and wall-thickness passes on one mesh and write a Swiss-Grid DFM scorecard SVG sheet with per-process verdicts, thickness range, overhang, and bed contact.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},`,
+		`"out_svg":{"type":"string","description":"Output SVG path"}},`,
+		`"required":["path","out_svg"]}},`,
+		`{"name":"cad_gt2_pulley",`,
+		`"description":"Generate a watertight GT2 timing-belt pulley (toothed pitch rim with cosine flanks, optional center bore, optional belt-retention flanges) as binary STL and report triangle count, watertightness, volume, and surface area.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"teeth":{"type":"integer","description":"Tooth count, 12..120 (16 or 20 for CoreXY axes)"},`,
+		`"belt_width_mm":{"type":"number","description":"Toothed face width in mm (> 0)"},`,
+		`"bore_r_mm":{"type":"number","description":"Center shaft bore radius in mm (0 = solid, must fit inside the root radius)"},`,
+		`"pitch_mm":{"type":"number","description":"Belt pitch in mm (default 2.0 for GT2)"},`,
+		`"flange_t_mm":{"type":"number","description":"Axial thickness of each belt-retention flange in mm (default 0 = no flanges)"},`,
+		`"flange_add_mm":{"type":"number","description":"Radial flange overhang past the tooth tip in mm (default 0, kernel applies 1.5 when flanged)"},`,
+		`"tooth_depth_mm":{"type":"number","description":"Radial tooth depth in mm (default 0.75 for GT2)"},`,
+		`"pts_per_tooth":{"type":"integer","description":"Silhouette samples per tooth, clamped to 4..24 (default 8)"},`,
+		`"out_stl":{"type":"string","description":"Output binary STL path"}},`,
+		`"required":["teeth","belt_width_mm","bore_r_mm","out_stl"]}},`,
+		`{"name":"cad_nurbs_skin",`,
+		`"description":"Skin 2..16 ordered section point loops into one clamped B-spline NURBS surface (Piegl & Tiller A10.1) and report its degrees, control net size, knot vectors, and the evaluated (0.5, 0.5) midpoint.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"sections":{"type":"array","description":"2..16 sections, each an array of 2..32 [x, y, z] points in mm, ordered and consistently oriented"},`,
+		`"deg_u":{"type":"integer","description":"Degree along each section, clamped to 1..3 and at most points - 1 (default min(points - 1, 3))"},`,
+		`"deg_v":{"type":"integer","description":"Degree across the skinned sections, clamped to 1..min(sections - 1, 3) (default min(sections - 1, 3))"}},`,
+		`"required":["sections"]}}`,
+		`]}`,
+	}
+	return strings.concatenate(parts[:], allocator)
 }
 
 exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_allocator) -> Tool_Result {
@@ -2967,6 +3040,190 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		strings.write_string(&sb, json_f64_3(f64(ts.p95_mm), allocator))
 		strings.write_string(&sb, `,"bed_area_mm2":`)
 		strings.write_string(&sb, json_f64_3(v1.bed_contact_area_mm2, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+	case "cad_gt2_pulley":
+		out_stl := get_str_arg(args, "out_stl")
+		if len(out_stl) == 0 { return wrap("missing required parameter 'out_stl'", true, allocator) }
+		if !strings.has_suffix(strings.to_lower(out_stl, context.temp_allocator), ".stl") {
+			return wrap(fmt.tprintf("out_stl must end in .stl, got '%s'", out_stl), true, allocator)
+		}
+		// The tooth count is range-checked in f64 space BEFORE narrowing, so NaN/Inf/huge requests
+		// can never saturate the int cast.
+		if _, has_teeth := args["teeth"]; !has_teeth {
+			return wrap("missing required parameter 'teeth'", true, allocator)
+		}
+		teeth_req := get_f64_arg(args, "teeth", 0.0)
+		if !f64_is_finite(teeth_req) {
+			return wrap(fmt.tprintf("invalid teeth %g (must be finite)", teeth_req), true, allocator)
+		}
+		if teeth_req != math.floor(teeth_req) {
+			return wrap(fmt.tprintf("invalid teeth %g (must be an integer)", teeth_req), true, allocator)
+		}
+		if teeth_req < f64(brep.GT2_PULLEY_MIN_TEETH) || teeth_req > f64(brep.GT2_PULLEY_MAX_TEETH) {
+			return wrap(fmt.tprintf(
+				"invalid teeth %g (must be in %d..%d, use 16 or 20 teeth for a CoreXY axis)",
+				teeth_req, brep.GT2_PULLEY_MIN_TEETH, brep.GT2_PULLEY_MAX_TEETH), true, allocator)
+		}
+		belt_width := get_f64_arg(args, "belt_width_mm", 0.0)
+		if !f64_is_finite(belt_width) || !(belt_width > 0) {
+			return wrap(fmt.tprintf("invalid belt_width_mm %g (must be finite and > 0 mm)", belt_width), true, allocator)
+		}
+		bore_r := get_f64_arg(args, "bore_r_mm", -1.0)
+		if !f64_is_finite(bore_r) || bore_r < 0 {
+			return wrap(fmt.tprintf(
+				"invalid bore_r_mm %g (must be finite and >= 0 mm, use 0 for a solid pulley)", bore_r), true, allocator)
+		}
+		pitch := get_f64_arg(args, "pitch_mm", brep.GT2_PULLEY_DEFAULT_PITCH_MM)
+		if !f64_is_finite(pitch) || !(pitch > 0) {
+			return wrap(fmt.tprintf("invalid pitch_mm %g (must be finite and > 0 mm)", pitch), true, allocator)
+		}
+		flange_t := get_f64_arg(args, "flange_t_mm", 0.0)
+		if !f64_is_finite(flange_t) || flange_t < 0 {
+			return wrap(fmt.tprintf("invalid flange_t_mm %g (must be finite and >= 0 mm)", flange_t), true, allocator)
+		}
+		flange_add := get_f64_arg(args, "flange_add_mm", 0.0)
+		if !f64_is_finite(flange_add) || flange_add < 0 {
+			return wrap(fmt.tprintf("invalid flange_add_mm %g (must be finite and >= 0 mm)", flange_add), true, allocator)
+		}
+		tooth_depth := get_f64_arg(args, "tooth_depth_mm", brep.GT2_PULLEY_DEFAULT_TOOTH_DEPTH_MM)
+		if !f64_is_finite(tooth_depth) || !(tooth_depth > 0) {
+			return wrap(fmt.tprintf("invalid tooth_depth_mm %g (must be finite and > 0 mm)", tooth_depth), true, allocator)
+		}
+		pts_req := get_f64_arg(args, "pts_per_tooth", f64(brep.GT2_PULLEY_DEFAULT_PTS_PER_TOOTH))
+		if !f64_is_finite(pts_req) {
+			return wrap(fmt.tprintf("invalid pts_per_tooth %g (must be finite)", pts_req), true, allocator)
+		}
+		pts_per_tooth := int(clamp(
+			pts_req,
+			f64(brep.GT2_PULLEY_MIN_PTS_PER_TOOTH),
+			f64(brep.GT2_PULLEY_MAX_PTS_PER_TOOTH),
+		))
+		spec := brep.GT2_Pulley_Spec{
+			teeth          = int(teeth_req),
+			pitch_mm       = pitch,
+			belt_width_mm  = belt_width,
+			bore_r_mm      = bore_r,
+			flange_t_mm    = flange_t,
+			flange_add_mm  = flange_add,
+			tooth_depth_mm = tooth_depth,
+			pts_per_tooth  = pts_per_tooth,
+		}
+		m, pulley_msg, pulley_ok := brep.make_gt2_pulley_mesh(spec, context.temp_allocator)
+		if !pulley_ok { return wrap(pulley_msg, true, allocator) }
+		defer mesh.mesh_destroy(&m)
+		bin := mesh.stl_encode_binary(&m, "hw_cad gt2 pulley", context.temp_allocator)
+		if werr := os.write_entire_file_from_bytes(out_stl, bin); werr != nil {
+			return wrap(fmt.tprintf("write failed for '%s': %v", out_stl, werr), true, allocator)
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"out_stl":`)
+		strings.write_string(&sb, json_quote(out_stl, allocator))
+		fmt.sbprintf(&sb, `,"triangles":%d,"watertight":%v,"volume_mm3":`, m.tri_count, m.watertight)
+		strings.write_string(&sb, json_f64_3(m.volume_mm3, allocator))
+		strings.write_string(&sb, `,"surface_area_mm2":`)
+		strings.write_string(&sb, json_f64_3(m.surface_area_mm2, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_nurbs_skin":
+		secs_v, has_secs := args["sections"]
+		if !has_secs { return wrap("missing required parameter 'sections'", true, allocator) }
+		secs, secs_ok := secs_v.(json.Array)
+		if !secs_ok {
+			return wrap("'sections' must be an array of [x, y, z] point arrays", true, allocator)
+		}
+		if len(secs) < MCP_SKIN_MIN_SECTIONS || len(secs) > MCP_SKIN_MAX_SECTIONS {
+			return wrap(fmt.tprintf(
+				"'sections' must carry %d..%d sections, got %d",
+				MCP_SKIN_MIN_SECTIONS, MCP_SKIN_MAX_SECTIONS, len(secs)), true, allocator)
+		}
+		// Every section point is copied into one flat buffer first so the section degrees can be
+		// resolved from the smallest point count before any curve is allocated.
+		flat := make([][3]f64, len(secs) * MCP_SKIN_MAX_POINTS, context.temp_allocator)
+		defer delete(flat, context.temp_allocator)
+		counts := make([]int, len(secs), context.temp_allocator)
+		defer delete(counts, context.temp_allocator)
+		for sec, i in secs {
+			pts_arr, pts_ok := sec.(json.Array)
+			if !pts_ok {
+				return wrap(fmt.tprintf("sections[%d] must be an array of [x, y, z] points", i), true, allocator)
+			}
+			if len(pts_arr) < MCP_SKIN_MIN_POINTS || len(pts_arr) > MCP_SKIN_MAX_POINTS {
+				return wrap(fmt.tprintf(
+					"sections[%d] must carry %d..%d points, got %d",
+					i, MCP_SKIN_MIN_POINTS, MCP_SKIN_MAX_POINTS, len(pts_arr)), true, allocator)
+			}
+			base := i * MCP_SKIN_MAX_POINTS
+			for item, j in pts_arr {
+				xyz, xyz_ok := item.(json.Array)
+				if !xyz_ok || len(xyz) != 3 {
+					return wrap(fmt.tprintf(
+						"sections[%d][%d] must be a [x, y, z] array of 3 numbers", i, j), true, allocator)
+				}
+				for axis_v, k in xyz {
+					coord, coord_ok := mcp_num_value(axis_v)
+					if !coord_ok {
+						return wrap(fmt.tprintf("sections[%d][%d][%d] must be a number", i, j, k), true, allocator)
+					}
+					if !f64_is_finite(coord) {
+						return wrap(fmt.tprintf("sections[%d][%d][%d] must be finite", i, j, k), true, allocator)
+					}
+					flat[base + j][k] = coord
+				}
+			}
+			counts[i] = len(pts_arr)
+		}
+		min_pts := MCP_SKIN_MAX_POINTS
+		for c in counts {
+			min_pts = min(min_pts, c)
+		}
+		// Both degrees are clamped in f64 space BEFORE narrowing so NaN/Inf/huge requests can never
+		// saturate a cast, and the maxima keep the collocation matrix inside the cubic range.
+		max_deg_u := min(min_pts - 1, MCP_SKIN_MAX_DEGREE)
+		deg_u_req := get_f64_arg(args, "deg_u", f64(max_deg_u))
+		if !f64_is_finite(deg_u_req) {
+			return wrap(fmt.tprintf("invalid deg_u %g (must be finite)", deg_u_req), true, allocator)
+		}
+		deg_u := int(clamp(deg_u_req, 1, f64(max_deg_u)))
+		max_deg_v := min(len(secs) - 1, MCP_SKIN_MAX_DEGREE)
+		deg_v_req := get_f64_arg(args, "deg_v", f64(max_deg_v))
+		if !f64_is_finite(deg_v_req) {
+			return wrap(fmt.tprintf("invalid deg_v %g (must be finite)", deg_v_req), true, allocator)
+		}
+		deg_v := int(clamp(deg_v_req, 1, f64(max_deg_v)))
+
+		curves := make([]nurbs.Curve, len(secs), context.temp_allocator)
+		defer {
+			for &c in curves {
+				nurbs.curve_destroy(&c)
+			}
+			delete(curves, context.temp_allocator)
+		}
+		for i in 0 ..< len(secs) {
+			start := i * MCP_SKIN_MAX_POINTS
+			curves[i] = mcp_skin_curve(flat[start:start + counts[i]], deg_u)
+		}
+		surf, skin_err := nurbs.surface_skin_curves(curves, deg_v, context.temp_allocator)
+		if skin_err != .None {
+			return wrap(fmt.tprintf(
+				"NURBS skin failed with %v; keep sections ordered, distinct, consistently oriented, and at least 2 points each",
+				skin_err), true, allocator)
+		}
+		defer nurbs.surface_destroy(&surf)
+		mid, mid_err := nurbs.surface_eval_sample(&surf, 0.5, 0.5)
+		if mid_err != .None {
+			return wrap(fmt.tprintf("NURBS surface evaluation at (0.5, 0.5) failed with %v", mid_err), true, allocator)
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_byte(&sb, '{')
+		fmt.sbprintf(&sb, `"deg_u":%d,"deg_v":%d,"nu":%d,"nv":%d,`, surf.deg_u, surf.deg_v, surf.nu, surf.nv)
+		strings.write_string(&sb, `"knots_u":`)
+		mcp_write_f64_array(&sb, surf.knots_u)
+		strings.write_string(&sb, `,"knots_v":`)
+		mcp_write_f64_array(&sb, surf.knots_v)
+		strings.write_string(&sb, `,"center_pt":`)
+		mcp_write_f64_array(&sb, mid.pos[:])
 		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
 	}

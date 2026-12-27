@@ -133,7 +133,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [46]string{
+	names := [48]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -180,6 +180,8 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_grid_plate",
 		"cad_enclosure",
 		"cad_dfm_scorecard_svg",
+		"cad_gt2_pulley",
+		"cad_nurbs_skin",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -1782,4 +1784,91 @@ test_mcp_dfm_scorecard_svg_tool :: proc(t: ^testing.T) {
 	}, context.temp_allocator))
 	testing.expect(t, strings.contains(bad_ext, `"id":250`), "a non-SVG suffix must preserve the id")
 	testing.expect(t, strings.contains(bad_ext, `"isError":true`), "out_svg must be required to end in .svg")
+}
+
+// cad_gt2_pulley must turn a 20 tooth flanged GT2 pulley (1.2 mm flanges, 1.5 mm overhang, 2.5 mm
+// bore) into a single watertight genus-1 manifold, and must refuse a non-STL output path.
+@(test)
+test_mcp_gt2_pulley_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	pulley_stl := "mcp_gt2_pulley_tmp.stl"
+	defer os.remove(pulley_stl)
+
+	reply := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":251,"method":"tools/call","params":{"name":"cad_gt2_pulley","arguments":{"teeth":20,"belt_width_mm":6.0,"bore_r_mm":2.5,"flange_t_mm":1.2,"flange_add_mm":1.5,"out_stl":"`,
+		pulley_stl,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(reply, `"id":251`), "cad_gt2_pulley must preserve the id")
+	testing.expect(t, strings.contains(reply, `"isError":false`), reply)
+
+	payload := tool_text_json(t, reply)
+	testing.expect_value(t, tool_str(payload, "out_stl"), pulley_stl)
+	testing.expect(t, tool_bool(payload, "watertight"), reply)
+	testing.expect(t, tool_num(payload, "triangles") > 0, "cad_gt2_pulley must report a triangle count")
+	vol := tool_num(payload, "volume_mm3")
+	// Three stacked prisms (flange ring, toothed ring, flange ring) all enclose volume, so the
+	// flanged pulley can never come out empty; the kernel also re-checks closure internally.
+	testing.expectf(t, vol > 0, "the flanged pulley volume must be positive (got %g mm^3)", vol)
+	testing.expect(t, tool_num(payload, "surface_area_mm2") > 0, "cad_gt2_pulley must report a surface area")
+	testing.expect(t, os.exists(pulley_stl), "cad_gt2_pulley must write out_stl")
+
+	bad_ext := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":252,"method":"tools/call","params":{"name":"cad_gt2_pulley","arguments":{"teeth":20,"belt_width_mm":6.0,"bore_r_mm":2.5,"out_stl":"`,
+		"mcp_gt2_pulley_tmp.txt",
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(bad_ext, `"id":252`), "a non-STL suffix must preserve the id")
+	testing.expect(t, strings.contains(bad_ext, `"isError":true`), "out_stl must be required to end in .stl")
+}
+
+// cad_nurbs_skin must skin three parallel 4 point sections spanning Z = 0, 10, 20 mm into one
+// clamped B-spline surface whose (0.5, 0.5) midpoint sits on the middle section, and must reject a
+// single-section request.
+@(test)
+test_mcp_nurbs_skin_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	// Three axis-aligned 10 x 10 mm squares at Z = 0, 10, 20 mm: the cubic skin keeps nu = 4 and
+	// nv = 3, and the parameter midpoint must land on the 10 mm section.
+	reply := handle_request(`{"jsonrpc":"2.0","id":253,"method":"tools/call","params":{"name":"cad_nurbs_skin","arguments":{"sections":[[[0,0,0],[10,0,0],[10,10,0],[0,10,0]],[[0,0,10],[10,0,10],[10,10,10],[0,10,10]],[[0,0,20],[10,0,20],[10,10,20],[0,10,20]]]}}}`)
+	testing.expect(t, strings.contains(reply, `"id":253`), "cad_nurbs_skin must preserve the id")
+	testing.expect(t, strings.contains(reply, `"isError":false`), reply)
+
+	payload := tool_text_json(t, reply)
+	testing.expect(t, tool_num(payload, "nu") >= 4, "the skinned net must keep at least 4 controls along U")
+	testing.expect_value(t, tool_num(payload, "nv"), 3)
+	testing.expect_value(t, tool_num(payload, "deg_u"), 3)
+	testing.expect_value(t, tool_num(payload, "deg_v"), 2)
+
+	knots_u, knots_u_ok := payload["knots_u"].(json.Array)
+	testing.expect(t, knots_u_ok, "cad_nurbs_skin must report the U knot vector")
+	if knots_u_ok {
+		testing.expect_value(t, len(knots_u), int(tool_num(payload, "nu")) + 4)
+		for knot in knots_u {
+			testing.expect(t, f64_is_finite(value_num(knot)), "every U knot must be finite")
+		}
+	}
+	knots_v, knots_v_ok := payload["knots_v"].(json.Array)
+	testing.expect(t, knots_v_ok, "cad_nurbs_skin must report the V knot vector")
+	if knots_v_ok {
+		testing.expect_value(t, len(knots_v), int(tool_num(payload, "nv")) + 3)
+	}
+
+	center, center_ok := payload["center_pt"].(json.Array)
+	testing.expect(t, center_ok, "cad_nurbs_skin must report center_pt")
+	if center_ok && len(center) == 3 {
+		cx, cy, cz := value_num(center[0]), value_num(center[1]), value_num(center[2])
+		testing.expect(t, f64_is_finite(cx) && f64_is_finite(cy) && f64_is_finite(cz),
+			"center_pt must carry three finite coordinates")
+		testing.expectf(t, math.abs(cz - 10.0) < 1e-6,
+			"the (0.5, 0.5) midpoint must sit on the Z = 10 mm middle section (got %g)", cz)
+	} else {
+		testing.expectf(t, false, "center_pt must be a [x, y, z] array of 3 numbers")
+	}
+
+	short := handle_request(`{"jsonrpc":"2.0","id":254,"method":"tools/call","params":{"name":"cad_nurbs_skin","arguments":{"sections":[[[0,0,0],[10,0,0],[10,10,0],[0,10,0]]]}}}`)
+	testing.expect(t, strings.contains(short, `"id":254`), "a single section must preserve the id")
+	testing.expect(t, strings.contains(short, `"isError":true`), "a skin needs at least 2 sections")
 }

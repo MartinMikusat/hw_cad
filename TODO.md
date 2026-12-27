@@ -119,5 +119,6 @@
 - [x] Add parametric bolt-circle/NEMA-17 & grid-hole mounting plates (`src/brep/pattern_holes.odin`) + single-manifold rounded electronics enclosure with corner PCB standoffs (`src/brep/enclosure.odin`) + `hw_cad bolt-plate`, `grid-plate`, `enclosure` CLIs.
 - [x] Add Swiss-Grid Dark DFM summary scorecard SVG (`src/render/dfm_report_svg.odin`) + `hw_cad batch-dfm --svg` + center `section_svg` part/dimensions over full Swiss grid.
 - [x] Fix cross-thread `context.temp_allocator` race in `dfm.check_all` callers (`tools/dfm_bench/main.odin` and `src/mcp/server.odin`); 203-STL `dfm_bench` now exits 0 cleanly (47.0 s total).
-- [x] Expand stdio MCP server (`src/mcp/`) to **46 JSON-validated native tools** (added `cad_section_svg`, `cad_nurbs_primitive`, `cad_fk`, `cad_urdf_export`, `cad_ik`, `cad_chain_collision`, `cad_bolt_plate`, `cad_grid_plate`, `cad_enclosure`, `cad_dfm_scorecard_svg`).
+- [x] Add genus-1 watertight GT2 timing-belt pulley builder (`src/brep/pulley.odin`, flanged & unflanged) + `hw_cad gt2-pulley` CLI (visually verified in brass on Metal in 167.4 ms).
+- [x] Expand stdio MCP server (`src/mcp/`) to **48 JSON-validated native tools** (added `cad_section_svg`, `cad_nurbs_primitive`, `cad_fk`, `cad_urdf_export`, `cad_ik`, `cad_chain_collision`, `cad_bolt_plate`, `cad_grid_plate`, `cad_enclosure`, `cad_dfm_scorecard_svg`, `cad_gt2_pulley`, `cad_nurbs_skin`).
 - [ ] Continue `references/usd-brep` port: general trimmed NURBS surface-surface intersection & B-rep boolean parity against `acid-1` to `acid-10` / `arris` blend operand pairs.
