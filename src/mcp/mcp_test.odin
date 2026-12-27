@@ -137,7 +137,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [60]string{
+	names := [61]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -198,6 +198,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_revolve_sketch",
 		"cad_mesh_diff",
 		"cad_sketch_gcode",
+		"cad_slice_gcode",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -2370,6 +2371,55 @@ test_mcp_sketch_gcode_tool :: proc(t: ^testing.T) {
 	txt := string(raw)
 	testing.expect(t, strings.contains(txt, "G21 G90 G17 G94"), "metric header")
 	testing.expect(t, strings.contains(txt, "Z-3.000"), "final Z pass")
+	testing.expect(t, strings.contains(txt, "M30"), "program end")
+}
+
+@(test)
+test_mcp_slice_gcode_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	pid := os.get_pid()
+	in_stl := fmt.tprintf("/tmp/hwcad_mcp_sg_%d.stl", pid)
+	out_nc := fmt.tprintf("/tmp/hwcad_mcp_sg_%d.nc", pid)
+	defer _ = os.remove(in_stl)
+	defer _ = os.remove(out_nc)
+
+	spec := brep.Bolt_Circle_Plate_Spec{
+		outer_w_mm       = 42,
+		outer_h_mm       = 42,
+		thickness_mm     = 6,
+		corner_r_mm      = 3,
+		bolt_circle_r_mm = 15.5,
+		hole_count       = 4,
+		hole_r_mm        = 2,
+		center_bore_r_mm = 0,
+		segs             = 24,
+	}
+	m, berr, bok := brep.make_bolt_circle_plate_mesh(spec)
+	testing.expect(t, bok, berr)
+	defer mesh.mesh_destroy(&m)
+	stl_bytes := mesh.stl_encode_binary(&m)
+	defer delete(stl_bytes)
+	werr := os.write_entire_file_from_bytes(in_stl, stl_bytes)
+	testing.expect(t, werr == nil, "write test stl")
+
+	req := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":279,"method":"tools/call","params":{{"name":"cad_slice_gcode","arguments":{{"path":"%s","z_mm":3,"cut_depth_mm":2,"step_down_mm":1,"spindle_rpm":10000,"out_nc":"%s"}}}}}}`,
+		in_stl, out_nc,
+	)
+	resp := handle_request(req)
+	testing.expect(t, strings.contains(resp, `"id":279`), "cad_slice_gcode id")
+	testing.expect(t, strings.contains(resp, `"isError":false`), resp)
+	obj := tool_text_json(t, resp)
+	testing.expect(t, int(tool_num(obj, "loop_count")) == 5, "outer + 4 bolt holes = 5 loops")
+	testing.expect(t, int(tool_num(obj, "passes")) == 2, "2 mm / 1 mm = 2 passes")
+	testing.expect(t, os.exists(out_nc), "out_nc must exist")
+	raw, rerr := os.read_entire_file_from_path(out_nc, context.temp_allocator)
+	testing.expect(t, rerr == nil, "read out_nc")
+	txt := string(raw)
+	testing.expect(t, strings.contains(txt, "G21 G90 G17 G94"), "metric header")
+	testing.expect(t, strings.contains(txt, "M3 S10000"), "spindle rpm")
+	testing.expect(t, strings.contains(txt, "Z-2.000"), "final Z pass")
 	testing.expect(t, strings.contains(txt, "M30"), "program end")
 }
 

@@ -1216,6 +1216,20 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"spindle_rpm":{"type":"integer","description":"Spindle speed for M3 S<rpm> (default 12000, must be > 0)"},`,
 		`"safe_z_mm":{"type":"number","description":"Clearance rapid plane above the part in mm (default 5.0, must be finite and > 0)"}},`,
 		`"anyOf":[{"required":["spec"]},{"required":["path"]}]}}`,
+		`,`,
+		`{"name":"cad_slice_gcode",`,
+		`"description":"Slice an STL, OBJ, or 3MF mesh with a horizontal Z plane and post-process the closed cross-section contour loops straight into a 2.5D CNC RS-274 program (GRBL/LinuxCNC/Haas compatible) with step-down passes, returning loop count, section area, pass count, bytes, and a G-code preview, and optionally writing the .nc file.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"path":{"type":"string","description":"Input .stl, .obj, or .3mf mesh path"},`,
+		`"z_mm":{"type":"number","description":"Slice plane height in mm (default: mid-Z of mesh bounds)"},`,
+		`"out_nc":{"type":"string","description":"Optional output G-code path (.nc, .gcode, or .ngc)"},`,
+		`"cut_depth_mm":{"type":"number","description":"Total cut depth below Z=0 in mm (default 3.0)"},`,
+		`"step_down_mm":{"type":"number","description":"Maximum depth removed per Z pass in mm (default 1.0)"},`,
+		`"feed_xy_mmpm":{"type":"number","description":"Contour cutting feed rate in mm/min (default 800)"},`,
+		`"feed_z_mmpm":{"type":"number","description":"Plunge feed rate in mm/min (default 250)"},`,
+		`"spindle_rpm":{"type":"integer","description":"Spindle speed for M3 S<rpm> (default 12000)"},`,
+		`"safe_z_mm":{"type":"number","description":"Clearance rapid plane above the part in mm (default 5.0)"}},`,
+		`"required":["path"]}}`,
 		`]}`,
 	}
 	return strings.concatenate(parts[:], allocator)
@@ -4882,39 +4896,8 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		}
 		// Every machining scalar is validated in f64 space before it reaches the post-processor, so a
 		// NaN, zero, or negative value is a named error instead of a program the machine would reject.
-		opts := brep.DEFAULT_GCODE_OPTIONS
-		opts.cut_depth_mm = get_f64_arg(args, "cut_depth_mm", opts.cut_depth_mm)
-		if !f64_is_finite(opts.cut_depth_mm) || !(opts.cut_depth_mm > 0) {
-			return wrap(fmt.tprintf(
-				"invalid cut_depth_mm %g (must be finite and > 0 mm)", opts.cut_depth_mm), true, allocator)
-		}
-		opts.step_down_mm = get_f64_arg(args, "step_down_mm", opts.step_down_mm)
-		if !f64_is_finite(opts.step_down_mm) || !(opts.step_down_mm > 0) {
-			return wrap(fmt.tprintf(
-				"invalid step_down_mm %g (must be finite and > 0 mm)", opts.step_down_mm), true, allocator)
-		}
-		opts.feed_xy_mmpm = get_f64_arg(args, "feed_xy_mmpm", opts.feed_xy_mmpm)
-		if !f64_is_finite(opts.feed_xy_mmpm) || !(opts.feed_xy_mmpm > 0) {
-			return wrap(fmt.tprintf(
-				"invalid feed_xy_mmpm %g (must be finite and > 0 mm/min)", opts.feed_xy_mmpm), true, allocator)
-		}
-		opts.feed_z_mmpm = get_f64_arg(args, "feed_z_mmpm", opts.feed_z_mmpm)
-		if !f64_is_finite(opts.feed_z_mmpm) || !(opts.feed_z_mmpm > 0) {
-			return wrap(fmt.tprintf(
-				"invalid feed_z_mmpm %g (must be finite and > 0 mm/min)", opts.feed_z_mmpm), true, allocator)
-		}
-		opts.safe_z_mm = get_f64_arg(args, "safe_z_mm", opts.safe_z_mm)
-		if !f64_is_finite(opts.safe_z_mm) || !(opts.safe_z_mm > 0) {
-			return wrap(fmt.tprintf(
-				"invalid safe_z_mm %g (must be finite and > 0 mm)", opts.safe_z_mm), true, allocator)
-		}
-		// The spindle speed is bounded in f64 before narrowing, so no cast can wrap on a hostile value.
-		spindle_req := get_f64_arg(args, "spindle_rpm", f64(opts.spindle_rpm))
-		if !f64_is_finite(spindle_req) || !(spindle_req > 0) || spindle_req > 1.0e9 {
-			return wrap(fmt.tprintf(
-				"invalid spindle_rpm %g (must be finite, > 0, and <= 1e9)", spindle_req), true, allocator)
-		}
-		opts.spindle_rpm = int(spindle_req)
+		opts, oerr, o_ok := mcp_parse_gcode_opts(args)
+		if !o_ok { return wrap(oerr, true, allocator) }
 
 		text := spec_text
 		if len(spec_path) > 0 {
@@ -5003,9 +4986,118 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		strings.write_string(&sb, json_quote(preview, allocator))
 		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_slice_gcode":
+		path := get_str_arg(args, "path")
+		if len(path) == 0 { return wrap("missing required parameter 'path'", true, allocator) }
+		if guard := tool_file_check(path); len(guard) > 0 { return wrap(guard, true, allocator) }
+		out_nc := get_str_arg(args, "out_nc")
+		if len(out_nc) > 0 {
+			lower_nc := strings.to_lower(out_nc, context.temp_allocator)
+			nc_ext := strings.has_suffix(lower_nc, ".nc") || strings.has_suffix(lower_nc, ".gcode") || strings.has_suffix(lower_nc, ".ngc")
+			if !nc_ext {
+				return wrap(fmt.tprintf(
+					"out_nc must end in .nc, .gcode, or .ngc, got '%s'", out_nc), true, allocator)
+			}
+			if tool_same_path(path, out_nc) {
+				return wrap(tool_overwrite_msg("path", path, "out_nc", allocator), true, allocator)
+			}
+		}
+		opts, oerr, o_ok := mcp_parse_gcode_opts(args)
+		if !o_ok { return wrap(oerr, true, allocator) }
+		_, base := os.split_path(path)
+		opts.program_name = base
+
+		lower_in := strings.to_lower(path, context.temp_allocator)
+		m: mesh.Tri_Mesh
+		msg: string
+		ok: bool
+		switch {
+		case strings.has_suffix(lower_in, ".obj"): m, msg, ok = mesh.obj_load_file(path, context.temp_allocator, true)
+		case strings.has_suffix(lower_in, ".3mf"): m, msg, ok = mesh.threemf_load_file(path, context.temp_allocator, true)
+		case:                                      m, msg, ok = mesh.stl_load_file(path, context.temp_allocator, true)
+		}
+		if !ok { return wrap(msg, true, allocator) }
+
+		z_mm: f64 = 0
+		has_z := false
+		if v, exists := args["z_mm"]; exists {
+			#partial switch x in v {
+			case json.Float:
+				z_mm = x
+				has_z = true
+			case json.Integer:
+				z_mm = f64(x)
+				has_z = true
+			}
+		}
+		if !has_z { z_mm = f64(m.bounds_min[2] + m.bounds_max[2]) * 0.5 }
+		if !f64_is_finite(z_mm) {
+			return wrap(fmt.tprintf("invalid z_mm %g (must be finite)", z_mm), true, allocator)
+		}
+		sr, sok := brep.slice_mesh_z(&m, z_mm, allocator = context.temp_allocator)
+		if !sok || len(sr.loops) == 0 {
+			return wrap(fmt.tprintf("slice plane z=%.4f mm did not intersect mesh '%s'", z_mm, path), true, allocator)
+		}
+		gcode, gerr, gok := brep.emit_contour_gcode(sr.loops, opts, allocator)
+		if !gok {
+			return wrap(fmt.tprintf("G-code emission failed for '%s': %s", path, gerr), true, allocator)
+		}
+		defer delete(gcode, allocator)
+		if len(out_nc) > 0 {
+			if werr := os.write_entire_file_from_string(out_nc, gcode); werr != nil {
+				return wrap(fmt.tprintf("write failed for '%s': %v", out_nc, werr), true, allocator)
+			}
+		}
+		passes := 1
+		if ratio := opts.cut_depth_mm / opts.step_down_mm; f64_is_finite(ratio) && ratio > 0 {
+			passes = max(1, int(math.ceil(ratio)))
+		}
+		preview := gcode
+		if len(preview) > 4000 { preview = preview[:600] }
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"path":`)
+		strings.write_string(&sb, json_quote(path, allocator))
+		fmt.sbprintf(&sb, `,"z_mm":%.4f,"loop_count":%d,"area_mm2":%.4f,"bytes":%d,"passes":%d,"out_nc":`,
+			z_mm, len(sr.loops), sr.area_mm2, len(gcode), passes)
+		strings.write_string(&sb, json_quote(out_nc, allocator))
+		strings.write_string(&sb, `,"gcode_preview":`)
+		strings.write_string(&sb, json_quote(preview, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
 	}
 
 	return wrap(fmt.tprintf("unknown tool '%s'", name), true, allocator)
+}
+
+mcp_parse_gcode_opts :: proc(args: json.Object) -> (opts: brep.GCode_Options, err: string, ok: bool) {
+	opts = brep.DEFAULT_GCODE_OPTIONS
+	opts.cut_depth_mm = get_f64_arg(args, "cut_depth_mm", opts.cut_depth_mm)
+	if !f64_is_finite(opts.cut_depth_mm) || !(opts.cut_depth_mm > 0) {
+		return {}, fmt.tprintf("invalid cut_depth_mm %g (must be finite and > 0 mm)", opts.cut_depth_mm), false
+	}
+	opts.step_down_mm = get_f64_arg(args, "step_down_mm", opts.step_down_mm)
+	if !f64_is_finite(opts.step_down_mm) || !(opts.step_down_mm > 0) {
+		return {}, fmt.tprintf("invalid step_down_mm %g (must be finite and > 0 mm)", opts.step_down_mm), false
+	}
+	opts.feed_xy_mmpm = get_f64_arg(args, "feed_xy_mmpm", opts.feed_xy_mmpm)
+	if !f64_is_finite(opts.feed_xy_mmpm) || !(opts.feed_xy_mmpm > 0) {
+		return {}, fmt.tprintf("invalid feed_xy_mmpm %g (must be finite and > 0 mm/min)", opts.feed_xy_mmpm), false
+	}
+	opts.feed_z_mmpm = get_f64_arg(args, "feed_z_mmpm", opts.feed_z_mmpm)
+	if !f64_is_finite(opts.feed_z_mmpm) || !(opts.feed_z_mmpm > 0) {
+		return {}, fmt.tprintf("invalid feed_z_mmpm %g (must be finite and > 0 mm/min)", opts.feed_z_mmpm), false
+	}
+	opts.safe_z_mm = get_f64_arg(args, "safe_z_mm", opts.safe_z_mm)
+	if !f64_is_finite(opts.safe_z_mm) || !(opts.safe_z_mm > 0) {
+		return {}, fmt.tprintf("invalid safe_z_mm %g (must be finite and > 0 mm)", opts.safe_z_mm), false
+	}
+	spindle_req := get_f64_arg(args, "spindle_rpm", f64(opts.spindle_rpm))
+	if !f64_is_finite(spindle_req) || !(spindle_req > 0) || spindle_req > 1.0e9 {
+		return {}, fmt.tprintf("invalid spindle_rpm %g (must be finite, > 0, and <= 1e9)", spindle_req), false
+	}
+	opts.spindle_rpm = int(spindle_req)
+	return opts, "", true
 }
 
 // Handles one JSON-RPC 2.0 line. Returns empty string for notifications (no reply expected).

@@ -1135,18 +1135,42 @@ cmd_asm_tree :: proc(args: []string) -> int {
 }
 
 cmd_slice :: proc(args: []string) -> int {
-	if len(args) < 1 { fmt.eprintln("usage: hw_cad slice <in.stl|in.obj|in.3mf> --z MM [--dxf out.dxf] [--svg out.svg] | --layer-height MM"); return 2 }
+	if len(args) < 1 {
+		fmt.eprintln("usage: hw_cad slice <in.stl|in.obj|in.3mf> --z MM [--dxf out.dxf] [--svg out.svg] [--gcode out.nc [--depth MM] [--step MM] [--feed-xy F] [--feed-z F] [--rpm R] [--safe-z Z]] | --layer-height MM")
+		return 2
+	}
 	has_z := false
 	z_mm := 0.0
 	layer_h := 0.0
 	dxf_out := ""
 	svg_out := ""
+	gcode_out := ""
+	gcode_opts := brep.DEFAULT_GCODE_OPTIONS
 	for i := 1; i + 1 < len(args); i += 1 {
 		switch args[i] {
 		case "--z":            z_mm, _ = strconv.parse_f64(args[i + 1]); has_z = true; i += 1
 		case "--layer-height": layer_h, _ = strconv.parse_f64(args[i + 1]); i += 1
 		case "--dxf":          dxf_out = args[i + 1]; i += 1
 		case "--svg":          svg_out = args[i + 1]; i += 1
+		case "--gcode":        gcode_out = args[i + 1]; i += 1
+		case "--depth":
+			if !plate_set_f64(args[i + 1], "--depth", &gcode_opts.cut_depth_mm) { return 2 }
+			i += 1
+		case "--step":
+			if !plate_set_f64(args[i + 1], "--step", &gcode_opts.step_down_mm) { return 2 }
+			i += 1
+		case "--feed-xy":
+			if !plate_set_f64(args[i + 1], "--feed-xy", &gcode_opts.feed_xy_mmpm) { return 2 }
+			i += 1
+		case "--feed-z":
+			if !plate_set_f64(args[i + 1], "--feed-z", &gcode_opts.feed_z_mmpm) { return 2 }
+			i += 1
+		case "--safe-z":
+			if !plate_set_f64(args[i + 1], "--safe-z", &gcode_opts.safe_z_mm) { return 2 }
+			i += 1
+		case "--rpm":
+			if !plate_set_int(args[i + 1], "--rpm", &gcode_opts.spindle_rpm) { return 2 }
+			i += 1
 		}
 	}
 	lower := strings.to_lower(args[0], context.temp_allocator)
@@ -1191,6 +1215,15 @@ cmd_slice :: proc(args: []string) -> int {
 		opts.z_mm = z_mm
 		if !render.write_section_svg_file(svg_out, sr.loops, opts) { fmt.eprintln("error: SVG section write failed"); return 1 }
 		fmt.printf("  wrote SVG: %s\n", svg_out)
+	}
+	if len(gcode_out) > 0 {
+		_, base := os.split_path(args[0])
+		gcode_opts.program_name = base
+		gcode, gerr, gok := brep.emit_contour_gcode(sr.loops, gcode_opts)
+		if !gok { fmt.eprintln("error:", gerr); return 1 }
+		defer delete(gcode)
+		if werr := os.write_entire_file_from_string(gcode_out, gcode); werr != nil { fmt.eprintln("error:", werr); return 1 }
+		fmt.printf("  wrote G-code: %s (%d bytes, depth=%.3f mm, step=%.3f mm)\n", gcode_out, len(gcode), gcode_opts.cut_depth_mm, gcode_opts.step_down_mm)
 	}
 	return 0
 }
