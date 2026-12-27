@@ -95,6 +95,17 @@ tool_str :: proc(obj: json.Object, key: string) -> string {
 	return ""
 }
 
+// Numeric element of a parsed reply array (0 when the value is not a number).
+value_num :: proc(v: json.Value) -> f64 {
+	#partial switch x in v {
+	case json.Float:
+		return x
+	case json.Integer:
+		return f64(x)
+	}
+	return 0
+}
+
 @(test)
 test_mcp_initialize_list_and_call :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
@@ -122,7 +133,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [38]string{
+	names := [40]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -161,6 +172,8 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_sheet_bracket",
 		"cad_section_svg",
 		"cad_nurbs_primitive",
+		"cad_fk",
+		"cad_urdf_export",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -1320,4 +1333,121 @@ test_mcp_nurbs_primitive_tool :: proc(t: ^testing.T) {
 
 	bad_r := handle_request(`{"jsonrpc":"2.0","id":198,"method":"tools/call","params":{"name":"cad_nurbs_primitive","arguments":{"kind":"cylinder","radius_mm":0}}}`)
 	testing.expect(t, strings.contains(bad_r, `"isError":true`), "a non-positive radius must be rejected")
+}
+
+// cad_fk must compose the chain root-first: a +90 deg shoulder about Z lifts the elbow to z=100 and
+// turns its 50 mm X slide into +Y, so the elbow pose is (0, 50, 100) mm.
+@(test)
+test_mcp_fk_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	arm := `{"jsonrpc":"2.0","id":201,"method":"tools/call","params":{"name":"cad_fk","arguments":{"num_links":3,"joints":[` +
+		`{"name":"base","kind":"fixed","parent_idx":-1,"child_idx":0},` +
+		`{"name":"shoulder","kind":"revolute","parent_idx":0,"child_idx":1,"origin":[0,0,100],"axis":[0,0,1],"angle_rad":1.5707963267948966},` +
+		`{"name":"elbow","kind":"prismatic","parent_idx":1,"child_idx":2,"axis":[1,0,0],"offset_mm":50}]}}}`
+
+	reply := handle_request(arm)
+	testing.expect(t, strings.contains(reply, `"id":201`), "cad_fk must preserve the id")
+	testing.expect(t, strings.contains(reply, `"isError":false`), reply)
+
+	payload := tool_text_json(t, reply)
+	testing.expect_value(t, tool_num(payload, "num_links"), 3)
+	links, links_ok := payload["links"].(json.Array)
+	testing.expect(t, links_ok, "cad_fk must emit a links array")
+	if !links_ok || len(links) != 3 {
+		testing.expectf(t, false, "cad_fk must report one pose per link: %s", reply)
+		return
+	}
+
+	elbow, elbow_ok := links[2].(json.Object)
+	testing.expect(t, elbow_ok, "every links entry must be an object")
+	if !elbow_ok { return }
+	testing.expect_value(t, tool_num(elbow, "index"), 2)
+	pose_matrix, matrix_ok := elbow["matrix"].(json.Array)
+	testing.expect(t, matrix_ok && len(pose_matrix) == 16, "each pose must carry a 16 element row-major matrix")
+	pos, pos_ok := elbow["pos_mm"].(json.Array)
+	testing.expect(t, pos_ok && len(pos) == 3, "each pose must carry a 3D position")
+	if !pos_ok || len(pos) != 3 { return }
+	testing.expectf(t, math.abs(value_num(pos[0])) < 1e-6, "the +90 deg shoulder must keep the elbow on x=0: %s", reply)
+	testing.expectf(t, math.abs(value_num(pos[1]) - 50) < 1e-6, "the 50 mm slide must land on +Y after the shoulder turn: %s", reply)
+	testing.expectf(t, math.abs(value_num(pos[2]) - 100) < 1e-6, "the shoulder origin must lift the elbow to z=100: %s", reply)
+
+	// Links that only reference each other have no world root, so the solver must report the cycle.
+	cycle := `{"jsonrpc":"2.0","id":202,"method":"tools/call","params":{"name":"cad_fk","arguments":{"num_links":2,"joints":[` +
+		`{"name":"a","kind":"revolute","parent_idx":1,"child_idx":0,"axis":[0,0,1]},` +
+		`{"name":"b","kind":"revolute","parent_idx":0,"child_idx":1,"axis":[0,0,1]}]}}}`
+	cycle_reply := handle_request(cycle)
+	testing.expect(t, strings.contains(cycle_reply, `"id":202`), "a cyclic graph must preserve the id")
+	testing.expect(t, strings.contains(cycle_reply, `"isError":true`), cycle_reply)
+
+	bad_kind := `{"jsonrpc":"2.0","id":203,"method":"tools/call","params":{"name":"cad_fk","arguments":{"num_links":1,"joints":[` +
+		`{"name":"a","kind":"worm","parent_idx":-1,"child_idx":0}]}}}`
+	bad_kind_reply := handle_request(bad_kind)
+	testing.expect(t, strings.contains(bad_kind_reply, `"isError":true`), "an unknown joint kind must be rejected")
+
+	bad_count := handle_request(`{"jsonrpc":"2.0","id":204,"method":"tools/call","params":{"name":"cad_fk","arguments":{"num_links":0,"joints":[]}}}`)
+	testing.expect(t, strings.contains(bad_count, `"isError":true`), "num_links below 1 must be rejected")
+
+	bad_index := handle_request(`{"jsonrpc":"2.0","id":205,"method":"tools/call","params":{"name":"cad_fk","arguments":{"num_links":2,"joints":[` +
+		`{"name":"a","kind":"fixed","parent_idx":-1,"child_idx":7}]}}}`)
+	testing.expect(t, strings.contains(bad_index, `"isError":true`), "an out-of-range child index must be rejected")
+}
+
+// cad_urdf_export must write a URDF whose limited revolute joint keeps its type, echo the document
+// inline when no path is given, and reject a non-.urdf output path before doing any export work.
+@(test)
+test_mcp_urdf_export_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	urdf_path := "mcp_urdf_tmp_arm.urdf"
+	defer os.remove(urdf_path)
+
+	write_reply := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":210,"method":"tools/call","params":{"name":"cad_urdf_export","arguments":{"robot_name":"two_link_arm","link_names":["base","arm"],"joints":[`,
+		`{"name":"base_mount","kind":"fixed","parent_idx":-1,"child_idx":0},`,
+		`{"name":"shoulder","kind":"revolute","parent_idx":0,"child_idx":1,"origin":[0,0,100],"axis":[0,0,1],"limit_min":-1,"limit_max":1}],`,
+		`"out_urdf":"`,
+		urdf_path,
+		`"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(write_reply, `"id":210`), "cad_urdf_export must preserve the id")
+	testing.expect(t, strings.contains(write_reply, `"isError":false`), write_reply)
+
+	payload := tool_text_json(t, write_reply)
+	testing.expect_value(t, tool_str(payload, "robot_name"), "two_link_arm")
+	testing.expect_value(t, tool_num(payload, "links"), 2)
+	testing.expect_value(t, tool_num(payload, "joints"), 2)
+	testing.expect(t, tool_num(payload, "urdf_bytes") > 0, "cad_urdf_export must report the document byte size")
+	testing.expect_value(t, tool_str(payload, "out_urdf"), urdf_path)
+	testing.expect(t, os.exists(urdf_path), "cad_urdf_export must write the requested .urdf file")
+
+	file_bytes, ferr := os.read_entire_file_from_path(urdf_path, context.temp_allocator)
+	testing.expectf(t, ferr == nil, "the written URDF must be readable (err=%v)", ferr)
+	file_xml := string(file_bytes)
+	testing.expect(t, strings.contains(file_xml, "<robot"), "the URDF must open with a robot element")
+	testing.expect(t, strings.contains(file_xml, `name="two_link_arm"`), "the URDF must carry the robot name")
+	testing.expect(t, strings.contains(file_xml, `type="revolute"`), "a limited revolute joint must export as revolute")
+
+	inline_reply := handle_request(`{"jsonrpc":"2.0","id":211,"method":"tools/call","params":{"name":"cad_urdf_export","arguments":{"robot_name":"inline_arm","link_names":["base","arm"],"joints":[` +
+		`{"name":"base_mount","kind":"fixed","parent_idx":-1,"child_idx":0},` +
+		`{"name":"shoulder","kind":"revolute","parent_idx":0,"child_idx":1,"axis":[0,0,1],"limit_min":-1,"limit_max":1}]}}}`)
+	testing.expect(t, strings.contains(inline_reply, `"isError":false`), inline_reply)
+	inline_payload := tool_text_json(t, inline_reply)
+	testing.expect_value(t, tool_str(inline_payload, "out_urdf"), "")
+	inline_xml := tool_str(inline_payload, "urdf")
+	testing.expect(t, strings.contains(inline_xml, "<robot"), "inline mode must echo the URDF document")
+	testing.expect(t, strings.contains(inline_xml, `type="revolute"`), "inline mode must keep the joint type")
+
+	bad_ext := handle_request(strings.concatenate({
+		`{"jsonrpc":"2.0","id":212,"method":"tools/call","params":{"name":"cad_urdf_export","arguments":{"robot_name":"two_link_arm","link_names":["base","arm"],"joints":[`,
+		`{"name":"base_mount","kind":"fixed","parent_idx":-1,"child_idx":0},`,
+		`{"name":"shoulder","kind":"revolute","parent_idx":0,"child_idx":1,"axis":[0,0,1]}],`,
+		`"out_urdf":"mcp_urdf_tmp_arm.txt"}}}`,
+	}, context.temp_allocator))
+	testing.expect(t, strings.contains(bad_ext, `"id":212`), "a bad extension must preserve the id")
+	testing.expect(t, strings.contains(bad_ext, `"isError":true`), "a non-.urdf output path must be rejected")
+	testing.expect(t, !os.exists("mcp_urdf_tmp_arm.txt"), "a rejected path must not create a file")
+
+	missing_joints := handle_request(`{"jsonrpc":"2.0","id":213,"method":"tools/call","params":{"name":"cad_urdf_export","arguments":{"robot_name":"x","link_names":["a"]}}}`)
+	testing.expect(t, strings.contains(missing_joints, `"isError":true`), "cad_urdf_export must require joints")
 }

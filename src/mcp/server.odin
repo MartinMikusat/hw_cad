@@ -101,6 +101,12 @@ ASSEMBLY_MAX_LIMIT     :: 10_000
 GEAR_MIN_TEETH :: 3
 GEAR_MAX_TEETH :: 4096
 
+// Kinematics (cad_fk / cad_urdf_export) link budget: one incoming joint per link keeps the
+// FK solve and the URDF write bounded.
+KIN_MAX_LINKS :: 64
+// URDF XML is only echoed inline while it stays small; larger documents are written to disk.
+URDF_INLINE_MAX_BYTES :: 4096
+
 Tool_Def :: struct {
 	name:        string `json:"name"`,
 	description: string `json:"description"`,
@@ -301,6 +307,162 @@ json_quote :: proc(s: string, allocator := context.temp_allocator) -> string {
 	b, err := json.marshal(s, allocator = allocator)
 	if err != nil { return `""` }
 	return string(b)
+}
+
+// Numeric JSON value as f64; `ok` is false for strings, booleans, arrays, and objects.
+mcp_num_value :: proc(v: json.Value) -> (val: f64, ok: bool) {
+	#partial switch x in v {
+	case json.Float:
+		return x, true
+	case json.Integer:
+		return f64(x), true
+	}
+	return 0, false
+}
+
+// Joint kind wire name -> kernel enum; anything else is rejected instead of defaulting.
+mcp_joint_kind :: proc(name: string) -> (kind: brep.Joint_Kind, ok: bool) {
+	switch name {
+	case "fixed":       return .Fixed, true
+	case "revolute":    return .Revolute, true
+	case "prismatic":   return .Prismatic, true
+	case "cylindrical": return .Cylindrical, true
+	}
+	return .Fixed, false
+}
+
+// Optional joint scalar: absent keeps `default_val`; a present non-number or non-finite value is an error.
+mcp_joint_num :: proc(obj: json.Object, key: string, default_val: f64) -> (val: f64, msg: string) {
+	v, has := obj[key]
+	if !has { return default_val, "" }
+	n, num_ok := mcp_num_value(v)
+	if !num_ok {
+		return 0, fmt.tprintf("'%s' must be a number", key)
+	}
+	if !f64_is_finite(n) {
+		return 0, fmt.tprintf("'%s' must be finite", key)
+	}
+	return n, ""
+}
+
+// Optional joint integer: the f64 window is validated BEFORE narrowing so NaN/Inf never reach a cast.
+mcp_joint_int :: proc(obj: json.Object, key: string, default_val: int) -> (val: int, msg: string) {
+	n, num_msg := mcp_joint_num(obj, key, f64(default_val))
+	if len(num_msg) > 0 { return 0, num_msg }
+	if n != math.floor(n) {
+		return 0, fmt.tprintf("'%s' must be an integer", key)
+	}
+	return int(n), ""
+}
+
+// Reads an optional [x, y, z] JSON array of finite numbers into `out`; absent keys leave it untouched.
+mcp_triple_arg :: proc(obj: json.Object, key: string, out: ^[3]f64) -> (msg: string) {
+	v, has := obj[key]
+	if !has { return "" }
+	arr, is_arr := v.(json.Array)
+	if !is_arr || len(arr) != 3 {
+		return fmt.tprintf("'%s' must be a [x, y, z] array of 3 numbers", key)
+	}
+	for item, i in arr {
+		n, num_ok := mcp_num_value(item)
+		if !num_ok {
+			return fmt.tprintf("'%s'[%d] must be a number", key, i)
+		}
+		if !f64_is_finite(n) {
+			return fmt.tprintf("'%s'[%d] must be finite", key, i)
+		}
+		out[i] = n
+	}
+	return ""
+}
+
+// Parses one `joints` element into a kernel Joint_Spec; string fields borrow the request tree.
+mcp_parse_joint :: proc(v: json.Value, index: int) -> (j: brep.Joint_Spec, msg: string) {
+	obj, is_obj := v.(json.Object)
+	if !is_obj {
+		return {}, fmt.tprintf("joints[%d] must be an object", index)
+	}
+	kind_name := get_str_arg(obj, "kind")
+	kind, kind_ok := mcp_joint_kind(kind_name)
+	if !kind_ok {
+		return {}, fmt.tprintf(
+			"joints[%d] has invalid kind '%s' (expected fixed|revolute|prismatic|cylindrical)",
+			index, kind_name,
+		)
+	}
+	j.kind = kind
+	j.name = get_str_arg(obj, "name", fmt.tprintf("joint_%d", index))
+	j.axis = {0, 0, 1}
+
+	parent_idx, parent_msg := mcp_joint_int(obj, "parent_idx", -1)
+	if len(parent_msg) > 0 { return {}, fmt.tprintf("joints[%d]: %s", index, parent_msg) }
+	child_idx, child_msg := mcp_joint_int(obj, "child_idx", -1)
+	if len(child_msg) > 0 { return {}, fmt.tprintf("joints[%d]: %s", index, child_msg) }
+	angle_rad, angle_msg := mcp_joint_num(obj, "angle_rad", 0)
+	if len(angle_msg) > 0 { return {}, fmt.tprintf("joints[%d]: %s", index, angle_msg) }
+	offset_mm, offset_msg := mcp_joint_num(obj, "offset_mm", 0)
+	if len(offset_msg) > 0 { return {}, fmt.tprintf("joints[%d]: %s", index, offset_msg) }
+	limit_min, lmin_msg := mcp_joint_num(obj, "limit_min", 0)
+	if len(lmin_msg) > 0 { return {}, fmt.tprintf("joints[%d]: %s", index, lmin_msg) }
+	limit_max, lmax_msg := mcp_joint_num(obj, "limit_max", 0)
+	if len(lmax_msg) > 0 { return {}, fmt.tprintf("joints[%d]: %s", index, lmax_msg) }
+	if triple_msg := mcp_triple_arg(obj, "origin", &j.origin); len(triple_msg) > 0 {
+		return {}, fmt.tprintf("joints[%d]: %s", index, triple_msg)
+	}
+	if triple_msg := mcp_triple_arg(obj, "axis", &j.axis); len(triple_msg) > 0 {
+		return {}, fmt.tprintf("joints[%d]: %s", index, triple_msg)
+	}
+
+	j.parent_idx = parent_idx
+	j.child_idx = child_idx
+	j.angle_rad = angle_rad
+	j.offset_mm = offset_mm
+	j.limit_min = limit_min
+	j.limit_max = limit_max
+	return j, ""
+}
+
+// Parses the `joints` array; the caller owns the result and must `delete` it.
+mcp_parse_joints :: proc(v: json.Value, allocator := context.temp_allocator) -> (joints: []brep.Joint_Spec, msg: string, ok: bool) {
+	arr, is_arr := v.(json.Array)
+	if !is_arr {
+		return nil, "'joints' must be an array of joint objects", false
+	}
+	out := make([]brep.Joint_Spec, len(arr), allocator)
+	defer {
+		if !ok { delete(out, allocator) }
+	}
+	for item, i in arr {
+		j, joint_msg := mcp_parse_joint(item, i)
+		if len(joint_msg) > 0 {
+			return nil, joint_msg, false
+		}
+		out[i] = j
+	}
+	return out, "", true
+}
+
+// Parses `link_names` as a bounded array of non-empty strings; the caller owns the result.
+mcp_parse_string_array :: proc(v: json.Value, max_len: int, allocator := context.temp_allocator) -> (names: []string, msg: string, ok: bool) {
+	arr, is_arr := v.(json.Array)
+	if !is_arr {
+		return nil, "'link_names' must be an array of strings", false
+	}
+	if len(arr) < 1 || len(arr) > max_len {
+		return nil, fmt.tprintf("'link_names' must hold 1..%d entries (got %d)", max_len, len(arr)), false
+	}
+	out := make([]string, len(arr), allocator)
+	defer {
+		if !ok { delete(out, allocator) }
+	}
+	for item, i in arr {
+		s, is_str := item.(json.String)
+		if !is_str || len(s) == 0 {
+			return nil, fmt.tprintf("'link_names'[%d] must be a non-empty string", i), false
+		}
+		out[i] = s
+	}
+	return out, "", true
 }
 
 // Shared loader for the mesh-consuming tools: dispatches on the extension so `.stl`, `.obj`, and
@@ -529,7 +691,9 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`{"name":"cad_sheet_bend","description":"Compute the analytic sheet-metal bend allowance, outside setback, and bend deduction of one bend from thickness, inner radius, bend angle, and K-factor.","inputSchema":{"type":"object","properties":{"thickness_mm":{"type":"number","description":"Sheet thickness in mm (> 0)"},"inner_radius_mm":{"type":"number","description":"Inner bend radius in mm (> 0)"},"bend_angle_deg":{"type":"number","description":"Bend angle in degrees, strictly between 0 and 180"},"k_factor":{"type":"number","description":"Neutral-axis K-factor in (0, 1] (default 0.40)"}},"required":["thickness_mm","inner_radius_mm","bend_angle_deg"]}},` +
 		`{"name":"cad_sheet_bracket","description":"Generate a watertight 90 degree sheet-metal L-bracket solid as binary STL, optionally write its flat-pattern CUT/BEND DXF, and report triangle count, volume, and flat-pattern size.","inputSchema":{"type":"object","properties":{"width_mm":{"type":"number","description":"Bracket width in mm (> 0)"},"leg_a_mm":{"type":"number","description":"First leg length in mm (> outside radius)"},"leg_b_mm":{"type":"number","description":"Second leg length in mm (> outside radius)"},"thickness_mm":{"type":"number","description":"Sheet thickness in mm (> 0)"},"inner_radius_mm":{"type":"number","description":"Inner bend radius in mm (> 0)"},"k_factor":{"type":"number","description":"Neutral-axis K-factor in (0, 1] (default 0.40)"},"out_stl":{"type":"string","description":"Output binary STL path"},"out_dxf":{"type":"string","description":"Optional flat-pattern DXF output path"}},"required":["width_mm","leg_a_mm","leg_b_mm","thickness_mm","inner_radius_mm","out_stl"]}},` +
 		`{"name":"cad_section_svg","description":"Slice an STL, OBJ, or 3MF mesh with a Z plane and write a Swiss-Grid 2D cross-section SVG sheet with ANSI 31 hatching, metric grid ticks, overall dimensions, and a title block, returning the loop count and section area.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Input .stl, .obj, or .3mf path"},"out_svg":{"type":"string","description":"Output SVG path"},"z_mm":{"type":"number","description":"Slice plane height in mm (default: mid-Z of the mesh bounds)"},"title":{"type":"string","description":"Sheet title (default Cross-Section)"},"dark_theme":{"type":"boolean","description":"Swiss Grid dark theme (default true)"}},"required":["path","out_svg"]}},` +
-		`{"name":"cad_nurbs_primitive","description":"Build the exact rational NURBS surface of a sphere, cylinder, cone, or torus on a unit parameter domain and return its degrees, control net size, knot vectors, and rationality.","inputSchema":{"type":"object","properties":{"kind":{"type":"string","description":"sphere | cylinder | cone | torus"},"radius_mm":{"type":"number","description":"Sphere, cylinder, or torus mean radius in mm (> 0)"},"height_mm":{"type":"number","description":"Cylinder or cone height in mm (default 10)"},"minor_r_mm":{"type":"number","description":"Torus tube radius in mm (default radius_mm * 0.25)"},"half_angle_deg":{"type":"number","description":"Cone half angle in degrees (default 25, strictly between 0 and 90)"}},"required":["kind","radius_mm"]}}` +
+		`{"name":"cad_nurbs_primitive","description":"Build the exact rational NURBS surface of a sphere, cylinder, cone, or torus on a unit parameter domain and return its degrees, control net size, knot vectors, and rationality.","inputSchema":{"type":"object","properties":{"kind":{"type":"string","description":"sphere | cylinder | cone | torus"},"radius_mm":{"type":"number","description":"Sphere, cylinder, or torus mean radius in mm (> 0)"},"height_mm":{"type":"number","description":"Cylinder or cone height in mm (default 10)"},"minor_r_mm":{"type":"number","description":"Torus tube radius in mm (default radius_mm * 0.25)"},"half_angle_deg":{"type":"number","description":"Cone half angle in degrees (default 25, strictly between 0 and 90)"}},"required":["kind","radius_mm"]}},` +
+		`{"name":"cad_fk","description":"Solve forward kinematics for an ordered link/joint graph and report each link world pose as a position in mm plus a row-major 4x4 transform.","inputSchema":{"type":"object","properties":{"num_links":{"type":"integer","description":"Link count, 1..64 (exactly one incoming joint per link)"},"joints":{"type":"array","description":"Joint objects: name, kind (fixed|revolute|prismatic|cylindrical), parent_idx (-1 for world), child_idx, optional origin [x,y,z] mm, axis [x,y,z], angle_rad, offset_mm, limit_min, limit_max"}},"required":["num_links","joints"]}},` +
+		`{"name":"cad_urdf_export","description":"Export a link/joint graph as URDF XML, report its byte size, and optionally write it to a .urdf file.","inputSchema":{"type":"object","properties":{"robot_name":{"type":"string","description":"Robot name carried by the URDF robot element"},"link_names":{"type":"array","description":"Ordered link names, 1..64 entries"},"joints":{"type":"array","description":"Joint objects: name, kind (fixed|revolute|prismatic|cylindrical), parent_idx (-1 for world), child_idx, optional origin, axis, angle_rad, offset_mm, limit_min, limit_max"},"out_urdf":{"type":"string","description":"Optional output .urdf path"}},"required":["robot_name","link_names","joints"]}}` +
 	`]}`
 }
 
@@ -2180,6 +2344,103 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 			strings.write_string(&sb, json_f64_3(c, allocator))
 		}
 		strings.write_string(&sb, "]}")
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_fk":
+		num_links_raw := get_f64_arg(args, "num_links", 0)
+		// Validate the count in f64 space BEFORE narrowing so NaN/Inf never reach the cast.
+		if !f64_is_finite(num_links_raw) || num_links_raw < 1 || num_links_raw > f64(KIN_MAX_LINKS) || num_links_raw != math.floor(num_links_raw) {
+			return wrap(fmt.tprintf("invalid num_links %g (must be an integer in 1..%d)", num_links_raw, KIN_MAX_LINKS), true, allocator)
+		}
+		num_links := int(num_links_raw)
+		joints_raw, has_joints := args["joints"]
+		if !has_joints {
+			return wrap("missing required parameter 'joints'", true, allocator)
+		}
+		joints, joints_msg, joints_ok := mcp_parse_joints(joints_raw, allocator)
+		if !joints_ok {
+			return wrap(joints_msg, true, allocator)
+		}
+		defer delete(joints, allocator)
+		world, fk_msg, fk_ok := brep.solve_kinematic_fk(num_links, joints, allocator)
+		if !fk_ok {
+			return wrap(fmt.tprintf("kinematic FK failed: %s", fk_msg), true, allocator)
+		}
+		defer delete(world, allocator)
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"num_links":`)
+		fmt.sbprintf(&sb, "%d", num_links)
+		strings.write_string(&sb, `,"links":[`)
+		for m, i in world {
+			if i > 0 { strings.write_byte(&sb, ',') }
+			strings.write_string(&sb, `{"index":`)
+			fmt.sbprintf(&sb, "%d", i)
+			strings.write_string(&sb, `,"pos_mm":[`)
+			for col in 0..<3 {
+				if col > 0 { strings.write_byte(&sb, ',') }
+				strings.write_string(&sb, json_f64_3(m.m[col][3], allocator))
+			}
+			strings.write_string(&sb, `],"matrix":[`)
+			for row in 0..<4 {
+				for col in 0..<4 {
+					if row > 0 || col > 0 { strings.write_byte(&sb, ',') }
+					strings.write_string(&sb, json_f64_3(m.m[row][col], allocator))
+				}
+			}
+			strings.write_string(&sb, "]}")
+		}
+		strings.write_string(&sb, "]}")
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_urdf_export":
+		robot_name := get_str_arg(args, "robot_name")
+		if len(robot_name) == 0 {
+			return wrap("missing required parameter 'robot_name'", true, allocator)
+		}
+		links_raw, has_links := args["link_names"]
+		if !has_links {
+			return wrap("missing required parameter 'link_names'", true, allocator)
+		}
+		link_names, links_msg, links_ok := mcp_parse_string_array(links_raw, KIN_MAX_LINKS, allocator)
+		if !links_ok {
+			return wrap(links_msg, true, allocator)
+		}
+		defer delete(link_names, allocator)
+		joints_raw, has_joints := args["joints"]
+		if !has_joints {
+			return wrap("missing required parameter 'joints'", true, allocator)
+		}
+		joints, joints_msg, joints_ok := mcp_parse_joints(joints_raw, allocator)
+		if !joints_ok {
+			return wrap(joints_msg, true, allocator)
+		}
+		defer delete(joints, allocator)
+		// The extension is checked before any export work so a mistyped path fails fast.
+		out_urdf := get_str_arg(args, "out_urdf")
+		if len(out_urdf) > 0 && !strings.has_suffix(strings.to_lower(out_urdf, allocator), ".urdf") {
+			return wrap(fmt.tprintf("invalid out_urdf '%s' (expected a .urdf path)", out_urdf), true, allocator)
+		}
+		xml, urdf_ok := brep.export_assembly_urdf(robot_name, link_names, joints, allocator)
+		if !urdf_ok {
+			return wrap(fmt.tprintf("URDF export failed for robot '%s': use unique link and joint names, one incoming joint per link, and finite transforms", robot_name), true, allocator)
+		}
+		defer delete(xml, allocator)
+		if len(out_urdf) > 0 {
+			if werr := os.write_entire_file_from_string(out_urdf, xml); werr != nil {
+				return wrap(fmt.tprintf("write failed for '%s': %v", out_urdf, werr), true, allocator)
+			}
+		}
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, `{"robot_name":`)
+		strings.write_string(&sb, json_quote(robot_name, allocator))
+		fmt.sbprintf(&sb, `,"links":%d,"joints":%d,"urdf_bytes":%d,"out_urdf":`, len(link_names), len(joints), len(xml))
+		strings.write_string(&sb, json_quote(out_urdf, allocator))
+		// Echo the document inline only when it was not written or is small enough to be useful.
+		if len(out_urdf) == 0 || len(xml) <= URDF_INLINE_MAX_BYTES {
+			strings.write_string(&sb, `,"urdf":`)
+			strings.write_string(&sb, json_quote(xml, allocator))
+		}
+		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
 	}
 
