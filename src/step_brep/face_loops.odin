@@ -7,6 +7,15 @@ import p21 "hwcad:step_p21"
 // Role: Resolve STEP ADVANCED_FACE boundary loops into ordered 3D polyline loops.
 // Wiring: Consumes step_p21 entities plus analytic.odin and curves.odin; consumed by brep/step_mesh.odin.
 
+// Traversal caps. A corrupt or hostile Part 21 file can otherwise turn one face into
+// an unbounded walk (wrapper cycles, runaway ORIENTED_EDGE lists, quadratic sampling)
+// that exhausts the arena before any geometry is produced.
+FACE_LOOP_MAX_BOUNDS :: 1024   // bounds honoured per ADVANCED_FACE
+FACE_LOOP_MAX_EDGES  :: 4096   // ORIENTED_EDGEs honoured per EDGE_LOOP
+FACE_LOOP_MAX_POINTS :: 65536  // samples emitted per resolved loop
+FACE_LOOP_MAX_SEGS   :: 256    // per-edge sample count upper bound
+CURVE_UNWRAP_DEPTH   :: 8      // SURFACE_CURVE/SEAM_CURVE/INTERSECTION_CURVE peel depth
+
 Face_Loop_3D :: struct {
 	is_outer: bool,
 	pts:      [][3]f64,
@@ -31,18 +40,40 @@ resolved_face_loops_destroy :: proc(rf: ^Resolved_Face_Loops) {
 	rf^ = {}
 }
 
+// `step_values` slices `pa.values` with no bounds check, so a corrupt `(...)` list
+// offset/count (or a truncated arg list) would panic the importer. Clamp the span and
+// validate the values buffer before handing out a slice.
+step_values_bounded :: proc(pa: ^p21.Parsed_Args, span: p21.Span_U32) -> []p21.Value {
+	total := len(pa.values)
+	if total == 0 { return nil }
+	off := int(span.offset)
+	count := int(span.count)
+	if off < 0 || count <= 0 || off >= total { return nil }
+	if count > total - off { count = total - off }
+	return pa.values[off:off + count]
+}
+
+// A zero/negative/NaN/Inf length scale would collapse or poison every resolved point.
+is_finite_scale :: proc(s: f64) -> bool {
+	return s > 0 && !math.is_nan(s) && !math.is_inf(s, 0)
+}
+
 resolve_vertex_point :: proc(f: ^p21.File, id: u32, scale_mm: f64) -> ([3]f64, bool) {
+	if f == nil || !is_finite_scale(scale_mm) {
+		return {}, false
+	}
 	ent, ok := p21.file_find_entity(f, id)
 	if !ok || ent.type_name != "VERTEX_POINT" {
 		return {}, false
 	}
 	pa := p21.parse_args(ent.args_raw, context.temp_allocator)
-	args := step_values(&pa, pa.top)
+	defer p21.parsed_args_destroy(&pa)
+	args := step_values_bounded(&pa, pa.top)
 	if len(args) < 2 || args[1].kind != .Ref {
 		return {}, false
 	}
 	pt, is_2d, ok_p := resolve_cartesian_point_any(f, args[1].ref_id, scale_mm)
-	if !ok_p || is_2d {
+	if !ok_p || is_2d || !is_finite_pt(pt) {
 		return {}, false
 	}
 	return pt, true
@@ -65,25 +96,80 @@ is_finite_pt :: proc(p: [3]f64) -> bool {
 	return true
 }
 
+// Single append path for loop samples: enforces the per-loop point cap and drops
+// non-finite samples at the source, so no later pass has to filter the buffer.
+append_loop_point :: proc(out: ^[dynamic][3]f64, p: [3]f64) {
+	if out == nil || len(out) >= FACE_LOOP_MAX_POINTS { return }
+	if !is_finite_pt(p) { return }
+	append(out, p)
+}
+
+reverse_loop_points :: proc(p: [][3]f64) {
+	i := 0
+	j := len(p) - 1
+	for i < j {
+		p[i], p[j] = p[j], p[i]
+		i += 1
+		j -= 1
+	}
+}
+
+// Stable partition so FACE_OUTER_BOUND loops come first while file order is preserved
+// inside each group: the published loop order then never depends on hash-map or
+// entity-index iteration order.
+order_loops_outer_first :: proc(loops: ^[dynamic]Face_Loop_3D) {
+	out_i := 0
+	for i in 0 ..< len(loops) {
+		if !loops[i].is_outer { continue }
+		if out_i != i {
+			moved := loops[i]
+			for k := i; k > out_i; k -= 1 {
+				loops[k] = loops[k - 1]
+			}
+			loops[out_i] = moved
+		}
+		out_i += 1
+	}
+}
+
+// Peels SURFACE_CURVE / SEAM_CURVE / INTERSECTION_CURVE wrappers down to the 3D basis
+// curve. The peel is depth-capped so a self-referencing wrapper cycle terminates.
 unwrap_curve_ent :: proc(f: ^p21.File, id: u32) -> (^p21.Entity, bool) {
+	if f == nil { return nil, false }
 	cur_id := id
-	for _ in 0 ..< 4 {
+	for _ in 0 ..< CURVE_UNWRAP_DEPTH {
 		ent, ok := p21.file_find_entity(f, cur_id)
 		if !ok { return nil, false }
-		if !ent.is_complex && (ent.type_name == "SURFACE_CURVE" || ent.type_name == "SEAM_CURVE" || ent.type_name == "INTERSECTION_CURVE") {
-			pa := p21.parse_args(ent.args_raw, context.temp_allocator)
-			args := step_values(&pa, pa.top)
-			if len(args) >= 2 && args[1].kind == .Ref {
-				cur_id = args[1].ref_id
-				continue
-			}
+		if ent.is_complex {
+			return ent, true
 		}
-		// A PCURVE lives in a surface's 2D parameter space and can never yield 3D edge points;
-		// bail out instead of sampling garbage.
-		if !ent.is_complex && ent.type_name == "PCURVE" {
+		// A PCURVE lives in a surface's 2D parameter space and can never yield 3D edge
+		// points; bail out instead of sampling garbage.
+		if ent.type_name == "PCURVE" {
 			return nil, false
 		}
-		return ent, true
+		// Filter by type name before any `parse_args` work: most entities in a STEP file
+		// are not curve wrappers, so the parse is skipped entirely.
+		is_wrapper := ent.type_name == "SURFACE_CURVE" ||
+			ent.type_name == "SEAM_CURVE" ||
+			ent.type_name == "INTERSECTION_CURVE"
+		if !is_wrapper {
+			return ent, true
+		}
+		// `args` aliases the parsed buffer, so copy the next id out before releasing it
+		// (never `defer` inside a loop: the deferred pointer would outlive this scope).
+		pa := p21.parse_args(ent.args_raw, context.temp_allocator)
+		args := step_values_bounded(&pa, pa.top)
+		has_next := len(args) >= 2 && args[1].kind == .Ref
+		next_id: u32
+		if has_next { next_id = args[1].ref_id }
+		p21.parsed_args_destroy(&pa)
+		// A wrapper with a missing basis curve, or one pointing at itself, terminates here
+		// instead of spinning until the depth cap.
+		if !has_next || next_id == cur_id {
+			return ent, true
+		}
+		cur_id = next_id
 	}
 	return nil, false
 }
@@ -100,10 +186,12 @@ append_edge_curve_samples :: proc(
 	curve_segs: int,
 	out: ^[dynamic][3]f64,
 ) {
-	segs := max(curve_segs, 4)
+	if f == nil || out == nil || !is_finite_scale(scale_mm) { return }
+	if !is_finite_pt(p_start) || !is_finite_pt(p_end) { return }
+	segs := clamp(curve_segs, 4, FACE_LOOP_MAX_SEGS)
 	ent, ok := unwrap_curve_ent(f, curve_id)
 	if !ok {
-		append(out, p_start)
+		append_loop_point(out, p_start)
 		return
 	}
 
@@ -112,15 +200,22 @@ append_edge_curve_samples :: proc(
 	// explicit here so the intent stays self-documenting (a PCURVE is 2D surface param space only).
 	is_pcurve := ent.type_name == "PCURVE"
 	if is_pcurve {
-		append(out, p_start)
+		append_loop_point(out, p_start)
 		return
 	}
 
 	// Check B-spline curve first (can be complex).
 	is_bs := (!ent.is_complex && ent.type_name == "B_SPLINE_CURVE_WITH_KNOTS")
 	if ent.is_complex {
-		for i := u32(0); i < ent.parts.count; i += 1 {
-			if f.complex_parts[ent.parts.offset + i].type_name == "B_SPLINE_CURVE_WITH_KNOTS" {
+		base := int(ent.parts.offset)
+		count := int(ent.parts.count)
+		if base < 0 || count <= 0 || base >= len(f.complex_parts) {
+			append_loop_point(out, p_start)
+			return
+		}
+		if count > len(f.complex_parts) - base { count = len(f.complex_parts) - base }
+		for i in base ..< base + count {
+			if f.complex_parts[i].type_name == "B_SPLINE_CURVE_WITH_KNOTS" {
 				is_bs = true
 				break
 			}
@@ -128,7 +223,9 @@ append_edge_curve_samples :: proc(
 	}
 	if is_bs {
 		crv, _, ok_c := extract_bspline_curve(f, ent, scale_mm, context.temp_allocator)
-		if ok_c && len(crv.ctrl) > crv.degree {
+		// knots must hold knots[degree] and knots[len(ctrl)]; a malformed record (or a
+		// truncated one) would index out of bounds otherwise.
+		if ok_c && crv.degree >= 0 && len(crv.ctrl) > crv.degree && len(crv.knots) > len(crv.ctrl) {
 			u0 := crv.knots[crv.degree]
 			u1 := crv.knots[len(crv.ctrl)]
 			if u1 > u0 {
@@ -191,12 +288,12 @@ append_edge_curve_samples :: proc(
 						// same parameter, so a windowed sweep would emit a single point. When the
 						// domain start still matches p_start, sample all of [u0, u1] instead.
 						n := max(segs, 12)
-						append(out, p_start)
+						append_loop_point(out, p_start)
 						for k := 1; k < n; k += 1 {
 							u := u0 + (u1 - u0) * f64(k) / f64(n)
 							pt, ep := nurbs.curve_eval(&crv, u)
-							if ep == .None && is_finite_pt(pt) {
-								append(out, pt)
+							if ep == .None {
+								append_loop_point(out, pt)
 							}
 						}
 						return
@@ -206,33 +303,37 @@ append_edge_curve_samples :: proc(
 					// the edge vertices (within `tol`), otherwise the caller's straight
 					// p_start -> p_end fallback stays in charge.
 					n := max(segs, 6)
-					append(out, p_start)
+					append_loop_point(out, p_start)
 					for k := 1; k < n; k += 1 {
 						u := best_s_u + (best_e_u - best_s_u) * (f64(k) / f64(n))
 						pt, ep := nurbs.curve_eval(&crv, u)
-						if ep == .None && is_finite_pt(pt) {
-							append(out, pt)
+						if ep == .None {
+							append_loop_point(out, pt)
 						}
 					}
 					return
 				}
 			}
 		}
-		append(out, p_start)
+		append_loop_point(out, p_start)
 		return
 	}
 
 	ac, ok_a := extract_analytic_curve(f, ent, scale_mm)
 	if !ok_a || ac.is_2d || ac.kind == .Line {
-		append(out, p_start)
+		append_loop_point(out, p_start)
 		return
 	}
 
 	// Circle or Ellipse in 3D frame.
 	r1 := ac.r1
 	r2 := ac.r1 if ac.kind == .Circle else ac.r2
-	if !(r1 > 1e-12 && r2 > 1e-12) {
-		append(out, p_start)
+	if !(r1 > 1e-12 && r2 > 1e-12) || !is_finite_pt(ac.frame.origin) {
+		append_loop_point(out, p_start)
+		return
+	}
+	if !is_finite_pt(ac.frame.x_dir) || !is_finite_pt(ac.frame.y_dir) {
+		append_loop_point(out, p_start)
 		return
 	}
 	d0 := [3]f64{p_start[0] - ac.frame.origin[0], p_start[1] - ac.frame.origin[1], p_start[2] - ac.frame.origin[2]}
@@ -248,18 +349,39 @@ append_edge_curve_samples :: proc(
 	if is_closed {
 		delta = (2.0 * math.PI) if ccw else (-2.0 * math.PI)
 	} else {
+		// a0/a1 both live in (-pi, pi], so delta is in (-2pi, 2pi) and these normalisation
+		// sweeps converge in at most two steps; they are bounded so a NaN can never spin.
 		delta = a1 - a0
 		if ccw {
-			for delta <= 1e-12 { delta += 2.0 * math.PI }
-			for delta > 2.0 * math.PI + 1e-12 { delta -= 2.0 * math.PI }
+			for _ in 0 ..< 4 {
+				if delta > 1e-12 { break }
+				delta += 2.0 * math.PI
+			}
+			for _ in 0 ..< 4 {
+				if delta <= 2.0 * math.PI + 1e-12 { break }
+				delta -= 2.0 * math.PI
+			}
 		} else {
-			for delta >= -1e-12 { delta -= 2.0 * math.PI }
-			for delta < -2.0 * math.PI - 1e-12 { delta += 2.0 * math.PI }
+			for _ in 0 ..< 4 {
+				if delta < -1e-12 { break }
+				delta -= 2.0 * math.PI
+			}
+			for _ in 0 ..< 4 {
+				if delta >= -2.0 * math.PI - 1e-12 { break }
+				delta += 2.0 * math.PI
+			}
 		}
+	}
+	// Degenerate frame (zero-length axis, non-finite radius) yields a non-finite sweep;
+	// emitting a single point keeps the loop falls back to the straight chord instead of
+	// converting NaN to an int below.
+	if math.is_nan(delta) || math.is_inf(delta, 0) {
+		append_loop_point(out, p_start)
+		return
 	}
 	n := max(4, int(math.ceil(math.abs(delta) / (2.0 * math.PI) * f64(segs * 2))))
 	if n > 64 { n = 64 }
-	append(out, p_start)
+	append_loop_point(out, p_start)
 	for k := 1; k < n; k += 1 {
 		ang := a0 + delta * f64(k) / f64(n)
 		cx := r1 * math.cos(ang)
@@ -269,7 +391,85 @@ append_edge_curve_samples :: proc(
 			ac.frame.origin[1] + cx * ac.frame.x_dir[1] + cy * ac.frame.y_dir[1],
 			ac.frame.origin[2] + cx * ac.frame.x_dir[2] + cy * ac.frame.y_dir[2],
 		}
-		append(out, pt)
+		append_loop_point(out, pt)
+	}
+}
+
+// Resolves one ORIENTED_EDGE into samples appended to `out`.
+// ORIENTED_EDGE(name, edge_start, edge_end, edge_element, orientation[, same_sense]):
+// `orientation = .F.` reverses which EDGE_CURVE vertex the walk starts from.
+// Returns false when the edge is malformed or its vertices cannot be resolved.
+append_oriented_edge :: proc(
+	f: ^p21.File,
+	oe: ^p21.Entity,
+	scale_mm: f64,
+	curve_segs: int,
+	out: ^[dynamic][3]f64,
+) -> bool {
+	if f == nil || oe == nil || out == nil {
+		return false
+	}
+	opa := p21.parse_args(oe.args_raw, context.temp_allocator)
+	defer p21.parsed_args_destroy(&opa)
+	oargs := step_values_bounded(&opa, opa.top)
+	if len(oargs) < 5 || oargs[3].kind != .Ref {
+		return false
+	}
+	edge_orient, ok_eo := step_boolean(oargs[4])
+	if !ok_eo { return false }
+
+	ec, ok_ec := p21.file_find_entity(f, oargs[3].ref_id)
+	if !ok_ec || ec.type_name != "EDGE_CURVE" { return false }
+	epa := p21.parse_args(ec.args_raw, context.temp_allocator)
+	defer p21.parsed_args_destroy(&epa)
+	eargs := step_values_bounded(&epa, epa.top)
+	// EDGE_CURVE(name, edge_start, edge_end, edge_geometry, same_sense)
+	if len(eargs) < 5 || eargs[1].kind != .Ref || eargs[2].kind != .Ref || eargs[3].kind != .Ref {
+		return false
+	}
+	same_sense, ok_ss := step_boolean(eargs[4])
+	if !ok_ss { return false }
+
+	v0, ok_v0 := resolve_vertex_point(f, eargs[1].ref_id, scale_mm)
+	v1, ok_v1 := resolve_vertex_point(f, eargs[2].ref_id, scale_mm)
+	if !ok_v0 || !ok_v1 { return false }
+	// Degenerate/degenerate-numeric vertices (NaN/Inf from a malformed or zero-scale
+	// CARTESIAN_POINT) would poison every point appended for this edge: skip just the edge.
+	if !is_finite_pt(v0) || !is_finite_pt(v1) { return false }
+
+	p_start := v0 if edge_orient else v1
+	p_end := v1 if edge_orient else v0
+	before := len(out)
+	append_edge_curve_samples(f, eargs[3].ref_id, p_start, p_end, same_sense, edge_orient, scale_mm, curve_segs, out)
+	return len(out) > before
+}
+
+// Appends the samples of one EDGE_LOOP's ORIENTED_EDGEs to `out` (temp-allocated by the
+// caller). Kept as its own procedure so the parsed arg buffer that backs the ORIENTED_EDGE
+// ref list lives exactly as long as the walk (a procedure-scoped `defer`), never leaving a
+// dangling slice behind.
+fill_edge_loop :: proc(
+	f: ^p21.File,
+	loop_ent: ^p21.Entity,
+	scale_mm: f64,
+	curve_segs: int,
+	out: ^[dynamic][3]f64,
+) {
+	if f == nil || loop_ent == nil || out == nil { return }
+	lpa := p21.parse_args(loop_ent.args_raw, context.temp_allocator)
+	defer p21.parsed_args_destroy(&lpa)
+	largs := step_values_bounded(&lpa, lpa.top)
+	if len(largs) < 2 || largs[1].kind != .List { return }
+	edge_refs := step_values_bounded(&lpa, largs[1].list)
+	n_edges := 0
+	for oeref in edge_refs {
+		if n_edges >= FACE_LOOP_MAX_EDGES { break }
+		if oeref.kind != .Ref { continue }
+		oe, ok_oe := p21.file_find_entity(f, oeref.ref_id)
+		if !ok_oe || oe.type_name != "ORIENTED_EDGE" { continue }
+		if append_oriented_edge(f, oe, scale_mm, curve_segs, out) {
+			n_edges += 1
+		}
 	}
 }
 
@@ -281,10 +481,16 @@ extract_face_loops_3d :: proc(
 	curve_segs := 12,
 	allocator := context.allocator,
 ) -> (rf: Resolved_Face_Loops, ok: bool) {
-	fi, ok_fi := extract_face_topology(f, ent, context.temp_allocator)
+	if f == nil || ent == nil || !is_finite_scale(scale_mm) {
+		return {}, false
+	}
+	// Bounds come back on the caller's allocator so they can be released with the exact
+	// allocator that produced them (never the ambient temp arena).
+	fi, ok_fi := extract_face_topology(f, ent, allocator)
 	if !ok_fi || len(fi.bounds) == 0 {
 		return {}, false
 	}
+	defer face_info_destroy(&fi)
 
 	loops_dyn := make([dynamic]Face_Loop_3D, 0, len(fi.bounds), allocator)
 	defer {
@@ -299,13 +505,18 @@ extract_face_loops_3d :: proc(
 	has_vloop := false
 	vloop_pt := [3]f64{}
 	for b in fi.bounds {
+		if len(loops_dyn) >= FACE_LOOP_MAX_BOUNDS { break }
 		loop_ent, ok_l := p21.file_find_entity(f, b.loop_id)
 		if !ok_l { continue }
 		if loop_ent.type_name == "VERTEX_LOOP" {
 			lpa := p21.parse_args(loop_ent.args_raw, context.temp_allocator)
-			largs := step_values(&lpa, lpa.top)
-			if len(largs) >= 2 && largs[1].kind == .Ref {
-				if vpt, ok_v := resolve_vertex_point(f, largs[1].ref_id, scale_mm); ok_v {
+			largs := step_values_bounded(&lpa, lpa.top)
+			has_vloop_ref := len(largs) >= 2 && largs[1].kind == .Ref
+			vertex_id: u32
+			if has_vloop_ref { vertex_id = largs[1].ref_id }
+			p21.parsed_args_destroy(&lpa)
+			if has_vloop_ref {
+				if vpt, ok_v := resolve_vertex_point(f, vertex_id, scale_mm); ok_v {
 					has_vloop = true
 					vloop_pt = vpt
 				}
@@ -315,64 +526,22 @@ extract_face_loops_3d :: proc(
 		if loop_ent.type_name != "EDGE_LOOP" {
 			continue
 		}
-		lpa := p21.parse_args(loop_ent.args_raw, context.temp_allocator)
-		largs := step_values(&lpa, lpa.top)
-		if len(largs) < 2 || largs[1].kind != .List {
-			continue
-		}
-		pts := make([dynamic][3]f64, context.temp_allocator)
-		for oeref in step_values(&lpa, largs[1].list) {
-			if oeref.kind != .Ref { continue }
-			oe, ok_oe := p21.file_find_entity(f, oeref.ref_id)
-			if !ok_oe || oe.type_name != "ORIENTED_EDGE" { continue }
-			opa := p21.parse_args(oe.args_raw, context.temp_allocator)
-			oargs := step_values(&opa, opa.top)
-			if len(oargs) < 5 || oargs[3].kind != .Ref { continue }
-			edge_orient, ok_eo := step_boolean(oargs[4])
-			if !ok_eo { continue }
-
-			ec, ok_ec := p21.file_find_entity(f, oargs[3].ref_id)
-			if !ok_ec || ec.type_name != "EDGE_CURVE" { continue }
-			epa := p21.parse_args(ec.args_raw, context.temp_allocator)
-			eargs := step_values(&epa, epa.top)
-			if len(eargs) < 5 || eargs[1].kind != .Ref || eargs[2].kind != .Ref || eargs[3].kind != .Ref {
-				continue
-			}
-			same_sense, ok_ss := step_boolean(eargs[4])
-			if !ok_ss { continue }
-
-			v0, ok_v0 := resolve_vertex_point(f, eargs[1].ref_id, scale_mm)
-			v1, ok_v1 := resolve_vertex_point(f, eargs[2].ref_id, scale_mm)
-			if !ok_v0 || !ok_v1 { continue }
-			// Degenerate/degenerate-numeric vertices (NaN/Inf from a malformed or zero-scale
-			// CARTESIAN_POINT) would poison every point appended for this edge: skip just the edge.
-			if !is_finite_pt(v0) || !is_finite_pt(v1) { continue }
-
-			p_start := v0 if edge_orient else v1
-			p_end := v1 if edge_orient else v0
-			append_edge_curve_samples(f, eargs[3].ref_id, p_start, p_end, same_sense, edge_orient, scale_mm, curve_segs, &pts)
-		}
+		// The parsed arg buffer backs the ORIENTED_EDGE ref list, so it must outlive the
+		// whole walk: `fill_edge_loop` owns that scope with a procedure-level `defer`.
+		pts := make([dynamic][3]f64, 0, 32, context.temp_allocator)
+		fill_edge_loop(f, loop_ent, scale_mm, curve_segs, &pts)
+		// Every appended sample already passed `is_finite_pt`, so the temp buffer holds
+		// exactly the publishable points; clone it at exact size into the caller's allocator.
 		if len(pts) < 3 {
 			continue
 		}
-		// Drop any residual non-finite samples before publishing the loop.
-		n_valid := 0
-		for p in pts {
-			if is_finite_pt(p) {
-				n_valid += 1
-			}
-		}
-		if n_valid < 3 {
-			continue
-		}
-		out_pts := make([][3]f64, n_valid, allocator)
-		wi := 0
-		for p in pts {
-			if !is_finite_pt(p) {
-				continue
-			}
-			out_pts[wi] = p
-			wi += 1
+		out_pts := make([][3]f64, len(pts), allocator)
+		copy(out_pts, pts[:])
+		// FACE_BOUND / FACE_OUTER_BOUND `orientation` states whether the stored loop runs
+		// with or against the face normal; `.F.` loops are reversed so every published
+		// polyline winds consistently with its face.
+		if !b.orientation {
+			reverse_loop_points(out_pts)
 		}
 		append(&loops_dyn, Face_Loop_3D{is_outer = b.is_outer, pts = out_pts})
 	}
@@ -380,6 +549,7 @@ extract_face_loops_3d :: proc(
 	if len(loops_dyn) == 0 {
 		return {}, false
 	}
+	order_loops_outer_first(&loops_dyn)
 	rf = Resolved_Face_Loops{
 		face_id         = fi.face_id,
 		surface_id      = fi.surface_id,

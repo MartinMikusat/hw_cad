@@ -14,6 +14,10 @@ import poly "polygon:"
 // Samples per Bezier span (degree-many spans per spline segment).
 SPLINE_SEGS_PER_SPAN :: 16
 
+// Upper bound on caller-supplied samples per span: keeps `segs_per_span * degree` bounded so a
+// pathological value cannot turn into runaway allocation or an int overflow.
+SPLINE_MAX_SEGS_PER_SPAN :: 1024
+
 // Arc segment-count clamp: enough curvature resolution, bounded tessellation cost.
 ARC_MIN_SEGMENTS :: 4
 // Clamp is deliberately high: a large-radius arc (e.g. r = 1e6 mm) needs thousands of chords to
@@ -44,20 +48,30 @@ arc_segment_count :: proc(radius: f64, sweep_rad: f64, chordal_mm: f64) -> int {
 	if r <= 0 || sweep <= 1e-12 {
 		return 1
 	}
-	chord := chordal_mm
-	if chord <= 0 {
+	// A non-positive deflection budget cannot bound a sagitta, so saturate instead of dividing.
+	if chordal_mm <= 0 {
 		return ARC_MAX_SEGMENTS
 	}
-	dtheta := 2.0 * math.acos(clamp(1.0 - chord / r, -1.0, 1.0))
-	if dtheta <= 1e-12 {
+	// `1 - chordal / r` leaves [-1, 1] once the budget is coarse (chordal >= r) or the radius is
+	// tiny; clamping first keeps `acos` finite instead of producing NaN.
+	ratio := chordal_mm / r
+	cos_step := clamp(1.0 - ratio, -1.0, 1.0)
+	dtheta := 2.0 * math.acos(cos_step)
+	if !(dtheta > 1e-12) || !finite_f64(dtheta) {
 		return ARC_MAX_SEGMENTS
 	}
-	n := int(math.ceil(sweep / dtheta))
+	// Compare in f64 before the int cast: an out-of-range `int(...)` is undefined behaviour.
+	est := sweep / dtheta
+	if !(est < f64(ARC_MAX_SEGMENTS)) {
+		return ARC_MAX_SEGMENTS
+	}
+	n := int(math.ceil(est))
 	return clamp(n, ARC_MIN_SEGMENTS, ARC_MAX_SEGMENTS)
 }
 
 // Samples a circular arc from `start_rad` through `sweep_rad` (radians, CCW positive) into `out`.
-// The first sample is exactly the arc start point and the last exactly the arc end point.
+// The first sample is exactly the arc start point and the last exactly the arc end point; an
+// exactly-full revolution instead emits `n` samples so the seam vertex is not duplicated.
 // Appends to `out`, whose own allocator is used by the caller for cleanup.
 discretize_arc :: proc(
 	center: [2]f64,
@@ -91,8 +105,20 @@ discretize_arc :: proc(
 		return
 	}
 	step := sweep_rad / f64(n)
-	for i in 0 ..= n {
-		a := start_rad + step * f64(i)
+	// A full revolution closes on itself: emitting both `start` and `start + 2*pi` would duplicate
+	// the seam vertex and produce a zero-length edge downstream. Emit `n` distinct samples for an
+	// exactly-closed revolution and let the caller close the loop.
+	closed := math.abs(math.abs(sweep_rad) - 2.0 * math.PI) <= 1e-9
+	count: int = n if closed else n + 1
+	reserve(out, len(out) + count)
+	for i in 0 ..< count {
+		a := start_rad
+		if !closed && i == n {
+			// Pin the end angle instead of accumulating `step * f64(n)` rounding error.
+			a = start_rad + sweep_rad
+		} else if i > 0 {
+			a = start_rad + step * f64(i)
+		}
 		append(out, [2]f64{center[0] + radius * math.cos(a), center[1] + radius * math.sin(a)})
 	}
 }
@@ -122,9 +148,12 @@ discretize_spline :: proc(ctrl: [][2]f64, segs_per_span: int, out: ^[dynamic][2]
 		append(out, ctrl[0], ctrl[1])
 		return
 	}
-	per_span := max(segs_per_span, 1)
+	per_span := clamp(segs_per_span, 1, SPLINE_MAX_SEGS_PER_SPAN)
 	degree := len(ctrl) - 1
-	samples := per_span * degree
+	// `per_span` is clamped first, so the product cannot overflow; `max` only keeps a degenerate
+	// product out of the reciprocal below.
+	samples := max(per_span * degree, 1)
+	inv_samples := 1.0 / f64(samples)
 	// Every quadratic/cubic/quartic Bezier span fits the stack buffer, so the common case costs
 	// zero heap allocations; only pathological high-degree nets fall back to temporaries.
 	stack_buf: [16][2]f64
@@ -134,8 +163,11 @@ discretize_spline :: proc(ctrl: [][2]f64, segs_per_span: int, out: ^[dynamic][2]
 		heap_scratch = make([][2]f64, degree + 1, context.temp_allocator)
 	}
 	scratch: [][2]f64 = stack_buf[:degree + 1] if use_stack else heap_scratch
+	reserve(out, len(out) + samples + 1)
 	for i in 0 ..= samples {
-		t := f64(i) / f64(samples)
+		// Both endpoints are pinned to exactly 0 and 1, so the first and last samples reproduce
+		// `ctrl[0]` and the final control point bit-exactly despite the reciprocal multiply.
+		t: f64 = 1.0 if i == samples else f64(i) * inv_samples
 		u := 1.0 - t
 		copy(scratch, ctrl[:degree + 1])
 		for level in 0 ..< degree {
@@ -164,21 +196,40 @@ dist_sq :: proc(a, b: [2]f64) -> f64 {
 // Appends `p` unless it coincides with the last accepted vertex within `eps` millimeters.
 @(private = "file")
 append_unique :: proc(loop: ^[dynamic][2]f64, p: [2]f64, eps: f64) {
-	eps2 := 0.0
-	if eps > 0 {
-		eps2 = eps * eps
-	}
+	append_unique_eps2(loop, p, tolerance_sq(eps))
+}
+
+// Same as `append_unique` with the tolerance already squared, so per-vertex hot loops can hoist
+// `eps * eps` out of the call.
+@(private = "file")
+append_unique_eps2 :: proc(loop: ^[dynamic][2]f64, p: [2]f64, eps2: f64) {
 	if len(loop) > 0 && dist_sq(loop[len(loop) - 1], p) <= eps2 {
 		return
 	}
 	append(loop, p)
 }
 
+// Squared merge tolerance: non-positive, NaN or absurd values collapse to exact-duplicate
+// detection instead of swallowing the whole loop or overflowing to +Inf.
+@(private = "file")
+tolerance_sq :: proc(eps: f64) -> f64 {
+	if !(eps > 0) {
+		return 0
+	}
+	sq := eps * eps
+	if !finite_f64(sq) {
+		return 0
+	}
+	return sq
+}
+
 @(private = "file")
 sketch_seg_points :: proc(doc: ^ir.Document, seg: ir.Sketch_Seg) -> [][2]f64 {
 	beg := int(seg.pts.offset)
 	end := min(len(doc.pts_2d), beg + int(seg.pts.count))
-	if beg >= end {
+	// A negative offset would slip past `beg >= end` (e.g. offset -5, count 10) and panic on the
+	// slice bounds below; treat it as an empty span.
+	if beg < 0 || beg >= end {
 		return nil
 	}
 	return doc.pts_2d[beg:end]
@@ -197,7 +248,7 @@ discretize_sketch :: proc(
 		return nil, false
 	}
 	sk_index := int(sk_id)
-	if sk_index >= len(doc.sketches) {
+	if sk_index < 0 || sk_index >= len(doc.sketches) {
 		return nil, false
 	}
 	sk := doc.sketches[sk_index]
@@ -211,37 +262,52 @@ discretize_sketch :: proc(
 	curve := make([dynamic][2]f64, 0, 256, allocator)
 	defer delete(curve)
 
+	// Merge tolerance squared once: `append_unique_eps2` runs per sampled vertex.
+	eps2 := tolerance_sq(tol.linear_mm)
+
 	for seg_index in segs_beg ..< segs_end {
 		seg := doc.sketch_segs[seg_index]
 		ctrl := sketch_seg_points(doc, seg)
 		if len(ctrl) == 0 {
 			continue
 		}
+		// One non-finite control point poisons the whole segment; drop it here so no NaN vertex
+		// can reach the loop (arc/spline samplers re-check their own scalar params).
+		ctrl_finite := true
+		for p in ctrl {
+			if !finite_pt(p) {
+				ctrl_finite = false
+				break
+			}
+		}
+		if !ctrl_finite {
+			continue
+		}
 		clear(&curve)
 		switch seg.kind {
 		case .Line:
+			reserve(&pts, len(pts) + len(ctrl))
 			for p in ctrl {
-				append_unique(&pts, p, tol.linear_mm)
+				append_unique_eps2(&pts, p, eps2)
 			}
 		case .Arc:
 			// params: [0] = radius, [1] = start_rad, [2] = sweep_rad; pts[0] = center.
 			discretize_arc(ctrl[0], seg.params[0], seg.params[1], seg.params[2], tol.chordal_mm, &curve)
+			reserve(&pts, len(pts) + len(curve))
 			for p in curve {
-				append_unique(&pts, p, tol.linear_mm)
+				append_unique_eps2(&pts, p, eps2)
 			}
 		case .Spline:
 			discretize_spline(ctrl, SPLINE_SEGS_PER_SPAN, &curve)
+			reserve(&pts, len(pts) + len(curve))
 			for p in curve {
-				append_unique(&pts, p, tol.linear_mm)
+				append_unique_eps2(&pts, p, eps2)
 			}
 		}
 	}
 
 	if sk.closed && len(pts) > 1 {
-		eps2 := 0.0
-		if tol.linear_mm > 0 {
-			eps2 = tol.linear_mm * tol.linear_mm
-		}
+		// Drop the duplicated closing vertex so the loop is a simple cycle (no zero-length seam edge).
 		if dist_sq(pts[0], pts[len(pts) - 1]) <= eps2 {
 			pop(&pts)
 		}
@@ -271,14 +337,27 @@ triangulate_loops_mm :: proc(
 	if len(loops_mm) == 0 {
 		return nil, false
 	}
-	// A non-positive grid scale cannot map mm to exact integer units; snapping through it would
-	// divide by zero and produce garbage topology.
+	// A non-positive or non-finite grid scale cannot map mm to exact integer units; snapping
+	// through it would divide by zero (or by NaN, which passes a plain `<= 0` test) and produce
+	// garbage topology.
 	if tol.polygon_scale_inv <= 0 {
 		return nil, false
 	}
 	paths := make(poly.Paths64, len(loops_mm), context.temp_allocator)
 	for loop, i in loops_mm {
 		if len(loop) < 3 {
+			return nil, false
+		}
+		// NaN/Inf would go through a float -> integer cast in `loop_to_path64`, which is undefined
+		// behaviour for out-of-range values; reject the whole input instead.
+		loop_finite := true
+		for p in loop {
+			if !finite_pt(p) {
+				loop_finite = false
+				break
+			}
+		}
+		if !loop_finite {
 			return nil, false
 		}
 		paths[i] = loop_to_path64(loop, tol.polygon_scale_inv, context.temp_allocator)

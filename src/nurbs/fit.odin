@@ -8,6 +8,21 @@ import "core:math"
 // Role: Polynomial B-spline interpolation and endpoint-constrained fitting.
 // Wiring: basis_eval supplies the local basis. Callers own the returned Curve or Surface.
 
+// A9.1/A9.4 build a dense n*n system and solve it in O(n^3), so a hard bound
+// keeps the index arithmetic far from overflow and the allocation request far
+// from multi-gigabyte territory.
+@(private = "file")
+FIT_MAX_INTERP_POINTS :: 1 << 16
+
+// One control net larger than this cannot be held in a single arena.
+@(private = "file")
+FIT_MAX_GRID_CELLS :: 1 << 26
+
+@(private = "file")
+fit_system_fits :: proc(n: int) -> bool {
+	return n >= 1 && n <= FIT_MAX_INTERP_POINTS
+}
+
 // NaN and +-Inf coordinates poison every chord length and basis product, so they
 // are rejected at the API boundary instead of surfacing as garbage control nets.
 @(private = "file")
@@ -33,11 +48,21 @@ fit_parameters :: proc(
 	params: []f64,
 	step, line_step, lines: int,
 ) -> Basis_Error {
+	if len(params) < 2 || step < 1 || lines < 1 {
+		return .Invalid_Knots
+	}
+	last := len(params) - 1
+	if (lines - 1)*line_step + last*step >= len(pts) {
+		return .Invalid_Knots
+	}
 	tmp := context.temp_allocator
 	dist := make([]f64, len(params), tmp)
 	defer delete(dist, tmp)
 	count := 0
-	last := len(params) - 1
+	// Scratch slices are recycled between calls: never inherit stale parameters.
+	for i in 0 ..< len(params) {
+		params[i] = 0
+	}
 	for line in 0 ..< lines {
 		for i in 1 ..= last {
 			k := line * line_step + i * step
@@ -63,6 +88,13 @@ fit_parameters :: proc(
 		params[i] /= f64(count)
 	}
 	params[last] = 1
+	// Averaged chord lengths must increase strictly: a tie (coincident samples,
+	// a collapsed row) makes the knot vector non-monotone and the basis unusable.
+	for i in 1 ..= last {
+		if !fit_is_finite(params[i]) || !(params[i] > params[i - 1]) {
+			return .Degenerate_Span
+		}
+	}
 	return .None
 }
 
@@ -124,13 +156,19 @@ fit_solve :: proc(
 		}
 	}
 	for i := n - 1; i >= 0; i -= 1 {
+		den := a[i*n + i]
+		// Elimination can leave an underflowed diagonal on pathological input;
+		// dividing by it would fabricate Inf instead of an actionable error.
+		if !(math.abs(den) > pivot_tol) {
+			return .Degenerate_Span
+		}
 		for line in 0 ..< lines {
 			base := line * line_step
 			x := rhs[base + i*step]
 			for j in i + 1 ..< n {
 				x -= rhs[base + j*step] * a[i*n + j]
 			}
-			rhs[base + i*step] = x / a[i*n + i]
+			rhs[base + i*step] = x / den
 		}
 	}
 	// Overflow or a lost pivot column shows up only here; never return it as data.
@@ -154,10 +192,23 @@ fit_interpolate_lines :: proc(
 	p, step, line_step, lines: int,
 ) -> Basis_Error {
 	n := len(params)
+	if n < 2 || p < 1 || p > MAX_DEGREE || p >= n {
+		return .Invalid_Degree
+	}
+	if len(knots) < n + p + 1 || !fit_system_fits(n) {
+		return .Invalid_Knots
+	}
+	if (lines - 1)*line_step + (n - 1)*step >= len(ctrl) {
+		return .Invalid_Knots
+	}
 	for i in 1 ..< n {
 		if !(params[i] > params[i - 1]) {
 			return .Degenerate_Span
 		}
+	}
+	// Clamped ends: overwrite any recycled scratch value at the start.
+	for i in 0 ..= p {
+		knots[i] = 0
 	}
 	for j in 1 ..< n - p {
 		sum := 0.0
@@ -169,14 +220,31 @@ fit_interpolate_lines :: proc(
 	for i in n ..< len(knots) {
 		knots[i] = 1
 	}
+	// Averaging windows of nearly-tied parameters can collapse an interior knot;
+	// check non-decreasing ends and strictly increasing interior spans.
+	for i in 1 ..< len(knots) {
+		if !fit_is_finite(knots[i]) || knots[i] < knots[i - 1] {
+			return .Degenerate_Span
+		}
+	}
+	for i in p + 1 ..= n {
+		if !(knots[i] > knots[i - 1]) {
+			return .Degenerate_Span
+		}
+	}
 	tmp := context.temp_allocator
 	a := make([]f64, n*n, tmp)
 	defer delete(a, tmp)
 	values: [MAX_DEGREE + 1]f64
 	for u, i in params {
-		span, err := basis_eval(knots, p, u, values[:])
-		if err != .None {
-			return err
+		span, basis_err := basis_eval(knots, p, u, values[:])
+		if basis_err != .None {
+			return basis_err
+		}
+		// The span must own p+1 columns of row i; anything else would write out
+		// of the row (or out of the matrix) instead of failing.
+		if span < p || span >= n {
+			return .Invalid_Knots
 		}
 		copy(a[i*n + span - p:][:p + 1], values[:p + 1])
 	}
@@ -189,13 +257,13 @@ curve_interpolate_global :: proc(
 	allocator := context.allocator,
 ) -> (c: Curve, err: Basis_Error) {
 	n := len(pts)
-	p := min(degree, n - 1)
-	if degree < 1 || p > MAX_DEGREE {
-		return {}, .Invalid_Degree
-	}
-	if n < 2 {
+	if n < 2 || !fit_system_fits(n) {
 		return {}, .Invalid_Knots
 	}
+	if degree < 1 || degree > MAX_DEGREE {
+		return {}, .Invalid_Degree
+	}
+	p := min(degree, n - 1)
 	if !fit_pts_finite(pts) {
 		return {}, .Invalid_Knots
 	}
@@ -244,15 +312,8 @@ curve_fit_least_squares :: proc(
 	if err != .None {
 		return {}, err
 	}
-	// U is fit on the whole sample set, so it must be usable as a knot source.
-	for i in 0 ..< len(params) {
-		if !fit_is_finite(params[i]) {
-			return {}, .Invalid_Knots
-		}
-		if i > 0 && !(params[i] > params[i - 1]) {
-			return {}, .Degenerate_Span
-		}
-	}
+	// fit_parameters already rejects non-finite or non-increasing parameters, so
+	// U is usable as a knot source here.
 	c = Curve{
 		degree = p,
 		knots = make([]f64, num_ctrl + p + 1, allocator),
@@ -263,20 +324,45 @@ curve_fit_least_squares :: proc(
 	m := len(pts) - 1
 	c.ctrl[0] = pts[0]
 	c.ctrl[h] = pts[m]
+	// Clamped ends: overwrite any recycled scratch value at the start.
+	for i in 0 ..= p {
+		c.knots[i] = 0
+	}
 	for i in num_ctrl ..< len(c.knots) {
 		c.knots[i] = 1
 	}
 	// Eq. 9.68 distributes samples across the available knot spans.
 	d := f64(len(pts)) / f64(num_ctrl - p)
+	nparams := len(params)
 	for j in 1 ..< num_ctrl - p {
 		x := f64(j) * d
 		i := int(x)
+		// Rounding can push x onto (or past) the last parameter; clamp instead of
+		// indexing one sample out of bounds.
+		i = clamp(i, 1, nparams - 1)
 		alpha := x - f64(i)
 		c.knots[p + j] = (1 - alpha) * params[i - 1] + alpha * params[i]
+	}
+	// A collapsed interior knot makes basis_eval divide by a zero span.
+	for i in 1 ..< len(c.knots) {
+		if !fit_is_finite(c.knots[i]) || c.knots[i] < c.knots[i - 1] {
+			curve_destroy(&c)
+			return {}, .Degenerate_Span
+		}
+	}
+	for i in p + 1 ..= num_ctrl {
+		if !(c.knots[i] > c.knots[i - 1]) {
+			curve_destroy(&c)
+			return {}, .Degenerate_Span
+		}
 	}
 	n := h - 1
 	if n == 0 {
 		return c, .None
+	}
+	if !fit_system_fits(n) {
+		curve_destroy(&c)
+		return {}, .Invalid_Knots
 	}
 	a := make([]f64, n*n, tmp)
 	defer delete(a, tmp)
@@ -287,6 +373,10 @@ curve_fit_least_squares :: proc(
 		if err != .None {
 			curve_destroy(&c)
 			return {}, err
+		}
+		if span < p || span >= num_ctrl {
+			curve_destroy(&c)
+			return {}, .Invalid_Knots
 		}
 		first := span - p
 		r := pts[k]
@@ -325,6 +415,9 @@ surface_interpolate_grid :: proc(
 		return {}, .Invalid_Knots
 	}
 	nv := len(grid[0])
+	if !fit_system_fits(nu) || !fit_system_fits(nv) || nu > FIT_MAX_GRID_CELLS / nv {
+		return {}, .Invalid_Knots
+	}
 	for row in grid {
 		if len(row) != nv {
 			return {}, .Invalid_Knots
@@ -333,9 +426,12 @@ surface_interpolate_grid :: proc(
 			return {}, .Invalid_Knots
 		}
 	}
+	if deg_u < 1 || deg_u > MAX_DEGREE || deg_v < 1 || deg_v > MAX_DEGREE {
+		return {}, .Invalid_Degree
+	}
 	p := min(deg_u, nu - 1)
 	q := min(deg_v, nv - 1)
-	if p < 1 || q < 1 || p > MAX_DEGREE || q > MAX_DEGREE {
+	if p < 1 || q < 1 {
 		return {}, .Invalid_Degree
 	}
 	tmp := context.temp_allocator

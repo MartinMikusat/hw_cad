@@ -9,23 +9,61 @@ import la "core:math/linalg"
 // Role: Construct tensor-product surfaces from borrowed profile curves.
 // Wiring: Uses knot_ops for refinement. Call surface_destroy on each successful result.
 
+// Hard cap on tensor-product nets. It bounds `nu * nv` before the product can
+// overflow and keeps an accidental 100k x 100k net from exhausting memory.
+@(private = "file")
+MAX_SURFACE_CTRL :: 1 << 20
+
+// Validated `nu * nv` product: rejects non-positive sizes and any product that
+// would overflow `int` or exceed MAX_SURFACE_CTRL.
+@(private = "file")
+surface_net_size :: proc(nu, nv: int) -> (total: int, ok: bool) {
+	if nu <= 0 || nv <= 0 {
+		return 0, false
+	}
+	if nu > MAX_SURFACE_CTRL || nv > MAX_SURFACE_CTRL {
+		return 0, false
+	}
+	total = nu * nv
+	if total > MAX_SURFACE_CTRL {
+		return 0, false
+	}
+	return total, true
+}
+
 @(private = "file")
 surface_net :: proc(
 	p, q, nu, nv: int,
 	rational: bool,
 	allocator := context.allocator,
-) -> Surface {
-	s := Surface{
+) -> (s: Surface, err: Basis_Error) {
+	if p < 0 || q < 0 || p > MAX_DEGREE || q > MAX_DEGREE {
+		return {}, .Invalid_Degree
+	}
+	// `nu > p` and `nv > q` are the minimum counts basis_eval needs for a sane
+	// span range; anything smaller would index outside the knot vector.
+	if nu <= p || nv <= q {
+		return {}, .Invalid_Knots
+	}
+	count, size_ok := surface_net_size(nu, nv)
+	if !size_ok {
+		return {}, .Invalid_Knots
+	}
+	s = Surface{
 		deg_u = p, deg_v = q, nu = nu, nv = nv,
 		knots_u = make([]f64, nu + p + 1, allocator),
 		knots_v = make([]f64, nv + q + 1, allocator),
-		ctrl = make([][3]f64, nu * nv, allocator),
+		ctrl = make([][3]f64, count, allocator),
 		allocator = allocator,
 	}
 	if rational {
-		s.weights = make([]f64, nu * nv, allocator)
+		s.weights = make([]f64, count, allocator)
 	}
-	return s
+	if s.knots_u == nil || s.knots_v == nil || s.ctrl == nil || (rational && s.weights == nil) {
+		surface_destroy(&s)
+		return {}, .Degenerate_Span
+	}
+	return
 }
 
 // Angular tolerance for full-circle and arc-count detection in sweeps.
@@ -141,19 +179,43 @@ surface_direction :: proc(dir: [3]f64) -> (unit: [3]f64, err: Basis_Error) {
 }
 
 @(private = "file")
-linear_surface :: proc(a, b: ^Curve, shift: [3]f64, allocator := context.allocator) -> Surface {
-	s := surface_net(a.degree, 1, len(a.ctrl), 2, len(a.weights) + len(b.weights) > 0, allocator)
+linear_surface :: proc(
+	a, b: ^Curve,
+	shift: [3]f64,
+	allocator := context.allocator,
+) -> (s: Surface, err: Basis_Error) {
+	// Both profiles must line up index-for-index; the net pairs point `i` of `a`
+	// with point `i` of `b`, so mismatched hulls would silently misalign.
+	if len(a.ctrl) != len(b.ctrl) || len(a.knots) != len(a.ctrl) + a.degree + 1 {
+		return {}, .Invalid_Knots
+	}
+	if len(a.weights) != 0 && len(a.weights) != len(a.ctrl) {
+		return {}, .Invalid_Knots
+	}
+	if len(b.weights) != 0 && len(b.weights) != len(b.ctrl) {
+		return {}, .Invalid_Knots
+	}
+	rational := len(a.weights) + len(b.weights) > 0
+	net, net_err := surface_net(a.degree, 1, len(a.ctrl), 2, rational, allocator)
+	if net_err != .None {
+		return {}, net_err
+	}
+	s = net
+	if len(s.knots_u) != len(a.knots) {
+		surface_destroy(&s)
+		return {}, .Invalid_Knots
+	}
 	copy(s.knots_u, a.knots)
 	s.knots_v[2], s.knots_v[3] = 1, 1
 	for pt, i in a.ctrl {
 		s.ctrl[2*i] = pt
 		s.ctrl[2*i + 1] = b.ctrl[i] + shift
-		if len(s.weights) != 0 {
+		if rational {
 			s.weights[2*i] = profile_weight(a, i)
 			s.weights[2*i + 1] = profile_weight(b, i)
 		}
 	}
-	return s
+	return
 }
 
 surface_extrude :: proc(
@@ -168,7 +230,7 @@ surface_extrude :: proc(
 	if distance == 0 || !(abs(distance) <= max(f64)) {
 		return {}, .Degenerate_Span
 	}
-	return linear_surface(profile, profile, unit * distance, allocator), .None
+	return linear_surface(profile, profile, unit * distance, allocator)
 }
 
 // Borrow the initial slices. Only release intermediate nets created by insertion.
@@ -237,11 +299,11 @@ surface_ruled :: proc(c0, c1: ^Curve, allocator := context.allocator) -> (s: Sur
 	// Identical knot vectors need no refinement, whatever the domain is.
 	if same_profile_knots(c0, c1) {
 		if !curve_orientation_reversed(c0, c1) {
-			return linear_surface(c0, c1, {}, allocator), .None
+			return linear_surface(c0, c1, {}, allocator)
 		}
 		rev := curve_reversed(c1, allocator)
 		defer curve_destroy(&rev)
-		return linear_surface(c0, &rev, {}, allocator), .None
+		return linear_surface(c0, &rev, {}, allocator)
 	}
 	for c in ([2]^Curve{c0, c1}) {
 		if c.knots[c.degree] != 0 || c.knots[len(c.ctrl)] != 1 {
@@ -255,10 +317,15 @@ surface_ruled :: proc(c0, c1: ^Curve, allocator := context.allocator) -> (s: Sur
 	if !same_profile_knots(&a, &b) {
 		return {}, .Invalid_Knots
 	}
+	// `b` is still borrowed from `c1` whenever its own pass needed no insertion
+	// (`refine_profile` then aliases the input), so reverse into an owned copy
+	// instead of mirroring the caller's knot vector and control points in place.
 	if curve_orientation_reversed(&a, &b) {
-		curve_reverse_in_place(&b)
+		rev := curve_reversed(&b, allocator)
+		defer curve_destroy(&rev)
+		return linear_surface(&a, &rev, {}, allocator)
 	}
-	return linear_surface(&a, &b, {}, allocator), .None
+	return linear_surface(&a, &b, {}, allocator)
 }
 
 // Piegl & Tiller A10.1. Odd rows contain tangent intersections. Keep the
@@ -285,7 +352,11 @@ surface_revolve :: proc(
 	full_circle := abs(angle - 2 * math.PI) <= TWO_PI_EPS
 	half_step := sweep_rad / f64(2 * arcs)
 	mid_weight := math.cos(half_step)
-	s = surface_net(2, profile.degree, 2 * arcs + 1, len(profile.ctrl), true, allocator)
+	net, net_err := surface_net(2, profile.degree, 2*arcs + 1, len(profile.ctrl), true, allocator)
+	if net_err != .None {
+		return {}, net_err
+	}
+	s = net
 	copy(s.knots_v, profile.knots)
 	for k in 1 ..< arcs {
 		u := f64(k) / f64(arcs)
@@ -370,6 +441,11 @@ coons_axis :: proc(
 	a, b: ^Curve,
 	allocator := context.allocator,
 ) -> (axis: Coons_Axis, err: Basis_Error) {
+	// The span count below divides by the degree, and the Greville abscissa
+	// averages `degree` knots, so degree zero is not admissible here.
+	if a.degree < 1 || b.degree < 1 {
+		return {}, .Invalid_Degree
+	}
 	if len(a.weights) == 0 && len(b.weights) == 0 && same_profile_knots(a, b) {
 		// Greville abscissae reproduce the identity function exactly.
 		axis.degree = a.degree
@@ -399,6 +475,11 @@ coons_axis :: proc(
 	}
 	spans := (len(x.ctrl) - 1) / p
 	if len(x.ctrl) != spans * p + 1 || len(y.ctrl) != spans * q + 1 {
+		return {}, .Invalid_Knots
+	}
+	// `spans * d + 1` is the pole count of the blended axis: bound it before the
+	// two `make` calls so an oversized net cannot wrap the index arithmetic.
+	if spans <= 0 || spans * d + 1 > MAX_SURFACE_CTRL {
 		return {}, .Invalid_Knots
 	}
 	axis.degree = d
@@ -540,15 +621,25 @@ surface_coons_bilinear :: proc(
 		return {}, v_err
 	}
 	defer delete(v.ctrl, allocator)
+	count, size_ok := surface_net_size(len(u.ctrl), len(v.ctrl))
+	if !size_ok {
+		delete(u.knots, allocator)
+		delete(v.knots, allocator)
+		return {}, .Invalid_Knots
+	}
 	s = Surface{
 		deg_u = u.degree, deg_v = v.degree,
 		nu = len(u.ctrl), nv = len(v.ctrl),
 		knots_u = u.knots, knots_v = v.knots,
-		ctrl = make([][3]f64, len(u.ctrl) * len(v.ctrl), allocator),
+		ctrl = make([][3]f64, count, allocator),
 		allocator = allocator,
 	}
 	if rational {
-		s.weights = make([]f64, len(s.ctrl), allocator)
+		s.weights = make([]f64, count, allocator)
+	}
+	if s.ctrl == nil || (rational && s.weights == nil) {
+		surface_destroy(&s)
+		return {}, .Degenerate_Span
 	}
 	for a, i in u.ctrl {
 		for b, j in v.ctrl {
