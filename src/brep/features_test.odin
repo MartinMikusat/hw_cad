@@ -107,6 +107,66 @@ test_revolve_clockwise_quarter_cylinder :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_extrude_rejects_non_finite :: proc(t: ^testing.T) {
+	doc: ir.Document
+	ir.document_init(&doc, "non_finite")
+	defer ir.document_destroy(&doc)
+
+	zero := f64(0)
+	pos_inf := 1.0 / zero
+	loops := [][][2]f64{{{0, 0}, {10, 0}, {10, 10}, {0, 10}}}
+	_, _, inf_height := extrude_profile_mesh(&doc, "inf_height", loops, pos_inf)
+	testing.expect_value(t, inf_height.kind, ir.Error_Kind.Param_Out_Of_Range)
+	_, _, nan_z0 := extrude_profile_mesh(&doc, "nan_z0", loops, 10, math.nan_f64())
+	testing.expect_value(t, nan_z0.kind, ir.Error_Kind.Param_Out_Of_Range)
+	dirty := [][][2]f64{{{0, 0}, {10, math.nan_f64()}, {10, 10}, {0, 10}}}
+	_, _, bad_loop := extrude_profile_mesh(&doc, "bad_loop", dirty, 10)
+	testing.expect_value(t, bad_loop.kind, ir.Error_Kind.Param_Out_Of_Range)
+	testing.expect_value(t, len(doc.features), 0)
+	testing.expect_value(t, len(doc.provenance), 0)
+}
+
+@(test)
+test_revolve_pappus_offaxis_volume :: proc(t: ^testing.T) {
+	doc: ir.Document
+	ir.document_init(&doc, "ring")
+	defer ir.document_destroy(&doc)
+
+	// Square section swept a full turn: Pappus gives 2*pi*A*r_c with A = 200 mm^2
+	// and r_c = 25 mm, i.e. the volume of the analytic solid of revolution.
+	profile := [][2]f64{{20, 0}, {30, 0}, {30, 20}, {20, 20}}
+	m, _, err := revolve_profile_mesh(&doc, "ring", profile)
+	defer mesh.mesh_destroy(&m)
+	testing.expect_value(t, err.kind, ir.Error_Kind.None)
+	if err.kind != .None {
+		return
+	}
+	expected := 2.0 * math.PI * 200.0 * 25.0
+	testing.expect(t, m.watertight)
+	testing.expect(t, math.abs(m.volume_mm3 - expected) < expected * 0.005)
+}
+
+@(test)
+test_revolve_axis_snap_tiny_radius :: proc(t: ^testing.T) {
+	doc: ir.Document
+	ir.document_init(&doc, "snap")
+	defer ir.document_destroy(&doc)
+
+	// Radii below the linear tolerance must snap onto the axis so the sweep
+	// keeps real poles instead of slivers around the rotation axis.
+	profile := [][2]f64{{1e-7, 0}, {10, 0}, {1e-7, 10}}
+	m, _, err := revolve_profile_mesh(&doc, "snap", profile)
+	defer mesh.mesh_destroy(&m)
+	testing.expect_value(t, err.kind, ir.Error_Kind.None)
+	if err.kind != .None {
+		return
+	}
+	expected := math.PI * 100.0 * 10.0 / 3.0
+	testing.expect(t, m.watertight)
+	testing.expect(t, math.abs(m.volume_mm3 - expected) < expected * 0.005)
+}
+
+@(test)
 test_profile_errors_leave_document_unchanged :: proc(t: ^testing.T) {
 	doc: ir.Document
 	ir.document_init(&doc, "invalid")

@@ -212,6 +212,7 @@ check_with_thickness :: proc(
 	ts: Thickness_Stats,
 	cfg := DEFAULT_CONFIG,
 	allocator := context.allocator,
+	undercut_override := -1,
 ) -> Report {
 	r := Report{
 		process           = process,
@@ -298,7 +299,7 @@ check_with_thickness :: proc(
 				r.low_draft_tris += 1
 			}
 		}
-		r.undercut_tris = count_z_undercuts(m, b, cfg.max_thickness_rays, ext)
+		r.undercut_tris = undercut_override if undercut_override >= 0 else count_z_undercuts(m, b, cfg.max_thickness_rays, ext)
 		if r.zero_draft_tris > 0 || r.low_draft_tris > 0 {
 			append(&findings, Finding{
 				severity = .Warning,
@@ -328,7 +329,7 @@ check_with_thickness :: proc(
 		}
 
 	case .CNC:
-		r.undercut_tris = count_z_undercuts(m, b, cfg.max_thickness_rays, ext)
+		r.undercut_tris = undercut_override if undercut_override >= 0 else count_z_undercuts(m, b, cfg.max_thickness_rays, ext)
 		if r.undercut_tris > 0 {
 			append(&findings, Finding{
 				severity = .Warning,

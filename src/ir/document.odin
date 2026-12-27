@@ -83,6 +83,39 @@ document_add_param_float :: proc(
 			message  = fmt.tprintf("param '%s' value must be finite", key),
 		}
 	}
+	// Bounds must be finite when authored (NaN marks "unset"); Inf would silently disable clamping.
+	if !math.is_nan(min_val) && math.is_inf(min_val, 0) {
+		return 0, Eval_Error{
+			kind     = .Param_Out_Of_Range,
+			measured = min_val,
+			message  = fmt.tprintf("param '%s' minimum bound must be finite", key),
+		}
+	}
+	if !math.is_nan(max_val) && math.is_inf(max_val, 0) {
+		return 0, Eval_Error{
+			kind     = .Param_Out_Of_Range,
+			measured = max_val,
+			message  = fmt.tprintf("param '%s' maximum bound must be finite", key),
+		}
+	}
+	if !math.is_nan(min_val) && !math.is_nan(max_val) && min_val > max_val {
+		return 0, Eval_Error{
+			kind     = .Param_Out_Of_Range,
+			measured = min_val,
+			limit    = max_val,
+			message  = fmt.tprintf("param '%s' minimum %.4f exceeds maximum %.4f %s", key, min_val, max_val, unit),
+		}
+	}
+	// Duplicate keys would make Dense Param_Id resolution ambiguous; reject deterministically.
+	for p in doc.params {
+		if p.key == key {
+			return 0, Eval_Error{
+				kind     = .Param_Out_Of_Range,
+				measured = val,
+				message  = fmt.tprintf("param key '%s' is already defined", key),
+			}
+		}
+	}
 	if !math.is_nan(min_val) && val < min_val {
 		return 0, Eval_Error{
 			kind     = .Param_Out_Of_Range,
@@ -144,6 +177,9 @@ document_eval_expr :: proc(doc: ^Document, span: Span_U32) -> (f64, Eval_Error) 
 			if sp >= len(stack) {
 				return 0, Eval_Error{kind = .Expr_Invalid, message = "expression stack overflow"}
 			}
+			if math.is_nan(op.lit) || math.is_inf(op.lit, 0) {
+				return 0, Eval_Error{kind = .Expr_Invalid, measured = op.lit, message = "expression literal must be finite"}
+			}
 			stack[sp] = op.lit
 			sp += 1
 		case .Push_Param:
@@ -182,6 +218,9 @@ document_eval_expr :: proc(doc: ^Document, span: Span_U32) -> (f64, Eval_Error) 
 				return 0, Eval_Error{kind = .Expr_Invalid, message = "division by zero in expression"}
 			}
 			stack[sp - 1] /= stack[sp]
+			if math.is_nan(stack[sp - 1]) || math.is_inf(stack[sp - 1], 0) {
+				return 0, Eval_Error{kind = .Expr_Invalid, measured = stack[sp - 1], message = "division produced a non-finite result"}
+			}
 		case .Neg:
 			if sp < 1 { return 0, Eval_Error{kind = .Expr_Invalid, message = "stack underflow in neg"} }
 			stack[sp - 1] = -stack[sp - 1]
@@ -214,6 +253,10 @@ document_eval_expr :: proc(doc: ^Document, span: Span_U32) -> (f64, Eval_Error) 
 	}
 	if sp != 1 {
 		return 0, Eval_Error{kind = .Expr_Invalid, message = "expression did not reduce to a single value"}
+	}
+	// Overflow/NaN through any operator (Tan near singularity, huge mul, ...) must not escape as a value.
+	if math.is_nan(stack[0]) || math.is_inf(stack[0], 0) {
+		return 0, Eval_Error{kind = .Expr_Invalid, measured = stack[0], message = "expression result is not finite"}
 	}
 	return stack[0], {}
 }
@@ -312,7 +355,9 @@ document_compute_feature_cache_key :: proc(doc: ^Document, f: Feature) -> u64 {
 		h = hash64_f64(h, v)
 	}
 	h = hash64_combine(h, u64(f.sketch))
-	if f.sketch > 0 || (len(doc.sketches) > 0 && f.kind == .Extrude) {
+	// Out-of-range sketch indices are already tolerated by document_sketch_hash, but mixing its
+	// bare-id fallback into the cache key would make an invalid document hash like a valid one.
+	if (f.sketch > 0 || (len(doc.sketches) > 0 && f.kind == .Extrude)) && int(f.sketch) < len(doc.sketches) {
 		h = hash64_combine(h, document_sketch_hash(doc, f.sketch))
 	}
 	h = hash64_combine(h, hash64_string(f.ref_path))
@@ -390,6 +435,7 @@ document_resolve_selector :: proc(
 	switch sel.kind {
 	case .By_Entity_Id:
 		if sel.entity_id == 0 {
+			delete(out) // free before returning nil so caller-owned allocators do not leak
 			return nil, Eval_Error{kind = .Selector_Empty, message = "selector entity_id is 0"}
 		}
 		append(&out, sel.entity_id)
@@ -410,6 +456,7 @@ document_resolve_selector :: proc(
 		}
 	}
 	if len(out) == 0 {
+		delete(out) // free before returning nil so caller-owned allocators do not leak
 		return nil, Eval_Error{
 			kind       = .Selector_Empty,
 			feature_id = sel.feature_id,
@@ -466,6 +513,18 @@ document_add_node :: proc(
 
 // Sanity helper: verify document spans, uniqueness, and cross-references stay strictly valid.
 document_validate_spans :: proc(doc: ^Document) -> Eval_Error {
+	if math.is_nan(doc.tolerance.linear_mm) || math.is_inf(doc.tolerance.linear_mm, 0) || doc.tolerance.linear_mm <= 0 {
+		return Eval_Error{kind = .Topology_Invalid, measured = doc.tolerance.linear_mm, message = "document tolerance linear_mm must be finite and > 0"}
+	}
+	if math.is_nan(doc.tolerance.angular_rad) || math.is_inf(doc.tolerance.angular_rad, 0) || doc.tolerance.angular_rad <= 0 {
+		return Eval_Error{kind = .Topology_Invalid, measured = doc.tolerance.angular_rad, message = "document tolerance angular_rad must be finite and > 0"}
+	}
+	if math.is_nan(doc.tolerance.chordal_mm) || math.is_inf(doc.tolerance.chordal_mm, 0) || doc.tolerance.chordal_mm <= 0 {
+		return Eval_Error{kind = .Topology_Invalid, measured = doc.tolerance.chordal_mm, message = "document tolerance chordal_mm must be finite and > 0"}
+	}
+	if doc.tolerance.polygon_scale_inv <= 0 {
+		return Eval_Error{kind = .Topology_Invalid, measured = f64(doc.tolerance.polygon_scale_inv), message = "document tolerance polygon_scale_inv must be > 0"}
+	}
 	for &sk in doc.sketches {
 		if u64(sk.segs.offset) + u64(sk.segs.count) > u64(len(doc.sketch_segs)) {
 			return Eval_Error{kind = .Topology_Invalid, message = "sketch segs span out of bounds"}
@@ -494,6 +553,21 @@ document_validate_spans :: proc(doc: ^Document) -> Eval_Error {
 		if f.sketch != 0 && int(f.sketch) >= len(doc.sketches) {
 			return Eval_Error{kind = .Topology_Invalid, feature_id = f.id, message = "feature sketch index out of bounds"}
 		}
+		deps_end := int(f.deps.offset) + int(f.deps.count)
+		for di := int(f.deps.offset); di < deps_end; di += 1 {
+			if doc.feature_deps[di] == 0 {
+				return Eval_Error{kind = .Topology_Invalid, feature_id = f.id, message = "feature dependency id is 0"}
+			}
+		}
+	}
+	// Second pass: every dependency and every assembly body link must name an existing feature.
+	for &f in doc.features {
+		deps_end := int(f.deps.offset) + int(f.deps.count)
+		for di := int(f.deps.offset); di < deps_end; di += 1 {
+			if !seen_feats[doc.feature_deps[di]] {
+				return Eval_Error{kind = .Topology_Invalid, feature_id = f.id, message = "feature dependency does not resolve to a known feature"}
+			}
+		}
 	}
 	for &p in doc.provenance {
 		if u64(p.in_ids.offset) + u64(p.in_ids.count) > u64(len(doc.prov_in_ids)) {
@@ -506,6 +580,9 @@ document_validate_spans :: proc(doc: ^Document) -> Eval_Error {
 		}
 		if n.material_idx != 0 && int(n.material_idx) >= len(doc.materials) {
 			return Eval_Error{kind = .Topology_Invalid, message = "assembly node material index out of bounds"}
+		}
+		if n.body_feature != 0 && !seen_feats[n.body_feature] {
+			return Eval_Error{kind = .Topology_Invalid, feature_id = n.body_feature, message = "assembly node body_feature does not resolve to a known feature"}
 		}
 	}
 	return {}

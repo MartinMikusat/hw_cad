@@ -88,20 +88,21 @@ resolve_workers :: proc(num_threads: int, tri_count: int) -> int {
 }
 
 Worker_Ctx :: struct {
-	m:         ^mesh.Tri_Mesh,
-	b:         ^mesh.BVH,
-	ts:        Thickness_Stats,
-	cfg:       Config,
-	allocator: type_of(context.allocator),
-	reports:   ^All_Reports,
-	first:     int,
-	stride:    int,
+	m:              ^mesh.Tri_Mesh,
+	b:              ^mesh.BVH,
+	ts:             Thickness_Stats,
+	undercut_count: int,
+	cfg:            Config,
+	allocator:      type_of(context.allocator),
+	reports:        ^All_Reports,
+	first:          int,
+	stride:         int,
 }
 
 process_worker :: proc(t: ^thread.Thread) {
 	ctx := (^Worker_Ctx)(t.data)
 	for i := ctx.first; i < MAX_PROCESS_WORKERS; i += ctx.stride {
-		r := check_with_thickness(ctx.m, ctx.b, PROCESS_ORDER[i], ctx.ts, ctx.cfg, ctx.allocator)
+		r := check_with_thickness(ctx.m, ctx.b, PROCESS_ORDER[i], ctx.ts, ctx.cfg, ctx.allocator, ctx.undercut_count)
 		report_own_messages(&r, ctx.allocator)
 		slot := report_slot(ctx.reports, i)
 		slot^ = r
@@ -119,16 +120,21 @@ check_all :: proc(
 		return {}
 	}
 
-	// Dominant cost: sample inward wall thickness once into a freed slice so batch callers
-	// never leak ts.samples into their temp allocator.
+	// Dominant costs: sample inward wall thickness and ±Z undercuts once across all 4 processes.
 	ts := sample_wall_thickness_stats(m, b, cfg.max_thickness_rays, allocator)
 	defer if len(ts.samples) > 0 { delete(ts.samples, allocator) }
+	ext := [3]f32{
+		m.bounds_max[0] - m.bounds_min[0],
+		m.bounds_max[1] - m.bounds_min[1],
+		m.bounds_max[2] - m.bounds_min[2],
+	}
+	undercut_count := count_z_undercuts(m, b, cfg.max_thickness_rays, ext)
 
 	ar := All_Reports{}
 	workers := resolve_workers(num_threads, m.tri_count)
 	if workers <= 1 {
 		for i := 0; i < MAX_PROCESS_WORKERS; i += 1 {
-			r := check_with_thickness(m, b, PROCESS_ORDER[i], ts, cfg, allocator)
+			r := check_with_thickness(m, b, PROCESS_ORDER[i], ts, cfg, allocator, undercut_count)
 			report_own_messages(&r, allocator)
 			report_slot(&ar, i)^ = r
 		}
@@ -140,20 +146,21 @@ check_all :: proc(
 	started := 0
 	for i := 0; i < workers; i += 1 {
 		ctxs[i] = Worker_Ctx{
-			m         = m,
-			b         = b,
-			ts        = ts,
-			cfg       = cfg,
-			allocator = allocator,
-			reports   = &ar,
-			first     = i,
-			stride    = workers,
+			m              = m,
+			b              = b,
+			ts             = ts,
+			undercut_count = undercut_count,
+			cfg            = cfg,
+			allocator      = allocator,
+			reports        = &ar,
+			first          = i,
+			stride         = workers,
 		}
 		w := thread.create(process_worker)
 		if w == nil {
 			// Fall back inline for this worker's slice instead of crashing on nil thread.
 			for k := i; k < MAX_PROCESS_WORKERS; k += workers {
-				r := check_with_thickness(m, b, PROCESS_ORDER[k], ts, cfg, allocator)
+				r := check_with_thickness(m, b, PROCESS_ORDER[k], ts, cfg, allocator, undercut_count)
 				report_own_messages(&r, allocator)
 				report_slot(&ar, k)^ = r
 			}

@@ -29,6 +29,32 @@ obj_quantize :: proc(v: f32, inv: f64) -> i32 {
 	return i32(math.round(x))
 }
 
+// Fold a position/normal component into a value that is safe to print: NaN and Inf collapse to
+// 0 and -0.0 folds to +0.0, so an encoded OBJ never contains `nan`, `inf`, or a signed-zero token
+// (importers and downstream solvers reject or mis-transform those tokens).
+@(private = "file")
+obj_finite :: proc(v: f32) -> f32 {
+	if math.is_nan(f64(v)) || math.is_inf(f64(v)) {
+		return 0
+	}
+	if v == 0 {
+		return 0
+	}
+	return v
+}
+
+// Canonicalize one corner normal: any non-finite component collapses the whole normal to the +Z
+// fallback used by the degenerate-face path, so `vn` lines can never carry NaN/Inf.
+@(private = "file")
+obj_safe_normal :: proc(x: f32, y: f32, z: f32) -> [3]f32 {
+	if math.is_nan(f64(x)) || math.is_inf(f64(x)) ||
+	   math.is_nan(f64(y)) || math.is_inf(f64(y)) ||
+	   math.is_nan(f64(z)) || math.is_inf(f64(z)) {
+		return {0, 0, 1}
+	}
+	return {x, y, z}
+}
+
 // Compute per-corner (length = tri_count * 3) unit normals by area-weighted averaging of
 // neighboring face normals whose angle with the corner's own face normal is <= crease_deg.
 // Returns empty slices (never panics) when the mesh is empty or internally inconsistent.
@@ -89,17 +115,36 @@ compute_vertex_normals :: proc(
 		head[k] = i32(c)
 	}
 
+	// Precompute per-triangle usability so the hot neighbor loop only tests one bool: a face
+	// whose area or normal is non-finite (NaN/Inf from a poisoned vertex) must never contribute
+	// to a corner blend, and an infinite weight would turn the blend into Inf * 0 = NaN.
+	tri_usable := make([]bool, m.tri_count, allocator)
+	defer delete(tri_usable, allocator)
+	for t := 0; t < m.tri_count; t += 1 {
+		w := m.tri_area[t]
+		nx := m.nx[t]
+		ny := m.ny[t]
+		nz := m.nz[t]
+		tri_usable[t] = w > 0 &&
+			!math.is_inf(f64(w)) &&
+			!math.is_nan(f64(nx)) && !math.is_inf(f64(nx)) &&
+			!math.is_nan(f64(ny)) && !math.is_inf(f64(ny)) &&
+			!math.is_nan(f64(nz)) && !math.is_inf(f64(nz))
+	}
+
 	cos_crease := f64(math.cos(crease_deg * math.PI / 180.0))
 	for t := 0; t < m.tri_count; t += 1 {
 		fnx := f64(m.nx[t])
 		fny := f64(m.ny[t])
 		fnz := f64(m.nz[t])
 		flen := math.sqrt(fnx * fnx + fny * fny + fnz * fnz)
+		// Degenerate or non-finite own-face normal: no crease reference exists, so blending
+		// across neighbors would smear hard edges or propagate NaNs.
+		own_bad := math.is_nan(flen) || math.is_inf(flen) || flen <= 1e-12
 		for k := 0; k < 3; k += 1 {
 			c := t * 3 + k
-			// Degenerate own-face normal: no crease reference exists, so blending across
-			// neighbors would smear hard edges. Emit the +Z fallback and move on.
-			if flen <= 1e-12 {
+			// Emit the +Z fallback and move on.
+			if own_bad {
 				vnx[c] = 0
 				vny[c] = 0
 				vnz[c] = 1
@@ -110,10 +155,10 @@ compute_vertex_normals :: proc(
 			sz: f64 = 0
 			for j := head[key_of[c]]; j >= 0; j = next[j] {
 				t2 := int(j) / 3
-				w := f64(m.tri_area[t2])
-				if w <= 0 {
+				if !tri_usable[t2] {
 					continue
 				}
+				w := f64(m.tri_area[t2])
 				n2x := f64(m.nx[t2])
 				n2y := f64(m.ny[t2])
 				n2z := f64(m.nz[t2])
@@ -125,7 +170,7 @@ compute_vertex_normals :: proc(
 				}
 			}
 			slen := math.sqrt(sx * sx + sy * sy + sz * sz)
-			if slen > 1e-12 {
+			if slen > 1e-12 && !math.is_inf(slen) {
 				inv := 1.0 / slen
 				vnx[c] = f32(sx * inv)
 				vny[c] = f32(sy * inv)
@@ -140,8 +185,9 @@ compute_vertex_normals :: proc(
 	return
 }
 
-// Encode a Tri_Mesh as Wavefront OBJ. When smooth is true, per-corner normals are emitted
-// and faces reference normals (`f v//vn ...`); otherwise faces are position-only (`f v ...`).
+// Encode a Tri_Mesh as Wavefront OBJ. When smooth is true, per-corner normals are emitted —
+// deduplicated, so each unique normal appears once — and faces reference normals
+// (`f v//vn ...`); otherwise faces are position-only (`f v ...`).
 obj_encode :: proc(
 	m: ^Tri_Mesh,
 	smooth := true,
@@ -149,7 +195,7 @@ obj_encode :: proc(
 	allocator := context.allocator,
 ) -> string {
 	corners := m.tri_count * 3
-	est := len(m.vx) * 44 + corners * 40 + m.tri_count * 26
+	est := len(m.vx) * 44 + corners * 24 + m.tri_count * 26
 	sb := strings.builder_make_len_cap(0, est, allocator)
 	// Each line is formatted into a stack buffer and copied in, so the builder never
 	// re-runs its growth checks per field (large meshes no longer double ~17 times).
@@ -160,7 +206,13 @@ obj_encode :: proc(
 	strings.write_string(&sb, s)
 
 	for i := 0; i < len(m.vx); i += 1 {
-		s = fmt.bprintf(line_buf[:], "v %.9g %.9g %.9g\n", m.vx[i], m.vy[i], m.vz[i])
+		s = fmt.bprintf(
+			line_buf[:],
+			"v %.9g %.9g %.9g\n",
+			obj_finite(m.vx[i]),
+			obj_finite(m.vy[i]),
+			obj_finite(m.vz[i]),
+		)
 		strings.write_string(&sb, s)
 	}
 
@@ -172,17 +224,50 @@ obj_encode :: proc(
 		defer delete(vny, allocator)
 		defer delete(vnz, allocator)
 		if len(vnx) >= corners {
+			QN :: struct {
+				x, y, z: i32,
+			}
+			// 1e-4 grid on the unit normal: welded/indexed meshes repeat the same smooth
+			// direction across thousands of corners, so emitting each unique `vn` once and
+			// referencing it by index removes the tri_count * 3 normal-line bloat (a box
+			// drops 36 -> 6 lines). The i32 keys canonicalize -0.0 to +0.0 for free.
+			quant_inv: f64 = 10000.0
+			norm_idx := make([]u32, corners, allocator)
+			defer delete(norm_idx, allocator)
+			seen := make(map[QN]u32, max(16, min(corners, 4096)), allocator)
+			defer delete(seen)
+			// Emission order follows first use, so the output stays deterministic.
+			n_emitted: u32 = 0
 			for i := 0; i < corners; i += 1 {
-				s = fmt.bprintf(line_buf[:], "vn %.9g %.9g %.9g\n", vnx[i], vny[i], vnz[i])
+				n := obj_safe_normal(vnx[i], vny[i], vnz[i])
+				key := QN {
+					x = obj_quantize(n[0], quant_inv),
+					y = obj_quantize(n[1], quant_inv),
+					z = obj_quantize(n[2], quant_inv),
+				}
+				if known, exists := seen[key]; exists {
+					norm_idx[i] = known
+					continue
+				}
+				n_emitted += 1
+				seen[key] = n_emitted
+				norm_idx[i] = n_emitted
+				s = fmt.bprintf(
+					line_buf[:],
+					"vn %.9g %.9g %.9g\n",
+					obj_finite(n[0]),
+					obj_finite(n[1]),
+					obj_finite(n[2]),
+				)
 				strings.write_string(&sb, s)
 			}
 			for t := 0; t < m.tri_count; t += 1 {
 				i0 := int(m.idx[t * 3 + 0]) + 1
 				i1 := int(m.idx[t * 3 + 1]) + 1
 				i2 := int(m.idx[t * 3 + 2]) + 1
-				n0 := t * 3 + 1
-				n1 := t * 3 + 2
-				n2 := t * 3 + 3
+				n0 := norm_idx[t * 3 + 0]
+				n1 := norm_idx[t * 3 + 1]
+				n2 := norm_idx[t * 3 + 2]
 				s = fmt.bprintf(line_buf[:], "f %d//%d %d//%d %d//%d\n", i0, n0, i1, n1, i2, n2)
 				strings.write_string(&sb, s)
 			}

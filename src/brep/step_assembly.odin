@@ -38,7 +38,32 @@ mat4_mul :: proc(a, b: Mat4_F64) -> Mat4_F64 {
 	return r
 }
 
+// A single non-finite placement component would poison every instance tessellated below it,
+// so transforms are validated before they enter the walk.
+asm_finite :: proc(v: f64) -> bool {
+	return !math.is_nan(v) && !math.is_inf(v, 0)
+}
+
+asm_triple_finite :: proc(v: [3]f64) -> bool {
+	return asm_finite(v[0]) && asm_finite(v[1]) && asm_finite(v[2])
+}
+
+mat4_is_finite :: proc(a: Mat4_F64) -> bool {
+	for i := 0; i < 4; i += 1 {
+		for j := 0; j < 4; j += 1 {
+			if !asm_finite(a.m[i][j]) { return false }
+		}
+	}
+	return true
+}
+
+// Builds the local->parent frame transform. Unresolved or non-finite Axis2_Placement_3D data
+// degrades to the identity (geometry stays at its own coordinates) instead of spraying NaN.
 mat4_from_frame :: proc(fr: step_brep.Axis2_Placement_3D) -> Mat4_F64 {
+	if !asm_triple_finite(fr.x_dir) || !asm_triple_finite(fr.y_dir) ||
+	   !asm_triple_finite(fr.z_dir) || !asm_triple_finite(fr.origin) {
+		return mat4_identity()
+	}
 	return Mat4_F64{m = {
 		{fr.x_dir[0], fr.y_dir[0], fr.z_dir[0], fr.origin[0]},
 		{fr.x_dir[1], fr.y_dir[1], fr.z_dir[1], fr.origin[1]},
@@ -49,6 +74,7 @@ mat4_from_frame :: proc(fr: step_brep.Axis2_Placement_3D) -> Mat4_F64 {
 
 mat4_inv_rigid :: proc(a: Mat4_F64) -> Mat4_F64 {
 	// Transpose of upper-left 3x3, negated rotated translation.
+	if !mat4_is_finite(a) { return mat4_identity() }
 	tx := a.m[0][3]
 	ty := a.m[1][3]
 	tz := a.m[2][3]
@@ -122,14 +148,15 @@ collect_shell_faces :: proc(f: ^p21.File, id: u32, out: ^[dynamic]u32, depth := 
 tessellate_single_face :: proc(
 	f: ^p21.File,
 	ent: ^p21.Entity,
-	sum: ^step_brep.Summary,
+	length_scale_mm: f64,
+	angle_scale_rad: f64,
 	grid_res: int,
 	tris: ^[dynamic][3][3]f32,
 	stats: ^STEP_Tess_Stats,
 ) {
 	if ent.type_name != "ADVANCED_FACE" { return }
 	stats.faces_total += 1
-	rf, ok_rf := step_brep.extract_face_loops_3d(f, ent, sum.length_scale_mm, max(grid_res, 8), context.temp_allocator)
+	rf, ok_rf := step_brep.extract_face_loops_3d(f, ent, length_scale_mm, max(grid_res, 8), context.temp_allocator)
 	if !ok_rf {
 		stats.faces_skipped += 1
 		return
@@ -139,7 +166,7 @@ tessellate_single_face :: proc(
 		stats.faces_skipped += 1
 		return
 	}
-	if asum, ok_a := step_brep.extract_analytic_surface(f, surf_ent, sum.length_scale_mm, sum.angle_scale_rad); ok_a {
+	if asum, ok_a := step_brep.extract_analytic_surface(f, surf_ent, length_scale_mm, angle_scale_rad); ok_a {
 		drew := false
 		switch asum.kind {
 		case .Plane:
@@ -163,11 +190,21 @@ tessellate_single_face :: proc(
 		}
 		return
 	}
-	if bsurf, _, ok_b := step_brep.extract_bspline_surface(f, surf_ent, sum.length_scale_mm, context.temp_allocator); ok_b {
+	if bsurf, _, ok_b := step_brep.extract_bspline_surface(f, surf_ent, length_scale_mm, context.temp_allocator); ok_b {
 		tb, terr := nurbs.surface_tessellate_grid(&bsurf, max(grid_res, 8), max(grid_res, 8), context.temp_allocator)
 		if terr == .None && len(tb.tris) > 0 {
-			for tri in tb.tris {
-				append(tris, tri)
+			// Bulk reserve: one growth instead of log2(n) incremental reallocations on huge surfaces.
+			reserve(tris, len(tris^) + len(tb.tris))
+			if rf.same_sense {
+				for tri in tb.tris {
+					append(tris, tri)
+				}
+			} else {
+				// ADVANCED_FACE.same_sense = false: the face normal opposes the surface normal,
+				// so flip the winding to keep outward-facing triangles outward.
+				for tri in tb.tris {
+					append(tris, [3][3]f32{tri[0], tri[2], tri[1]})
+				}
 			}
 			stats.faces_bspline += 1
 			return
@@ -310,7 +347,8 @@ tessellate_step_assembly :: proc(
 	grid_res := 10,
 	allocator := context.allocator,
 ) -> (m: mesh.Tri_Mesh, stats: STEP_Tess_Stats, instances: int, used_assembly: bool, ok: bool) {
-	sum := step_brep.summarize(f)
+	// Unit scales only: a full summarize() walk would scan every entity in multi-million-entity files.
+	length_scale_mm, angle_scale_rad := step_brep.detect_unit_scales(f)
 	children := make(map[u32][dynamic]Asm_Edge, 64, context.temp_allocator)
 	is_child := make(map[u32]bool, 64, context.temp_allocator)
 	all_parents := make(map[u32]bool, 64, context.temp_allocator)
@@ -344,17 +382,17 @@ tessellate_step_assembly :: proc(
 			if len(args) >= 4 && args[2].kind == .Ref && args[3].kind == .Ref {
 				a := args[2].ref_id
 				b := args[3].ref_id
-				if a not_in rep_to_brep {
-					rep_to_brep[a] = make([dynamic]u32, context.temp_allocator)
+				arr_a, has_a := rep_to_brep[a]
+				if !has_a {
+					arr_a = make([dynamic]u32, 0, 4, context.temp_allocator)
 				}
-				arr_a := rep_to_brep[a]
 				append(&arr_a, b)
 				rep_to_brep[a] = arr_a
 
-				if b not_in rep_to_brep {
-					rep_to_brep[b] = make([dynamic]u32, context.temp_allocator)
+				arr_b, has_b := rep_to_brep[b]
+				if !has_b {
+					arr_b = make([dynamic]u32, 0, 4, context.temp_allocator)
 				}
-				arr_b := rep_to_brep[b]
 				append(&arr_b, a)
 				rep_to_brep[b] = arr_b
 			}
@@ -367,15 +405,15 @@ tessellate_step_assembly :: proc(
 		if ent.is_complex || ent.type_name != "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" {
 			continue
 		}
-		p_rep, c_rep, xf, ok_e := resolve_cdsr_edge(f, &ent, sum.length_scale_mm, &pd_to_rep)
+		p_rep, c_rep, xf, ok_e := resolve_cdsr_edge(f, &ent, length_scale_mm, &pd_to_rep)
 		if !ok_e { continue }
 		cdsr_count += 1
-		if p_rep not_in children {
-			children[p_rep] = make([dynamic]Asm_Edge, context.temp_allocator)
+		edges, has_edges := children[p_rep]
+		if !has_edges {
+			edges = make([dynamic]Asm_Edge, 0, 4, context.temp_allocator)
 		}
-		arr := children[p_rep]
-		append(&arr, Asm_Edge{child_rep = c_rep, xf = xf})
-		children[p_rep] = arr
+		append(&edges, Asm_Edge{child_rep = c_rep, xf = xf})
+		children[p_rep] = edges
 		is_child[c_rep] = true
 		all_parents[p_rep] = true
 	}
@@ -389,7 +427,8 @@ tessellate_step_assembly :: proc(
 	get_rep_tris :: proc(
 		f: ^p21.File,
 		rep_id: u32,
-		sum: ^step_brep.Summary,
+		length_scale_mm: f64,
+		angle_scale_rad: f64,
 		grid_res: int,
 		rep_to_brep: ^map[u32][dynamic]u32,
 		rep_cache: ^map[u32][][3][3]f32,
@@ -430,13 +469,15 @@ tessellate_step_assembly :: proc(
 				}
 			}
 		}
-		local_tris := make([dynamic][3][3]f32, context.temp_allocator)
+		// `local_tris` is backed by context.temp_allocator: `rep_cache` hands out these slices, so the
+		// temp allocator must never be reset per node once caching has started.
+		local_tris := make([dynamic][3][3]f32, 0, len(face_ids) * 4, context.temp_allocator)
 		seen := make(map[u32]bool, len(face_ids), context.temp_allocator)
 		for fid in face_ids {
 			if seen[fid] { continue }
 			seen[fid] = true
 			if fent, ok_f := p21.file_find_entity(f, fid); ok_f {
-				tessellate_single_face(f, fent, sum, grid_res, &local_tris, stats)
+				tessellate_single_face(f, fent, length_scale_mm, angle_scale_rad, grid_res, &local_tris, stats)
 			}
 		}
 		res := local_tris[:]
@@ -456,7 +497,8 @@ tessellate_step_assembly :: proc(
 		rep_id: u32,
 		xf: Mat4_F64,
 		depth: int,
-		sum: ^step_brep.Summary,
+		length_scale_mm: f64,
+		angle_scale_rad: f64,
 		grid_res: int,
 		children: ^map[u32][dynamic]Asm_Edge,
 		rep_to_brep: ^map[u32][dynamic]u32,
@@ -474,9 +516,10 @@ tessellate_step_assembly :: proc(
 			if path[i] == rep_id { return }
 		}
 		path[depth] = rep_id
-		local := get_rep_tris(f, rep_id, sum, grid_res, rep_to_brep, rep_cache, stats)
+		local := get_rep_tris(f, rep_id, length_scale_mm, angle_scale_rad, grid_res, rep_to_brep, rep_cache, stats)
 		if len(local) > 0 {
 			instances^ += 1
+			reserve(world_tris, len(world_tris^) + len(local))
 			for tri in local {
 				append(world_tris, [3][3]f32{
 					mat4_apply_pt(xf, tri[0]),
@@ -487,7 +530,7 @@ tessellate_step_assembly :: proc(
 		}
 		if edges, has := children[rep_id]; has {
 			for e in edges {
-				walk(f, e.child_rep, mat4_mul(xf, e.xf), depth + 1, sum, grid_res, children, rep_to_brep, rep_cache, world_tris, stats, instances, max_instances, max_depth, path)
+				walk(f, e.child_rep, mat4_mul(xf, e.xf), depth + 1, length_scale_mm, angle_scale_rad, grid_res, children, rep_to_brep, rep_cache, world_tris, stats, instances, max_instances, max_depth, path)
 			}
 		}
 	}
@@ -499,15 +542,16 @@ tessellate_step_assembly :: proc(
 		append(&roots, p_rep)
 	}
 	slice.sort(roots[:])
+	// Modest pre-size: each root instance contributes at least a few dozen triangles on average.
+	reserve(&world_tris, len(roots) * 64)
 
 	for p_rep in roots {
-		walk(f, p_rep, mat4_identity(), 0, &sum, grid_res, &children, &rep_to_brep, &rep_cache, &world_tris, &stats, &instances, max_instances, max_depth, &path_stack)
+		walk(f, p_rep, mat4_identity(), 0, length_scale_mm, angle_scale_rad, grid_res, &children, &rep_to_brep, &rep_cache, &world_tris, &stats, &instances, max_instances, max_depth, &path_stack)
 	}
 
 	if len(world_tris) == 0 {
 		return {}, stats, instances, true, false
 	}
-	_ = math.PI
 	m = mesh.mesh_from_triangles(world_tris[:], allocator, false)
 	return m, stats, instances, true, true
 }

@@ -132,42 +132,64 @@ append_edge_curve_samples :: proc(
 			u0 := crv.knots[crv.degree]
 			u1 := crv.knots[len(crv.ctrl)]
 			if u1 > u0 {
-				// Find closest parameter on [u0, u1] for trimmed endpoints (avoids bowties when
-				// a B-spline curve's full knot domain extends beyond the EDGE_CURVE vertices).
-				probe_n :: 32
+				// Trimmed-endpoint parameters come from a bounded closest-point solve, never a
+				// coarse parameter scan: on a 26.7 mm curve with domain [0,1] a 0.83 mm trimmed
+				// sub-arc is shorter than one 1/32 span, so a scan misses the vertices by up to
+				// half a span and can even step backward past p_start, producing self-crossing
+				// bowtie loops that break `poly.triangulate`.
 				best_s_u := u0
 				best_e_u := u1
 				best_s_d := math.F64_MAX
 				best_e_d := math.F64_MAX
-				for k := 0; k <= probe_n; k += 1 {
-					u := u0 + (u1 - u0) * f64(k) / f64(probe_n)
-					pt, ep := nurbs.curve_eval(&crv, u)
-					if ep != .None { continue }
-					ds := dist3_sq(pt, p_start)
-					de := dist3_sq(pt, p_end)
-					if ds < best_s_d { best_s_d = ds; best_s_u = u }
-					if de < best_e_d { best_e_d = de; best_e_u = u }
+				have_trim := false
+				res_s, err_s := nurbs.curve_closest_point(&crv, p_start, 32, 16, 1e-6)
+				if err_s == .None {
+					res_e, err_e := nurbs.curve_closest_point(&crv, p_end, 32, 16, 1e-6)
+					if err_e == .None && is_finite_pt(res_s.point) && is_finite_pt(res_e.point) {
+						best_s_u, best_s_d = res_s.u, res_s.dist
+						best_e_u, best_e_d = res_e.u, res_e.dist
+						have_trim = true
+					}
 				}
-				// Chord-scaled endpoint agreement tolerance (squared distance). A fixed 1.0 mm bound
-				// is far too loose for sub-millimetre edges (it would accept a bogus parameter
-				// window on a 0.05 mm edge), so scale with the edge chord and clamp to
-				// [1e-2, 1.0] mm^2. Degenerate/closed chords keep the tight 1e-2 floor because
-				// there p_start == p_end and the match distance is ~0 by construction.
+				if !have_trim {
+					// Ill-conditioned/non-finite curves fall back to the coarse scan; it tracks
+					// squared distances here so the values become Euclidean (mm) below and every
+					// later comparison is a real distance.
+					probe_n :: 32
+					sq_s := math.F64_MAX
+					sq_e := math.F64_MAX
+					for k := 0; k <= probe_n; k += 1 {
+						u := u0 + (u1 - u0) * f64(k) / f64(probe_n)
+						pt, ep := nurbs.curve_eval(&crv, u)
+						if ep != .None { continue }
+						ds := dist3_sq(pt, p_start)
+						de := dist3_sq(pt, p_end)
+						if ds < sq_s { sq_s = ds; best_s_u = u }
+						if de < sq_e { sq_e = de; best_e_u = u }
+					}
+					best_s_d = math.sqrt(sq_s)
+					best_e_d = math.sqrt(sq_e)
+				}
+				// Endpoint agreement tolerance is a real Euclidean distance in millimetres,
+				// chord-scaled at 5% and clamped to [1e-3, 1.0] mm: a fixed 1.0 mm bound is far
+				// too loose for sub-millimetre edges, and a squared bound of 0.25 * chord_sq
+				// would accept a parameter window that misses the vertex by half the edge length.
+				// Degenerate/closed chords (p_start == p_end) keep a tight 1e-2 mm match budget.
 				chord_sq := dist3_sq(p_start, p_end)
-				tol_sq := 1e-2
-				if chord_sq > 1e-12 {
-					tol_sq = chord_sq * 0.25
-					if tol_sq < 1e-2 { tol_sq = 1e-2 }
-					if tol_sq > 1.0 { tol_sq = 1.0 }
-				}
 				is_closed_edge := chord_sq <= 1e-12
-
-				// Only emit interior samples when both curve endpoints actually agree with the edge vertices.
-				if best_s_d < tol_sq && best_e_d < tol_sq {
-					if is_closed_edge {
-						// Closed edge (p_start == p_end): best_s_u and best_e_u collapse onto the same
-						// parameter, so a windowed sweep would emit a single point. When the domain
-						// start still matches p_start, sample the whole [u0, u1] domain instead.
+				tol := 1e-2
+				if !is_closed_edge {
+					tol = clamp(math.sqrt(chord_sq) * 0.05, 1e-3, 1.0)
+				}
+				// Both parameters are exact vertex projections, so [best_s_u, best_e_u] is walked
+				// p_start -> p_end with no backward step. The EDGE_CURVE sense (same_sense /
+				// edge_orient, incl. `ec_sense=F`) is applied by the caller reversing the emitted
+				// polyline, never by reordering samples in here.
+				if is_closed_edge {
+					if best_s_d < 1e-2 {
+						// Closed edge (p_start == p_end): best_s_u and best_e_u collapse onto the
+						// same parameter, so a windowed sweep would emit a single point. When the
+						// domain start still matches p_start, sample all of [u0, u1] instead.
 						n := max(segs, 12)
 						append(out, p_start)
 						for k := 1; k < n; k += 1 {
@@ -179,19 +201,20 @@ append_edge_curve_samples :: proc(
 						}
 						return
 					}
-					if math.abs(best_e_u - best_s_u) > 1e-9 {
-						n := max(segs, 6)
-						append(out, p_start)
-						for k := 1; k < n; k += 1 {
-							t := f64(k) / f64(n)
-							u := best_s_u + (best_e_u - best_s_u) * t
-							pt, ep := nurbs.curve_eval(&crv, u)
-							if ep == .None && is_finite_pt(pt) {
-								append(out, pt)
-							}
+				} else if best_s_d < tol && best_e_d < tol && math.abs(best_e_u - best_s_u) > 1e-9 {
+					// Only emit interior samples when both curve endpoints actually agree with
+					// the edge vertices (within `tol`), otherwise the caller's straight
+					// p_start -> p_end fallback stays in charge.
+					n := max(segs, 6)
+					append(out, p_start)
+					for k := 1; k < n; k += 1 {
+						u := best_s_u + (best_e_u - best_s_u) * (f64(k) / f64(n))
+						pt, ep := nurbs.curve_eval(&crv, u)
+						if ep == .None && is_finite_pt(pt) {
+							append(out, pt)
 						}
-						return
 					}
+					return
 				}
 			}
 		}

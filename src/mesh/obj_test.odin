@@ -60,7 +60,7 @@ test_box_obj_encode_counts :: proc(t: ^testing.T) {
 	defer delete(txt)
 
 	testing.expect_value(t, count_obj_lines(txt, "v "), 36)
-	testing.expect_value(t, count_obj_lines(txt, "vn "), 36)
+	testing.expect_value(t, count_obj_lines(txt, "vn "), 6) // deduplicated across the 6 box face normals
 	testing.expect_value(t, count_obj_lines(txt, "f "), 12)
 
 	plain := obj_encode(&m, false)

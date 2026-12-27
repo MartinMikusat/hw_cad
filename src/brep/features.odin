@@ -75,9 +75,10 @@ extrude_profile_mesh :: proc(
 	allocator := context.allocator,
 ) -> (m: mesh.Tri_Mesh, fid: ir.Feature_Id, err: ir.Eval_Error) {
 	scale := tol.polygon_scale_inv
-	if !(height_mm > 0) || scale <= 0 {
+	if !(height_mm > 0) || math.is_inf(height_mm, 0) || scale <= 0 || math.is_nan(z0_mm) || math.is_inf(z0_mm, 0) {
 		return {}, 0, ir.Eval_Error{
-			kind = .Param_Out_Of_Range, message = "extrude requires a positive height and grid scale",
+			kind = .Param_Out_Of_Range, measured = height_mm,
+			message = "extrude requires a finite positive height, a finite base plane, and a positive grid scale",
 		}
 	}
 	scaled_loops := make(poly.Paths64, len(loops_mm), context.temp_allocator)
@@ -85,6 +86,14 @@ extrude_profile_mesh :: proc(
 		if len(loop) < 3 {
 			return {}, 0, ir.Eval_Error{
 				kind = .Sketch_Open_Profile, message = "supply at least three points per extrusion loop",
+			}
+		}
+		for p in loop {
+			if math.is_nan(p[0]) || math.is_inf(p[0], 0) || math.is_nan(p[1]) || math.is_inf(p[1], 0) {
+				return {}, 0, ir.Eval_Error{
+					kind = .Param_Out_Of_Range, measured = p[0],
+					message = "extrusion loop coordinates must be finite",
+				}
 			}
 		}
 		scaled_loops[i] = sketch2d.loop_to_path64(loop, scale, context.temp_allocator)
@@ -103,9 +112,10 @@ extrude_profile_mesh :: proc(
 		}
 	}
 
-	walls := 0
+	walls, max_loop := 0, 0
 	for path in paths {
 		walls += len(path)
+		max_loop = max(max_loop, len(path))
 	}
 	Triangle :: [3][3]f32
 	tris := make([dynamic]Triangle, 0, 2 * (len(caps) + walls), context.temp_allocator)
@@ -120,15 +130,26 @@ extrude_profile_mesh :: proc(
 	}
 	// Even-odd union winds holes opposite to outer loops. Keep material on
 	// the left of each directed edge so the wall normal points right.
+	// Project each vertex onto the two cap planes exactly once, then reuse the
+	// cached corners for both incident wall triangles (1 projection per vertex
+	// per plane instead of 4 per edge).
+	lo_corners := make([][3]f32, max_loop, context.temp_allocator)
+	hi_corners := make([][3]f32, max_loop, context.temp_allocator)
+	flip := area < 0
 	for path in paths {
+		n := len(path)
+		lo, hi := lo_corners[:n], hi_corners[:n]
 		for p, i in path {
-			a, b := p, path[(i + 1) % len(path)]
-			if area < 0 {
-				a, b = b, a
+			lo[i] = extrude_point(p, scale, z0_mm)
+			hi[i] = extrude_point(p, scale, z1)
+		}
+		for i in 0 ..< n {
+			ja := i
+			jb := (i + 1) % n
+			if flip {
+				ja, jb = jb, ja
 			}
-			a0, b0 := extrude_point(a, scale, z0_mm), extrude_point(b, scale, z0_mm)
-			a1, b1 := extrude_point(a, scale, z1), extrude_point(b, scale, z1)
-			append(&tris, Triangle{a0, b0, b1}, Triangle{a0, b1, a1})
+			append(&tris, Triangle{lo[ja], lo[jb], hi[jb]}, Triangle{lo[ja], hi[jb], hi[ja]})
 		}
 	}
 	m = mesh.mesh_from_triangles(tris[:], allocator, true)
@@ -163,6 +184,9 @@ revolve_profile_mesh :: proc(
 			kind = .Sketch_Open_Profile, message = "supply at least three points for the revolution profile",
 		}
 	}
+	// Snap axis contacts using the configured linear tolerance so profiles that
+	// are off-axis only by grid noise still produce real poles instead of slivers.
+	axis_snap := max(tol.linear_mm, 1e-6)
 	raw := make(poly.Path64, len(profile_rz), context.temp_allocator)
 	for p, i in profile_rz {
 		if !(p[0] >= 0) || math.is_inf(p[0], 0) || math.is_nan(p[1]) || math.is_inf(p[1], 0) {
@@ -170,7 +194,7 @@ revolve_profile_mesh :: proc(
 				kind = .Param_Out_Of_Range, measured = p[0], message = "revolution profile coordinates must be finite with radii >= 0",
 			}
 		}
-		r := f64(0) if p[0] <= 1e-6 else p[0]
+		r := f64(0) if p[0] <= axis_snap else p[0]
 		raw[i] = poly.Point64{x = sketch2d.mm_to_grid(r, scale), y = sketch2d.mm_to_grid(p[1], scale)}
 	}
 	paths, ok := poly.boolean(.Union, .Even_Odd, poly.Paths64{raw}, nil, context.temp_allocator)
@@ -180,6 +204,19 @@ revolve_profile_mesh :: proc(
 		}
 	}
 	path := paths[0]
+	// Analytic Pappus volume in (r, z): V = 2*pi*A*r_c*(angle/360), with the
+	// shoelace area A and the radial centroid r_c of the snapped profile.
+	sum_cross, sum_r: f64
+	for p, i in path {
+		q := path[(i + 1) % len(path)]
+		r0 := sketch2d.grid_to_mm(p.x, scale)
+		z0 := sketch2d.grid_to_mm(p.y, scale)
+		r1 := sketch2d.grid_to_mm(q.x, scale)
+		z1 := sketch2d.grid_to_mm(q.y, scale)
+		cross := r0 * z1 - r1 * z0
+		sum_cross += cross
+		sum_r += (r0 + r1) * cross
+	}
 	clockwise := sketch2d.paths_area_mm2(paths, scale) < 0
 	full := angle_deg >= 360.0 - 1e-9
 	caps: poly.Paths64
@@ -274,10 +311,25 @@ revolve_profile_mesh :: proc(
 	}
 	mesh.mesh_compute_derived(&m)
 	_ = mesh.mesh_check_watertight(&m)
+	volume := m.volume_mm3
 	if !profile_mesh_valid(&m) {
 		mesh.mesh_destroy(&m)
 		return {}, 0, ir.Eval_Error{
 			kind = .Topology_Invalid, message = "revolution failed closure or winding checks, check radii and axis contacts",
+		}
+	}
+	// Cross-check the swept volume against the analytic Pappus result. Chordal
+	// discretization with per_turn >= 64 keeps sin(step)/step >= 0.998, so the
+	// real deviation is ~0.2%; 2% only tolerates the coarse end of that range.
+	if sum_cross != 0 {
+		r_c := math.abs(sum_r / (3.0 * sum_cross))
+		expected := 2.0 * math.PI * math.abs(0.5 * sum_cross) * r_c * (angle_deg / 360.0)
+		if !(expected > 0) || math.abs(volume - expected) > expected * 0.02 {
+			mesh.mesh_destroy(&m)
+			return {}, 0, ir.Eval_Error{
+				kind = .Topology_Invalid, measured = volume,
+				message = "revolution volume disagrees with the analytic Pappus centroid-radius result, check the profile and axis contacts",
+			}
 		}
 	}
 	fid = ir.document_add_feature(doc, label, .Revolve, {angle_deg, 0, 0, 0, 0, 0})
