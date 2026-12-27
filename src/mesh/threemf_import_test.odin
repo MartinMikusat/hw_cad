@@ -2,6 +2,7 @@ package mesh
 
 import "core:math"
 import "core:mem"
+import "core:os"
 import "core:strings"
 import "core:testing"
 
@@ -180,20 +181,56 @@ test_threemf_import_rejects_compressed_model :: proc(t: ^testing.T) {
 		return
 	}
 
-	// Rewrite the local header method field (u16 at +8) to DEFLATE (8).
-	buf[part.header_off + 8] = 8
+	// Rewrite method field to ZSTD (93) in both local header (+8) and Central Directory entry (+10).
+	buf[part.header_off + 8] = 93
 	buf[part.header_off + 9] = 0
+	for i := 0; i + 46 <= len(buf); i += 1 {
+		if threemf_imp_test_u32(buf, i) == THREEMF_ZIP_CD_FILE_HDR {
+			nlen := int(threemf_imp_test_u16(buf, i + 28))
+			if threemf_imp_test_name_eq(buf, i + 46, nlen, THREEMF_PART_MODEL) {
+				buf[i + 10] = 93
+				buf[i + 11] = 0
+				break
+			}
+		}
+	}
 
 	m, err, ok := threemf_load_bytes(buf)
 	defer mesh_destroy(&m)
-	testing.expect(t, !ok, "a compressed model part must be rejected")
+	testing.expect(t, !ok, "an unsupported compressed model part must be rejected")
 	testing.expect_value(t, len(m.idx), 0)
 	testing.expect(
 		t,
-		strings.contains(err, "DEFLATE"),
+		strings.contains(err, "ZSTD"),
 		"rejection must name the unsupported compression method",
 	)
 	testing.expect(t, strings.contains(err, "STORED"), "rejection must name the supported method")
+	testing.expect(t, strings.contains(err, "DEFLATE"), "rejection must name DEFLATE support")
+}
+
+@(test)
+test_threemf_import_real_deflate_corpus :: proc(t: ^testing.T) {
+	paths := [3]string{
+		"../../references/corpus/planetary-nema17/CAD files/Sun Gear V1.3.3mf",
+		"../../references/corpus/planetary-nema17/CAD files/Planet Gear V1.3mf",
+		"../../references/corpus/planetary-nema17/CAD files/Planetary Gearbox base V1.3mf",
+	}
+	loaded := 0
+	for p in paths {
+		if !os.exists(p) { continue }
+		m, err, ok := threemf_load_file(p, context.allocator, true)
+		defer mesh_destroy(&m)
+		testing.expectf(t, ok, "DEFLATE 3MF %s must load, got: %s", p, err)
+		if ok {
+			testing.expect(t, m.tri_count > 100, "real gear 3MF must contain > 100 tris")
+			testing.expect(t, m.volume_mm3 > 0, "real gear 3MF must have positive volume")
+			loaded += 1
+		}
+	}
+	// Pass cleanly when optional gitignored corpus is absent; when present all 3 must load.
+	if os.exists(paths[0]) {
+		testing.expect_value(t, loaded, 3)
+	}
 }
 
 @(test)

@@ -24,7 +24,7 @@ import p21 "hwcad:step_p21"
 print_usage :: proc() {
 	fmt.println("hw_cad — Apple Silicon-native CAD CLI (Odin)")
 	fmt.println("usage:")
-	fmt.println("  hw_cad info <file.step|file.stl|file.hwcad|file.hwcb>")
+	fmt.println("  hw_cad info <file.step|file.stl|file.obj|file.3mf|file.hwcad|file.hwcb>")
 	fmt.println("  hw_cad dfm <file.stl> [--process printing|molding|cnc|sheet]")
 	fmt.println("  hw_cad batch-dfm <file.stl> [--gpu]")
 	fmt.println("  hw_cad step-to-stl <in.step> <out.stl> [--res N]")
@@ -103,6 +103,20 @@ cmd_info :: proc(path: string) -> int {
 		defer mesh.mesh_destroy(&m)
 		ms := time.duration_milliseconds(time.since(t0))
 		fmt.printf("OBJ: %s (%.1f ms)\n", path, ms)
+		fmt.printf("  tris=%d watertight=%v vol=%.3f mm^3 area=%.3f mm^2\n",
+			m.tri_count, m.watertight, m.volume_mm3, m.surface_area_mm2)
+		fmt.printf("  bounds: [%.3f, %.3f, %.3f] .. [%.3f, %.3f, %.3f] mm\n",
+			m.bounds_min[0], m.bounds_min[1], m.bounds_min[2],
+			m.bounds_max[0], m.bounds_max[1], m.bounds_max[2])
+	case strings.has_suffix(lower, ".3mf"):
+		m, msg, ok := mesh.threemf_load_bytes(data, context.allocator, true)
+		if !ok {
+			fmt.eprintln("error:", msg)
+			return 1
+		}
+		defer mesh.mesh_destroy(&m)
+		ms := time.duration_milliseconds(time.since(t0))
+		fmt.printf("3MF: %s (%.1f ms)\n", path, ms)
 		fmt.printf("  tris=%d watertight=%v vol=%.3f mm^3 area=%.3f mm^2\n",
 			m.tri_count, m.watertight, m.volume_mm3, m.surface_area_mm2)
 		fmt.printf("  bounds: [%.3f, %.3f, %.3f] .. [%.3f, %.3f, %.3f] mm\n",

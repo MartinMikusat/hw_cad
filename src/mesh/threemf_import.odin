@@ -1,5 +1,6 @@
 package mesh
 
+import "core:compress/deflate"
 import "core:fmt"
 import "core:os"
 import "core:strconv"
@@ -7,12 +8,137 @@ import "core:strings"
 
 // Role: Pure-Odin 3MF (`.3mf`) OPC/ZIP archive importer for Tri_Mesh.
 // Wiring: Inverse of threemf_encode in threemf_export.odin. The archive is walked entry by
-//         entry through its local file headers, the `3D/3dmodel.model` part is accepted only
-//         when it is stored uncompressed (method 0) and its payload matches the recorded
-//         IEEE CRC-32 exactly, and the `<vertex>` / `<triangle>` elements are parsed into a
-//         triangle soup handed to mesh_from_triangles (one explicit allocator, no globals).
-//         Every offset, length, count, and vertex index is bounds-checked: failures return a
-//         descriptive `err_msg` and ok == false, never a panic or an out-of-bounds read.
+//         entry through its local file headers, the `3D/3dmodel.model` part is accepted when
+//         it is STORED (method 0) or DEFLATE (method 8) and its uncompressed payload matches
+//         the recorded IEEE CRC-32 exactly, and the `<vertex>` / `<triangle>` elements are
+//         parsed into a triangle soup handed to mesh_from_triangles (one explicit allocator,
+//         no globals). Every offset, length, count, and vertex index is bounds-checked.
+
+THREEMF_ZIP_METHOD_DEFLATE :: u16(8)
+THREEMF_ZIP_CD_FILE_HDR    :: u32(0x02014b50)
+THREEMF_ZIP64_EOCD_LOC     :: u32(0x07064b50)
+THREEMF_ZIP64_EOCD         :: u32(0x06064b50)
+MAX_THREEMF_MODEL_BYTES    :: 256 * 1024 * 1024
+
+@(private = "file")
+threemf_import_u64 :: proc(b: []byte, off: int) -> u64 {
+	lo := u64(threemf_import_u32(b, off))
+	hi := u64(threemf_import_u32(b, off + 4))
+	return lo | (hi << 32)
+}
+
+@(private = "file")
+ThreeMf_CD_Entry :: struct {
+	found:       bool,
+	method:      u16,
+	crc:         u32,
+	csize:       int,
+	usize:       int,
+	local_off:   int,
+	err_msg:     string,
+}
+
+// Locate `3D/3dmodel.model` via the ZIP Central Directory (handles streaming flag 0x0008 & ZIP64).
+@(private = "file")
+threemf_find_model_via_cd :: proc(data: []byte) -> ThreeMf_CD_Entry {
+	n := len(data)
+	if n < 22 {
+		return {}
+	}
+	min_off := max(0, n - 22 - 65535)
+	eocd := -1
+	for i := n - 22; i >= min_off; i -= 1 {
+		if threemf_import_u32(data, i) == THREEMF_ZIP_EOCD {
+			comment_len := int(threemf_import_u16(data, i + 20))
+			if i + 22 + comment_len == n {
+				eocd = i
+				break
+			}
+		}
+	}
+	if eocd < 0 {
+		return {}
+	}
+	cd_size := u64(threemf_import_u32(data, eocd + 12))
+	cd_off := u64(threemf_import_u32(data, eocd + 16))
+	cd_entries := u64(threemf_import_u16(data, eocd + 10))
+
+	// Check for ZIP64 End of Central Directory Locator right before EOCD.
+	if eocd >= 20 && threemf_import_u32(data, eocd - 20) == THREEMF_ZIP64_EOCD_LOC {
+		z64_off := threemf_import_u64(data, eocd - 12)
+		if z64_off + 56 <= u64(n) && threemf_import_u32(data, int(z64_off)) == THREEMF_ZIP64_EOCD {
+			cd_entries = threemf_import_u64(data, int(z64_off) + 32)
+			cd_size = threemf_import_u64(data, int(z64_off) + 40)
+			cd_off = threemf_import_u64(data, int(z64_off) + 48)
+		}
+	}
+	if cd_off >= u64(n) || cd_size > u64(n) - cd_off {
+		return {}
+	}
+
+	p := int(cd_off)
+	cd_end := int(cd_off + cd_size)
+	for idx := u64(0); idx < cd_entries && p + 46 <= cd_end; idx += 1 {
+		if threemf_import_u32(data, p) != THREEMF_ZIP_CD_FILE_HDR {
+			break
+		}
+		method := threemf_import_u16(data, p + 10)
+		crc := threemf_import_u32(data, p + 16)
+		csize := u64(threemf_import_u32(data, p + 20))
+		usize := u64(threemf_import_u32(data, p + 24))
+		name_len := int(threemf_import_u16(data, p + 28))
+		extra_len := int(threemf_import_u16(data, p + 30))
+		comment_len := int(threemf_import_u16(data, p + 32))
+		local_off := u64(threemf_import_u32(data, p + 42))
+
+		name_off := p + 46
+		extra_off := name_off + name_len
+		next_p := extra_off + extra_len + comment_len
+		if next_p > cd_end || next_p > n {
+			break
+		}
+		if threemf_import_is_model_part(data[name_off:name_off + name_len]) {
+			// Parse ZIP64 extended information extra field (header ID 0x0001) when sentinel values appear.
+			ep := extra_off
+			ep_end := extra_off + extra_len
+			for ep + 4 <= ep_end {
+				eid := threemf_import_u16(data, ep)
+				elen := int(threemf_import_u16(data, ep + 2))
+				ep += 4
+				if ep + elen > ep_end { break }
+				if eid == 0x0001 {
+					fp := ep
+					if usize == 0xffff_ffff && fp + 8 <= ep + elen {
+						usize = threemf_import_u64(data, fp); fp += 8
+					}
+					if csize == 0xffff_ffff && fp + 8 <= ep + elen {
+						csize = threemf_import_u64(data, fp); fp += 8
+					}
+					if local_off == 0xffff_ffff && fp + 8 <= ep + elen {
+						local_off = threemf_import_u64(data, fp); fp += 8
+					}
+				}
+				ep += elen
+			}
+			if usize > u64(MAX_THREEMF_MODEL_BYTES) {
+				return ThreeMf_CD_Entry{err_msg = fmt.tprintf("threemf_load_bytes: part %q declares %d bytes, exceeding safety limit", THREEMF_PART_MODEL, usize)}
+			}
+			if local_off + u64(THREEMF_LOCAL_HEADER_BYTES) > u64(n) || csize > u64(n) {
+				return ThreeMf_CD_Entry{err_msg = fmt.tprintf("threemf_load_bytes: central directory entry for %q runs past archive end", THREEMF_PART_MODEL)}
+			}
+			return ThreeMf_CD_Entry{
+				found     = true,
+				method    = method,
+				crc       = crc,
+				csize     = int(csize),
+				usize     = int(usize),
+				local_off = int(local_off),
+			}
+		}
+		p = next_p
+	}
+	return {}
+}
 
 // Read a little-endian u16. Callers guarantee off + 2 <= len(b).
 @(private = "file")
@@ -429,12 +555,45 @@ threemf_load_bytes :: proc(
 	}
 
 	model_data_off := -1
-	model_size := 0
+	model_csize := 0
+	model_usize := 0
+	model_method := u16(0)
 	model_crc := u32(0)
 	entries := 0
 
+	// Prefer the ZIP Central Directory so ZIP64 sentinels (0xFFFFFFFF) and streaming flag 0x0008 work.
+	if cd := threemf_find_model_via_cd(data); cd.err_msg != "" {
+		return {}, cd.err_msg, false
+	} else if cd.found {
+		if cd.method != THREEMF_ZIP_METHOD_STORED && cd.method != THREEMF_ZIP_METHOD_DEFLATE {
+			return {}, fmt.tprintf(
+				"threemf_load_bytes: part %q uses ZIP compression method %d (%s) but only method 0 (STORED) and method 8 (DEFLATE) are supported",
+				THREEMF_PART_MODEL,
+				cd.method,
+				threemf_import_method_name(cd.method),
+			), false
+		}
+		if threemf_import_u32(data, cd.local_off) != THREEMF_ZIP_LOCAL {
+			return {}, fmt.tprintf("threemf_load_bytes: invalid local header signature at offset %d", cd.local_off), false
+		}
+		lname_len := int(threemf_import_u16(data, cd.local_off + 26))
+		lextra_len := int(threemf_import_u16(data, cd.local_off + 28))
+		data_off := cd.local_off + THREEMF_LOCAL_HEADER_BYTES + lname_len + lextra_len
+		if data_off > len(data) || cd.csize > len(data) - data_off {
+			return {}, fmt.tprintf("threemf_load_bytes: payload for %q runs past archive end", THREEMF_PART_MODEL), false
+		}
+		if cd.method == THREEMF_ZIP_METHOD_STORED && cd.usize != cd.csize {
+			return {}, fmt.tprintf("threemf_load_bytes: STORED entry %q size mismatch (%d vs %d)", THREEMF_PART_MODEL, cd.usize, cd.csize), false
+		}
+		model_data_off = data_off
+		model_csize = cd.csize
+		model_usize = cd.usize
+		model_method = cd.method
+		model_crc = cd.crc
+	}
+
 	p := 0
-	for {
+	for model_data_off < 0 {
 		if p + THREEMF_LOCAL_HEADER_BYTES > len(data) {
 			break
 		}
@@ -482,9 +641,9 @@ threemf_load_bytes :: proc(
 
 		name := data[name_off:name_end]
 		if threemf_import_is_model_part(name) {
-			if method != THREEMF_ZIP_METHOD_STORED {
+			if method != THREEMF_ZIP_METHOD_STORED && method != THREEMF_ZIP_METHOD_DEFLATE {
 				return {}, fmt.tprintf(
-					"threemf_load_bytes: part %q uses ZIP compression method %d (%s) but only method 0 (STORED) is supported; re-save the .3mf with uncompressed entries",
+					"threemf_load_bytes: part %q uses ZIP compression method %d (%s) but only method 0 (STORED) and method 8 (DEFLATE) are supported",
 					THREEMF_PART_MODEL,
 					method,
 					threemf_import_method_name(method),
@@ -496,7 +655,7 @@ threemf_load_bytes :: proc(
 					THREEMF_PART_MODEL,
 				), false
 			}
-			if usize != csize {
+			if method == THREEMF_ZIP_METHOD_STORED && usize != csize {
 				return {}, fmt.tprintf(
 					"threemf_load_bytes: part %q declares an uncompressed size of %d bytes but stores %d bytes; STORED entries must agree",
 					THREEMF_PART_MODEL,
@@ -504,8 +663,18 @@ threemf_load_bytes :: proc(
 					csize,
 				), false
 			}
+			if usize < 0 || usize > MAX_THREEMF_MODEL_BYTES {
+				return {}, fmt.tprintf(
+					"threemf_load_bytes: part %q declares an uncompressed size of %d bytes, exceeding the %d-byte safety limit",
+					THREEMF_PART_MODEL,
+					usize,
+					MAX_THREEMF_MODEL_BYTES,
+				), false
+			}
 			model_data_off = data_off
-			model_size = csize
+			model_csize = csize
+			model_usize = usize
+			model_method = method
 			model_crc = crc
 			break
 		}
@@ -522,9 +691,32 @@ threemf_load_bytes :: proc(
 		), false
 	}
 
-	// Same text view idiom as stl.odin / obj_import.odin: the model part is handed to the CRC
-	// helper and the XML scanner as text that stays owned by the caller's archive buffer.
-	model_xml := string(data[model_data_off:model_data_off + model_size])
+	inflated: [dynamic]byte
+	defer delete(inflated)
+
+	model_xml: string
+	if model_method == THREEMF_ZIP_METHOD_DEFLATE {
+		inflated = make([dynamic]byte, 0, model_usize, context.allocator)
+		d_err := deflate.decompress_raw(&inflated, data[model_data_off:model_data_off + model_csize], model_usize)
+		if d_err != nil {
+			return {}, fmt.tprintf(
+				"threemf_load_bytes: DEFLATE inflate failed for part %q: %v",
+				THREEMF_PART_MODEL,
+				d_err,
+			), false
+		}
+		if len(inflated) != model_usize {
+			return {}, fmt.tprintf(
+				"threemf_load_bytes: part %q inflated to %d bytes, expected %d bytes",
+				THREEMF_PART_MODEL,
+				len(inflated),
+				model_usize,
+			), false
+		}
+		model_xml = string(inflated[:])
+	} else {
+		model_xml = string(data[model_data_off:model_data_off + model_csize])
+	}
 
 	actual_crc := threemf_crc32(model_xml)
 	if actual_crc != model_crc {
@@ -532,7 +724,7 @@ threemf_load_bytes :: proc(
 			"threemf_load_bytes: CRC-32 mismatch in part %q: the ZIP local header declares 0x%08x but the %d payload bytes hash to 0x%08x; the archive is corrupt",
 			THREEMF_PART_MODEL,
 			model_crc,
-			model_size,
+			len(model_xml),
 			actual_crc,
 		), false
 	}

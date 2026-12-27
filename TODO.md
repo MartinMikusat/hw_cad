@@ -73,7 +73,7 @@
 - [x] Fix pole-touching spherical lunes (`#404` in `split-dimple-rim-fillet/operand.step`) in `src/brep/step_mesh.odin` -> **12/12 `arris` NX fixtures, 113/113 faces (100.00%)**.
 - [x] Add `$param` substitution in `.hwcad` feature arguments (`src/hwcad_text/hwcad_text.odin`).
 - [x] Continue `references/usd-brep` port: NURBS surface constructors (`src/nurbs/surfaces.odin` — `surface_extrude`, knot-merging `surface_ruled`, exact rational `surface_revolve`, `surface_coons_bilinear`).
-- [x] Add pure-Odin 3MF archive importer with CRC-32 validation (`src/mesh/threemf_import.odin`, round-trip verified) and wire `.3mf` into `tools/viewer/`.
+- [x] Add pure-Odin 3MF archive importer with CRC-32 validation, DEFLATE inflation, and ZIP64/Central Directory support (`src/mesh/threemf_import.odin`, verified on all 3 real `planetary-nema17` `.3mf` files) and wire `.3mf` into `tools/viewer/` + `hw_cad info`.
 - [x] Re-swept 609 real STEP files after pole-lune sphere fix: **606/609 OK (0 err)**, **261,543/261,838 faces (99.89%, 295 skipped)**, **16.26M tris**.
 - [x] Add BVH-accelerated 3D solid voxelizer, vertical-drop FDM support-volume estimator, and watertight exposed-face voxel mesher (`src/mesh/voxelize.odin`) + `hw_cad voxelize` CLI.
 - [x] Add ISO 68-1 metric screw thread / bolt shaft solid builder (`M3`–`M16` presets, smooth run-out caps, provenance, `src/brep/thread.odin`) + `hw_cad thread` CLI.
