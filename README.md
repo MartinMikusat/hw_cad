@@ -15,3 +15,4 @@ Existing code-CAD stacks wrap legacy 1990s C++ (`OCCT`) in heavy Python and brow
 - [docs/plan.md](docs/plan.md) — full architecture plan, scope, non-goals, prior art, and milestones
 - [AGENTS.md](AGENTS.md) — engineering rules and toolchain conventions
 - [TODO.md](TODO.md) — Phase 0 baseline checklist
+- [LICENSE](LICENSE) — MIT License

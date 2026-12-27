@@ -138,9 +138,10 @@ We avoid duplicating the hardest geometry math unnecessarily by using:
 - Tune MCP tools and compact error diagnostics for LLM authoring reliability.
 - Retire any temporary `OCCT` bridge paths; keep `OCCT` strictly in offline test CI.
 
-## 7. Open Decisions
+## 7. Decisions & Open Items
 
-1. **Authoring front-end:** Pure native IR/DSL (`.hwcad` / `.hwsdesign`-style, zero Python anywhere) vs an optional thin Python front-end that compiles `build123d`-like scripts down to the Odin IR for LLM familiarity.
-2. **SMLib reference policy:** Clean-room Odin implementation informed by `usd-brep` algorithms vs direct port (carrying Apache-2.0 attribution/NOTICE).
-3. **Repository license:** Choose MIT, Apache-2.0, or GPLv3 before landing ported code (note: `hw_printer` is GPLv3 because of Klipper; keeping `hw_cad` permissive keeps future commercial/embedding options open if we avoid GPL code).
-4. **Temporary Phase 1 `OCCT` C shim:** Whether to include an optional dev-only `OCCT` C shim during Phase 1 for immediate end-to-end STEP viewing, or jump straight to native mesh + analytic B-rep.
+- **Repository license (decided):** **MIT** ([LICENSE](../LICENSE)). Keep `hw_cad` free of GPL dependencies so it remains permissively licensed.
+- **Test-case suite (planned):** Build a full differential test suite (primitives, booleans, fillets, shells, assemblies, DFM, STEP round-trips, and real-world mechanical parts) once active implementation starts.
+- **Authoring front-end (open):** Pure native IR/DSL (`.hwcad` / `.hwsdesign`-style, zero Python anywhere) vs an optional thin Python front-end that compiles `build123d`-like scripts down to the Odin IR for LLM familiarity.
+- **SMLib reference policy (open):** Clean-room Odin implementation informed by `usd-brep` algorithms vs direct port (carrying Apache-2.0 attribution/NOTICE).
+- **Temporary Phase 1 `OCCT` C shim (open):** Whether to include an optional dev-only `OCCT` C shim during Phase 1 for immediate end-to-end STEP viewing, or jump straight to native mesh + analytic B-rep.
