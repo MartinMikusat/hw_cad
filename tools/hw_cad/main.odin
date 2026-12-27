@@ -20,7 +20,7 @@ import "hwcad:step_brep"
 import p21 "hwcad:step_p21"
 
 // Role: Unified native hw_cad CLI (zero Python).
-// Wiring: Dispatches info, dfm, batch-dfm, step-to-stl, nurbs-info, asm-tree, eval, interference, snapshot, convert, primitive, bolt-plate, grid-plate, and mcp.
+// Wiring: Dispatches info, dfm, batch-dfm, step-to-stl, nurbs-info, asm-tree, eval, interference, snapshot, convert, primitive, bolt-plate, grid-plate, solve-sketch, and mcp.
 
 print_usage :: proc() {
 	fmt.println("hw_cad — Apple Silicon-native CAD CLI (Odin)")
@@ -54,6 +54,7 @@ print_usage :: proc() {
 	fmt.println("  hw_cad enclosure <w> <d> <h> <wall> <floor> <out.stl> [--corner R] [--standoff-r R] [--standoff-h H] [--bore-r R] [--inset M] [--segs N]")
 	fmt.println("  hw_cad gt2-pulley <teeth> <belt_w> <bore_r> <out.stl> [--pitch P] [--flange-t T] [--flange-add A]")
 	fmt.println("  hw_cad heal <in.stl|in.obj|in.3mf> [out.stl] [--tol MM]")
+	fmt.println("  hw_cad solve-sketch <spec.txt> [--svg out.svg] [--tol E] [--max-iters N]")
 	fmt.println("  hw_cad csg <union|subtract|intersect> <a.stl> <b.stl> <out.stl>")
 	fmt.println("  hw_cad repair <in.stl|in.obj> [out.stl]")
 	fmt.println("  hw_cad mass <in.stl|in.obj> [--material pla|petg|abs|pa12|al6061|steel|brass|ti]")
@@ -580,6 +581,157 @@ cmd_gt2_pulley :: proc(args: []string) -> int {
 	fmt.printf("gt2-pulley: %s | %dT pitch=%.2f w=%.2f bore_r=%.2f flange_t=%.2f -> tris=%d wt=%v vol=%.2f mm^3\n",
 		out_path, spec.teeth, spec.pitch_mm, spec.belt_width_mm, spec.bore_r_mm, spec.flange_t_mm, m.tri_count, m.watertight, m.volume_mm3)
 	return 0
+}
+
+// sketch_svg_status_of maps the solver verdict onto the render sheet's own chip
+// enum; the render layer deliberately knows nothing about `sketch2d`, so a
+// solver-only status (`Invalid_Input`) degrades to `Inconsistent` (the sheet
+// can never claim a sketch was solved when the system was rejected outright).
+sketch_svg_status_of :: proc(status: sketch2d.Solver_Status) -> render.Sketch_SVG_Status {
+	switch status {
+	case .Solved:
+		return .Solved
+	case .Underconstrained:
+		return .Underconstrained
+	case .Overconstrained:
+		return .Overconstrained
+	case .Inconsistent, .Invalid_Input:
+		return .Inconsistent
+	}
+	return .Inconsistent
+}
+
+// cmd_solve_sketch reads a line-oriented 2D constraint sketch, solves it with the
+// LM solver and prints the verdict plus the solved configuration; `--svg` also
+// renders the Swiss-Grid Dark constraint sheet.
+// Wiring: os.read_entire_file_from_path -> sketch2d.parse_sketch_spec ->
+// sketch2d.solver_solve -> render.write_sketch_svg.
+cmd_solve_sketch :: proc(args: []string) -> int {
+	if len(args) < 1 {
+		fmt.eprintln("usage: hw_cad solve-sketch <spec.txt> [--svg out.svg] [--tol E] [--max-iters N]")
+		return 2
+	}
+	spec_path := args[0]
+	svg_path := ""
+	opts := sketch2d.DEFAULT_SOLVER_OPTIONS
+	for i := 1; i < len(args); i += 1 {
+		switch args[i] {
+		case "--svg":
+			if i + 1 >= len(args) {
+				fmt.eprintln("error: --svg needs an output path")
+				return 2
+			}
+			svg_path = args[i + 1]
+			i += 1
+		case "--tol":
+			if i + 1 >= len(args) {
+				fmt.eprintln("error: --tol needs a residual tolerance, e.g. --tol 1e-8")
+				return 2
+			}
+			if !plate_set_f64(args[i + 1], "--tol", &opts.tol) { return 2 }
+			i += 1
+		case "--max-iters":
+			if i + 1 >= len(args) {
+				fmt.eprintln("error: --max-iters needs an integer, e.g. --max-iters 80")
+				return 2
+			}
+			if !plate_set_int(args[i + 1], "--max-iters", &opts.max_iters) { return 2 }
+			i += 1
+		case:
+			fmt.eprintln("error: unknown solve-sketch option:", args[i])
+			return 2
+		}
+	}
+	if !(opts.tol > 0) {
+		fmt.eprintln("error: --tol must be > 0")
+		return 2
+	}
+	if opts.max_iters < 1 {
+		fmt.eprintln("error: --max-iters must be >= 1")
+		return 2
+	}
+
+	raw, rerr := os.read_entire_file_from_path(spec_path, context.allocator)
+	if rerr != nil {
+		fmt.eprintln("error: read failed:", spec_path, rerr)
+		return 1
+	}
+	defer delete(raw)
+
+	sys: sketch2d.Solver_System
+	sketch2d.solver_init(&sys)
+	defer sketch2d.solver_destroy(&sys)
+
+	perr, pok := sketch2d.parse_sketch_spec(string(raw), &sys)
+	if !pok {
+		fmt.eprintf("error line %d: %s\n", perr.line, perr.message)
+		// The parse error message is owned by the parser's allocator (`sys` may hold
+		// entities built before the failing line, which solver_destroy already frees).
+		if len(perr.message) > 0 { delete(perr.message) }
+		return 1
+	}
+
+	res := sketch2d.solver_solve(&sys, opts)
+	// res.err_msg is a solver-owned static literal (never allocator memory), so it
+	// must not be deleted here.
+	fmt.printf("solve-sketch: status=%v dof=%d residual=%.3e iters=%d points=%d lines=%d circles=%d\n",
+		res.status, res.dof, res.residual_norm, res.iters, len(sys.points), len(sys.lines), len(sys.circles))
+	for p, i in sys.points {
+		if p.fixed {
+			fmt.printf("  p[%d]: (%.6g, %.6g) fixed\n", i, p.x, p.y)
+		} else {
+			fmt.printf("  p[%d]: (%.6g, %.6g)\n", i, p.x, p.y)
+		}
+	}
+	for c, i in sys.circles {
+		fmt.printf("  c[%d]: center=p[%d] r=%.6g\n", i, c.center, c.radius)
+	}
+	if len(res.err_msg) > 0 {
+		fmt.eprintln("note:", res.err_msg)
+	}
+
+	if len(svg_path) > 0 {
+		points := make([]render.Sketch_SVG_Point, len(sys.points), context.temp_allocator)
+		for p, i in sys.points {
+			points[i] = render.Sketch_SVG_Point{x = p.x, y = p.y, fixed = p.fixed, label = fmt.tprintf("p%d", i)}
+		}
+		lines := make([]render.Sketch_SVG_Line, len(sys.lines), context.temp_allocator)
+		for l, i in sys.lines {
+			lines[i] = render.Sketch_SVG_Line{p0 = l.p0, p1 = l.p1}
+		}
+		circles := make([]render.Sketch_SVG_Circle, len(sys.circles), context.temp_allocator)
+		for c, i in sys.circles {
+			circles[i] = render.Sketch_SVG_Circle{center = c.center, radius = c.radius}
+		}
+		sheet := render.Sketch_SVG_Data {
+			title         = "Constraint Sketch",
+			status        = sketch_svg_status_of(res.status),
+			dof           = res.dof,
+			residual_norm = res.residual_norm,
+			iters         = res.iters,
+			points        = points[:],
+			lines         = lines[:],
+			circles       = circles[:],
+		}
+		if !render.write_sketch_svg(svg_path, sheet) {
+			fmt.eprintln("error: SVG write failed:", svg_path)
+			return 1
+		}
+		fmt.printf("  wrote SVG: %s\n", svg_path)
+	}
+
+	status_code := 0
+	switch res.status {
+	case .Solved:
+	case .Underconstrained:
+		fmt.eprintf("note: sketch is underconstrained — %d DOF remain\n", res.dof)
+	case .Overconstrained:
+		fmt.eprintln("error: sketch is overconstrained — constraints exceed the free variables")
+		status_code = 1
+	case .Inconsistent, .Invalid_Input:
+		status_code = 1
+	}
+	return status_code
 }
 
 cmd_heal :: proc(args: []string) -> int {
@@ -1727,6 +1879,8 @@ main :: proc() {
 		code = cmd_gt2_pulley(os.args[2:])
 	case "heal":
 		code = cmd_heal(os.args[2:])
+	case "solve-sketch":
+		code = cmd_solve_sketch(os.args[2:])
 	case "csg":
 		code = cmd_csg(os.args[2:])
 	case "repair":

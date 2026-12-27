@@ -137,7 +137,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == .None, "tools/list must emit valid JSON (err=%v): %s", perr, list_reply)
 	_ = parsed
 
-	names := [53]string{
+	names := [54]string{
 		"cad_info",
 		"cad_dfm",
 		"cad_interference",
@@ -191,6 +191,7 @@ test_mcp_tools_list_inventory :: proc(t: ^testing.T) {
 		"cad_recognize_features",
 		"cad_ssi_exact",
 		"cad_bvh_csg",
+		"cad_solve_sketch_spec",
 	}
 	for name in names {
 		testing.expectf(t, strings.contains(list_reply, name), "tools/list must include tool %s", name)
@@ -2164,5 +2165,34 @@ test_mcp_bvh_csg_tool :: proc(t: ^testing.T) {
 		path_a, path_b, path_a,
 	))
 	testing.expect(t, strings.contains(same, `"isError":true`), "in-place overwrite must fail")
+}
+
+@(test)
+test_mcp_solve_sketch_spec_tool :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	out_svg := fmt.tprintf("/tmp/hwcad_mcp_spec_%d.svg", os.get_pid())
+	defer _ = os.remove(out_svg)
+
+	dsl := "point p0 0 0 fixed\\npoint p1 4 0\\npoint p2 0 3\\nline l01 p0 p1\\nline l02 p0 p2\\nline l12 p1 p2\\nhorizontal l01\\nvertical l02\\ndistance p0 p1 4\\ndistance p0 p2 3\\npoint ctr 1.2 0.8\\ncircle k ctr 0.9\\ntangent_lc l01 k\\ntangent_lc l02 k\\ntangent_lc l12 k"
+	req := fmt.tprintf(
+		`{{"jsonrpc":"2.0","id":269,"method":"tools/call","params":{{"name":"cad_solve_sketch_spec","arguments":{{"spec":"%s","out_svg":"%s"}}}}}}`,
+		dsl, out_svg,
+	)
+	resp := handle_request(req)
+	testing.expect(t, strings.contains(resp, `"id":269`), "cad_solve_sketch_spec must preserve id")
+	testing.expect(t, strings.contains(resp, `"isError":false`), resp)
+	obj := tool_text_json(t, resp)
+	testing.expect_value(t, tool_str(obj, "status"), "solved")
+	testing.expect(t, int(tool_num(obj, "dof")) == 0, "3-4-5 + incircle must have DOF=0")
+	testing.expect(t, tool_num(obj, "residual") < 1e-6, "residual must be < 1e-6")
+	testing.expect(t, os.exists(out_svg), "out_svg must be written")
+
+	bad := handle_request(`{"jsonrpc":"2.0","id":270,"method":"tools/call","params":{"name":"cad_solve_sketch_spec","arguments":{"spec":"bogus 1 2"}}}`)
+	testing.expect(t, strings.contains(bad, `"isError":true`), "unknown directive must fail")
+	testing.expect(t, strings.contains(bad, "line 1"), "error must report line 1")
+
+	missing := handle_request(`{"jsonrpc":"2.0","id":271,"method":"tools/call","params":{"name":"cad_solve_sketch_spec","arguments":{}}}`)
+	testing.expect(t, strings.contains(missing, `"isError":true`), "missing spec/path must fail")
 }
 

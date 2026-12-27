@@ -126,6 +126,13 @@ SKETCH_MAX_LINES       :: 512
 SKETCH_MAX_CIRCLES     :: 128
 SKETCH_MAX_CONSTRAINTS :: 1024
 
+// Spec-DSL solve budget. The DSL front end allocates nothing request-sized, so only the LM iteration
+// count needs a ceiling; it is clamped in f64 space BEFORE narrowing to int (see FEATURE_*).
+SPEC_SOLVE_DEFAULT_TOL       :: 1e-8
+SPEC_SOLVE_DEFAULT_MAX_ITERS :: 100
+SPEC_SOLVE_MIN_MAX_ITERS     :: 1
+SPEC_SOLVE_MAX_MAX_ITERS     :: 500
+
 // Mesh-heal weld tolerance default, matching brep.heal_mesh_gaps so the tool and kernel agree.
 HEAL_DEFAULT_TOL_MM :: 0.05
 
@@ -1035,7 +1042,16 @@ tools_list_json :: proc(allocator := context.temp_allocator) -> string {
 		`"path_b":{"type":"string","description":"Second .stl, .obj, or .3mf path"},`,
 		`"out_stl":{"type":"string","description":"Optional output binary STL path (must end in .stl)"},`,
 		`"eps":{"type":"number","description":"Plane classification epsilon (default 1e-7, must be finite and > 0)"}},`,
-		`"required":["op","path_a","path_b"]}}`,
+		`"required":["op","path_a","path_b"]}},`,
+		`{"name":"cad_solve_sketch_spec",`,
+		`"description":"Solve a 2D parametric constraint sketch authored in the concise human-readable spec DSL (point/line/circle declarations plus fixed/coincident/distance/horizontal/vertical/parallel/perpendicular/equal/angle/radius/on_line/on_circle/tangent_lc/tangent_cc/midpoint constraints), returning status, DOF, iterations, residual and the exact solved points and circles, and optionally writing a Swiss-Grid Dark SVG sheet.",`,
+		`"inputSchema":{"type":"object","properties":{`,
+		`"spec":{"type":"string","description":"Inline DSL text, one directive per line ('#' starts a comment); mutually exclusive with 'path'"},`,
+		`"path":{"type":"string","description":"Path to a .txt or .sketch DSL file; mutually exclusive with 'spec'"},`,
+		`"out_svg":{"type":"string","description":"Optional output SVG path (must end in .svg and may not overwrite 'path')"},`,
+		`"tol":{"type":"number","description":"Residual-norm convergence tolerance (default 1e-8, must be finite and > 0)"},`,
+		`"max_iters":{"type":"integer","description":"Max Levenberg-Marquardt iterations, clamped to 1..500 (default 100)"}},`,
+		`"anyOf":[{"required":["spec"]},{"required":["path"]}]}}`,
 		`]}`,
 	}
 	return strings.concatenate(parts[:], allocator)
@@ -3922,6 +3938,154 @@ exec_tool :: proc(name: string, args: json.Object, allocator := context.temp_all
 		strings.write_string(&sb, json_f64_6(res.surface_area_mm2, allocator))
 		strings.write_string(&sb, `,"out_stl":`)
 		strings.write_string(&sb, json_quote(out_stl, allocator))
+		strings.write_byte(&sb, '}')
+		return wrap(strings.to_string(sb), false, allocator)
+
+	case "cad_solve_sketch_spec":
+		// The DSL front end is shared with `hw_cad solve-sketch`, so an agent can paste the same spec
+		// a human authored instead of rebuilding the point/constraint graph as JSON indices.
+		spec_text := get_str_arg(args, "spec")
+		spec_path := get_str_arg(args, "path")
+		if len(spec_text) == 0 && len(spec_path) == 0 {
+			return wrap(
+				"missing required parameter 'spec' (inline DSL text) or 'path' (DSL file)",
+				true, allocator,
+			)
+		}
+		if len(spec_text) > 0 && len(spec_path) > 0 {
+			return wrap(
+				"'spec' and 'path' are mutually exclusive: send inline DSL text or a file path, not both",
+				true, allocator,
+			)
+		}
+		out_svg := get_str_arg(args, "out_svg")
+		if len(out_svg) > 0 {
+			if !strings.has_suffix(strings.to_lower(out_svg, context.temp_allocator), ".svg") {
+				return wrap(fmt.tprintf("out_svg must end in .svg, got '%s'", out_svg), true, allocator)
+			}
+			// Overwriting the DSL source with its own drawing would destroy the input the answer
+			// came from, so an in-place sheet export is refused.
+			if len(spec_path) > 0 && tool_same_path(spec_path, out_svg) {
+				return wrap(tool_overwrite_msg("path", spec_path, "out_svg", allocator), true, allocator)
+			}
+		}
+		tol := get_f64_arg(args, "tol", SPEC_SOLVE_DEFAULT_TOL)
+		if !f64_is_finite(tol) || !(tol > 0) {
+			return wrap(fmt.tprintf("invalid tol %g (must be finite and > 0)", tol), true, allocator)
+		}
+		// Clamp in f64 space BEFORE narrowing so a hostile max_iters cannot wrap into a huge int.
+		max_iters_raw := get_f64_arg(args, "max_iters", f64(SPEC_SOLVE_DEFAULT_MAX_ITERS))
+		if !f64_is_finite(max_iters_raw) {
+			return wrap(fmt.tprintf("invalid max_iters %g (must be finite)", max_iters_raw), true, allocator)
+		}
+		max_iters := int(clamp(
+			max_iters_raw,
+			f64(SPEC_SOLVE_MIN_MAX_ITERS),
+			f64(SPEC_SOLVE_MAX_MAX_ITERS),
+		))
+
+		text := spec_text
+		if len(spec_path) > 0 {
+			data, rmsg := tool_file_read(spec_path, context.temp_allocator)
+			if len(rmsg) > 0 { return wrap(rmsg, true, allocator) }
+			text = string(data)
+		}
+
+		sys: sketch2d.Solver_System
+		sketch2d.solver_init(&sys, context.temp_allocator)
+		defer sketch2d.solver_destroy(&sys)
+
+		perr, parsed := sketch2d.parse_sketch_spec(text, &sys, context.temp_allocator)
+		if !parsed {
+			if perr.line > 0 {
+				return wrap(fmt.tprintf("line %d: %s", perr.line, perr.message), true, allocator)
+			}
+			return wrap(perr.message, true, allocator)
+		}
+
+		opts := sketch2d.DEFAULT_SOLVER_OPTIONS
+		opts.tol = tol
+		opts.max_iters = max_iters
+		res := sketch2d.solver_solve(&sys, opts, context.temp_allocator)
+		if res.status == .Invalid_Input {
+			return wrap(fmt.tprintf("sketch is invalid: %s", res.err_msg), true, allocator)
+		}
+
+		// The sheet is rendered from the *solved* configuration, so the drawing is the answer. The
+		// parser keeps its declared names private, so points are labelled by their solved index.
+		if len(out_svg) > 0 {
+			labels := make([]string, len(sys.points), context.temp_allocator)
+			defer delete(labels, context.temp_allocator)
+			svg_points := make([]render.Sketch_SVG_Point, len(sys.points), context.temp_allocator)
+			defer delete(svg_points, context.temp_allocator)
+			for p, i in sys.points {
+				labels[i] = fmt.tprintf("P%d", i)
+				svg_points[i] = render.Sketch_SVG_Point{
+					x     = p.x,
+					y     = p.y,
+					fixed = p.fixed,
+					label = labels[i],
+				}
+			}
+			svg_lines := make([]render.Sketch_SVG_Line, len(sys.lines), context.temp_allocator)
+			defer delete(svg_lines, context.temp_allocator)
+			for l, i in sys.lines {
+				svg_lines[i] = render.Sketch_SVG_Line{p0 = l.p0, p1 = l.p1}
+			}
+			svg_circles := make([]render.Sketch_SVG_Circle, len(sys.circles), context.temp_allocator)
+			defer delete(svg_circles, context.temp_allocator)
+			for c, i in sys.circles {
+				svg_circles[i] = render.Sketch_SVG_Circle{center = c.center, radius = c.radius}
+			}
+			sheet := render.Sketch_SVG_Data{
+				title         = render.SKETCH_SVG_DEFAULT_TITLE,
+				status        = mcp_sketch_svg_status(res.status),
+				dof           = res.dof,
+				residual_norm = res.residual_norm,
+				iters         = res.iters,
+				points        = svg_points,
+				lines         = svg_lines,
+				circles       = svg_circles,
+			}
+			if !render.write_sketch_svg(out_svg, sheet) {
+				return wrap(fmt.tprintf("sketch SVG export failed: '%s'", out_svg), true, allocator)
+			}
+		}
+
+		sb := strings.builder_make(allocator)
+		strings.write_byte(&sb, '{')
+		strings.write_string(&sb, `"status":`)
+		strings.write_string(&sb, json_quote(mcp_sketch_status_name(res.status), allocator))
+		fmt.sbprintf(&sb, `,"converged":%v,"dof":%d,"iters":%d,"residual":`,
+			res.converged, res.dof, res.iters)
+		strings.write_string(&sb, json_f64_6(res.residual_norm, allocator))
+		strings.write_string(&sb, `,"points":[`)
+		for p, i in sys.points {
+			if i > 0 { strings.write_byte(&sb, ',') }
+			strings.write_byte(&sb, '[')
+			strings.write_string(&sb, json_f64_6(p.x, allocator))
+			strings.write_byte(&sb, ',')
+			strings.write_string(&sb, json_f64_6(p.y, allocator))
+			strings.write_byte(&sb, ']')
+		}
+		strings.write_string(&sb, `],"circles":[`)
+		for c, i in sys.circles {
+			if i > 0 { strings.write_byte(&sb, ',') }
+			cx, cy := 0.0, 0.0
+			if c.center >= 0 && c.center < len(sys.points) {
+				cx = sys.points[c.center].x
+				cy = sys.points[c.center].y
+			}
+			strings.write_string(&sb, `{"center":[`)
+			strings.write_string(&sb, json_f64_6(cx, allocator))
+			strings.write_byte(&sb, ',')
+			strings.write_string(&sb, json_f64_6(cy, allocator))
+			strings.write_string(&sb, `],"radius":`)
+			strings.write_string(&sb, json_f64_6(c.radius, allocator))
+			strings.write_byte(&sb, '}')
+		}
+		strings.write_string(&sb, `],"out_svg":`)
+		strings.write_string(&sb, json_quote(out_svg, allocator))
 		strings.write_byte(&sb, '}')
 		return wrap(strings.to_string(sb), false, allocator)
 	}
