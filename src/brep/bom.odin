@@ -430,7 +430,7 @@ bom_entity_ref_at :: proc(args_raw: string, index: int, allocator: mem.Allocator
 // caller's arena (`scratch`), not the temp allocator, so no map key can outlive its storage.
 @(private = "file")
 bom_synthetic_label :: proc(pd: u32, allocator: mem.Allocator) -> string {
-	sb := strings.builder_make(16, allocator)
+	sb := strings.builder_make_len_cap(0, 16, allocator)
 	strings.write_string(&sb, "product_")
 	strings.write_uint(&sb, uint(pd))
 	return strings.to_string(sb)
@@ -443,7 +443,7 @@ bom_synthetic_label :: proc(pd: u32, allocator: mem.Allocator) -> string {
 // as bom_synthetic_label.
 @(private = "file")
 bom_identity_key :: proc(pd: u32, allocator: mem.Allocator) -> string {
-	sb := strings.builder_make(16, allocator)
+	sb := strings.builder_make_len_cap(0, 16, allocator)
 	strings.write_byte(&sb, 0x01)
 	strings.write_string(&sb, "product_def_")
 	strings.write_uint(&sb, uint(pd))
@@ -455,7 +455,7 @@ bom_identity_key :: proc(pd: u32, allocator: mem.Allocator) -> string {
 // kept as the display name.
 @(private = "file")
 bom_merge_key :: proc(s: string, allocator: mem.Allocator) -> string {
-	sb := strings.builder_make(len(s), allocator)
+	sb := strings.builder_make_len_cap(0, len(s), allocator)
 	pending_space := false
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
@@ -634,7 +634,7 @@ bom_unescape :: proc(s: string, allocator: mem.Allocator) -> string {
 	if !needs_decoding {
 		return s
 	}
-	sb := strings.builder_make(len(s), allocator)
+	sb := strings.builder_make_len_cap(0, len(s), allocator)
 	i := 0
 	for i < len(s) {
 		c := s[i]
@@ -677,7 +677,7 @@ bom_sanitize_clone :: proc(s: string, allocator: mem.Allocator) -> string {
 	if utf8.valid_string(s) {
 		return strings.clone(s, allocator)
 	}
-	sb := strings.builder_make(len(s), allocator)
+	sb := strings.builder_make_len_cap(0, len(s), allocator)
 	for i := 0; i < len(s); {
 		r, size := utf8.decode_rune(s[i:])
 		if size <= 0 {
