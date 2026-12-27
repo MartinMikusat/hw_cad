@@ -1,0 +1,221 @@
+{
+  "schema_version": 1,
+  "description": "Curated local + online CAD test corpus manifest for hw_cad. Binaries live under gitignored references/ or sibling repos and are never committed.",
+  "external_sources": [
+    {
+      "id": "nist-pmi",
+      "kind": "zip",
+      "url": "https://www.nist.gov/system/files/documents/noindex/2024/06/19/NIST-PMI-STEP-Files.zip",
+      "sha256": "8fa78429e6d8d9b0d7681d223b6aa9ec98c3772185c55b1a0e3679b21c181911",
+      "dest": "references/corpus/nist-pmi",
+      "license": "Public-Domain-NIST",
+      "category": "standards_ap242_pmi",
+      "tier": "core",
+      "min_step_files": 33,
+      "notes": "Official NIST MBE PMI validation corpus: AP203 geometry-only, AP203 PMI, AP242 e1/e2/e3 FTC/CTC/STC."
+    },
+    {
+      "id": "arris",
+      "kind": "git",
+      "url": "https://github.com/arris-labs/arris.git",
+      "commit": "f4384927d1191f3aab3ea89dabe85dfe8d594141",
+      "dest": "references/corpus/arris",
+      "scan_subdir": "tests/fixtures",
+      "license": "MIT OR Apache-2.0",
+      "category": "oracle_brep_blends",
+      "tier": "oracle_brep",
+      "min_step_files": 112,
+      "notes": "NX operand/result STEP pairs for bicubic NURBS fillets, B-spline rims, split-boss/cone blends, near-limit chamfers, NIST FTC-11."
+    },
+    {
+      "id": "cad-acid-tests",
+      "kind": "git",
+      "url": "https://github.com/theironchef/cad-acid-tests.git",
+      "commit": "b564c3822f4bc83f741faec41c908796481313cb",
+      "dest": "references/corpus/cad-acid-tests",
+      "license": "Apache-2.0",
+      "category": "torture_specs",
+      "tier": "oracle_brep",
+      "min_step_files": 0,
+      "notes": "11 deliberately brutal CAD torture-test specs + expected volumes/quadrature (seam tolerances, NURBS rounds, thin shells, crossing holes)."
+    },
+    {
+      "id": "step242",
+      "kind": "git",
+      "url": "https://github.com/mycr0ft/step242.git",
+      "commit": "3637354e246e82f6b113845db5d2c1a56d6c6704",
+      "dest": "references/corpus/step242",
+      "scan_subdir": "tests/fixtures",
+      "license": "MPL-2.0",
+      "category": "standards_step_schema",
+      "tier": "smoke",
+      "min_step_files": 6,
+      "notes": "AP242 test fixtures + EXPRESS schemas for Part 21 parser conformance."
+    },
+    {
+      "id": "hd20",
+      "kind": "git",
+      "url": "https://github.com/robrotics/hd20.git",
+      "commit": "8855be34f297053feca91eca9983d773040dbe3e",
+      "dest": "references/corpus/hd20",
+      "license": "CC-BY-SA-4.0",
+      "category": "robotics_harmonic_drive",
+      "tier": "core",
+      "min_step_files": 9,
+      "notes": "20:1 harmonic drive / strain-wave actuator: flexspline, circular splines, wave generator, output preloader."
+    },
+    {
+      "id": "radial-engine",
+      "kind": "git",
+      "url": "https://github.com/SivakumarThirumurugan/Radial-Engine.git",
+      "commit": "e7ef4673a68cfda8bdc55961d82e9dd1401c672a",
+      "dest": "references/corpus/radial-engine",
+      "license": "MIT",
+      "category": "complex_aerospace_engine",
+      "tier": "core",
+      "min_step_files": 1,
+      "notes": "Multi-cylinder radial aircraft engine assembly (13.4 MB STEP)."
+    },
+    {
+      "id": "mechanical-assemblies",
+      "kind": "git",
+      "url": "https://github.com/sewonzion86/cad-models.git",
+      "commit": "b267c80633080c163957df03033a2a3413ca73dc",
+      "dest": "references/corpus/mechanical-assemblies",
+      "license": "UNSPECIFIED-LOCAL-ONLY",
+      "category": "industrial_assemblies",
+      "tier": "core",
+      "min_step_files": 13,
+      "notes": "Centrifugal pump + cutaway, DN50 gate/ball/butterfly valves + sections, Quadcopter 450, turbine wheel, thrust-vectoring hopper."
+    },
+    {
+      "id": "honda-b16a1",
+      "kind": "git",
+      "url": "https://github.com/denizcankilic86-arch/honda-b16a1.git",
+      "commit": "e9467390634fa22ecacbfe3d6f05aec35f2ccd0f",
+      "dest": "references/corpus/honda-b16a1",
+      "license": "UNSPECIFIED-LOCAL-ONLY",
+      "category": "automotive_rotating_assembly",
+      "tier": "core",
+      "min_step_files": 10,
+      "notes": "Honda B16A1 VTEC rotating assembly: block/assembly, crankshaft, big/small end rods, retaining rings, fasteners."
+    },
+    {
+      "id": "sheetmetal-rpi4",
+      "kind": "git",
+      "url": "https://github.com/haiha-ux/sheetmetal-enclosure-rpi4.git",
+      "commit": "47c773337b50f90330b2333fb9e46baf92685cc7",
+      "dest": "references/corpus/sheetmetal-rpi4",
+      "license": "UNSPECIFIED-LOCAL-ONLY",
+      "category": "sheet_metal_enclosure",
+      "tier": "smoke",
+      "min_step_files": 3,
+      "notes": "IP65 aluminium sheet-metal enclosure with 8 bends, corner reliefs, and flange mitres (assembly, body, lid)."
+    },
+    {
+      "id": "planetary-nema17",
+      "kind": "git",
+      "url": "https://github.com/the-relentless-epee/Compact-Planetary-Gearbox-NEMA17.git",
+      "commit": "16492f3f9ec3459facfd98d8e7b7ad4513f2ac5c",
+      "dest": "references/corpus/planetary-nema17",
+      "license": "MIT",
+      "category": "mesh_planetary_gearbox",
+      "tier": "mesh_dfm",
+      "min_step_files": 0,
+      "notes": "4:1 NEMA17 planetary gearbox STL/3MF meshes (sun gear, planet gear, carrier, base, arm)."
+    },
+    {
+      "id": "usd-brep-testfiles",
+      "kind": "git",
+      "url": "https://github.com/NVIDIA-Omniverse/usd-brep.git",
+      "commit": "f5aa90d",
+      "dest": "references/usd-brep",
+      "scan_subdir": "TestFiles",
+      "license": "Apache-2.0",
+      "category": "smlib_nurbs_ssi_tests",
+      "tier": "oracle_brep",
+      "min_step_files": 0,
+      "notes": "530 SMLib NURBS, SSI, CCI, and tessellation reference fixtures (.smb/.smp/.pbp/.smc/.stl)."
+    }
+  ],
+  "local_sources": [
+    {
+      "id": "text-to-cad-projects",
+      "path": "../text-to-CAD/projects",
+      "category": "first_party_text_to_cad",
+      "tier": "core",
+      "min_step_files": 40,
+      "notes": "cr_box_assembly, dirigera_holder, wall_cleat, marble_machine assemblies/parts/fasteners/bearings."
+    },
+    {
+      "id": "hw-printer-drawings",
+      "path": "../hw_printer/hardware/drawings/step",
+      "category": "hw_printer_machined",
+      "tier": "smoke",
+      "min_step_files": 4,
+      "notes": "Machined gantry plates, flexure end mount, shim plate, motor mount plate."
+    },
+    {
+      "id": "hw-printer-fea",
+      "path": "../hw_printer/hardware/fea/step",
+      "category": "hw_printer_structural",
+      "tier": "smoke",
+      "min_step_files": 8,
+      "notes": "MIC6 beds, steel/aluminum gantry beams, rail composites."
+    },
+    {
+      "id": "hw-printer-pcb",
+      "path": "../hw_printer/hardware/pcb",
+      "category": "hw_printer_ecad_mcad",
+      "tier": "core",
+      "min_step_files": 1,
+      "notes": "RP2350B controller PCB STEP assembly."
+    },
+    {
+      "id": "hw-printer-mini180",
+      "path": "../hw_printer/build/mini180",
+      "category": "hw_printer_assemblies",
+      "tier": "stress",
+      "min_step_files": 1,
+      "notes": "Full mini180 revb.step assembly (52 MB) + individual fabricated part STEPs."
+    },
+    {
+      "id": "hw-printer-refs",
+      "path": "../hw_printer/references",
+      "category": "large_printer_assemblies",
+      "tier": "stress",
+      "min_step_files": 18,
+      "notes": "Voron V0.2R1 (171 MB), RatRig V-Core 3.1 500 (69 MB) + Enclosures, mini.step, x.step, BTT SKR PCB, OrcaSlicer STEP edge cases."
+    }
+  ],
+  "smoke_subset": [
+    "../hw_printer/references/OrcaSlicer/tests/data/cone_tilted_seam_pcurve.step",
+    "../hw_printer/references/OrcaSlicer/tests/data/security_classification.step",
+    "../hw_printer/references/OrcaSlicer/tests/data/surface_model_geometric_set.step",
+    "../hw_printer/references/OrcaSlicer/tests/data/utf8_part_names.step",
+    "../hw_printer/hardware/drawings/step/flexure_end_mount.step",
+    "../hw_printer/hardware/drawings/step/gantry_y_carriage_plate.step",
+    "../text-to-CAD/projects/dirigera_mount/STEP/wall_cleat.step",
+    "references/corpus/sheetmetal-rpi4/deliver/body.step",
+    "references/corpus/sheetmetal-rpi4/deliver/lid.step",
+    "references/corpus/sheetmetal-rpi4/deliver/assembly.step",
+    "references/corpus/hd20/cad/step/hd17-shear-pin.step",
+    "references/corpus/hd20/cad/step/hd17-wave-generator.step",
+    "references/corpus/nist-pmi/NIST-PMI-STEP-Files/AP203 geometry only/nist_ftc_06_asme1_rd.stp",
+    "references/corpus/nist-pmi/NIST-PMI-STEP-Files/nist_ctc_01_asme1_ap242-e1.stp",
+    "references/corpus/mechanical-assemblies/dn50-valves/Ball_Valve_DN50.step",
+    "references/corpus/mechanical-assemblies/practice-parts/solidworks/turbine-wheel.step"
+  ],
+  "stress_subset": [
+    "../hw_printer/references/mini28/V0.2R1 Master Assembly v63.step",
+    "../hw_printer/references/cad-printers/Rat+Rig+V-Core+3.1+-+500.stp",
+    "../hw_printer/references/cad-printers/Rat+Rig+V-Core+3.1+-+500+-+Enclosure+2.0.stp",
+    "../hw_printer/build/mini180/revb.step",
+    "../hw_printer/references/mini28/mini.step",
+    "references/corpus/radial-engine/Radial Engine.STEP",
+    "references/corpus/honda-b16a1/B16A1.step",
+    "references/corpus/mechanical-assemblies/centrifugal-pump/Centrifugal_Pump_Assembly.step",
+    "references/corpus/mechanical-assemblies/quadcopter-450/Quadcopter_Kit_450_Assembly.step",
+    "references/corpus/hd20/cad/step/hd17-output-preloader.step"
+  ]
+}
